@@ -50,7 +50,7 @@ uint64_t runtime_tsc_frequency(void);
 int32_t* runtime_errno(void);
 void runtime_memory_set_gpu_hooks(RuntimeGpuRange map, RuntimeGpuRange unmap, RuntimeGpuRange invalidate);
 #ifdef __ANDROID__
-void runtime_dump_startup_threads(void);
+void runtime_dump_stalled_threads(void);
 #endif
 }
 
@@ -73,38 +73,46 @@ u32 g_sdk_version;
 
 #ifdef __ANDROID__
 namespace {
-std::atomic<u64> spider_man_game_presents{0};
+std::atomic<u64> watched_game_presents{0};
 
-void WatchSpiderManStartup() {
+void WatchGameProgress(bool elden_ring) {
     using Clock = std::chrono::steady_clock;
     using namespace std::chrono_literals;
-    Common::SetCurrentThreadName("bb:boot-watch");
-    const auto deadline = Clock::now() + 120s;
+    Common::SetCurrentThreadName("bb:frame-watch");
+    const auto startup_deadline = Clock::now() + 120s;
+    const auto stall_limit = elden_ring ? 12s : 15s;
     auto last_progress = Clock::now();
     u64 last_frames = 0;
-    while (Clock::now() < deadline) {
+    bool reported = false;
+    while (elden_ring || Clock::now() < startup_deadline) {
         std::this_thread::sleep_for(1s);
-        const u64 frames = spider_man_game_presents.load(std::memory_order_relaxed);
-        if (frames >= 600) {
+        const u64 frames = watched_game_presents.load(std::memory_order_relaxed);
+        if (!elden_ring && frames >= 600) {
             return;
         }
         const auto now = Clock::now();
         if (frames == 0 || frames != last_frames || g_window->InBackground()) {
             last_frames = frames;
             last_progress = now;
-        } else if (now - last_progress >= 15s) {
-            std::printf("Spider-Man startup: no new game frame for 15 s (presented=%llu, GPU frames=%llu)\n",
+            reported = false;
+        } else if (!reported && now - last_progress >= stall_limit) {
+            std::printf("%s: no new game frame for %lld s (presented=%llu, GPU frames=%llu)\n",
+                        elden_ring ? "Elden Ring" : "Spider-Man startup",
+                        static_cast<long long>(stall_limit.count()),
                         static_cast<unsigned long long>(frames),
                         static_cast<unsigned long long>(BbStats::gpu_frames.load(std::memory_order_relaxed)));
-            runtime_dump_startup_threads();
-            return;
+            runtime_dump_stalled_threads();
+            if (!elden_ring) {
+                return;
+            }
+            reported = true;
         }
     }
 }
 } // namespace
 
-extern "C" void bbgpu_note_spider_man_game_present() {
-    spider_man_game_presents.fetch_add(1, std::memory_order_relaxed);
+extern "C" void bbgpu_note_watched_game_present() {
+    watched_game_presents.fetch_add(1, std::memory_order_relaxed);
 }
 #endif
 
@@ -321,8 +329,8 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
     Libraries::GnmDriver::RegisterLib(&resolver);
     Libraries::VideoOut::RegisterLib(&resolver);
 #ifdef __ANDROID__
-    if (settings.spider_man) {
-        std::thread(WatchSpiderManStartup).detach();
+    if (settings.spider_man || settings.elden_ring) {
+        std::thread(WatchGameProgress, settings.elden_ring).detach();
     }
 #endif
     return 0;

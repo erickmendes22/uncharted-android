@@ -50,7 +50,7 @@ int bbgpu_mouse_sample(float *dx, float *dy, uint32_t *buttons, int *wheel);
 /* Number of symbols registered by the vendored libraries (diagnostics). */
 unsigned bbgpu_symbol_count(void);
 #ifdef __ANDROID__
-void bbgpu_note_spider_man_game_present(void);
+void bbgpu_note_watched_game_present(void);
 void bbgpu_adpf_register_main(void);
 void bbgpu_adpf_thread_named(const char* name);
 #endif

@@ -591,8 +591,8 @@ static void dump_thread_snapshot(const char *reason) {
     fputs("DUMP: end\n", stderr);
 }
 #ifdef __ANDROID__
-void runtime_dump_startup_threads(void) {
-    dump_thread_snapshot("thread stacks after startup stalled:");
+void runtime_dump_stalled_threads(void) {
+    dump_thread_snapshot("thread stacks after game presentation stalled:");
 }
 #endif
 /* g2-arm64: BB_DUMP_REQUEST=<file>: creating the file (adb shell touch) while the game runs

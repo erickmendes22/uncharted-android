@@ -1059,9 +1059,10 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool orig
         if (swapchain.Present()) {
             BbOverlay::NotePresentedFrame(original,!last);
             static bool game_frame_reported = false;
-            if (original && BbSettings::Get().spider_man) {
+            const auto& settings = BbSettings::Get();
+            if (original && (settings.spider_man || settings.elden_ring)) {
 #ifdef __ANDROID__
-                bbgpu_note_spider_man_game_present();
+                bbgpu_note_watched_game_present();
 #endif
                 if (!game_frame_reported) {
                     game_frame_reported = true;

@@ -1403,7 +1403,8 @@ public class Launcher extends Activity {
         if(upscale>0){iniPut("output_res","1280x720");iniPut("upscaler","fsr3");iniPut("preset",Integer.toString(upscale-1));}
         else {iniPut("preset","0");iniPut("upscaler","off");}
         e.append("# Written by the launcher on every start; edit the settings there.\n");
-        e.append("BB_FULLSCREEN=1\nBB_FPS_LOG=0\nBB_THERMAL_LOG=0\nBB_THREAD_NICE=0\n");
+        e.append("BB_FULLSCREEN=1\nBB_FPS_LOG=").append(eldenRingApp() ? 1 : 0)
+                .append("\nBB_THERMAL_LOG=0\nBB_THREAD_NICE=0\n");
         // The game waits when it is two frames ahead of the GPU side (gnmdriver.cpp): a GPU that
         // falls behind (shaders compiling, a slow device) made it trip its own command buffer
         // check (issue #5); no cost on the G2.
