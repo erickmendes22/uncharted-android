@@ -378,6 +378,35 @@ static void rw_setup(void) {
     rw_unlock=GET(HandleOp,"+L98PIbGttk#p#J"); rw_destroy=GET(HandleOp,"BB+kb08Tl9A#p#J");
     assert(rw_read && rw_write && rw_tryread && rw_trywrite && rw_unlock && rw_destroy);
 }
+
+static void imported_clock_and_posix_scope(void) {
+    typedef uint64_t (ABI *ProcessClock)(void);
+    typedef int32_t (ABI *Sleep)(const TestTime *, TestTime *);
+    ProcessClock counter=GET(ProcessClock,"fgxnMeTNUtY#p#J");
+    ProcessClock frequency=GET(ProcessClock,"BNowx2l588E#p#J");
+    Sleep sleep=GET(Sleep,"NhpspxdjEKU#p#J");
+    assert(counter && frequency && sleep && frequency()==1000000000);
+    assert(sleep==GET(Sleep,"NhpspxdjEKU#I#J"));
+    const TestTime duration={0,1000000};
+    uint64_t start=counter();
+    assert(sleep(&duration,NULL)==0 && counter()-start>=1000000);
+
+    HandleOp read=GET(HandleOp,"iGjsr1WAtI0#p#J");
+    HandleOp write=GET(HandleOp,"sIlRvQqsN2Y#p#J");
+    HandleOp unlock=GET(HandleOp,"EgmLo6EWgso#p#J");
+    HandleOp destroy=GET(HandleOp,"BB+kb08Tl9A#p#J");
+    assert(read && write && unlock && destroy);
+    assert(read==GET(HandleOp,"iGjsr1WAtI0#I#J"));
+    assert(write==GET(HandleOp,"sIlRvQqsN2Y#I#J"));
+    assert(unlock==GET(HandleOp,"EgmLo6EWgso#I#J"));
+    void *lock=NULL;
+    assert(read(&lock)==0 && write(&lock)==11 && unlock(&lock)==0);
+    assert(write(&lock)==0 && unlock(&lock)==0 && destroy(&lock)==0);
+    uintptr_t fstat=runtime_resolve("mqQMh1zPPT8#I#J",0);
+    uintptr_t rmdir=runtime_resolve("c7ZnT7V1B98#p#J",0);
+    assert(fstat && fstat==runtime_resolve("mqQMh1zPPT8#p#J",0));
+    assert(rmdir && rmdir==runtime_resolve("c7ZnT7V1B98#I#J",0));
+}
 static void rw_lifecycle(void) {
     rw_setup();
     MutexInit init=GET(MutexInit,"6ULAa0fq4jA#p#J");
@@ -540,7 +569,7 @@ int main(int argc,char **argv) {
     if (argc>1 && !strcmp(argv[1],"--rwlock-timeouts")) { rw_timeouts(); return 0; }
     libc_support(); posix_mutexes(); posix_thread_inheritance(); thread_scheduling(); system_display_safe_area();
     published_guest_thread_identity();
-    wall_time(); exit_handlers(); guards(); mutexes(); direct_memory(); prt_aperture();
+    wall_time(); imported_clock_and_posix_scope(); exit_handlers(); guards(); mutexes(); direct_memory(); prt_aperture();
     direct_type_protection(); offline_title_storage(); memory_primitives();
 #ifndef _WIN32
     flexible_memory_base();
