@@ -83,8 +83,14 @@ public:
     using DescriptorWrites = std::vector<vk::WriteDescriptorSet>;
     void BindResources(DescriptorWrites& set_writes, const Shader::PushData& push_data) const;
 
+    [[nodiscard]] bool HasPushTemplate() const { return bool(push_template); }
+    void BindPushTemplate(const Shader::PushData& push_data,
+                          std::span<const vk::DescriptorBufferInfo> buffers,
+                          std::span<const vk::DescriptorImageInfo> images) const;
+
 protected:
     [[nodiscard]] std::string GetDebugString() const;
+    void CreatePushTemplate(std::span<const vk::DescriptorSetLayoutBinding> bindings);
 
     const Instance& instance;
     Scheduler& scheduler;
@@ -93,6 +99,9 @@ protected:
     vk::UniquePipeline pipeline;
     vk::UniquePipelineLayout pipeline_layout;
     vk::UniqueDescriptorSetLayout desc_layout;
+    vk::UniqueDescriptorUpdateTemplate push_template;
+    u32 template_buffer_count{};
+    u32 template_image_count{};
     std::array<const Shader::Info*, Shader::MaxStageTypes> stages{};
     bool uses_push_descriptors{};
     bool is_compute;
