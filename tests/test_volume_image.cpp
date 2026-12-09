@@ -2,6 +2,7 @@
 
 #include <cassert>
 #include "video_core/amdgpu/resource.h"
+#include "video_core/renderer_vulkan/elden_copy.h"
 #include "video_core/texture_cache/cmask.h"
 #include "video_core/texture_cache/tile.h"
 #include "video_core/texture_cache/volume_image.h"
@@ -27,6 +28,18 @@ static ImageInfo Bc7Volume(u32 width, u32 height, u32 depth) {
 }
 
 int main() {
+    using Vulkan::EldenCopy::DestinationRecords;
+    constexpr u32 advertised = 0x1f1ee740;
+    static_assert(DestinationRecords(std::array{0u, 599u, 99u}, 64, advertised) == 64);
+    static_assert(DestinationRecords(std::array{17u, 0u, 31u}, 64, advertised) == 49);
+    static_assert(DestinationRecords(std::array{4u, 8u, 12u, 2u}, 64, advertised) == 17);
+    static_assert(DestinationRecords(std::array{advertised - 9, 8u, 31u}, 64, advertised) ==
+                  advertised);
+    static_assert(DestinationRecords(std::array{0xfffffff0u, 0u, 63u}, 64, advertised) ==
+                  advertised);
+    static_assert(DestinationRecords(std::array{17u, 0u, 31u}, 0, advertised) == advertised);
+    static_assert(DestinationRecords(std::array{17u, 0u}, 64, advertised) == advertised);
+
     // The 960x540 RGBA16F surface has a 1024x1024 padded base and six mip levels.
     constexpr auto mode = AmdGpu::TileMode::Thin2DThin;
     static_assert(IsMacroTiledMip(1024, 1024, 64, 1, mode, 0, false));
