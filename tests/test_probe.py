@@ -59,6 +59,27 @@ class LoaderTests(unittest.TestCase):
         self.assertEqual(r.returncode, 20, r.stderr)
         self.assertIn('first unsupported PS4 import: fixture-import', r.stdout)
 
+    def test_spiderman_patch_labels_are_reported_after_apply(self):
+        # Leave room for ARM64's host-call veneer to read the SysV stack slots.
+        code = b'\x48\x83\xec\x28\xff\x25\x02\0\0\0\x90\x90'
+        image = package(code, [(12, 1, 0, 0)], ['after-spider-patches'])
+        labels = '720p, Disable SSAO, 60 FPS'
+        with tempfile.TemporaryDirectory() as tmp:
+            patch = Path(tmp) / 'spider-720.bin'
+            data = struct.pack('<8s4Q', b'BBPATCH2', 0, 1, 128, 1)
+            patch.write_bytes(data + b'\x01')
+            args = ('--game-profile', 'spiderman', '--patches', str(patch), '--patch-labels', labels)
+            r = self.run_image(image, *args)
+            self.assertEqual(r.returncode, 20, r.stdout + r.stderr)
+            self.assertIn('Patches active: ' + labels, r.stdout)
+            self.assertIn('after-spider-patches', r.stdout)
+
+            patch.write_bytes(data)
+            r = self.run_image(image, *args)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn('bad patch entry', r.stderr)
+            self.assertNotIn('Patches active:', r.stdout)
+
     def test_native_initializer_and_export_return(self):
         r=self.run_image(native_package())
         self.assertEqual(r.returncode,20,r.stdout+r.stderr)
