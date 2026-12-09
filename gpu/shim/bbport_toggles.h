@@ -97,15 +97,12 @@ inline std::atomic<std::uint64_t> image_upload_bytes_saved{0}, linear_readback_w
     game_present_acquire_ns{0}, linear_readback_batches{0}, linear_readback_bytes{0},
     linear_readbacks_in_general{0}, linear_readback_submit_ns{0},
     linear_readback_gpu_copy_ns{0}, linear_readback_gpu_copy_samples{0},
-    detile_barrier_flushes_saved{0}, image_upload_ranges_saved{0}, descriptor_copy_calls_saved{0},
-    pending_storage_barriers_saved{0},
+    detile_barrier_flushes_saved{0}, image_upload_ranges_saved{0},
     image_expand_copy_bytes_saved{0}, image_barriers_merged{0}, pressure_staging_bytes_freed{0};
 inline std::atomic<std::uint64_t> buffer_upload_bytes{0};
 inline std::atomic<int> gpu_thread_clock{-1}; ///< clockid_t of the GPU command thread
 inline std::atomic<int> draw_record_clock{-1}; ///< clockid_t of the draw recording thread
 inline std::atomic<std::uint64_t> draws{0}, dispatches{0}, submissions{0};
-inline std::atomic<std::uint64_t> draw_phase_samples{0}, draw_resources_ns{0},
-    draw_attachments_inputs_ns{0}, draw_descriptor_record_ns{0};
 /// g2-arm64: device memory bound into the buffer arenas (guest memory mirrored for the GPU; never
 /// unbound), and the allocations that hold it.
 inline std::atomic<std::uint64_t> arena_bytes{0}, arena_allocations{0};

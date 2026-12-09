@@ -189,9 +189,39 @@
               "bytes": "c5fa59055aee7702"
             }
           ]
+        },
+        {
+          "address": "0x48f6c9",
+          "length": 34,
+          "sha256": "e8192a2a36765341833b3fd5ee24001b78e8794639c4891eb985f3d822b0767c",
+          "edits": [
+            {
+              "offset": 2,
+              "bytes": "0000003f0000003f"
+            },
+            {
+              "offset": 30,
+              "bytes": "0000003f"
+            }
+          ]
+        },
+        {
+          "address": "0x490515",
+          "length": 25,
+          "sha256": "9b54ee985136304953c8538bf4647bd2ead083178115d339304712414c292d9e",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "c5fa100523fb7502"
+            },
+            {
+              "offset": 10,
+              "bytes": "0000003f0000003f"
+            }
+          ]
         }
       ],
-      "note": "Halves ambient traffic spawn density. Scripted vehicles keep their original settings."
+      "note": "Halves all three ambient traffic multipliers, including the constructor, default reset and configured districts. Scripted vehicles keep their original settings."
     },
     {
       "id": "pedestrians",
@@ -231,18 +261,18 @@
           ]
         },
         {
-          "address": "0x4d5335",
-          "length": 8,
-          "sha256": "c77ac82061e03ff3ef16b7197401566a170dffe95f4aa40d66155cab94bfcc5a",
+          "address": "0x4d5329",
+          "length": 24,
+          "sha256": "554bde8fceebf681e8fb4e28550c69df58b9de3aafae0449bd642c5f38ba7ada",
           "edits": [
             {
               "offset": 0,
-              "bytes": "c5fa590503ad7102"
+              "bytes": "c4c17a2ac5c5fa5905de7f8c04c5fa2cc0d1f89090909090"
             }
           ]
         }
       ],
-      "note": "Reduces procedural spawning and the ambient pedestrian cap. Mission characters keep their original settings."
+      "note": "Reduces procedural spawn candidates and halves the current ambient cap after applying the district or scene multiplier. Mission characters keep their original settings."
     },
     {
       "id": "fps60",

@@ -858,12 +858,6 @@ void NotePresentedFrame(bool original, bool generated) {
             u64 readback_gpu_copy_samples = 0;
             u64 detile_flushes_saved = 0;
             u64 upload_ranges_saved = 0;
-            u64 descriptor_copies_saved = 0;
-            u64 storage_barriers_saved = 0;
-            u64 draw_phase_samples = 0;
-            u64 draw_resources_ns = 0;
-            u64 draw_inputs_ns = 0;
-            u64 draw_descriptors_ns = 0;
             u64 draws = 0;
             u64 dispatches = 0;
             u64 expand_copy_bytes_saved = 0;
@@ -915,16 +909,6 @@ void NotePresentedFrame(bool original, bool generated) {
                 BbStats::detile_barrier_flushes_saved.load(std::memory_order_relaxed);
             current.upload_ranges_saved =
                 BbStats::image_upload_ranges_saved.load(std::memory_order_relaxed);
-            current.descriptor_copies_saved =
-                BbStats::descriptor_copy_calls_saved.load(std::memory_order_relaxed);
-            current.storage_barriers_saved =
-                BbStats::pending_storage_barriers_saved.load(std::memory_order_relaxed);
-            current.draw_phase_samples = BbStats::draw_phase_samples.load(std::memory_order_relaxed);
-            current.draw_resources_ns = BbStats::draw_resources_ns.load(std::memory_order_relaxed);
-            current.draw_inputs_ns =
-                BbStats::draw_attachments_inputs_ns.load(std::memory_order_relaxed);
-            current.draw_descriptors_ns =
-                BbStats::draw_descriptor_record_ns.load(std::memory_order_relaxed);
             current.draws = BbStats::draws.load(std::memory_order_relaxed);
             current.dispatches = BbStats::dispatches.load(std::memory_order_relaxed);
             current.expand_copy_bytes_saved =
@@ -995,22 +979,6 @@ void NotePresentedFrame(bool original, bool generated) {
                             (current.readback_submit_ns - previous.readback_submit_ns) *
                                 ns_to_ms_per_frame,
                             copy_ms, static_cast<unsigned long long>(copy_samples));
-                const u64 draw_samples = current.draw_phase_samples - previous.draw_phase_samples;
-                if (draw_samples != 0) {
-                    const double scale = 1.e-3 / draw_samples;
-                    std::printf("Spider-Man draw phases: resources %.2f us/draw, "
-                                "attachments and inputs %.2f us/draw, descriptor record %.2f "
-                                "us/draw (%llu samples); %.1f descriptor copies and %.1f storage "
-                                "barriers avoided/frame\n",
-                                (current.draw_resources_ns - previous.draw_resources_ns) * scale,
-                                (current.draw_inputs_ns - previous.draw_inputs_ns) * scale,
-                                (current.draw_descriptors_ns - previous.draw_descriptors_ns) * scale,
-                                static_cast<unsigned long long>(draw_samples),
-                                double(current.descriptor_copies_saved -
-                                       previous.descriptor_copies_saved) / frames,
-                                double(current.storage_barriers_saved -
-                                       previous.storage_barriers_saved) / frames);
-                }
             }
             previous = current;
             frames = 0;

@@ -1859,18 +1859,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         scene_debug_frame = scene_debug && std::remove(scene_debug) == 0;
         scene_targets->debug = scene_debug_frame;
     }
-#ifdef __ANDROID__
-    static thread_local u32 draw_sample_index = 0;
-    const bool sample_draw = BbSettings::Get().spider_man && (++draw_sample_index % 67) == 0;
-    const auto sample_cpu = [sample_draw]() -> u64 {
-        timespec ts{};
-        if (sample_draw && clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) {
-            return u64(ts.tv_sec) * 1'000'000'000 + u64(ts.tv_nsec);
-        }
-        return 0;
-    };
-    const u64 resources_start = sample_cpu();
-#endif
     bind_prepared = used_prepared;
     motion_draw = pipeline->GetGraphicsKey().motion_vectors;
     motion_geometry = 0;
@@ -1894,9 +1882,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (!bound) {
         return;
     }
-#ifdef __ANDROID__
-    const u64 resources_end = sample_cpu();
-#endif
     auto state = BeginRendering(pipeline); // g2-arm64: BB_CLEAR_PS may change it
 
     if (!inputs_resolved) {
@@ -1914,9 +1899,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         runtime.FlushBarriers();
     }
 
-#ifdef __ANDROID__
-    const u64 inputs_end = sample_cpu();
-#endif
     // bbport: screen-space (clip disabled) draws into the upscaler's output-size images.
     push_data.xscale *= target_scale[0];
     push_data.xoffset *= target_scale[0];
@@ -2130,25 +2112,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             });
         }
     }
-#ifdef __ANDROID__
-    const u64 descriptors_start = sample_cpu();
-#endif
-    pipeline->BindResources(set_writes, push_data, buffer_infos, image_infos);
-#ifdef __ANDROID__
-    if (resources_start != 0) {
-        const u64 descriptors_end = sample_cpu();
-        if (resources_end >= resources_start && inputs_end >= resources_end &&
-            descriptors_start >= inputs_end && descriptors_end >= descriptors_start) {
-            BbStats::draw_resources_ns.fetch_add(resources_end - resources_start,
-                                                 std::memory_order_relaxed);
-            BbStats::draw_attachments_inputs_ns.fetch_add(inputs_end - resources_end,
-                                                          std::memory_order_relaxed);
-            BbStats::draw_descriptor_record_ns.fetch_add(descriptors_end - descriptors_start,
-                                                          std::memory_order_relaxed);
-            BbStats::draw_phase_samples.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
-#endif
+    pipeline->BindResources(set_writes, push_data);
     // bbport: jitter geometry drawn with the scene depth, not full-screen passes (a shifted
     // full-screen quad leaves an edge column unwritten).
     draw_jitter = {};
@@ -2399,7 +2363,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             FrameCapture::Note(note);
         }
     }
-    texture_cache.NoteDrawRecorded();
     DebugState.IncDrawCall();
 
     ResetBindings(false);
@@ -2488,7 +2451,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     push_data.xoffset *= target_scale[0];
     push_data.yscale *= target_scale[1];
     push_data.yoffset *= target_scale[1];
-    pipeline->BindResources(set_writes, push_data, buffer_infos, image_infos);
+    pipeline->BindResources(set_writes, push_data);
     draw_jitter = {};
     if (upscaler->Enabled() && db_desc.first && db_desc.first == camera_motion->Depth()) {
         draw_jitter = upscaler->Jitter();
@@ -2530,7 +2493,6 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
             cmdbuf.drawIndirect(args, args_offset, max_count, stride);
         }
     });
-    texture_cache.NoteDrawRecorded();
     DebugState.IncDrawCall();
 
     ResetBindings(false);
@@ -2803,7 +2765,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
 
     scheduler.EndRendering();
     mark();
-    pipeline->BindResources(set_writes, push_data, buffer_infos, image_infos);
+    pipeline->BindResources(set_writes, push_data);
 
     const vk::Pipeline handle = pipeline->Handle();
     const u32 dim_x = cs_program.dim_x, dim_y = cs_program.dim_y, dim_z = cs_program.dim_z;
@@ -2887,18 +2849,14 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     }
 
     scheduler.EndRendering();
-    pipeline->BindResources(set_writes, push_data, buffer_infos, image_infos);
+    pipeline->BindResources(set_writes, push_data);
 
     const vk::Pipeline handle = pipeline->Handle();
     const vk::Buffer args = buffer->Handle();
     const u64 args_offset = base;
-    const u64 cs_hash = pipeline->GetStage(Shader::SwStage::Compute).pgm_hash;
-    if (auto* profiler = GpuProfiler::Get()) {
-        profiler->Mark(cs_hash ^ 0xD15Bull,
-                       [&] { return fmt::format("indirect dispatch cs {:016x}", cs_hash); });
-    }
     const void* checkpoint =
-        NoteCheckpoint("indirect dispatch", cs_hash, 0, size, 0, 0, address + offset);
+        NoteCheckpoint("indirect dispatch", pipeline->GetStage(Shader::SwStage::Compute).pgm_hash,
+                       0, size, 0, 0, address + offset);
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         if (checkpoint) {
             cmdbuf.setCheckpointNV(checkpoint);
@@ -3053,8 +3011,8 @@ void Rasterizer::JoinBindHelper(void* context) {
 }
 
 bool Rasterizer::BindResources(const Pipeline* pipeline) {
-    if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
-        IsComputeImageClear(pipeline)) {
+    if (pipeline->IsCompute() && (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
+                                 IsComputeImageClear(pipeline))) {
         return false;
     }
 
@@ -3967,6 +3925,10 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         }
     }
     TextureSet* set_slot = nullptr;
+    if (stage.images.empty() && BbSettings::Get().spider_man) {
+        BindSamplers(stage, prepared, binding, write_index);
+        return;
+    }
     if (!on_helper && BindTexturesFromSet(stage, prepared, first_image_idx, barrier, set_slot)) {
         // Descriptor writes: one per image (no mip arrays in a memoized set).
         for (u32 i = 0; i < stage.images.size(); ++i) {
