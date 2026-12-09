@@ -361,11 +361,22 @@ void EmitSetAttribute(EmitContext& ctx, IR::Attribute attr, Id value, u32 elemen
         return op_store(
             ctx.OpAccessChain(ctx.output_f32, ctx.output_position, ctx.ConstU32(element)));
     case IR::Attribute::ClipDistance:
-        return op_store(
-            ctx.OpAccessChain(ctx.output_f32, ctx.clip_distances, ctx.ConstU32(element)));
+        if (ctx.UsesEmulatedClipDistances()) {
+            if (element < MaxEmulatedClipDistances) {
+                op_store(
+                    ctx.OpAccessChain(ctx.output_f32, ctx.clip_distances, ctx.ConstU32(element)));
+            }
+        } else if (ctx.native_distances.clip & (1u << element)) {
+            const auto index = PackedDistanceIndex(ctx.native_distances.clip, element);
+            op_store(ctx.OpAccessChain(ctx.output_f32, ctx.clip_distances, ctx.ConstU32(index)));
+        }
+        return;
     case IR::Attribute::CullDistance:
-        return op_store(
-            ctx.OpAccessChain(ctx.output_f32, ctx.cull_distances, ctx.ConstU32(element)));
+        if (ctx.native_distances.cull & (1u << element)) {
+            const auto index = PackedDistanceIndex(ctx.native_distances.cull, element);
+            op_store(ctx.OpAccessChain(ctx.output_f32, ctx.cull_distances, ctx.ConstU32(index)));
+        }
+        return;
     case IR::Attribute::PointSize:
         return op_store(ctx.output_point_size);
     case IR::Attribute::RenderTargetIndex:

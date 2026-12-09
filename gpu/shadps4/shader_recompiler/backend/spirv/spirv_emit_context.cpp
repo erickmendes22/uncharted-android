@@ -537,17 +537,10 @@ void EmitContext::DefineInputs() {
     }
     case SwStage::Geometry: {
         primitive_id = DefineVariable(U32[1], spv::BuiltIn::PrimitiveId, spv::StorageClass::Input);
-        const auto gl_per_vertex =
-            Name(TypeStruct(F32[4], F32[1], TypeArray(F32[1], ConstU32(1u))), "gl_PerVertex");
+        const auto gl_per_vertex = Name(TypeStruct(F32[4]), "gl_PerVertex");
         MemberName(gl_per_vertex, 0, "gl_Position");
-        MemberName(gl_per_vertex, 1, "gl_PointSize");
-        MemberName(gl_per_vertex, 2, "gl_ClipDistance");
         MemberDecorate(gl_per_vertex, 0, spv::Decoration::BuiltIn,
                        static_cast<u32>(spv::BuiltIn::Position));
-        MemberDecorate(gl_per_vertex, 1, spv::Decoration::BuiltIn,
-                       static_cast<u32>(spv::BuiltIn::PointSize));
-        MemberDecorate(gl_per_vertex, 2, spv::Decoration::BuiltIn,
-                       static_cast<u32>(spv::BuiltIn::ClipDistance));
         Decorate(gl_per_vertex, spv::Decoration::Block);
         const auto num_verts_in = NumVertices(runtime_info.hw.gs.in_primitive);
         const auto vertices_in = TypeArray(gl_per_vertex, ConstU32(num_verts_in));
@@ -614,24 +607,31 @@ void EmitContext::DefineInputs() {
 }
 
 void EmitContext::DefineVertexBlock() {
-    const std::array<Id, 8> zero{f32_zero_value, f32_zero_value, f32_zero_value, f32_zero_value,
-                                 f32_zero_value, f32_zero_value, f32_zero_value, f32_zero_value};
     output_position = DefineVariable(F32[4], spv::BuiltIn::Position, spv::StorageClass::Output);
-    const bool needs_clip_distance_emulation = sw_stage == SwStage::Vertex &&
-                                               hw_stage == HwStage::Vertex &&
-                                               profile.needs_clip_distance_emulation;
-    const auto has_clip_distance_outputs = info.stores.GetAny(IR::Attribute::ClipDistance);
-    if (has_clip_distance_outputs && !needs_clip_distance_emulation) {
-        const Id type{TypeArray(F32[1], ConstU32(8U))};
-        const Id initializer{ConstantComposite(type, zero)};
-        clip_distances = DefineVariable(type, spv::BuiltIn::ClipDistance, spv::StorageClass::Output,
-                                        initializer);
+    // GCN shares eight export channels between clip and cull. Pack away gaps in each mask so
+    // SPIR-V declares just the active planes and the combined array fits the host device.
+    const auto clip_index = Info::AttributeFlags::Index(IR::Attribute::ClipDistance);
+    const auto cull_index = Info::AttributeFlags::Index(IR::Attribute::CullDistance);
+    const u32 clip = UsesEmulatedClipDistances() ? 0 : info.stores.flags[clip_index];
+    const u32 cull = info.stores.flags[cull_index];
+    native_distances = PackDistanceOutputs(clip, cull, profile.max_clip_distances,
+                                          profile.max_cull_distances,
+                                          profile.max_combined_clip_cull_distances);
+    if (native_distances.clip != clip || native_distances.cull != cull) {
+        LOG_WARNING(Render_Recompiler,
+                    "Shader {:#x} distance exports exceed Vulkan limits: clip {:#x}->{:#x}, "
+                    "cull {:#x}->{:#x}", info.pgm_hash, clip, native_distances.clip, cull,
+                    native_distances.cull);
     }
-    if (info.stores.GetAny(IR::Attribute::CullDistance)) {
-        const Id type{TypeArray(F32[1], ConstU32(8U))};
-        const Id initializer{ConstantComposite(type, zero)};
-        cull_distances = DefineVariable(type, spv::BuiltIn::CullDistance, spv::StorageClass::Output,
-                                        initializer);
+    if (native_distances.clip) {
+        clip_distances = DefineDistanceOutput(*this, F32[1], U32[1], f32_zero_value,
+                                              native_distances.clip, spv::BuiltIn::ClipDistance);
+        interfaces.push_back(clip_distances);
+    }
+    if (native_distances.cull) {
+        cull_distances = DefineDistanceOutput(*this, F32[1], U32[1], f32_zero_value,
+                                              native_distances.cull, spv::BuiltIn::CullDistance);
+        interfaces.push_back(cull_distances);
     }
     if (info.stores.GetAny(IR::Attribute::PointSize)) {
         output_point_size =
@@ -659,8 +659,7 @@ void EmitContext::DefineOutputs() {
             }
         } else {
             const bool needs_clip_distance_emulation =
-                hw_stage == HwStage::Vertex && profile.needs_clip_distance_emulation &&
-                info.stores.GetAny(IR::Attribute::ClipDistance);
+                UsesEmulatedClipDistances() && info.stores.GetAny(IR::Attribute::ClipDistance);
             u32 num_attrs = 0u;
             for (u32 i = 0; i < IR::NumParams; i++) {
                 const IR::Attribute param{IR::Attribute::Param0 + i};
