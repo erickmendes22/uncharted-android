@@ -858,6 +858,9 @@ void NotePresentedFrame(bool original, bool generated) {
             u64 readback_gpu_copy_samples = 0;
             u64 detile_flushes_saved = 0;
             u64 upload_ranges_saved = 0;
+            u64 texture_sets_retained = 0;
+            std::array<u64, 2> texture_bind_cpu_ns{};
+            std::array<u64, 2> texture_bind_samples{};
             u64 draws = 0;
             u64 dispatches = 0;
             u64 expand_copy_bytes_saved = 0;
@@ -909,6 +912,14 @@ void NotePresentedFrame(bool original, bool generated) {
                 BbStats::detile_barrier_flushes_saved.load(std::memory_order_relaxed);
             current.upload_ranges_saved =
                 BbStats::image_upload_ranges_saved.load(std::memory_order_relaxed);
+            current.texture_sets_retained =
+                BbStats::spider_texture_sets_retained.load(std::memory_order_relaxed);
+            for (size_t kind = 0; kind < current.texture_bind_samples.size(); ++kind) {
+                current.texture_bind_cpu_ns[kind] =
+                    BbStats::spider_texture_bind_cpu_ns[kind].load(std::memory_order_relaxed);
+                current.texture_bind_samples[kind] =
+                    BbStats::spider_texture_bind_samples[kind].load(std::memory_order_relaxed);
+            }
             current.draws = BbStats::draws.load(std::memory_order_relaxed);
             current.dispatches = BbStats::dispatches.load(std::memory_order_relaxed);
             current.expand_copy_bytes_saved =
@@ -968,7 +979,7 @@ void NotePresentedFrame(bool original, bool generated) {
                             "draw recording CPU %.2f ms/frame; %.1f detile barrier flushes and "
                             "%.1f upload tracking ranges "
                             "avoided/frame; readback submit %.2f ms/frame, GPU copy %.3f ms/batch "
-                            "(%llu samples)\n",
+                            "(%llu samples); %.1f texture sets retained across image changes/frame\n",
                             double(current.draws - previous.draws) / frames,
                             double(current.dispatches - previous.dispatches) / frames,
                             draw_record_ms,
@@ -978,7 +989,24 @@ void NotePresentedFrame(bool original, bool generated) {
                                 frames,
                             (current.readback_submit_ns - previous.readback_submit_ns) *
                                 ns_to_ms_per_frame,
-                            copy_ms, static_cast<unsigned long long>(copy_samples));
+                            copy_ms, static_cast<unsigned long long>(copy_samples),
+                            double(current.texture_sets_retained - previous.texture_sets_retained) /
+                                frames);
+                const auto bind_samples = [&](size_t kind) {
+                    return current.texture_bind_samples[kind] - previous.texture_bind_samples[kind];
+                };
+                const auto bind_cpu_us = [&](size_t kind) {
+                    const u64 samples = bind_samples(kind);
+                    return samples ? (current.texture_bind_cpu_ns[kind] -
+                                      previous.texture_bind_cpu_ns[kind]) / (1000. * samples)
+                                   : 0.;
+                };
+                if (bind_samples(0) + bind_samples(1) != 0) {
+                    std::printf("Spider-Man texture binding CPU: full %.2f us (%llu samples), "
+                                "cached %.2f us (%llu samples)\n",
+                                bind_cpu_us(0), static_cast<unsigned long long>(bind_samples(0)),
+                                bind_cpu_us(1), static_cast<unsigned long long>(bind_samples(1)));
+                }
             }
             previous = current;
             frames = 0;

@@ -22,6 +22,7 @@
 #include "video_core/multi_level_page_table.h"
 #include "video_core/texture_cache/blit_helper.h"
 #include "video_core/texture_cache/image.h"
+#include "video_core/texture_cache/image_registry.h"
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/sampler.h"
 #include "video_core/texture_cache/tile_manager.h"
@@ -92,7 +93,11 @@ public:
 
     /// bbport: changes whenever an image is registered or unregistered.
     [[nodiscard]] u64 RegistryGeneration() const noexcept {
-        return registry_generation.load(std::memory_order_acquire);
+        return image_registry.Generation();
+    }
+
+    [[nodiscard]] bool ImageRangeUnchanged(u32 span, u64 since) const noexcept {
+        return image_registry.Unchanged(span, since);
     }
 
     /// bbport: FindImage's access tick for an image found by a memoized lookup. The LRU touch
@@ -471,7 +476,7 @@ private:
         int view_slice = -1;
     };
     std::array<FindImageCacheEntry, 1024> find_image_cache{};
-    std::atomic<u64> registry_generation{0};
+    ImageRegistry image_registry;
     std::mutex samplers_mutex;
     std::mutex download_images_mutex;
     struct MetaDataInfo {

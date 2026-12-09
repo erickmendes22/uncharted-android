@@ -3824,10 +3824,57 @@ Rasterizer::ImageDescCacheEntry& Rasterizer::CachedImageDescEntry(const AmdGpu::
     return entry;
 }
 
+static bool SpiderManTextureSetRanges() {
+    static const bool allowed = [] {
+        const char* value = std::getenv("BB_SPIDERMAN_TEXTURE_SET_RANGES");
+        return !(value && value[0] == '0');
+    }();
+    return allowed && BbSettings::Get().spider_man;
+}
+
+#ifdef __ANDROID__
+namespace {
+struct TextureBindSample {
+    static constexpr u32 Stride = 127;
+    static u64 CpuTime() {
+        timespec now{};
+        return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now) == 0
+                   ? u64(now.tv_sec) * 1'000'000'000 + u64(now.tv_nsec)
+                   : 0;
+    }
+
+    explicit TextureBindSample(bool enabled) {
+        static thread_local u32 stage_index = 0;
+        if (enabled && ++stage_index % Stride == 0) {
+            start = CpuTime();
+        }
+    }
+
+    ~TextureBindSample() {
+        if (start == 0) {
+            return;
+        }
+        const u64 end = CpuTime();
+        if (end >= start) {
+            BbStats::spider_texture_bind_cpu_ns[memo_hit].fetch_add(end - start,
+                                                                    std::memory_order_relaxed);
+            BbStats::spider_texture_bind_samples[memo_hit].fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    u64 start = 0;
+    bool memo_hit = false;
+};
+} // namespace
+#endif
+
 void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* prepared,
                               Shader::Backend::Bindings& binding, u32& write_index,
                               bool& barrier, bool on_helper) {
     const u32 first_image_idx = image_infos.size();
+#ifdef __ANDROID__
+    TextureBindSample bind_sample{!on_helper && BbSettings::Get().spider_man};
+#endif
     // bbport diagnosis: BB_TRACE_SHADER=<hash> prints the T# of every texture binding of that
     // shader (first 8 draws).
     static const u64 trace_hash = [] {
@@ -3929,6 +3976,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     }
     TextureSet* set_slot = nullptr;
     if (!on_helper && BindTexturesFromSet(stage, prepared, first_image_idx, barrier, set_slot)) {
+#ifdef __ANDROID__
+        bind_sample.memo_hit = true;
+#endif
         // Descriptor writes: one per image (no mip arrays in a memoized set).
         for (u32 i = 0; i < stage.images.size(); ++i) {
             auto& set_write = set_writes[write_index++];
@@ -3952,6 +4002,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     // TextureSetMemo: what this call resolves, to remember when the set qualifies.
     std::array<TextureSetEntry, TextureSet::MaxImages> resolved{};
     bool set_ok = set_slot != nullptr;
+    const bool track_set_ranges = set_ok && SpiderManTextureSetRanges();
+    const u64 set_resolve_generation = track_set_ranges ? texture_cache.RegistryGeneration() : 0;
     // SampleSceneProxies: bindings that may read a reduced scene proxy instead of the native
     // image (normalized sampling only; see Shader::ImageResource::needs_native).
     boost::container::small_vector<bool, 16> binding_proxy_ok;
@@ -4204,6 +4256,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             if (set_ok && binding_index < resolved.size()) {
                 resolved[binding_index] = {image_id, *image_view.image_view, image.backing,
                                            desc.view_info.range};
+                if (track_set_ranges && !image.info.props.is_depth && !image.depth_id &&
+                    image.info.guest_address == desc.info.guest_address &&
+                    image.info.guest_size == desc.info.guest_size) {
+                    resolved[binding_index].registry_span = VideoCore::ImageRegistry::SpanFor(
+                        desc.info.guest_address, desc.info.guest_size);
+                }
                 set_ok = !is_storage && !binding.force_general && !binding.is_target;
             }
         }
@@ -4213,6 +4271,13 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         set_slot->generation = texture_cache.RegistryGeneration();
         set_slot->scene_generation = scene_targets->Generation();
         set_slot->count = static_cast<u32>(stage.images.size());
+        if (track_set_ranges && set_slot->generation != set_resolve_generation) {
+            // The table changed while this set was being resolved. Keep its normal
+            // memo, but do not carry it over another mutation.
+            for (auto& entry : std::span{resolved}.first(set_slot->count)) {
+                entry.registry_span = 0;
+            }
+        }
         std::copy_n(resolved.begin(), set_slot->count, set_slot->entries.begin());
     } else if (set_slot) {
         set_slot->key = 0;
@@ -4308,11 +4373,17 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
     slot = &set;
     const u64 generation = texture_cache.RegistryGeneration();
     const bool match = set.key == key && set.stage == &stage && set.count == count &&
-                       set.generation == generation &&
                        set.scene_generation == scene_targets->Generation() &&
                        std::equal(set.hashes.begin(), set.hashes.begin() + count,
                                   prepared->image_hashes);
-    if (!match) {
+    const bool same_generation = set.generation == generation;
+    const bool ranges_still_valid =
+        !same_generation && match && set.generation < generation && SpiderManTextureSetRanges() &&
+        std::ranges::all_of(std::span{set.entries}.first(count), [&](const TextureSetEntry& entry) {
+            return !entry.id || texture_cache.ImageRangeUnchanged(entry.registry_span,
+                                                                   set.generation);
+        });
+    if (!match || (!same_generation && !ranges_still_valid)) {
         ++texture_set_why[set.key != key ? 0 : set.generation != generation ? 1 : 3];
         ++texture_set_misses;
         set.key = key;
@@ -4333,7 +4404,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
         // BindTextures, which may sample the proxy instead.
         const bool proxies_on = !BbToggle::Disabled(BbToggle::SampleSceneProxies);
         if (image.backing != entry.backing || image.binding.needs_rebind ||
-            image.binding.is_target || !texture_cache.IsUpToDate(entry.id) ||
+            (ranges_still_valid && image.depth_id) || image.binding.is_target || !texture_cache.IsUpToDate(entry.id) ||
             (entry.proxy ? !proxies_on ||
                                !scene_targets->ProxyCurrent(image, entry.range.base.level,
                                                             entry.range.extent.levels)
@@ -4346,6 +4417,10 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
         }
     }
     ++texture_set_hits;
+    if (ranges_still_valid) {
+        set.generation = generation;
+        BbStats::spider_texture_sets_retained.fetch_add(1, std::memory_order_relaxed);
+    }
     slot = nullptr;
     for (u32 i = 0; i < count; ++i) {
         const auto& entry = set.entries[i];

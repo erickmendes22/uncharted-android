@@ -1,6 +1,7 @@
 // bbport: optimizations that can be switched off while the game runs (BB_TOGGLE_FILE,
 // see runtime_memory.c), to find which one changes rendering without restarting.
 #pragma once
+#include <array>
 #include <atomic>
 #include <csetjmp>
 #include <chrono>
@@ -92,6 +93,9 @@ inline std::atomic<std::int64_t> hot_pages{0};
 /// Stall diagnostics (BB_FRAME_STATS): per-frame deltas printed for frames over 40 ms.
 inline std::atomic<std::uint64_t> images_registered{0};
 inline std::atomic<std::uint64_t> image_upload_bytes{0};
+inline std::atomic<std::uint64_t> spider_texture_sets_retained{0};
+inline std::array<std::atomic<std::uint64_t>, 2> spider_texture_bind_cpu_ns{};
+inline std::array<std::atomic<std::uint64_t>, 2> spider_texture_bind_samples{};
 inline std::atomic<std::uint64_t> image_upload_bytes_saved{0}, linear_readback_wait_ns{0},
     game_flips_requested{0}, game_flips_submitted{0}, game_submit_wait_ns{0},
     game_present_acquire_ns{0}, linear_readback_batches{0}, linear_readback_bytes{0},

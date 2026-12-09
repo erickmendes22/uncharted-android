@@ -293,6 +293,7 @@ private:
         const void* backing = nullptr;
         VideoCore::SubresourceRange range;
         bool proxy = false; ///< sampled from the scene proxy (view: SampleProxy on each use)
+        u32 registry_span = 0; ///< exact color bindings eligible to survive unrelated mutations
     };
     struct TextureSet {
         u64 key = 0;
