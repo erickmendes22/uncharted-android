@@ -672,8 +672,20 @@ static ABI int32_t thread_get_affinity(GuestThread *t,uint64_t *mask) {
 static ABI int32_t thread_rename(GuestThread *t,const char *name) {
     if (!find_thread(t)) return ERR(3);
     if (!name) return ERR(22);
-    snprintf(t->name,sizeof(t->name),"%s",name);
-    if (t==current) set_host_name(t->name);
+    char local[sizeof(t->name)];
+    snprintf(local,sizeof(local),"%s",name);
+    pthread_mutex_lock(&lock);
+    memcpy(t->name,local,strlen(local)+1);
+    pthread_mutex_unlock(&lock);
+    if (t==current) set_host_name(local);
+    return 0;
+}
+static ABI int32_t thread_get_name(GuestThread *t,char *name) {
+    if (!find_thread(t)) return ERR(3);
+    if (!name) return ERR(22);
+    pthread_mutex_lock(&lock);
+    memcpy(name,t->name,strlen(t->name)+1);
+    pthread_mutex_unlock(&lock);
     return 0;
 }
 static ABI int32_t thread_equal(GuestThread *a,GuestThread *b) { return a==b; }
@@ -727,7 +739,7 @@ uintptr_t runtime_thread_resolve(const char *name) {
         {"T72hz6ffq08#p#J",thread_yield}, {"1tKyG7RlMJo#p#J",thread_get_prio},
         {"oIRFTjoILbg#p#J",thread_set_sched}, {"P41kTWUS3EI#p#J",thread_get_sched},
         {"W0Hpm2X0uPE#p#J",thread_set_prio}, {"bt3CTBKmGyI#p#J",thread_set_affinity}, {"rcrVFJsQWRY#p#J",thread_get_affinity},
-        {"GBUY7ywdULE#p#J",thread_rename}, {"3PtV6p3QNX4#p#J",thread_equal},
+        {"GBUY7ywdULE#p#J",thread_rename}, {"How7B8Oet6k#p#J",thread_get_name}, {"3PtV6p3QNX4#p#J",thread_equal},
         {"wtkt-teR1so#I#J",posix_attr_init}, {"zHchY8ft5pk#I#J",posix_attr_destroy},
         {"E+tyo3lp5Lw#I#J",posix_attr_set_detach}, {"2Q0z6rnBrTE#I#J",posix_attr_set_stack},
         {"7ZlAakEf0Qg#I#J",posix_attr_set_inherit},

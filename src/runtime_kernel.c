@@ -335,6 +335,14 @@ static ABI int32_t is_neo_mode(void) { return 0; }
 
 static uint32_t psf_attributes;
 void runtime_kernel_configure(uint32_t attributes) { psf_attributes=attributes; }
+static int32_t guest_argc;
+static const char *const *guest_argv;
+void runtime_kernel_set_args(int32_t argc,const char *const *argv) {
+    guest_argc=argc;
+    guest_argv=argv;
+}
+static ABI int32_t get_argc(void) { return guest_argc; }
+static ABI const char *const *get_argv(void) { return guest_argv; }
 static ABI int32_t cpu_mode(void) {
     const uint32_t six_cpu = UINT32_C(1) << 15;
     const uint32_t seven_cpu = UINT32_C(1) << 16;
@@ -348,6 +356,7 @@ static const RuntimeExport exports[]={
     {"sceKernelIsAddressSanitizerEnabled",address_sanitizer_enabled},
     {"sceKernelIsNeoMode",is_neo_mode},
     {"sceKernelGetCpumode",cpu_mode},
+    {"getargc",get_argc}, {"getargv",get_argv},
     {"sceKernelClockGettime",kernel_clock_gettime}, {"clock_gettime",posix_clock_gettime},
     {"clock_getres",posix_clock_getres},
     {"sceKernelGetProcessTime",process_time}, {"sceKernelGetProcessTimeCounter",process_time_counter},
