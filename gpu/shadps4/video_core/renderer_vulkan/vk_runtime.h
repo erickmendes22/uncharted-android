@@ -68,7 +68,7 @@ public:
     };
     void UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
                      std::span<const vk::BufferImageCopy> upload_copies,
-                     u64 staging_offset, u64 staging_size, bool detiled);
+                     u64 staging_offset, u64 staging_size);
     void DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
                        std::span<const vk::BufferImageCopy> download_copies,
                        bool keep_general_layout = false);
@@ -97,7 +97,7 @@ public:
     bool IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
                           bool check_read_access = false);
 
-    void FlushBarriers(std::optional<vk::BufferMemoryBarrier2> detile_dependency = {});
+    void FlushBarriers();
     /// g2-arm64: image barriers are waiting for the next FlushBarriers.
     [[nodiscard]] bool HasImageBarriers() const noexcept {
         return !image_barriers.empty();

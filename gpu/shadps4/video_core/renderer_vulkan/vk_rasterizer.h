@@ -540,18 +540,13 @@ private:
     };
     std::array<RingStage, Shader::MaxStageTypes> ring_stages{};
     u32 num_ring_stages = 0;
-    const RingBinding* FindRingBinding(const Shader::Info& stage, u32 index) const {
+    std::span<const RingBinding> FindRingBindings(const Shader::Info& stage) const {
         for (u32 i = 0; i < num_ring_stages; ++i) {
             if (ring_stages[i].info == &stage) {
-                for (u32 j = 0; j < ring_stages[i].count; ++j) {
-                    if (ring_stages[i].bindings[j].index == index) {
-                        return &ring_stages[i].bindings[j];
-                    }
-                }
-                return nullptr;
+                return {ring_stages[i].bindings, ring_stages[i].count};
             }
         }
-        return nullptr;
+        return {};
     }
     std::unique_ptr<ConstantRing> constant_ring;
     /// Before draw_pipe: its destructor drains, which records a held batch.

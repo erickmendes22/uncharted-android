@@ -415,6 +415,15 @@ private:
     Common::SlotVector<Image> slot_images;
     Common::SlotVector<ImageView> slot_image_views;
     tsl::robin_map<u64, Sampler> samplers;
+    struct SamplerLookup {
+        u64 sharp0{};
+        u64 sharp1{};
+        u64 variant{};
+        u64 tick{};
+        vk::Sampler handle{};
+    };
+    // A hit has already touched the same sampler's LRU entry this GC tick.
+    std::array<SamplerLookup, 32> recent_samplers{};
     std::unordered_set<ImageId> download_images;
     u64 total_used_memory = 0;
     u64 registered_image_bytes = 0; ///< bbport: guest bytes of registered images (diagnostics)
