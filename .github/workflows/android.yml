@@ -40,6 +40,8 @@ jobs:
           "$RUNNER_TEMP/guest-pattern-tests"
           g++ -std=c++20 -Wall -Wextra -Werror -I. tests/test_ui_composition.cpp -o "$RUNNER_TEMP/ui-composition-test"
           "$RUNNER_TEMP/ui-composition-test"
+          g++ -std=c++20 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_pm4_stream.cpp -o "$RUNNER_TEMP/pm4-stream-test"
+          "$RUNNER_TEMP/pm4-stream-test"
       - name: Install native build tools and SDK
         shell: bash
         run: |
