@@ -3,6 +3,7 @@
 #include <cassert>
 #include "video_core/amdgpu/resource.h"
 #include "video_core/texture_cache/cmask.h"
+#include "video_core/texture_cache/tile.h"
 #include "video_core/texture_cache/volume_image.h"
 
 using namespace VideoCore;
@@ -26,6 +27,16 @@ static ImageInfo Bc7Volume(u32 width, u32 height, u32 depth) {
 }
 
 int main() {
+    // The 960x540 RGBA16F surface has a 1024x1024 padded base and six mip levels.
+    constexpr auto mode = AmdGpu::TileMode::Thin2DThin;
+    static_assert(IsMacroTiledMip(1024, 1024, 64, 1, mode, 0, false));
+    static_assert(IsMacroTiledMip(128, 128, 64, 1, mode, 3, false));
+    static_assert(!IsMacroTiledMip(64, 64, 64, 1, mode, 4, false));
+    static_assert(!IsMacroTiledMip(32, 16, 64, 1, mode, 5, false));
+    static_assert(std::get<2>(ImageSizeMacroTiled(1024, 1024, 64, 1, mode, false)) == 0x800000);
+    static_assert(std::get<2>(ImageSizeMicroTiled(64, 64, 1, 64, 1)) == 0x8000);
+    static_assert(std::get<2>(ImageSizeMicroTiled(32, 16, 1, 64, 1)) == 0x1000);
+
     const auto cached = Bc7Volume(24, 28, 16);
     const auto requested = Bc7Volume(24, 28, 20);
     assert(cached.guest_size == 0x4000 && requested.guest_size == 0x5000);

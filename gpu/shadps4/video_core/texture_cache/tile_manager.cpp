@@ -54,11 +54,12 @@ struct TilingInfo {
     u32 num_mips;
     std::array<ImageInfo::MipInfo, 16> mips;
     u32 num_groups; // g2-arm64: workgroups of the dispatch (it may be 2D, see tiling.comp)
+    u32 micro_tiled_mips;
 };
 
 // g2-arm64: one workgroup per 64 texels.
-static u32 TilingGroups(const ImageInfo& info) {
-    return static_cast<u32>((info.guest_size / (info.num_bits / 8)) / 64);
+static u32 TilingGroups(u64 size, u32 num_bits) {
+    return static_cast<u32>((size / (num_bits / 8)) / 64);
 }
 
 TileManager::TileManager(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
@@ -286,6 +287,7 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
     params.bank_swizzle = info.bank_swizzle;
     params.num_slices = info.props.is_volume ? info.size.depth : info.resources.layers;
     params.num_mips = info.resources.levels;
+    params.micro_tiled_mips = info.micro_tiled_mips;
     for (u32 mip = 0; mip < params.num_mips; ++mip) {
         auto& mip_info = params.mips[mip];
         mip_info = info.mips_layout[mip];
@@ -295,7 +297,7 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
         }
     }
 
-    params.num_groups = TilingGroups(info);
+    params.num_groups = TilingGroups(info.guest_size, info.num_bits);
     const vk::DescriptorBufferInfo params_buffer_info{
         .buffer = stream_buffer.Handle(),
         .offset = stream_buffer.Copy(&params, sizeof(params), instance.UniformMinAlignment()),
@@ -345,6 +347,7 @@ void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buff
     params.bank_swizzle = info.bank_swizzle;
     params.num_slices = info.props.is_volume ? info.size.depth : info.resources.layers;
     params.num_mips = static_cast<u32>(buffer_copies.size());
+    params.micro_tiled_mips = info.micro_tiled_mips;
     for (u32 mip = 0; mip < params.num_mips; ++mip) {
         auto& mip_info = params.mips[mip];
         mip_info = info.mips_layout[mip];
@@ -354,30 +357,33 @@ void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buff
         }
     }
 
-    params.num_groups = TilingGroups(info);
+    const auto& last_mip = info.mips_layout[params.num_mips - 1];
+    const u64 copy_size = u64(last_mip.offset) + last_mip.size;
+    params.num_groups = TilingGroups(copy_size, info.num_bits);
     const vk::DescriptorBufferInfo params_buffer_info{
         .buffer = stream_buffer.Handle(),
         .offset = stream_buffer.Copy(&params, sizeof(params), instance.UniformMinAlignment()),
         .range = sizeof(params),
     };
 
-    const auto staging = runtime.GetStagingPool().Request(info.guest_size, MemoryType::DeviceLocal);
+    const auto staging = runtime.GetStagingPool().Request(copy_size, MemoryType::DeviceLocal);
     for (auto& copy : buffer_copies) {
         copy.bufferOffset += staging.offset;
     }
 
     runtime.DownloadImage(&in_image, staging.buffer, buffer_copies);
+    runtime.IsBufferAccessed(out_buffer, out_offset, copy_size, true);
     runtime.FlushBarriers();
 
     const vk::DescriptorBufferInfo tiled_buffer_info{
         .buffer = out_buffer->Handle(),
         .offset = out_offset,
-        .range = info.guest_size,
+        .range = copy_size,
     };
     const vk::DescriptorBufferInfo linear_buffer_info{
         .buffer = staging.buffer->Handle(),
         .offset = staging.offset,
-        .range = info.guest_size,
+        .range = copy_size,
     };
     const auto dim_x = params.num_groups;
     // bbport: recorded with copies of the descriptor infos (threaded recording).
@@ -385,7 +391,7 @@ void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buff
     RecordTilingDispatch(GetTilingPipeline(info, true), tiled_buffer_info, linear_buffer_info,
                          params_buffer_info, dim_x);
 
-    runtime.AccessBuffer(out_buffer, out_offset, info.guest_size,
+    runtime.AccessBuffer(out_buffer, out_offset, copy_size,
                          vk::PipelineStageFlagBits2::eComputeShader,
                          vk::AccessFlagBits2::eShaderWrite);
 }

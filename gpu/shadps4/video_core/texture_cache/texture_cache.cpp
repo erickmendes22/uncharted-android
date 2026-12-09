@@ -827,6 +827,24 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
                 return image_ids[i];
             }
         }
+        // A transfer can name a prefix of a GPU-written texture. A smaller pool alias
+        // cannot satisfy it. Leave ambiguous ranges with multiple covering images alone.
+        ImageId covering{};
+        if (ensure_valid) {
+            for (const auto id : image_ids) {
+                if (slot_images[id].info.guest_size < size) {
+                    continue;
+                }
+                if (covering) {
+                    covering = {};
+                    break;
+                }
+                covering = id;
+            }
+            if (covering) {
+                return covering;
+            }
+        }
         LOG_WARNING(Render_Vulkan,
                     "Failed to find exact image match for copy addr={:#x}, size={:#x}", address,
                     size);
@@ -1147,6 +1165,7 @@ void TextureCache::RefreshImage(Image& image) {
             window->guest_address += begin;
             window->guest_size = end - begin;
             window->resources.levels = last - first + 1;
+            window->micro_tiled_mips = image.info.micro_tiled_mips >> first;
             for (u32 level = first; level <= last; ++level) {
                 auto& mip = window->mips_layout[level - first];
                 mip = image.info.mips_layout[level];
