@@ -3,8 +3,6 @@
 
 #pragma once
 
-#include <bitset>
-
 #include "common/types.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/vk_barrier_tracker.h"
@@ -122,9 +120,6 @@ public:
     }
 
 private:
-    static constexpr size_t WrittenBufferSlots = 512;
-    static size_t WrittenBufferSlot(const VideoCore::Buffer* buffer) noexcept;
-
     void (*image_access_hook)(void*) = nullptr;
     void* image_access_context = nullptr;
     const Instance& instance;
@@ -132,8 +127,6 @@ private:
     std::unique_ptr<VideoCore::BlitHelper> blit_helper;
     StagingBufferPool staging_pool;
     BarrierTracker barrier_tracker;
-    const bool filter_unwritten_buffers;
-    std::bitset<WrittenBufferSlots> written_buffers;
     VideoCore::Image::Barriers image_barriers;
     vk::MemoryBarrier2 memory_barrier{};
     // bbport: ranges inserted into barrier_tracker since its last Clear(); re-inserting a

@@ -10,7 +10,6 @@
 #include <string>
 #include <unordered_set>
 
-#include "bbport_settings.h"
 #include "common/hash.h"
 #include "common/io_file.h"
 #include "common/path_util.h"
@@ -35,22 +34,6 @@ namespace Vulkan {
 using Shader::HwStage;
 using Shader::Output;
 using Shader::SwStage;
-
-namespace {
-constexpr u64 SpiderManBc6Hash = 0x871ac0b7;
-constexpr u64 SpiderManBc6EightPartitionsHash = 0xBC060008871AC0B7;
-constexpr size_t SpiderManBc6PartitionCompare = 0x3334 / sizeof(u32);
-
-bool IsSpiderManBc6Encoder(std::span<const u32> code) {
-    // The compiler ID is shared with the reference shader only if its loop and output match.
-    return code.size_bytes() == 0x3370 && code[0] == 0xbeeb03ff &&
-           code[0x130 / sizeof(u32)] == 0xbea20380 &&
-           code[0x332c / sizeof(u32)] == 0x81228122 &&
-           code[SpiderManBc6PartitionCompare] == 0xbf0aa022 &&
-           code[0x333c / sizeof(u32)] == 0xbf85fa20 &&
-           code[0x3364 / sizeof(u32)] == 0xf0204f00 && code.back() == 0xbf810000;
-}
-} // namespace
 
 constexpr static auto SpirvVersion1_6 = 0x00010600U;
 
@@ -851,17 +834,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
 bool PipelineCache::RefreshComputeKey() {
     Shader::Backend::Bindings binding{};
     const auto& cs_pgm = liverpool->GetCsRegs();
-    auto cs_params = AmdGpu::GetParams(cs_pgm);
-    if (BbSettings::Get().spider_man && cs_params.hash == SpiderManBc6Hash &&
-        IsSpiderManBc6Encoder(cs_params.code)) {
-        // Use a separate cache ID so an installed build never reuses the 32-partition module.
-        cs_params.hash = SpiderManBc6EightPartitionsHash;
-        static const bool noted = [] {
-            std::printf("Spider-Man BC6 encoder 871ac0b7: searching 8 of 32 partitions\n");
-            return true;
-        }();
-        (void)noted;
-    }
+    const auto cs_params = AmdGpu::GetParams(cs_pgm);
     compute_split = compute_direct ? CsSplitRequest(cs_params.hash, cs_pgm) : 1;
     std::tie(sel.infos[0], sel.modules[0], sel.fetch_shader, compute_key.value) =
         GetProgram(sel, HwStage::Compute, SwStage::Compute, cs_params, binding);
@@ -873,20 +846,10 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
                                               Shader::Backend::Bindings& binding) {
     LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
              perm_idx != 0 ? "(permutation)" : "");
-    std::vector<u32> tuned_code;
-    auto translated_code = code;
-    if (info.pgm_hash == SpiderManBc6EightPartitionsHash) {
-        ASSERT(IsSpiderManBc6Encoder(code));
-        tuned_code.assign(code.begin(), code.end());
-        // Keep the baseline output and the normal encoder, with a smaller partition search.
-        tuned_code[SpiderManBc6PartitionCompare] = 0xbf0a8822; // s_cmp_lt_u32 s34, 8
-        translated_code = tuned_code;
-    }
-    DumpShader(translated_code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
+    DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
     CompileTimer timer;
 
-    const auto ir_program =
-        Shader::TranslateProgram(translated_code, pools, info, runtime_info, profile);
+    const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
     auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
 
@@ -908,7 +871,7 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     const auto name = GetShaderName(info.hw_stage, info.pgm_hash, perm_idx);
     Vulkan::SetObjectName(instance.GetDevice(), module, name);
     if (EmulatorSettings.IsShaderCollect()) {
-        DebugState.CollectShader(name, info.sw_stage, module, spv, translated_code,
+        DebugState.CollectShader(name, info.sw_stage, module, spv, code,
                                  patch ? *patch : std::span<const u32>{}, is_patched);
     }
     return module;

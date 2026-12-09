@@ -100,8 +100,7 @@ static u32 BufferImageCopySize(const vk::BufferImageCopy& copy, const vk::Format
 }
 
 Runtime::Runtime(const Instance& instance_, Scheduler& scheduler_)
-    : instance{instance_}, scheduler{scheduler_}, staging_pool{instance_, scheduler_},
-      filter_unwritten_buffers{BbSettings::Get().spider_man} {
+    : instance{instance_}, scheduler{scheduler_}, staging_pool{instance_, scheduler_} {
     blit_helper = std::make_unique<VideoCore::BlitHelper>(instance, scheduler);
 
     memory_barrier.dstStageMask = vk::PipelineStageFlagBits2::eAllCommands;
@@ -815,11 +814,6 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
     backing = new_backing;
 }
 
-size_t Runtime::WrittenBufferSlot(const VideoCore::Buffer* buffer) noexcept {
-    const auto address = reinterpret_cast<uintptr_t>(buffer);
-    return ((address >> 4) ^ (address >> 12)) & (WrittenBufferSlots - 1);
-}
-
 bool Runtime::IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
                                bool check_read_access) {
     const AddressRange range = {
@@ -827,11 +821,7 @@ bool Runtime::IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 
         .range_start = offset,
         .range_end = offset + size - 1,
     };
-    // A clear bit proves this buffer has no recorded writes. A collision falls back to
-    // the exact interval tree. Reads are still checked when the caller will write.
-    const bool may_have_writes =
-        !filter_unwritten_buffers || written_buffers.test(WrittenBufferSlot(handle));
-    bool has_access = may_have_writes && barrier_tracker.FindRange(range, Access::Write);
+    bool has_access = barrier_tracker.FindRange(range, Access::Write);
     if (check_read_access && !has_access) {
         has_access |= barrier_tracker.FindRange(range, Access::Read);
     }
@@ -884,9 +874,6 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
         memo = {range.resource, range.range_start, range.range_end, access_epoch, u32(access)};
     };
     if (src_access & WRITE_MASK) {
-        if (filter_unwritten_buffers) {
-            written_buffers.set(WrittenBufferSlot(handle));
-        }
         insert(Access::Write);
     }
     if (src_access & READ_MASK) {
@@ -932,7 +919,6 @@ void Runtime::FlushBarriers() {
 
     image_barriers.clear();
     barrier_tracker.Clear();
-    written_buffers.reset();
     ++access_epoch;
 }
 

@@ -2989,11 +2989,17 @@
   "Disable SSAO": {
     "pt": "Desativar SSAO"
   },
-  "Vehicle density 50%": {
-    "pt": "Densidade de veículos em 50%"
+  "Reduce ambient traffic": {
+    "pt": "Reduzir o tráfego nas ruas"
   },
-  "Pedestrian density 50%": {
-    "pt": "Densidade de pedestres em 50%"
+  "Reduce ambient pedestrians": {
+    "pt": "Reduzir pedestres nas ruas"
+  },
+  "Lowers district density and caps moving ambient traffic at 10 active vehicles. Traffic settings can lower this further.": {
+    "pt": "Reduz a densidade nos distritos e limita o tráfego ambiente a 10 veículos ativos em circulação. As configurações do tráfego podem reduzir esse limite."
+  },
+  "Reduces procedural spawns and lowers the default budgets for placed and walking ambient pedestrians.": {
+    "pt": "Reduz a geração de pedestres e os limites padrão de pedestres posicionados e em circulação."
   },
   "Keep shadows from local lights.": {
     "pt": "Mantém as sombras das luzes locais."
