@@ -6,6 +6,7 @@
 #include <boost/container/small_vector.hpp>
 #include <boost/container/static_vector.hpp>
 
+#include "bbport_settings.h"
 #include "shader_recompiler/resource.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
@@ -24,11 +25,48 @@ Pipeline::~Pipeline() = default;
 
 
 void Pipeline::BindResources(DescriptorWrites& set_writes,
-                             const Shader::PushData& push_data) const {
+                             const Shader::PushData& push_data,
+                             std::span<const vk::DescriptorBufferInfo> buffer_infos,
+                             std::span<const vk::DescriptorImageInfo> image_infos) const {
     const auto bind_point =
         IsCompute() ? vk::PipelineBindPoint::eCompute : vk::PipelineBindPoint::eGraphics;
     const auto stage_flags = IsCompute() ? vk::ShaderStageFlagBits::eCompute : AllGraphicsStageBits;
     const vk::PipelineLayout layout = *pipeline_layout;
+    if (uses_push_descriptors && !set_writes.empty() && BbSettings::Get().spider_man &&
+        scheduler.IsRecordingDeferred()) {
+        // Rasterizer stores all buffer, image and sampler descriptors in these two arrays.
+        // Copy the arrays into the command chunk once and retarget every write to its slice.
+        const auto src_writes = std::span<const vk::WriteDescriptorSet>{set_writes};
+        scheduler.ReserveRecordData(src_writes.size_bytes() + buffer_infos.size_bytes() +
+                                    image_infos.size_bytes() + 64);
+        const auto writes = scheduler.RecordData(src_writes);
+        const auto buffers = scheduler.RecordData(buffer_infos);
+        const auto images = scheduler.RecordData(image_infos);
+        for (auto& write : std::span{const_cast<vk::WriteDescriptorSet*>(writes.data()),
+                                     writes.size()}) {
+            ASSERT(!write.pTexelBufferView);
+            if (write.pBufferInfo) {
+                const auto index = write.pBufferInfo - buffer_infos.data();
+                ASSERT(index >= 0 && size_t(index) + write.descriptorCount <= buffers.size());
+                write.pBufferInfo = buffers.data() + index;
+            }
+            if (write.pImageInfo) {
+                const auto index = write.pImageInfo - image_infos.data();
+                ASSERT(index >= 0 && size_t(index) + write.descriptorCount <= images.size());
+                write.pImageInfo = images.data() + index;
+            }
+        }
+        scheduler.Record([bind_point, layout, stage_flags, push_data, writes](vk::CommandBuffer cmd) {
+            cmd.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
+            cmd.pushDescriptorSetKHR(bind_point, layout, 0, writes);
+        });
+        const size_t copied_slices = size_t(!buffers.empty()) + size_t(!images.empty());
+        if (writes.size() > copied_slices) {
+            BbStats::descriptor_copy_calls_saved.fetch_add(writes.size() - copied_slices,
+                                                           std::memory_order_relaxed);
+        }
+        return;
+    }
     scheduler.Record([layout, stage_flags, push_data](vk::CommandBuffer cmdbuf) {
         cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
     });

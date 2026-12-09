@@ -19,6 +19,7 @@
 #include "core/memory.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
+#include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -151,6 +152,7 @@ void TextureCache::ProcessDownloadImages() {
             }
             const auto download =
                 runtime.GetStagingPool().Request(size_bytes, MemoryType::HostCached, alignment);
+            Vulkan::GpuProfiler::BeforeReadbackCopy(scheduler);
             // Sample the GPU copy envelope without profiling every draw. Queries are read only
             // after the existing synchronous wait, and never add a separate submission.
             // An odd stride samples both surfaces when the game alternates between two batches.
@@ -170,15 +172,19 @@ void TextureCache::ProcessDownloadImages() {
                     cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, pool, 1);
                 });
             }
+            u64 gpu_wait_ns = 0;
             {
                 BbStats::WaitTimer timer{BbStats::linear_readback_wait_ns};
                 const u64 tick = scheduler.CurrentTick();
                 scheduler.Flush();
+                const auto submitted = std::chrono::steady_clock::now();
                 const auto submit_ns =
                     std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        std::chrono::steady_clock::now() - timer.start).count();
+                        submitted - timer.start).count();
                 BbStats::linear_readback_submit_ns.fetch_add(submit_ns, std::memory_order_relaxed);
                 scheduler.Wait(tick);
+                gpu_wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - submitted).count();
             }
             if (sample_copy) {
                 std::array<u64, 2> timestamps{};
@@ -201,6 +207,7 @@ void TextureCache::ProcessDownloadImages() {
                 Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(address),
                                                           download.mapped + copy.offset, copy.size);
             }
+            Vulkan::GpuProfiler::AfterReadbackCopy(scheduler, gpu_wait_ns, recorded_draw_calls);
             pending.clear();
             size_bytes = 0;
         };
