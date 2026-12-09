@@ -293,11 +293,22 @@ void BufferCache::ForceUpload(VAddr device_addr, u64 size) {
 }
 
 namespace {
+u32 DeadGpuFrames() {
+    static const u32 frames = [] {
+        const char* env = std::getenv("BB_DEAD_GPU_FRAMES");
+        return env ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 0u;
+    }();
+    return frames;
+}
+
 /// bbport: the guest frame (g_guest_frames) in which the GPU last bound each 4 KiB page of the
-/// GPU heap window, read or written (BufferCache::ObtainBuffer). GPU data still in use, such as
-/// buffers a compute shader made once and every frame draws from, is never taken for dead.
+/// GPU heap window, used by the dead-data experiment and the fault history.
 constexpr VAddr GpuUseLow = 0x1000000000ull, GpuUseHigh = 0x1200000000ull;
-std::unique_ptr<u32[]> gpu_use_frame{new u32[(GpuUseHigh - GpuUseLow) >> 12]{}};
+
+u32* GpuUseFrames() {
+    static const auto frames = std::make_unique<u32[]>((GpuUseHigh - GpuUseLow) >> 12);
+    return frames.get();
+}
 
 void NoteGpuUse(VAddr address, u64 size) {
     const VAddr begin = std::max(address, GpuUseLow);
@@ -306,6 +317,7 @@ void NoteGpuUse(VAddr address, u64 size) {
         return;
     }
     const u32 frame = g_guest_frames.load(std::memory_order_relaxed);
+    auto* const gpu_use_frame = GpuUseFrames();
     for (u64 page = (begin - GpuUseLow) >> 12, last = (end - 1 - GpuUseLow) >> 12; page <= last;
          ++page) {
         gpu_use_frame[page] = frame;
@@ -341,6 +353,7 @@ u32 LastGpuUse(VAddr address, u64 size) {
         return g_guest_frames.load(std::memory_order_relaxed);
     }
     u32 latest = 0;
+    const auto* gpu_use_frame = GpuUseFrames();
     for (u64 page = (address - GpuUseLow) >> 12, last = (address + size - 1 - GpuUseLow) >> 12;
          page <= last; ++page) {
         latest = std::max(latest, gpu_use_frame[page]);
@@ -362,10 +375,7 @@ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_lock
         // BB_DEAD_GPU_FRAMES=N (diagnosis): GPU data written and not bound for N guest frames is
         // dropped as dead. Wrong for state a solver keeps between runs and idles over a few
         // frames (U3's cloth at ~80 FPS: the GPU hung in its solver, device lost).
-        static const u32 dead_frames = [] {
-            const char* env = std::getenv("BB_DEAD_GPU_FRAMES");
-            return env ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 0u;
-        }();
+        const u32 dead_frames = DeadGpuFrames();
         static const bool merge = [] {
             const char* env = std::getenv("BB_GPU_MERGE");
             return !(env && env[0] == '0');
@@ -373,10 +383,11 @@ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_lock
         const VAddr page = Common::AlignDown(device_addr, TRACKER_BYTES_PER_PAGE);
         const u64 length = Common::AlignUp(device_addr + size, TRACKER_BYTES_PER_PAGE) - page;
         // Decided on the GPU thread, where GPU writes are recorded: none can come in between.
-        auto resolve = [this, page, length, device_addr, size] {
+        auto resolve = [this, page, length, device_addr, size, dead_frames] {
             const u32 frames = g_guest_frames.load(std::memory_order_relaxed);
-            const u32 gpu_write = memory_tracker->LatestGpuWriteFrame(page, length);
-            const u32 gpu_use = LastGpuUse(page, length);
+            const bool needs_age = dead_frames || fault_history;
+            const u32 gpu_write = needs_age ? memory_tracker->LatestGpuWriteFrame(page, length) : 0;
+            const u32 gpu_use = needs_age ? LastGpuUse(page, length) : 0;
             if (DownloadOnSideQueue(page, length)) {
                 memory_tracker->MarkRegionAsCpuModified(device_addr, size);
                 BbStats::gpu_side_downloads.fetch_add(1, std::memory_order_relaxed);
@@ -852,7 +863,9 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         PrintBufferStats();
         NoteHotUse(device_addr, size);
     }
-    NoteGpuUse(device_addr, size);
+    if (fault_history || DeadGpuFrames()) {
+        NoteGpuUse(device_addr, size);
+    }
     if (StableCheckEnabled() && !is_written && size >= 16 &&
         memory->IsValidGpuMapping(device_addr, size) && !IsRegionGpuModified(device_addr, size)) {
         std::scoped_lock lk{stable_mutex};
@@ -899,7 +912,8 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                     static_cast<unsigned long long>(arena->cpu_addr + arena->size_bytes));
     }
     EnsureResident(arena, first_block, last_block);
-    const u64 uploaded_before = BbStats::buffer_upload_bytes.load(std::memory_order_relaxed);
+    const u64 uploaded_before =
+        stats ? BbStats::buffer_upload_bytes.load(std::memory_order_relaxed) : 0;
     SynchronizeMemory(arena, device_addr, size, is_written, is_texel_buffer);
     if (stats) {
         auto& region = Stats().regions[RegionKey(device_addr)];
@@ -1154,6 +1168,12 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
 
 bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size,
                                     bool is_written, bool is_texel_buffer) {
+    // A clean read-only buffer has no upload callbacks. Texel aliases and GPU writes
+    // still need the full synchronization path even when all CPU pages are clean.
+    if (!is_written && !is_texel_buffer && !BbToggle::Disabled(BbToggle::LockFreeUploadCheck) &&
+        !memory_tracker->IsRegionCpuModified(device_addr, size)) {
+        return false;
+    }
     boost::container::small_vector<vk::BufferCopy, 4> copies;
     size_t total_size_bytes{};
     const Buffer* src_buffer{};

@@ -96,6 +96,13 @@ inline std::atomic<std::uint64_t> image_upload_bytes{0};
 inline std::atomic<std::uint64_t> spider_texture_sets_retained{0};
 inline std::array<std::atomic<std::uint64_t>, 2> spider_texture_bind_cpu_ns{};
 inline std::array<std::atomic<std::uint64_t>, 2> spider_texture_bind_samples{};
+enum class DrawCpuPhase : std::size_t {
+    Other, Targets, ResourceSetup, Buffers, Textures, Attachments, VertexIndex, Commands, Reset,
+    Count,
+};
+inline constexpr auto DrawCpuPhaseCount = static_cast<std::size_t>(DrawCpuPhase::Count);
+inline std::array<std::atomic<std::uint64_t>, DrawCpuPhaseCount> spider_draw_cpu_ns{};
+inline std::atomic<std::uint64_t> spider_draw_cpu_samples{0};
 inline std::atomic<std::uint64_t> image_upload_bytes_saved{0}, linear_readback_wait_ns{0},
     game_flips_requested{0}, game_flips_submitted{0}, game_submit_wait_ns{0},
     game_present_acquire_ns{0}, linear_readback_batches{0}, linear_readback_bytes{0},

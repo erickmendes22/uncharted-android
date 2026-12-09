@@ -1797,6 +1797,50 @@ static bool SkipShader(u64 hash) {
     return hash && std::find(skipped.begin(), skipped.end(), hash) != skipped.end();
 }
 
+struct SpiderDrawCpuSample {
+    using PhaseId = BbStats::DrawCpuPhase;
+
+    ~SpiderDrawCpuSample() {
+        Mark(phase);
+        if (!last) {
+            return;
+        }
+        for (size_t i = 0; i < elapsed.size(); ++i) {
+            BbStats::spider_draw_cpu_ns[i].fetch_add(elapsed[i], std::memory_order_relaxed);
+        }
+        BbStats::spider_draw_cpu_samples.fetch_add(1, std::memory_order_release);
+    }
+
+    void Mark(PhaseId next) {
+        if (!last) {
+            return;
+        }
+        const u64 now = ThreadCpuNs();
+        if (now < last) {
+            last = 0;
+            return;
+        }
+        elapsed[static_cast<size_t>(phase)] += now - last;
+        phase = next;
+        last = now;
+    }
+
+private:
+    static u64 ThreadCpuNs() {
+#ifdef __ANDROID__
+        timespec time{};
+        if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time) == 0) {
+            return u64(time.tv_sec) * 1'000'000'000 + u64(time.tv_nsec);
+        }
+#endif
+        return 0;
+    }
+
+    u64 last = ThreadCpuNs();
+    PhaseId phase = PhaseId::Other;
+    std::array<u64, BbStats::DrawCpuPhaseCount> elapsed{};
+};
+
 void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                             bool is_indexed, u32 index_offset) {
     if (DrawPipe::OnStageB()) {
@@ -1810,6 +1854,22 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (SkipShader(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash)) {
         return; // bbport: BB_SKIP_SHADERS also matches vertex shaders
     }
+    std::optional<SpiderDrawCpuSample> cpu_sample;
+#ifdef __ANDROID__
+    static const bool profile = [] {
+        const char* value = std::getenv("BB_SPIDERMAN_DRAW_CPU");
+        return BbSettings::Get().spider_man && (!value || value[0] != '0');
+    }();
+    if (profile && --spider_draw_cpu_countdown == 0) {
+        spider_draw_cpu_countdown = 257;
+        cpu_sample.emplace();
+    }
+#endif
+    const auto sample = [&](BbStats::DrawCpuPhase phase) {
+        if (cpu_sample) {
+            cpu_sample->Mark(phase);
+        }
+    };
     const auto& regs = Regs();
     // bbport: the pass copying a finished frame to a display buffer; the previous draw's
     // target is that frame.
@@ -1863,7 +1923,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     motion_draw = pipeline->GetGraphicsKey().motion_vectors;
     motion_geometry = 0;
 
+    sample(BbStats::DrawCpuPhase::Targets);
     PrepareRenderState(pipeline);
+    sample(BbStats::DrawCpuPhase::ResourceSetup);
     if (upscaler->Enabled() && std::popcount(pipeline->GetGraphicsKey().mrt_mask) == 1) {
         const auto& viewport = Regs().viewports[0];
         upscaler->OnDraw(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
@@ -1875,14 +1937,16 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // commands are recorded after BeginRendering, as before).
     draw_inputs = {pipeline, draw_prepared, index_offset, is_indexed, true, false};
     current_vs_hash = u32(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash);
-    const bool bound = BindResources(pipeline);
+    const bool bound = BindResources(pipeline, cpu_sample ? &*cpu_sample : nullptr);
     bind_prepared = nullptr; // indirect draws and dispatches bind without prepared sharps
     const bool inputs_resolved = draw_inputs.resolved;
     draw_inputs.pending = false;
     if (!bound) {
         return;
     }
+    sample(BbStats::DrawCpuPhase::Attachments);
     auto state = BeginRendering(pipeline); // g2-arm64: BB_CLEAR_PS may change it
+    sample(BbStats::DrawCpuPhase::VertexIndex);
 
     if (!inputs_resolved) {
         ResolveVertexBuffers(pipeline, draw_prepared);
@@ -1898,6 +1962,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (needs_barrier) {
         runtime.FlushBarriers();
     }
+    sample(BbStats::DrawCpuPhase::Commands);
 
     // bbport: screen-space (clip disabled) draws into the upscaler's output-size images.
     push_data.xscale *= target_scale[0];
@@ -2370,6 +2435,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
     DebugState.IncDrawCall();
 
+    sample(BbStats::DrawCpuPhase::Reset);
     ResetBindings(false);
     scheduler.KickRecording();
 }
@@ -3020,7 +3086,7 @@ void Rasterizer::JoinBindHelper(void* context) {
     }
 }
 
-bool Rasterizer::BindResources(const Pipeline* pipeline) {
+bool Rasterizer::BindResources(const Pipeline* pipeline, SpiderDrawCpuSample* sample) {
     if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
         IsComputeImageClear(pipeline)) {
         return false;
@@ -3082,8 +3148,17 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
             }
             stage->PushUd(binding, push_data);
             const PreparedStage* prepared = FindPreparedStage(*stage);
+            if (sample) {
+                sample->Mark(BbStats::DrawCpuPhase::Buffers);
+            }
             BindBuffers(*stage, prepared, binding, push_data, set_write_index);
+            if (sample) {
+                sample->Mark(BbStats::DrawCpuPhase::Textures);
+            }
             BindTextures(*stage, prepared, binding, set_write_index, needs_barrier);
+            if (sample) {
+                sample->Mark(BbStats::DrawCpuPhase::ResourceSetup);
+            }
             uses_dma |= stage->uses_dma;
         }
     } else {
@@ -3126,26 +3201,44 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
             uses_dma |= stage->uses_dma;
         }
         bind_helper.Fork(&RunTextureTask, this);
+        if (sample) {
+            sample->Mark(BbStats::DrawCpuPhase::Buffers);
+        }
         for (u32 i = 0; i < task.count; ++i) {
             auto& stage = buffer_stages[i];
             BindBuffers(*stage.info, stage.prepared, stage.binding, push_data, stage.write_index);
         }
+        if (sample) {
+            sample->Mark(BbStats::DrawCpuPhase::ResourceSetup);
+        }
         if (draw_inputs.pending && !BbToggle::Disabled(BbToggle::EarlyDrawInputs)) {
+            if (sample) {
+                sample->Mark(BbStats::DrawCpuPhase::VertexIndex);
+            }
             ResolveVertexBuffers(draw_inputs.pipeline, draw_inputs.prepared);
             if (draw_inputs.is_indexed) {
                 ResolveIndexBuffer(draw_inputs.index_offset);
             }
             draw_inputs.resolved = true;
+            if (sample) {
+                sample->Mark(BbStats::DrawCpuPhase::ResourceSetup);
+            }
         }
         bind_helper.Join();
         needs_barrier |= task.barrier;
         ++(task.completed == task.count ? helper_full
                                         : task.completed ? helper_partial : helper_serial);
         // Stages the helper left (an image needing work that records commands).
+        if (sample) {
+            sample->Mark(BbStats::DrawCpuPhase::Textures);
+        }
         for (u32 i = task.completed; i < task.count; ++i) {
             auto& stage = task.stages[i];
             u32 write_index = stage.write_index;
             BindTextures(*stage.info, stage.prepared, stage.binding, write_index, needs_barrier);
+        }
+        if (sample) {
+            sample->Mark(BbStats::DrawCpuPhase::ResourceSetup);
         }
     }
 

@@ -226,6 +226,7 @@ private:
 #endif
         stage_b_thread.SetCurrent();
         stage_b_tid.store(static_cast<u32>(gettid()), std::memory_order_release);
+        const bool pipe_stats = std::getenv("BB_FRAME_STATS") != nullptr;
         u64 at = 0;
         while (true) {
             // Packets follow each other within microseconds while a frame is decoded: spin,
@@ -276,9 +277,11 @@ private:
                 WakeDrain();
                 continue;
             }
-            const u64 start = bb_rdtsc();
+            const u64 start = pipe_stats ? bb_rdtsc() : 0;
             handler(context, reinterpret_cast<const u8*>(header + 1), header->payload);
-            busy_cycles.fetch_add(bb_rdtsc() - start, std::memory_order_relaxed);
+            if (pipe_stats) {
+                busy_cycles.fetch_add(bb_rdtsc() - start, std::memory_order_relaxed);
+            }
             at += header->size;
             packets_run.store(packets_run.load(std::memory_order_relaxed) + 1,
                               std::memory_order_relaxed);
