@@ -738,6 +738,8 @@
 {"eoht7mQOCmo#p#J","scePthreadGetspecific"},
 {"n88vx3C5nW8#p#J","gettimeofday"},
 {"fgxnMeTNUtY#p#J","sceKernelGetProcessTimeCounter"},
+{"3JCe3lCbQ8A#libSceHttp2","sceHttp2Init"},
+{"YiBUtz-pGkc#libSceHttp2","sceHttp2Term"},
 {"BNowx2l588E#p#J","sceKernelGetProcessTimeCounterFrequency"},
 {"iGjsr1WAtI0#p#J","pthread_rwlock_rdlock"},
 {"iGjsr1WAtI0#I#J","pthread_rwlock_rdlock"},

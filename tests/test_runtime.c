@@ -407,6 +407,18 @@ static void imported_clock_and_posix_scope(void) {
     assert(fstat && fstat==runtime_resolve("mqQMh1zPPT8#p#J",0));
     assert(rmdir && rmdir==runtime_resolve("c7ZnT7V1B98#I#J",0));
 }
+
+static void offline_http2_contexts(void) {
+    typedef int32_t (ABI *Http2Init)(int32_t, int32_t, uint64_t, int32_t);
+    typedef int32_t (ABI *Http2Term)(int32_t);
+    Http2Init init=GET(Http2Init,"3JCe3lCbQ8A#libSceHttp2");
+    Http2Term term=GET(Http2Term,"YiBUtz-pGkc#libSceHttp2");
+    assert(init && term && !runtime_resolve("3JCe3lCbQ8A#libSceHttp",0));
+    assert(init(1,2,0,4)<0 && init(1,2,4096,-1)<0);
+    int32_t first=init(1,2,4096,4), second=init(1,2,4096,4);
+    assert(first>0 && second>0 && first!=second);
+    assert(term(first)==0 && term(first)<0 && term(second)==0);
+}
 static void rw_lifecycle(void) {
     rw_setup();
     MutexInit init=GET(MutexInit,"6ULAa0fq4jA#p#J");
@@ -569,7 +581,8 @@ int main(int argc,char **argv) {
     if (argc>1 && !strcmp(argv[1],"--rwlock-timeouts")) { rw_timeouts(); return 0; }
     libc_support(); posix_mutexes(); posix_thread_inheritance(); thread_scheduling(); system_display_safe_area();
     published_guest_thread_identity();
-    wall_time(); imported_clock_and_posix_scope(); exit_handlers(); guards(); mutexes(); direct_memory(); prt_aperture();
+    wall_time(); imported_clock_and_posix_scope(); offline_http2_contexts();
+    exit_handlers(); guards(); mutexes(); direct_memory(); prt_aperture();
     direct_type_protection(); offline_title_storage(); memory_primitives();
 #ifndef _WIN32
     flexible_memory_base();

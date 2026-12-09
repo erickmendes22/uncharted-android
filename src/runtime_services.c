@@ -35,6 +35,9 @@
 #define NET_ENETUNREACH ((int32_t)0x80410133)
 #define NET_EINVAL ((int32_t)0x80410116)
 #define HTTP_NETWORK ((int32_t)0x80431063)
+#define HTTP_OUT_OF_MEMORY ((int32_t)0x80431022)
+#define HTTP_INVALID_ID ((int32_t)0x80431100)
+#define HTTP_INVALID_VALUE ((int32_t)0x804311fe)
 #define DIALOG_NOT_INITIALIZED ((int32_t)0x80B80003)
 #define PLAYGO_BAD_HANDLE ((int32_t)0x80B20009)
 #define PLAYGO_NOT_INITIALIZED ((int32_t)0x80B20005)
@@ -169,6 +172,41 @@ static ABI int32_t netctl_nat(uint32_t *info) {
 static ABI int32_t lib_init_id(void) { return new_id(); }
 static ABI int32_t ok_void(void) { return 0; }
 static ABI int32_t http_fail(void) { return HTTP_NETWORK; }
+
+typedef struct Http2Context {
+    int32_t id;
+    struct Http2Context *next;
+} Http2Context;
+static Http2Context *http2_contexts;
+
+/* HTTP/2 initialization is local even on a disconnected console. The guest owns the
+ * returned context until sceHttp2Term; requests are not used by this offline path. */
+static ABI int32_t http2_init(int32_t net_pool, int32_t ssl_ctx, uint64_t pool_size,
+                              int32_t max_requests) {
+    (void)net_pool; (void)ssl_ctx;
+    if (!pool_size || max_requests<0) return HTTP_INVALID_VALUE;
+    Http2Context *context=malloc(sizeof(*context));
+    if (!context) return HTTP_OUT_OF_MEMORY;
+    const int32_t id=new_id();
+    context->id=id;
+    pthread_mutex_lock(&lock);
+    context->next=http2_contexts;
+    http2_contexts=context;
+    pthread_mutex_unlock(&lock);
+    printf("Runtime: HTTP/2 context %d initialized (offline)\n",id);
+    return id;
+}
+static ABI int32_t http2_term(int32_t id) {
+    pthread_mutex_lock(&lock);
+    Http2Context **link=&http2_contexts;
+    while (*link && (*link)->id!=id) link=&(*link)->next;
+    Http2Context *context=*link;
+    if (context) *link=context->next;
+    pthread_mutex_unlock(&lock);
+    if (!context) return HTTP_INVALID_ID;
+    free(context);
+    return 0;
+}
 /* Objects are created so setup code proceeds; any transfer fails as unplugged. */
 static ABI int32_t http_object(void) { return new_id(); }
 static ABI int32_t http_epoll(int32_t ctx,void **handle) {
@@ -604,6 +642,7 @@ static const RuntimeExport exports[]={
     {"sceNetCtlUnregisterCallback",netctl_unregister}, {"sceNetCtlGetNatInfo",netctl_nat},
     {"sceSslInit",lib_init_id}, {"sceSslTerm",ok_void},
     {"sceHttpInit",lib_init_id}, {"sceHttpTerm",ok_void},
+    {"sceHttp2Init",http2_init}, {"sceHttp2Term",http2_term},
     {"sceHttpCreateTemplate",http_object}, {"sceHttpDeleteTemplate",ok_void},
     {"sceHttpCreateConnectionWithURL",http_object}, {"sceHttpCreateRequestWithURL",http_object},
     {"sceHttpCreateConnection",http_object}, {"sceHttpCreateRequest",http_object},
