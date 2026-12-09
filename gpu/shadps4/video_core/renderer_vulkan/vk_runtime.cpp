@@ -13,6 +13,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/blit_helper.h"
 #include "video_core/texture_cache/image.h"
+#include "video_core/texture_cache/volume_image.h"
 
 #include <vulkan/vulkan_format_traits.hpp>
 
@@ -357,7 +358,9 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
                 // 3D images must use layerCount=1
                 region.srcSubresource.layerCount = 1;
                 region.dstSubresource.layerCount = 1;
-                region.extent = vk::Extent3D(mip_w, mip_h, mip_d);
+                const u32 copy_depth =
+                    VideoCore::VolumeCopyDepth(src->info.size.depth, dst->info.size.depth, mip);
+                region.extent = vk::Extent3D(mip_w, mip_h, copy_depth);
             } else {
                 // Array images
                 const u32 copy_layers = std::min(src_layers, dst_layers);
