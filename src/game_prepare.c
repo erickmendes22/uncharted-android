@@ -447,7 +447,8 @@ static void write_file(Ctx *c, const char *dir, const char *name, const void *da
     if (rename(part, path)) fail(c, "cannot rename %s", part);
 }
 
-static void prepare_and_link(Ctx *c, const char *game_dir, const char *exe, const char *out_dir) {
+static void prepare_and_link(Ctx *c, const char *game_dir, const char *exe,
+                             const char *out_dir, bool include_web_api) {
     char path[4096];
     /* prepare.py: the executable's memory image, its relocations and imports. */
     Module main;
@@ -540,9 +541,10 @@ static void prepare_and_link(Ctx *c, const char *game_dir, const char *exe, cons
     uint64_t base = (size + 65535) & ~65535ull;
     patch_fs_loads(&main, image, image_size, 0);
     unsigned tls_module = 2;
-    static const char *const module_names[] = {"libc.prx", "libSceFios2.prx"};
-    uint64_t table[2][7];
-    for (int mi = 0; mi < 2; ++mi) {
+    static const char *const module_names[] = {"libc.prx", "libSceFios2.prx", "libSceNpCppWebApi.prx"};
+    const size_t module_count = include_web_api ? 3 : 2;
+    uint64_t table[sizeof(module_names) / sizeof(module_names[0])][7];
+    for (size_t mi = 0; mi < module_count; ++mi) {
         Module mod;
         if (mi == 0) {
             mod = libc;
@@ -708,8 +710,8 @@ static void prepare_and_link(Ctx *c, const char *game_dir, const char *exe, cons
     put64(c, &o, flags);
     put64(c, &o, procparam->vaddr);
     for (int i = 0; i < 4; ++i) put64(c, &o, tls_values[i]);
-    put64(c, &o, 2);
-    for (int mi = 0; mi < 2; ++mi)
+    put64(c, &o, module_count);
+    for (size_t mi = 0; mi < module_count; ++mi)
         for (int k = 0; k < 7; ++k) put64(c, &o, table[mi][k]);
     put64(c, &o, nbindings);
     for (size_t i = 0; i < nbindings; ++i)
@@ -805,7 +807,8 @@ static void release(Ctx *c) {
     c->nblocks = c->capacity = 0;
 }
 
-int game_prepare(const char *game_dir, const char *exe, const char *out_dir, char *error, size_t error_size) {
+int game_prepare(const char *game_dir, const char *exe, const char *out_dir,
+                 bool include_web_api, char *error, size_t error_size) {
     Ctx c;
     memset(&c, 0, sizeof(c));
     char scratch[256];
@@ -816,7 +819,7 @@ int game_prepare(const char *game_dir, const char *exe, const char *out_dir, cha
         release(&c);
         return -1;
     }
-    prepare_and_link(&c, game_dir, exe, out_dir);
+    prepare_and_link(&c, game_dir, exe, out_dir, include_web_api);
     release(&c);
     content_profile(&c, game_dir, out_dir);
     release(&c);
