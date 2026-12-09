@@ -7,6 +7,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <mutex>
 #include <chrono>
 #include <cstdio>
@@ -31,9 +32,16 @@ public:
 
     /// The profiler when BB_GPU_PROFILE=1, else null.
     static GpuProfiler* Get() noexcept {
-        return instance_ptr;
+        auto* profiler = instance_ptr;
+        return profiler && (!profiler->readback_mode || profiler->readback_active.load(
+                                                               std::memory_order_relaxed))
+                   ? profiler
+                   : nullptr;
     }
     static void Init(const Instance& instance, Scheduler& scheduler);
+    static GpuProfiler* ForReadback(const Scheduler& scheduler) noexcept;
+    void BeforeReadbackCopy();
+    void AfterReadbackWait(u64 host_wait_ns, u64 total_draws);
 
     /// Starts a segment labelled `key`; `describe` names it the first time the key is seen.
     template <typename Describe>
@@ -47,7 +55,7 @@ public:
 
     /// The label of the open segment, for Resume after a nested segment (transfers).
     [[nodiscard]] u64 Current() const noexcept {
-        return current;
+        return current.load(std::memory_order_relaxed);
     }
     /// Continues the segment of `key` (a label seen before) where a nested one ends.
     void Resume(u64 key) {
@@ -70,15 +78,31 @@ private:
     void NextSlice(vk::CommandBuffer cmdbuf, u64 label);
     void Collect(u32 slice);
     void Print();
+    void StartReadbackSample();
+    void CollectReadbackSample(u64 host_wait_ns, u64 draws);
 
     static constexpr u32 NumSlices = 8; // g2-arm64: two profiler frames a guest frame (U1)
     static constexpr u32 SliceQueries = 4096;
+    static constexpr u32 ReadbackQueries = 512;
+    static constexpr u32 ReadbackBurst = 4;
+    static constexpr u64 ReadbackStart = 0x5B318ull;
+    static constexpr u64 ReadbackEnd = 0x5B319ull;
     static inline GpuProfiler* instance_ptr = nullptr;
 
     vk::Device device;
     Scheduler& scheduler;
     vk::UniqueQueryPool pool;
     double period_ns = 1.0;
+    const bool readback_mode;
+    u64 timestamp_mask = ~u64{0};
+    std::atomic<bool> readback_active{false};
+    std::chrono::steady_clock::time_point next_readback_sample{};
+    u64 previous_readback_draws = 0;
+    u32 readback_batches = 0;
+    u32 readback_remaining = 0;
+    u32 readback_used = 0;
+    bool readback_truncated = false;
+    std::array<u64, ReadbackQueries> readback_keys{};
     u32 slice = 0;
     std::array<std::vector<u64>, NumSlices> keys; ///< label of each timestamp but the last
     std::array<u32, NumSlices> used{};
@@ -101,7 +125,7 @@ private:
     std::vector<Gap> last_gaps;
     u32 last_gap_count = 0;
     u64 frames = 0;
-    u64 current = 0;
+    std::atomic<u64> current{0};
     u64 skipped = 0, out_of_order = 0; // g2-arm64
     std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point window_start = std::chrono::steady_clock::now();

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstdlib>
 
+#include "bbport_settings.h"
+#include "core/emulator_settings.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -14,18 +16,42 @@ void GpuProfiler::Init(const Instance& instance, Scheduler& scheduler) {
     if (!env || env[0] != '1' || instance_ptr) {
         return;
     }
-    instance_ptr = new GpuProfiler(instance, scheduler);
+    auto* profiler = new GpuProfiler(instance, scheduler);
+    if (profiler->pool) {
+        instance_ptr = profiler;
+    } else {
+        delete profiler;
+    }
 }
 
 GpuProfiler::GpuProfiler(const Instance& instance, Scheduler& scheduler_)
-    : device{instance.GetDevice()}, scheduler{scheduler_} {
+    : device{instance.GetDevice()}, scheduler{scheduler_},
+      readback_mode{BbSettings::Get().spider_man &&
+                    EmulatorSettings.IsReadbackLinearImagesEnabled()} {
+    const auto physical_device = instance.GetPhysicalDevice();
+    const auto queues = physical_device.getQueueFamilyProperties();
+    const u32 timestamp_bits = queues[instance.GetGraphicsQueueFamilyIndex()].timestampValidBits;
+    if (timestamp_bits == 0) {
+        std::printf("GPU profile: timestamp queries unavailable on the graphics queue\n");
+        return;
+    }
+    timestamp_mask = ~u64{0} >> (64 - timestamp_bits);
     const vk::QueryPoolCreateInfo info = {
         .queryType = vk::QueryType::eTimestamp,
-        .queryCount = NumSlices * SliceQueries,
+        .queryCount = readback_mode ? ReadbackQueries : NumSlices * SliceQueries,
     };
-    pool = Check<"create timestamp query pool">(device.createQueryPoolUnique(info));
+    auto [result, queries] = device.createQueryPoolUnique(info);
+    if (result != vk::Result::eSuccess) {
+        std::printf("GPU profile: could not create the timestamp query pool (%d)\n", int(result));
+        return;
+    }
+    pool = std::move(queries);
+    period_ns = physical_device.getProperties().limits.timestampPeriod;
+    if (readback_mode) {
+        std::printf("GPU profile: readback sampling on (timestamp period %.2f ns)\n", period_ns);
+        return;
+    }
     device.resetQueryPool(*pool, 0, NumSlices * SliceQueries);
-    period_ns = instance.GetPhysicalDevice().getProperties().limits.timestampPeriod;
     for (auto& k : keys) {
         k.reserve(SliceQueries);
     }
@@ -34,6 +60,22 @@ GpuProfiler::GpuProfiler(const Instance& instance, Scheduler& scheduler_)
 
 void GpuProfiler::WriteTimestamp(u64 key) {
     std::scoped_lock lock{mutex};
+    if (readback_mode) {
+        // Keep the last query free for the boundary immediately before the copy.
+        const u32 limit = ReadbackQueries - (key != ReadbackEnd);
+        if (readback_used >= limit) {
+            readback_truncated = true;
+            return;
+        }
+        const u32 query = readback_used++;
+        readback_keys[query] = key;
+        current = key;
+        scheduler.EndRendering();
+        scheduler.Record([queries = *pool, query](vk::CommandBuffer cmd) {
+            cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, queries, query);
+        });
+        return;
+    }
     // Outside render passes: radv_CmdWriteTimestamp2 crashed inside some. Marks sit where a
     // pass, dispatch or submission ends anyway.
     scheduler.EndRendering();
@@ -56,10 +98,103 @@ void GpuProfiler::Stamp(vk::CommandBuffer cmdbuf, u64 key) {
 }
 
 void GpuProfiler::BeginFrame() {
+    if (readback_mode) {
+        return;
+    }
     std::scoped_lock lock{mutex};
     scheduler.EndRendering();
     // g2-arm64: in stream order too; the open segment goes on in the next frame's slice.
-    scheduler.Record([this, label = current](vk::CommandBuffer cmdbuf) { NextSlice(cmdbuf, label); });
+    scheduler.Record([this, label = Current()](vk::CommandBuffer cmdbuf) { NextSlice(cmdbuf, label); });
+}
+
+GpuProfiler* GpuProfiler::ForReadback(const Scheduler& scheduler) noexcept {
+    auto* profiler = instance_ptr;
+    return profiler && profiler->readback_mode && profiler->Records(&scheduler) ? profiler
+                                                                               : nullptr;
+}
+
+void GpuProfiler::BeforeReadbackCopy() {
+    if (readback_active.exchange(false, std::memory_order_relaxed)) {
+        WriteTimestamp(ReadbackEnd);
+    }
+}
+
+void GpuProfiler::AfterReadbackWait(u64 host_wait_ns, u64 total_draws) {
+    std::scoped_lock lock{mutex};
+    const u64 draws = total_draws - previous_readback_draws;
+    previous_readback_draws = total_draws;
+    if (readback_remaining != 0) {
+        CollectReadbackSample(host_wait_ns, draws);
+        --readback_remaining;
+        if (readback_remaining != 0) {
+            StartReadbackSample();
+        } else {
+            next_readback_sample = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        }
+        return;
+    }
+    if (++readback_batches < 64 || draws > 800 || host_wait_ns < 8'000'000 ||
+        std::chrono::steady_clock::now() < next_readback_sample) {
+        return;
+    }
+    readback_remaining = ReadbackBurst;
+    StartReadbackSample();
+}
+
+void GpuProfiler::StartReadbackSample() {
+    readback_used = 0;
+    readback_truncated = false;
+    described.clear();
+    described.emplace(ReadbackStart, "start to first pass");
+    scheduler.EndRendering();
+    scheduler.Record([queries = *pool](vk::CommandBuffer cmd) {
+        cmd.resetQueryPool(queries, 0, ReadbackQueries);
+    });
+    WriteTimestamp(ReadbackStart);
+    readback_active.store(true, std::memory_order_relaxed);
+}
+
+void GpuProfiler::CollectReadbackSample(u64 host_wait_ns, u64 draws) {
+    if (readback_used < 2 || readback_keys[readback_used - 1] != ReadbackEnd) {
+        return;
+    }
+    std::array<u64, ReadbackQueries> timestamps{};
+    const auto result = device.getQueryPoolResults(
+        *pool, 0, readback_used, readback_used * sizeof(u64), timestamps.data(), sizeof(u64),
+        vk::QueryResultFlagBits::e64);
+    if (result != vk::Result::eSuccess) {
+        std::printf("Spider-Man GPU before readback: timestamp results unavailable (%d)\n",
+                    int(result));
+        return;
+    }
+    std::unordered_map<u64, double> costs;
+    double total_ms = 0.0;
+    for (u32 i = 0; i + 1 < readback_used; ++i) {
+        const u64 ticks = (timestamps[i + 1] - timestamps[i]) & timestamp_mask;
+        const double ms = ticks * period_ns * 1.e-6;
+        if (ms > 10'000.0) {
+            std::printf("Spider-Man GPU before readback: invalid timestamp order\n");
+            return;
+        }
+        // The part after the last recorded pass is unknown when the query pool fills.
+        const u64 label = readback_truncated && i + 2 == readback_used ? 0 : readback_keys[i];
+        costs[label] += ms;
+        total_ms += ms;
+    }
+    std::vector<std::pair<u64, double>> sorted(costs.begin(), costs.end());
+    std::ranges::sort(sorted, [](const auto& a, const auto& b) { return a.second > b.second; });
+    std::string top;
+    for (size_t i = 0; i < std::min<size_t>(sorted.size(), 5); ++i) {
+        const auto& [key, ms] = sorted[i];
+        const auto label = described.find(key);
+        top += fmt::format(" | {:.3f} ms {}", ms,
+                           label == described.end() ? "unattributed" : label->second.c_str());
+    }
+    std::printf("Spider-Man GPU before readback: %llu draws, %.3f ms host wait, "
+                "%.3f ms between GPU timestamps, %u intervals%s%s\n",
+                static_cast<unsigned long long>(draws), host_wait_ns * 1.e-6, total_ms,
+                readback_used - 1, readback_truncated ? " (query limit reached)" : "",
+                top.c_str());
 }
 
 void GpuProfiler::NextSlice(vk::CommandBuffer cmdbuf, u64 label) {
