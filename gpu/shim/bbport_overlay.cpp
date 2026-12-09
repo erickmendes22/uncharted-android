@@ -852,6 +852,8 @@ void NotePresentedFrame(bool original, bool generated) {
             u64 readback_batches = 0;
             u64 readback_bytes = 0;
             u64 expand_copy_bytes_saved = 0;
+            u64 barriers_merged = 0;
+            u64 staging_freed = 0;
             u64 upload_bytes = 0;
             u64 saved_bytes = 0;
             u64 images = 0;
@@ -884,6 +886,9 @@ void NotePresentedFrame(bool original, bool generated) {
             current.readback_bytes = BbStats::linear_readback_bytes.load(std::memory_order_relaxed);
             current.expand_copy_bytes_saved =
                 BbStats::image_expand_copy_bytes_saved.load(std::memory_order_relaxed);
+            current.barriers_merged = BbStats::image_barriers_merged.load(std::memory_order_relaxed);
+            current.staging_freed =
+                BbStats::pressure_staging_bytes_freed.load(std::memory_order_relaxed);
             current.upload_bytes = BbStats::image_upload_bytes.load(std::memory_order_relaxed);
             current.saved_bytes = BbStats::image_upload_bytes_saved.load(std::memory_order_relaxed);
             current.images = BbStats::images_registered.load(std::memory_order_relaxed);
@@ -899,7 +904,8 @@ void NotePresentedFrame(bool original, bool generated) {
                             "scheduler tick waits %.1f ms/frame, linear readback %.1f ms/frame "
                             "(%.1f batches, %.2f MiB/frame), swapchain acquire %.1f ms/frame; "
                             "texture staging %.1f MiB/frame (%.1f MiB/frame avoided), "
-                            "%.2f MiB/frame redundant GPU image copies avoided, %.1f images/s registered\n",
+                            "%.2f MiB/frame redundant GPU image copies avoided, %.1f images/s registered; "
+                            "%.1f image barriers merged/frame, %.1f MiB staging reclaimed\n",
                             frames / elapsed, 1000 * elapsed / frames, worst_ms,
                             (current.submitted - previous.submitted) / elapsed,
                             (current.requested - previous.requested) / elapsed,
@@ -914,7 +920,9 @@ void NotePresentedFrame(bool original, bool generated) {
                             (current.saved_bytes - previous.saved_bytes) / 1048576.0 / frames,
                             (current.expand_copy_bytes_saved - previous.expand_copy_bytes_saved) /
                                 1048576.0 / frames,
-                            (current.images - previous.images) / elapsed);
+                            (current.images - previous.images) / elapsed,
+                            double(current.barriers_merged - previous.barriers_merged) / frames,
+                            (current.staging_freed - previous.staging_freed) / 1048576.0);
             }
             previous = current;
             frames = 0;

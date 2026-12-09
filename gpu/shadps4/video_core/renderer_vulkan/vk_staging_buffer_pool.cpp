@@ -176,22 +176,36 @@ void StagingBufferPool::FreeDeferred(const StagingBufferRef& ref) {
 void StagingBufferPool::TickFrame() {
     ++frame;
     for (Ring& ring : rings) {
-        TrimRing(ring);
+        TrimRing(ring, RING_IDLE_FRAMES);
     }
     for (auto& cache : large_caches) {
-        TrimLarge(cache);
+        TrimLarge(cache, LARGE_IDLE_FRAMES);
     }
     PublishStats();
 }
 
-void StagingBufferPool::TrimRing(Ring& ring) {
+u64 StagingBufferPool::TrimForTexturePressure() {
+    constexpr u64 pressure_idle_frames = 120;
+    u64 reclaimed = 0;
+    for (auto& ring : rings) {
+        reclaimed += TrimRing(ring, pressure_idle_frames);
+    }
+    for (auto& cache : large_caches) {
+        reclaimed += TrimLarge(cache, pressure_idle_frames);
+    }
+    return reclaimed;
+}
+
+u64 StagingBufferPool::TrimRing(Ring& ring, u64 idle_frames) {
+    u64 reclaimed = 0;
     auto& blocks = ring.blocks;
     for (size_t i = blocks.size(); i-- > 0;) {
         const Block& block = blocks[i];
-        if (blocks.size() <= keep_blocks || frame - block.last_used_frame < RING_IDLE_FRAMES ||
+        if (blocks.size() <= keep_blocks || frame - block.last_used_frame < idle_frames ||
             !scheduler.IsFree(block.buffer->LastTick())) {
             continue;
         }
+        reclaimed += block.buffer->SizeBytes();
         blocks.erase(blocks.begin() + i);
         if (i < ring.current) {
             --ring.current;
@@ -202,13 +216,20 @@ void StagingBufferPool::TrimRing(Ring& ring) {
     if (ring.current >= blocks.size()) {
         ring.current = 0;
     }
+    return reclaimed;
 }
 
-void StagingBufferPool::TrimLarge(std::vector<LargeBuffer>& cache) {
-    std::erase_if(cache, [this](const LargeBuffer& entry) {
-        return !entry.held && frame - entry.last_used_frame >= LARGE_IDLE_FRAMES &&
-               scheduler.IsFree(entry.tick);
+u64 StagingBufferPool::TrimLarge(std::vector<LargeBuffer>& cache, u64 idle_frames) {
+    u64 reclaimed = 0;
+    std::erase_if(cache, [&](const LargeBuffer& entry) {
+        if (entry.held || frame - entry.last_used_frame < idle_frames ||
+            !scheduler.IsFree(entry.tick)) {
+            return false;
+        }
+        reclaimed += entry.buffer->SizeBytes();
+        return true;
     });
+    return reclaimed;
 }
 
 void StagingBufferPool::PublishStats() const {

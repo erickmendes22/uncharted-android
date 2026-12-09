@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <boost/container/small_vector.hpp>
+#include "bbport_settings.h"
 #include "bbport_toggles.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
@@ -226,6 +227,18 @@ Runtime::TransferMark::~TransferMark() {
     }
 }
 
+static std::optional<VideoCore::SubresourceRange>
+SingleCopyRange(std::span<const vk::BufferImageCopy> copies) {
+    if (!BbSettings::Get().spider_man || copies.size() != 1) {
+        return std::nullopt;
+    }
+    const auto& range = copies.front().imageSubresource;
+    return VideoCore::SubresourceRange{
+        .base = {.level = range.mipLevel, .layer = range.baseArrayLayer},
+        .extent = {.levels = 1, .layers = range.layerCount},
+    };
+}
+
 void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
                           std::span<const vk::BufferImageCopy> upload_copies) {
     SetBackingSamples(dst, dst->info.num_samples, false);
@@ -234,7 +247,7 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
 
     bool needs_flush =
         Transit(dst, vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits2::eCopy,
-                vk::AccessFlagBits2::eTransferWrite);
+                vk::AccessFlagBits2::eTransferWrite, SingleCopyRange(upload_copies));
     for (const auto& copy : upload_copies) {
         const auto copy_size = BufferImageCopySize(copy, dst->info.pixel_format);
         needs_flush |= IsBufferAccessed(src, copy.bufferOffset, copy_size);
@@ -266,7 +279,7 @@ void Runtime::DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
 
     bool needs_flush =
         Transit(src, vk::ImageLayout::eTransferSrcOptimal, vk::PipelineStageFlagBits2::eCopy,
-                vk::AccessFlagBits2::eTransferRead);
+                vk::AccessFlagBits2::eTransferRead, SingleCopyRange(download_copies));
     for (const auto& copy : download_copies) {
         const auto copy_size = BufferImageCopySize(copy, src->info.pixel_format);
         needs_flush |= IsBufferAccessed(dst, copy.bufferOffset, copy_size, true);

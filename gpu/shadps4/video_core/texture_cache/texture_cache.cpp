@@ -156,6 +156,24 @@ void TextureCache::ProcessDownloadImages() {
             }
             const u64 size = ImageDownloadSize(image);
             ASSERT(size <= image.info.guest_size);
+            static thread_local std::array<u64, 6> reported_layouts{};
+            static thread_local size_t reported_count = 0;
+            if (reported_count < reported_layouts.size()) {
+                const auto& info = image.info;
+                const u64 layout = HashCombine(
+                    HashCombine(u64(info.pixel_format), u64(info.size.width) << 32 | info.size.height),
+                    HashCombine(u64(info.pitch), size));
+                const auto used = std::span{reported_layouts}.first(reported_count);
+                if (std::ranges::find(used, layout) == used.end()) {
+                    reported_layouts[reported_count++] = layout;
+                    std::printf("Spider-Man linear readback surface: %s %ux%ux%u, pitch %u, "
+                                "%u layers, %llu bytes, guest %#llx\n",
+                                vk::to_string(info.pixel_format).c_str(), info.size.width,
+                                info.size.height, info.size.depth, info.pitch, info.resources.layers,
+                                static_cast<unsigned long long>(size),
+                                static_cast<unsigned long long>(info.guest_address));
+                }
+            }
             if (pending.size() == pending.capacity() ||
                 Common::AlignUp(size_bytes, alignment) + size > batch_bytes) {
                 submit();
@@ -1380,8 +1398,16 @@ void TextureCache::GarbageCollectImages() {
     }
     // From uncharted-android 0.2.5: use seconds below pressure, not a handful of
     // GPU submissions. Briefly off-screen textures remain warm instead of re-uploading.
-    const u64 second=u64(std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count());
-    if(second!=gc_second){gc_second=second;gc_tick_at_second[second%gc_tick_at_second.size()]=gc_tick;}
+    const u64 second = u64(std::chrono::duration_cast<std::chrono::seconds>(
+                               now.time_since_epoch()).count());
+    if (second != gc_second) {
+        const u64 history = gc_tick_at_second.size();
+        const u64 elapsed = std::min(second - gc_second, history);
+        for (u64 i = 0; i < elapsed; ++i) {
+            gc_tick_at_second[(second - i) % history] = gc_tick;
+        }
+        gc_second = second;
+    }
     static const u64 base_idle=[]{const char* v=std::getenv("BB_GC_IDLE_SECONDS");return std::clamp<u64>(v?std::strtoull(v,nullptr,10):20,1,63);}();
 #ifdef __ANDROID__
     const u64 idle_seconds=BbGcBudget::Short()?std::min<u64>(base_idle,5):base_idle;
@@ -1389,7 +1415,15 @@ void TextureCache::GarbageCollectImages() {
     const u64 idle_seconds=base_idle;
 #endif
     const u64 idle_tick=gc_tick_at_second[(second-idle_seconds)%gc_tick_at_second.size()];
-    const u64 recent_tick = gc_tick_at_second[(second - 2) % gc_tick_at_second.size()];
+    const u64 recent_tick = gc_tick_at_second[(second - 8) % gc_tick_at_second.size()];
+    if (retain_recent && total_used_memory >= pressure_gc_memory) {
+        const u64 reclaimed = runtime.GetStagingPool().TrimForTexturePressure();
+        if (reclaimed != 0) {
+            BbStats::pressure_staging_bytes_freed.fetch_add(reclaimed, std::memory_order_relaxed);
+            total_used_memory = instance.CanReportMemoryUsage() ? instance.GetDeviceMemoryUsage()
+                                                                 : total_used_memory;
+        }
+    }
     if (total_used_memory < trigger_gc_memory) {
         return;
     }
