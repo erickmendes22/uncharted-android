@@ -122,7 +122,7 @@
     },
     {
       "id": "traffic",
-      "label": "Vehicle density 50%",
+      "label": "Reduce ambient traffic",
       "writes": [
         {
           "address": "0x4905dd",
@@ -219,13 +219,123 @@
               "bytes": "0000003f0000003f"
             }
           ]
+        },
+        {
+          "address": "0x48ef86",
+          "length": 5,
+          "sha256": "d3be37413470e2c81bc189fc1504e0819a9df06d7af44dea977fa89e19bc0398",
+          "edits": [
+            {
+              "offset": 1,
+              "bytes": "0a000000"
+            }
+          ]
+        },
+        {
+          "address": "0x48efaa",
+          "length": 5,
+          "sha256": "3540e93e4362d43ea29cacf921cefaaa5d638fafa3af6f01e10f5d5ddb5bf603",
+          "edits": [
+            {
+              "offset": 1,
+              "bytes": "0a000000"
+            }
+          ]
+        },
+        {
+          "address": "0x490f5b",
+          "length": 5,
+          "sha256": "d3be37413470e2c81bc189fc1504e0819a9df06d7af44dea977fa89e19bc0398",
+          "edits": [
+            {
+              "offset": 1,
+              "bytes": "0a000000"
+            }
+          ]
+        },
+        {
+          "address": "0x490f75",
+          "length": 5,
+          "sha256": "3540e93e4362d43ea29cacf921cefaaa5d638fafa3af6f01e10f5d5ddb5bf603",
+          "edits": [
+            {
+              "offset": 1,
+              "bytes": "0a000000"
+            }
+          ]
+        },
+        {
+          "address": "0x491a8b",
+          "length": 6,
+          "sha256": "977d93267b16eb1ad5bd9783a0b1f9c76fdb529ecc2e2472f43fc52780b90155",
+          "edits": [
+            {
+              "offset": 2,
+              "bytes": "0a000000"
+            }
+          ]
+        },
+        {
+          "address": "0x491aa8",
+          "length": 5,
+          "sha256": "3540e93e4362d43ea29cacf921cefaaa5d638fafa3af6f01e10f5d5ddb5bf603",
+          "edits": [
+            {
+              "offset": 1,
+              "bytes": "0a000000"
+            }
+          ]
+        },
+        {
+          "address": "0x491b24",
+          "length": 5,
+          "sha256": "d3be37413470e2c81bc189fc1504e0819a9df06d7af44dea977fa89e19bc0398",
+          "edits": [
+            {
+              "offset": 1,
+              "bytes": "0a000000"
+            }
+          ]
+        },
+        {
+          "address": "0x491b3d",
+          "length": 5,
+          "sha256": "3540e93e4362d43ea29cacf921cefaaa5d638fafa3af6f01e10f5d5ddb5bf603",
+          "edits": [
+            {
+              "offset": 1,
+              "bytes": "0a000000"
+            }
+          ]
+        },
+        {
+          "address": "0x492d60",
+          "length": 5,
+          "sha256": "d3be37413470e2c81bc189fc1504e0819a9df06d7af44dea977fa89e19bc0398",
+          "edits": [
+            {
+              "offset": 1,
+              "bytes": "0a000000"
+            }
+          ]
+        },
+        {
+          "address": "0x492d79",
+          "length": 5,
+          "sha256": "3540e93e4362d43ea29cacf921cefaaa5d638fafa3af6f01e10f5d5ddb5bf603",
+          "edits": [
+            {
+              "offset": 1,
+              "bytes": "0a000000"
+            }
+          ]
         }
       ],
-      "note": "Halves all three ambient traffic multipliers, including the constructor, default reset and configured districts. Scripted vehicles keep their original settings."
+      "note": "Lowers district density and caps moving ambient traffic at 10 active vehicles. Traffic settings can lower this further."
     },
     {
       "id": "pedestrians",
-      "label": "Pedestrian density 50%",
+      "label": "Reduce ambient pedestrians",
       "writes": [
         {
           "address": "0x4ab6e3",
@@ -270,9 +380,53 @@
               "bytes": "c4c17a2ac5c5fa5905de7f8c04c5fa2cc0d1f89090909090"
             }
           ]
+        },
+        {
+          "address": "0x2da4e40",
+          "length": 8,
+          "sha256": "2c640c626052b7896e7e9bb7fd85af00acf56ed12f5ec5cd4bc7879e279c93cd",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "c000000037000000"
+            }
+          ]
+        },
+        {
+          "address": "0x2da4e50",
+          "length": 8,
+          "sha256": "2c640c626052b7896e7e9bb7fd85af00acf56ed12f5ec5cd4bc7879e279c93cd",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "c000000037000000"
+            }
+          ]
+        },
+        {
+          "address": "0x15a965f",
+          "length": 6,
+          "sha256": "06e8ee6902cfb7432e14f0d525dbedd25babd216e385a11c1002e7df4c005b0b",
+          "edits": [
+            {
+              "offset": 2,
+              "bytes": "c0000000"
+            }
+          ]
+        },
+        {
+          "address": "0x15a966b",
+          "length": 7,
+          "sha256": "8f013c6c71386aac0809d90ce4bc52c884a7b193f4709cd868541df378bd6a98",
+          "edits": [
+            {
+              "offset": 3,
+              "bytes": "37000000"
+            }
+          ]
         }
       ],
-      "note": "Reduces procedural spawn candidates and halves the current ambient cap after applying the district or scene multiplier. Mission characters keep their original settings."
+      "note": "Reduces procedural spawns and lowers the default budgets for placed and walking ambient pedestrians."
     },
     {
       "id": "fps60",

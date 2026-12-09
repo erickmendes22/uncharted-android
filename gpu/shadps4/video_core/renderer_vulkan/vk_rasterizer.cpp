@@ -3011,8 +3011,8 @@ void Rasterizer::JoinBindHelper(void* context) {
 }
 
 bool Rasterizer::BindResources(const Pipeline* pipeline) {
-    if (pipeline->IsCompute() && (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
-                                 IsComputeImageClear(pipeline))) {
+    if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
+        IsComputeImageClear(pipeline)) {
         return false;
     }
 
@@ -3925,10 +3925,6 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         }
     }
     TextureSet* set_slot = nullptr;
-    if (stage.images.empty() && BbSettings::Get().spider_man) {
-        BindSamplers(stage, prepared, binding, write_index);
-        return;
-    }
     if (!on_helper && BindTexturesFromSet(stage, prepared, first_image_idx, barrier, set_slot)) {
         // Descriptor writes: one per image (no mip arrays in a memoized set).
         for (u32 i = 0; i < stage.images.size(); ++i) {
