@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <cstdlib>
+#include <boost/container/static_vector.hpp>
 #include <xxhash.h>
 
+#include "bbport_settings.h"
 #include "bbport_toggles.h"
 #ifdef __ANDROID__
 #include "bbport_gc_budget.h"
@@ -85,10 +87,88 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
 
 TextureCache::~TextureCache() = default;
 
+static u64 ImageDownloadSize(const Image& image) {
+    const auto& info = image.info;
+    return u64{info.pitch} * info.size.height * info.size.depth * info.resources.layers *
+           (info.num_bits / 8);
+}
+
+static void RecordImageDownload(Vulkan::Runtime& runtime, Image& image,
+                                const Vulkan::StagingBufferRef& download, u64 offset = 0) {
+    const vk::BufferImageCopy copy = {
+        .bufferOffset = download.offset + offset,
+        .bufferRowLength = image.info.pitch,
+        .bufferImageHeight = image.info.size.height,
+        .imageSubresource = {
+            .aspectMask = image.info.props.is_depth ? vk::ImageAspectFlagBits::eDepth
+                                                    : vk::ImageAspectFlagBits::eColor,
+            .mipLevel = 0,
+            .baseArrayLayer = 0,
+            .layerCount = image.info.resources.layers,
+        },
+        .imageOffset = {0, 0, 0},
+        .imageExtent = {image.info.size.width, image.info.size.height, image.info.size.depth},
+    };
+    runtime.DownloadImage(&image, download.buffer, std::span{&copy, 1});
+}
+
 void TextureCache::ProcessDownloadImages() {
     std::unique_lock lk{download_images_mutex};
-    for (const ImageId image_id : download_images) {
-        DownloadImageMemory(image_id, true);
+    if (BbSettings::Get().spider_man && !download_images.empty()) {
+        // One staging block and GPU wait per group. Hold publication until the fence completes.
+        constexpr u64 alignment = 16;
+        constexpr u64 batch_bytes = 16_MB;
+        struct Copy {
+            ImageId id;
+            u64 offset;
+            u64 size;
+        };
+        boost::container::static_vector<Copy, 64> pending;
+        u64 size_bytes = 0;
+        const auto submit = [&] {
+            if (pending.empty()) {
+                return;
+            }
+            const auto download =
+                runtime.GetStagingPool().Request(size_bytes, MemoryType::HostCached, alignment);
+            for (const auto& copy : pending) {
+                RecordImageDownload(runtime, slot_images[copy.id], download, copy.offset);
+            }
+            {
+                BbStats::WaitTimer timer{BbStats::linear_readback_wait_ns};
+                scheduler.Finish();
+            }
+            BbStats::linear_readback_batches.fetch_add(1, std::memory_order_relaxed);
+            BbStats::linear_readback_bytes.fetch_add(size_bytes, std::memory_order_relaxed);
+            download.Invalidate();
+            for (const auto& copy : pending) {
+                const auto address = slot_images[copy.id].info.guest_address;
+                Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(address),
+                                                          download.mapped + copy.offset, copy.size);
+            }
+            pending.clear();
+            size_bytes = 0;
+        };
+        for (const ImageId image_id : download_images) {
+            const auto& image = slot_images[image_id];
+            if (False(image.flags & ImageFlagBits::GpuModified)) {
+                continue;
+            }
+            const u64 size = ImageDownloadSize(image);
+            ASSERT(size <= image.info.guest_size);
+            if (pending.size() == pending.capacity() ||
+                Common::AlignUp(size_bytes, alignment) + size > batch_bytes) {
+                submit();
+            }
+            const u64 offset = Common::AlignUp(size_bytes, alignment);
+            pending.push_back({image_id, offset, size});
+            size_bytes = offset + size;
+        }
+        submit();
+    } else {
+        for (const ImageId image_id : download_images) {
+            DownloadImageMemory(image_id, true);
+        }
     }
     download_images.clear();
     // bbport: copied with the work recorded so far and written to guest memory once the GPU
@@ -123,27 +203,11 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     if (False(image.flags & ImageFlagBits::GpuModified)) {
         return;
     }
-    const u32 download_size = image.info.pitch * image.info.size.height * image.info.size.depth *
-                              image.info.resources.layers * (image.info.num_bits / 8);
+    const u64 download_size = ImageDownloadSize(image);
     ASSERT(download_size <= image.info.guest_size);
     const auto download =
         runtime.GetStagingPool().Request(download_size, MemoryType::HostCached, 16, !sync);
-    const vk::BufferImageCopy image_download = {
-        .bufferOffset = download.offset,
-        .bufferRowLength = image.info.pitch,
-        .bufferImageHeight = image.info.size.height,
-        .imageSubresource =
-            {
-                .aspectMask = image.info.props.is_depth ? vk::ImageAspectFlagBits::eDepth
-                                                        : vk::ImageAspectFlagBits::eColor,
-                .mipLevel = 0,
-                .baseArrayLayer = 0,
-                .layerCount = image.info.resources.layers,
-            },
-        .imageOffset = {0, 0, 0},
-        .imageExtent = {image.info.size.width, image.info.size.height, image.info.size.depth},
-    };
-    runtime.DownloadImage(&image, download.buffer, std::span{&image_download, 1});
+    RecordImageDownload(runtime, image, download);
     if (sync) {
         scheduler.Finish();
         download.Invalidate();
@@ -962,7 +1026,6 @@ void TextureCache::RefreshImage(Image& image) {
     const bool is_gpu_modified = True(image.flags & ImageFlagBits::GpuModified);
     const bool is_gpu_dirty = True(image.flags & ImageFlagBits::GpuDirty);
 
-    BbStats::image_upload_bytes.fetch_add(image.info.guest_size, std::memory_order_relaxed);
     boost::container::small_vector<vk::BufferImageCopy, 14> image_copies;
     for (u32 m = 0; m < num_mips; m++) {
         const u32 width = std::max(image.info.size.width >> m, 1u);
@@ -1025,9 +1088,50 @@ void TextureCache::RefreshImage(Image& image) {
 
     scheduler.EndRendering();
 
+    // Use a smaller staging/dispatch window when only a subset of mips needs a copy.
+    // Volume addressing and GPU-written buffers keep their original layout and lookup.
+    std::optional<ImageInfo> window;
+    if (BbSettings::Get().spider_man && !is_gpu_dirty && !image.info.props.is_volume &&
+        image_copies.size() < num_mips) {
+        const u32 first = image_copies.front().imageSubresource.mipLevel;
+        const u32 last = image_copies.back().imageSubresource.mipLevel;
+        const u32 begin = image.info.mips_layout[first].offset;
+        const auto& final_mip = image.info.mips_layout[last];
+        const u32 end = final_mip.offset + final_mip.size;
+        const u32 bytes_per_texel = image.info.num_bits / 8;
+        bool dense = begin < end && end <= image.info.guest_size;
+        u32 expected = begin;
+        for (u32 level = first; dense && level <= last; ++level) {
+            const auto& mip = image.info.mips_layout[level];
+            dense = mip.offset == expected && mip.size <= end - expected;
+            expected += mip.size;
+        }
+        const bool complete_tiles = !image.info.props.is_tiled ||
+                                    (bytes_per_texel && (end - begin) % (64 * bytes_per_texel) == 0);
+        const bool smaller = end - begin < image.info.guest_size;
+        if (dense && expected == end && complete_tiles && smaller &&
+            !buffer_cache.IsRegionGpuModified(image.info.guest_address + begin, end - begin)) {
+            window = image.info;
+            window->guest_address += begin;
+            window->guest_size = end - begin;
+            window->resources.levels = last - first + 1;
+            for (u32 level = first; level <= last; ++level) {
+                auto& mip = window->mips_layout[level - first];
+                mip = image.info.mips_layout[level];
+                mip.offset -= begin;
+            }
+            for (auto& copy : image_copies) {
+                copy.bufferOffset -= begin;
+            }
+            BbStats::image_upload_bytes_saved.fetch_add(image.info.guest_size - window->guest_size,
+                                                        std::memory_order_relaxed);
+        }
+    }
+    const auto& upload = window ? *window : image.info;
+    BbStats::image_upload_bytes.fetch_add(upload.guest_size, std::memory_order_relaxed);
     const auto [in_buffer, in_offset] =
-        buffer_cache.ObtainBufferForImage(image.info.guest_address, image.info.guest_size);
-    const auto [buffer, offset] = tile_manager.DetileImage(in_buffer, in_offset, image.info);
+        buffer_cache.ObtainBufferForImage(upload.guest_address, upload.guest_size);
+    const auto [buffer, offset] = tile_manager.DetileImage(in_buffer, in_offset, upload);
     for (auto& copy : image_copies) {
         copy.bufferOffset += offset;
     }
@@ -1203,6 +1307,18 @@ void TextureCache::UntrackImageTail(ImageId image_id) {
 }
 
 void TextureCache::GarbageCollectImages() {
+    const auto now = std::chrono::steady_clock::now();
+#ifdef __ANDROID__
+    const bool retain_recent = BbSettings::Get().spider_man && !BbGcBudget::Short();
+    if (retain_recent) {
+        if (now < gc_next_image_scan && total_used_memory < critical_gc_memory) {
+            return;
+        }
+        gc_next_image_scan = now + std::chrono::milliseconds(100);
+    }
+#else
+    constexpr bool retain_recent = false;
+#endif
     if (instance.CanReportMemoryUsage()) {
         total_used_memory = instance.GetDeviceMemoryUsage();
         // bbport: on integrated GPUs (Steam Deck) the usage covers system-memory heaps holding
@@ -1228,7 +1344,7 @@ void TextureCache::GarbageCollectImages() {
     }
     // From uncharted-android 0.2.5: use seconds below pressure, not a handful of
     // GPU submissions. Briefly off-screen textures remain warm instead of re-uploading.
-    const u64 second=u64(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    const u64 second=u64(std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count());
     if(second!=gc_second){gc_second=second;gc_tick_at_second[second%gc_tick_at_second.size()]=gc_tick;}
     static const u64 base_idle=[]{const char* v=std::getenv("BB_GC_IDLE_SECONDS");return std::clamp<u64>(v?std::strtoull(v,nullptr,10):20,1,63);}();
 #ifdef __ANDROID__
@@ -1237,6 +1353,7 @@ void TextureCache::GarbageCollectImages() {
     const u64 idle_seconds=base_idle;
 #endif
     const u64 idle_tick=gc_tick_at_second[(second-idle_seconds)%gc_tick_at_second.size()];
+    const u64 recent_tick = gc_tick_at_second[(second - 2) % gc_tick_at_second.size()];
     if (total_used_memory < trigger_gc_memory) {
         return;
     }
@@ -1258,6 +1375,9 @@ void TextureCache::GarbageCollectImages() {
         num_deletions = aggresive ? 40 : pressured ? 20 : 10;
         below_tick=gc_tick-ticks_to_destroy;
         if(!pressured && !aggresive)below_tick=std::min(below_tick,idle_tick);
+        if (retain_recent && pressured && total_used_memory < critical_gc_memory) {
+            below_tick = std::min(below_tick, recent_tick);
+        }
         visited=0;
     };
     const auto clean_up = [&](ImageId image_id) {
@@ -1306,7 +1426,6 @@ void TextureCache::GarbageCollectImages() {
     }
     // bbport: evictions under memory pressure, at most every 5 s (BB_FRAME_STATS or not).
     if (pressured || gc_downloads != 0) {
-        const auto now = std::chrono::steady_clock::now();
         if (now - gc_report_time >= std::chrono::seconds(5)) {
             std::printf("Texture cache: memory pressure, %llu of %llu MiB (critical %llu): "
                         "%llu images evicted, %llu written back since the last report "

@@ -19,9 +19,13 @@ section() { # <title> <file> [lines]
     if [ -n "${3:-}" ]; then sed -n "$3p" "$2"; else cat "$2"; fi
 }
 {
-    echo "This app: uncharted_pc for Android (uncharted-android), GNU GPL version 3 or later (LSFG build); it"
-    echo "includes the shadPS4 video core and shader recompiler (GPL-2.0-or-later). The source code:"
-    echo "the uncharted-android repository with its FEX and Mesa patches."
+    if [ "${SPIDER_MAN:-0}" = 1 ]; then
+        echo "Spider-Man Daedalus, based on Uncharted Android (revvv991) and uncharted_pc (Supermedo)."
+    else
+        echo "uncharted_pc for Android (uncharted-android)."
+    fi
+    echo "GNU GPL version 3 or later (LSFG build), with the shadPS4 video core and shader recompiler"
+    echo "(GPL-2.0-or-later). Source: the uncharted-android repository with its FEX and Mesa patches."
     section "uncharted_pc, uncharted-android, shadPS4 - GNU General Public License v2" "$PORT/LICENSE"
     section "LSFG: Eden, lsfg-vk, ARMSX2, RedVorteX Android integration - GNU GPL v3 or later" "$PORT/LICENSE.GPL-3.0"
     for license in "$WORK"/orbis-pkg/LICENSE*; do [ ! -f "$license" ] || section "orbis PKG utility (videobitva/orbis)" "$license"; done
@@ -36,7 +40,9 @@ section() { # <title> <file> [lines]
     section "range-v3 (FEX) - Boost Software License 1.0" "$FEX/External/range-v3/LICENSE.txt"
     section "jemalloc (FEX) - BSD-2-Clause" "$FEX/External/jemalloc_glibc/COPYING"
     section "cpp-optparse (FEX) - MIT" "$FEX/Source/Common/cpp-optparse/LICENSE"
-    section "Mesa (Turnip) - MIT and others" "$MESA/docs/license.rst"
+    if [ -f "$MESA/docs/license.rst" ]; then
+        section "Mesa (Turnip) - MIT and others" "$MESA/docs/license.rst"
+    fi
     section "libadrenotools - BSD-2-Clause" "$ADRENOTOOLS/LICENSE"
     section "SDL3 - Zlib" "$DEPS/sdl3/LICENSE.txt"
     section "FFmpeg - GNU Lesser General Public License v2.1" "$DEPS/ffmpeg/COPYING.LGPLv2.1"

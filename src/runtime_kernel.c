@@ -327,7 +327,17 @@ static ABI int32_t posix_key_create(uint32_t *k,KeyDestructor d) { int32_t r=key
 static ABI int32_t posix_key_delete(uint32_t k) { int32_t r=key_delete(k); return r ? r&0xffff : 0; }
 static ABI int32_t posix_key_set(uint32_t k,void *v) { int32_t r=key_set(k,v); return r ? r&0xffff : 0; }
 
+/* The runtime uses the guest's normal allocator. There is no guest ASan allocator. */
+static ABI const void *sanitizer_external_allocator(void) { return NULL; }
+static ABI uint32_t address_sanitizer_enabled(void) { return 0; }
+/* Guest memory and graphics use the base PS4 hardware profile. */
+static ABI int32_t is_neo_mode(void) { return 0; }
+
 static const RuntimeExport exports[]={
+    {"sceKernelGetSanitizerMallocReplaceExternal",sanitizer_external_allocator},
+    {"sceKernelGetSanitizerNewReplaceExternal",sanitizer_external_allocator},
+    {"sceKernelIsAddressSanitizerEnabled",address_sanitizer_enabled},
+    {"sceKernelIsNeoMode",is_neo_mode},
     {"sceKernelClockGettime",kernel_clock_gettime}, {"clock_gettime",posix_clock_gettime},
     {"clock_getres",posix_clock_getres},
     {"sceKernelGetProcessTime",process_time}, {"sceKernelGetProcessTimeCounter",process_time_counter},

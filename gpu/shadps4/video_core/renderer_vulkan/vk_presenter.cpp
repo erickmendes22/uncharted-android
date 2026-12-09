@@ -1,4 +1,8 @@
 #include "bbport_settings.h"
+#include "bbport_toggles.h"
+#ifdef __ANDROID__
+#include "../../../bbgpu.h"
+#endif
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -794,12 +798,19 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
 }
 
 bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool original) {
-    if (!swapchain.AcquireNextImage()) {
+    const auto acquire_image = [&] {
+        if (original && BbSettings::Get().spider_man) {
+            BbStats::WaitTimer timer{BbStats::game_present_acquire_ns};
+            return swapchain.AcquireNextImage();
+        }
+        return swapchain.AcquireNextImage();
+    };
+    if (!acquire_image()) {
         if (swapchain.AcquireTimedOut() || !swapchain.SurfaceReady()) {
             return false; // g2-arm64: no buffer or no surface now: skip this frame
         }
         swapchain.Recreate(window.GetWidth(), window.GetHeight());
-        if (!swapchain.AcquireNextImage()) {
+        if (!acquire_image()) {
             // User resizes the window too fast and GPU can't keep up. Skip this frame.
             LOG_WARNING(Render_Vulkan, "Skipping frame!");
             return false;
@@ -1047,6 +1058,18 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool orig
         std::scoped_lock submit_lock{Scheduler::submit_mutex};
         if (swapchain.Present()) {
             BbOverlay::NotePresentedFrame(original,!last);
+            static bool game_frame_reported = false;
+            if (original && BbSettings::Get().spider_man) {
+#ifdef __ANDROID__
+                bbgpu_note_spider_man_game_present();
+#endif
+                if (!game_frame_reported) {
+                    game_frame_reported = true;
+                    std::printf("VideoOut: first game frame presented (%ux%u)\n",
+                                static_cast<unsigned>(frame->width),
+                                static_cast<unsigned>(frame->height));
+                }
+            }
         } else if (window.GetWidth() != 0 && window.GetHeight() != 0) {
             swapchain.Recreate(window.GetWidth(), window.GetHeight());
         }

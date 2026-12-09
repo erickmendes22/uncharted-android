@@ -29,12 +29,15 @@
 #define NET_CTL_NOT_CONNECTED ((int32_t)0x80412108)
 #define NET_CTL_INVALID_ADDR ((int32_t)0x80412107)
 #define NP_SIGNED_OUT ((int32_t)0x80550006)
+#define NP_USER_NOT_FOUND ((int32_t)0x80550007)
 #define NP_INVALID_ARGUMENT ((int32_t)0x80550003)
+#define NP_COMMUNITY_INVALID_ID ((int32_t)0x8055070e)
 #define NET_ENETUNREACH ((int32_t)0x80410133)
 #define NET_EINVAL ((int32_t)0x80410116)
 #define HTTP_NETWORK ((int32_t)0x80431063)
 #define DIALOG_NOT_INITIALIZED ((int32_t)0x80B80003)
 #define PLAYGO_BAD_HANDLE ((int32_t)0x80B20009)
+#define PLAYGO_NOT_INITIALIZED ((int32_t)0x80B20005)
 #define PLAYGO_BAD_POINTER ((int32_t)0x80B2000A)
 #define PLAYGO_BAD_SIZE ((int32_t)0x80B2000B)
 #define PLAYGO_BAD_CHUNK ((int32_t)0x80B2000C)
@@ -97,6 +100,12 @@ static ABI int32_t system_status(unsigned char *status) {
     return 0;
 }
 static ABI int32_t system_event(void *event) { (void)event; return SYSTEM_NO_EVENT; }
+static ABI int32_t display_safe_area(float *ratio) {
+    if (!ratio) return SYSTEM_PARAMETER;
+    /* The Android presenter uses the whole image without overscan. */
+    *ratio=1.0f;
+    return 0;
+}
 static ABI int32_t hide_splash(void) { note("SystemService: splash screen hidden"); return 0; }
 /* The game replaces itself with another executable of its package (the collection menu
  * starting another game). The request is written to BB_LOADEXEC_FILE (guest path, then one
@@ -184,6 +193,16 @@ static ABI int32_t np_state(int32_t user,int32_t *state) {
     return 0;
 }
 static ABI int32_t np_signed_out(void) { return NP_SIGNED_OUT; }
+static ABI int32_t np_has_signed_up(int32_t user,uint8_t *signed_up) {
+    if (!signed_up) return NP_INVALID_ARGUMENT;
+    *signed_up=0;
+    return user==USER_ID ? 0 : NP_USER_NOT_FOUND;
+}
+static ABI int32_t np_tus_create_offline(uint32_t service_label,int32_t user) {
+    (void)service_label;
+    return user==-1 ? NP_USER_NOT_FOUND : NP_SIGNED_OUT;
+}
+static ABI int32_t np_tus_invalid_id(void) { return NP_COMMUNITY_INVALID_ID; }
 static ABI int32_t np_register(void *cb,void *arg) { (void)cb; (void)arg; return new_id(); }
 static ABI void np_register_void(void *cb,void *arg) { (void)cb; (void)arg; }
 static ABI int32_t np_request(const void *param) { (void)param; return new_id(); }
@@ -446,7 +465,20 @@ static ABI int32_t playgo_init(const void *params) {
 static ABI int32_t playgo_open(int32_t *handle,const void *param) {
     (void)param;
     if (!handle) return PLAYGO_BAD_POINTER;
+    if (playgo_chunks<0) return PLAYGO_NOT_INITIALIZED;
     playgo_handle=1; *handle=1; return 0;
+}
+static ABI int32_t playgo_close(int32_t handle) {
+    if (handle!=1) return PLAYGO_BAD_HANDLE;
+    if (playgo_chunks<0) return PLAYGO_NOT_INITIALIZED;
+    playgo_handle=0;
+    return 0;
+}
+static ABI int32_t playgo_terminate(void) {
+    if (playgo_chunks<0) return PLAYGO_NOT_INITIALIZED;
+    playgo_handle=0;
+    playgo_chunks=-1;
+    return 0;
 }
 static ABI int32_t playgo_chunk_ids(int32_t handle,uint16_t *ids,uint32_t count,uint32_t *out) {
     if (handle!=playgo_handle || !handle) return PLAYGO_BAD_HANDLE;
@@ -550,6 +582,7 @@ static const RuntimeExport exports[]={
     {"sceUserServiceGetInitialUser",user_initial}, {"sceUserServiceGetLoginUserIdList",user_list},
     {"sceUserServiceGetUserName",user_name}, {"sceUserServiceGetEvent",user_event},
     {"sceSystemServiceParamGetInt",system_param}, {"sceSystemServiceGetStatus",system_status},
+    {"sceSystemServiceGetDisplaySafeAreaInfo",display_safe_area},
     {"sceSystemServiceReceiveEvent",system_event}, {"sceSystemServiceHideSplashScreen",hide_splash},
     {"sceSystemServiceLaunchWebBrowser",launch_browser}, {"sceSystemServiceLoadExec",load_exec},
     {"sceNetInit",net_init}, {"sceNetTerm",net_term}, {"sceNetErrnoLoc",net_errno_loc},
@@ -573,6 +606,7 @@ static const RuntimeExport exports[]={
     {"sceHttpInit",lib_init_id}, {"sceHttpTerm",ok_void},
     {"sceHttpCreateTemplate",http_object}, {"sceHttpDeleteTemplate",ok_void},
     {"sceHttpCreateConnectionWithURL",http_object}, {"sceHttpCreateRequestWithURL",http_object},
+    {"sceHttpCreateConnection",http_object}, {"sceHttpCreateRequest",http_object},
     {"sceHttpSendRequest",http_fail}, {"sceHttpCreateEpoll",http_epoll},
     {"sceHttpSetNonblock",ok_void}, {"sceHttpSetConnectTimeOut",ok_void},
     {"sceHttpsEnableOption",ok_void}, {"sceHttpsDisableOption",ok_void},
@@ -581,8 +615,10 @@ static const RuntimeExport exports[]={
     {"sceHttpAbortWaitRequest",ok_void}, {"sceHttpDestroyEpoll",ok_void},
     {"sceHttpSetEpoll",ok_void}, {"sceHttpUnsetEpoll",ok_void}, {"sceHttpWaitRequest",http_wait},
     {"sceHttpGetStatusCode",http_fail}, {"sceHttpGetResponseContentLength",http_fail},
+    {"sceHttpGetAllResponseHeaders",http_fail},
     {"sceHttpReadData",http_fail},
     {"sceNpGetState",np_state}, {"sceNpGetOnlineId",np_signed_out}, {"sceNpGetNpId",np_signed_out},
+    {"sceNpHasSignedUp",np_has_signed_up},
     {"sceNpRegisterStateCallback",np_register}, {"sceNpUnregisterStateCallback",ok_void},
     {"sceNpRegisterGamePresenceCallback",np_register_void}, {"sceNpRegisterPlusEventCallback",np_register},
     {"sceNpUnregisterPlusEventCallback",ok_void}, {"sceNpCheckCallback",ok_void},
@@ -599,6 +635,9 @@ static const RuntimeExport exports[]={
     {"sceNpLookupAbortRequest",ok_void}, {"sceNpLookupPollAsync",np_poll}, {"sceNpLookupNpId",np_signed_out},
     {"sceNpScoreCreateNpTitleCtx",np_request_ctx}, {"sceNpScoreDeleteNpTitleCtx",ok_void},
     {"sceNpScoreCreateRequest",np_request}, {"sceNpScoreDeleteRequest",ok_void}, {"sceNpScoreAbortRequest",ok_void},
+    {"sceNpTusCreateNpTitleCtxA",np_tus_create_offline}, {"sceNpTusCreateRequest",np_tus_invalid_id},
+    {"sceNpTusDeleteNpTitleCtx",np_tus_invalid_id}, {"sceNpTusDeleteRequest",np_tus_invalid_id},
+    {"sceNpTusGetFriendsVariableAAsync",np_tus_invalid_id}, {"sceNpTusPollAsync",np_tus_invalid_id},
     {"sceNpWebApiInitialize",lib_init_id}, {"sceNpWebApiTerminate",ok_void},
     {"sceNpWebApiCreateContext",np_signed_out},
     {"sceNpWebApiCreateRequest",np_signed_out}, {"sceNpWebApiSendRequest",np_signed_out},
@@ -654,6 +693,7 @@ static const RuntimeExport exports[]={
     {"sceNpTrophyRegisterContext",trophy_register}, {"sceNpTrophyUnlockTrophy",trophy_unlock},
     {"sceNpTrophyGetGameInfo",trophy_game_info}, {"sceNpTrophyGetTrophyInfo",trophy_info},
     {"scePlayGoInitialize",playgo_init}, {"scePlayGoOpen",playgo_open}, {"scePlayGoGetChunkId",playgo_chunk_ids},
+    {"scePlayGoClose",playgo_close}, {"scePlayGoTerminate",playgo_terminate},
     {"scePlayGoGetLocus",playgo_locus}, {"scePlayGoSetInstallSpeed",playgo_speed},
     {"scePlayGoGetInstallSpeed",playgo_get_speed}, {"scePlayGoGetEta",playgo_eta},
     {"scePlayGoGetProgress",playgo_progress}, {"scePlayGoGetToDoList",playgo_todo},

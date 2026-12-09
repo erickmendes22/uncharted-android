@@ -147,6 +147,7 @@ void AndroidMenuButton(float base_scale) {
 
 void AndroidMenu(float base_scale, float frame_ms, bool& keep_open) {
     auto& s=BbSettings::Get();
+    const bool spider_man=s.spider_man;
     const auto* viewport=ImGui::GetMainViewport();
     const float scale=base_scale*TouchScale;
     const float width=std::floor(viewport->WorkSize.x*PanelShare);
@@ -161,7 +162,7 @@ void AndroidMenu(float base_scale, float frame_ms, bool& keep_open) {
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding,9*scale);
     ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize,18*scale);
     ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize,12*scale);
-    ImGui::PushStyleColor(ImGuiCol_WindowBg,ImVec4(.055f,.08f,.06f,.98f));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg,spider_man ? ImVec4(.07f,.07f,.10f,.98f) : ImVec4(.055f,.08f,.06f,.98f));
     ImGui::PushStyleColor(ImGuiCol_Button,ImVec4(.14f,.19f,.145f,1));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered,ImVec4(.25f,.30f,.20f,1));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive,ImVec4(.42f,.37f,.23f,1));
@@ -174,7 +175,8 @@ void AndroidMenu(float base_scale, float frame_ms, bool& keep_open) {
     ImGui::GetIO().MouseDrawCursor=false;
     if(ImGui::Begin("##android_menu",nullptr,flags)) {
         const float resume_width=std::max(ImGui::CalcTextSize(BbLocale::Text("Resume")).x+24*scale,ImGui::GetContentRegionAvail().x*.34f);
-        ImGui::TextColored(ImVec4(.85f,.73f,.48f,1),"UNCHARTED DAEDALUS");
+        ImGui::TextColored(spider_man ? ImVec4(.98f,.55f,.53f,1) : ImVec4(.85f,.73f,.48f,1),
+                          spider_man ? "SPIDER-MAN DAEDALUS" : "UNCHARTED DAEDALUS");
         ImGui::SameLine(ImGui::GetWindowWidth()-ImGui::GetStyle().WindowPadding.x-resume_width);
         if(ImGui::Button(BbLocale::Text("Resume"),{resume_width,0}))keep_open=false;
 
@@ -189,13 +191,15 @@ void AndroidMenu(float base_scale, float frame_ms, bool& keep_open) {
         if(tab==0) {
             Section("Display");Toggle("Fullscreen",s.fullscreen);
             Note(s.fullscreen?"Fill the entire screen":"Keep the original aspect ratio");
-            Section("Upscaling");
-            const char* upscalers[]={"Off","FSR 3.1","TAA"};const int providers[]={BbSettings::UpscalerOff,BbSettings::UpscalerFsr3,BbSettings::UpscalerTaa};
-            int up=0;for(int i=0;i<3;++i)if(providers[i]==s.upscaler)up=i;
-            if(Segmented("upscaler",up,upscalers,3))Store(s.upscaler,providers[up]);
-            Note("FSR mode and resolution apply on the next game start.");
-            if(s.upscaler!=BbSettings::UpscalerOff)Note(s.temporal_running?"Temporal reconstruction: running":"Temporal reconstruction: waiting for a compatible scene");
-            Slider("Sharpening",s.sharpness,0.f,2.f);Toggle("Sharpen (RCAS)",s.sharpen);
+            if (!spider_man) {
+                Section("Upscaling");
+                const char* upscalers[]={"Off","FSR 3.1","TAA"};const int providers[]={BbSettings::UpscalerOff,BbSettings::UpscalerFsr3,BbSettings::UpscalerTaa};
+                int up=0;for(int i=0;i<3;++i)if(providers[i]==s.upscaler)up=i;
+                if(Segmented("upscaler",up,upscalers,3))Store(s.upscaler,providers[up]);
+                Note("FSR mode and resolution apply on the next game start.");
+                if(s.upscaler!=BbSettings::UpscalerOff)Note(s.temporal_running?"Temporal reconstruction: running":"Temporal reconstruction: waiting for a compatible scene");
+                Slider("Sharpening",s.sharpness,0.f,2.f);Toggle("Sharpen (RCAS)",s.sharpen);
+            }
             Section("Frame rate limit");
             const char* limits[]={"30","60","120","Off"};const int values[]={30,60,120,0};
             int limit=-1;for(int i=0;i<4;++i)if(values[i]==int(EmulatorSettings.GetFrameLimit()))limit=i;

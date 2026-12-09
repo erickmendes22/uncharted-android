@@ -13,6 +13,7 @@ typedef struct {
     uint32_t sdk_version;       /* from the eboot's procparam */
     uint32_t psf_attributes;    /* param.sfo ATTRIBUTE */
     int32_t width, height;      /* initial window size */
+    int32_t spider_man;         /* selects the Spider-Man graphics configuration and overlay */
 } BbGpuConfig;
 /* Registers kernel event queues (needed with or without graphics). */
 void bbgpu_register_kernel(void);
@@ -43,6 +44,7 @@ int bbgpu_mouse_sample(float *dx, float *dy, uint32_t *buttons, int *wheel);
 /* Number of symbols registered by the vendored libraries (diagnostics). */
 unsigned bbgpu_symbol_count(void);
 #ifdef __ANDROID__
+void bbgpu_note_spider_man_game_present(void);
 void bbgpu_adpf_register_main(void);
 void bbgpu_adpf_thread_named(const char* name);
 #endif

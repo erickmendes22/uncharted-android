@@ -4,6 +4,9 @@
 #include "gnm_error.h"
 #include "gnmdriver.h"
 
+#include "bbport_settings.h"
+#include "bbport_toggles.h"
+
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/elf_info.h"
@@ -93,9 +96,12 @@ static void WaitGpuIdle() {
     }
     const auto start = std::chrono::steady_clock::now();
     cv_lock.wait(lock, [] { return submission_lock == 0; });
-    AmdGpu::Liverpool::NoteGuestIdleWait(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                             std::chrono::steady_clock::now() - start)
-                                             .count());
+    const u64 elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - start).count();
+    AmdGpu::Liverpool::NoteGuestIdleWait(elapsed);
+    if (BbSettings::Get().spider_man) {
+        BbStats::game_submit_wait_ns.fetch_add(elapsed, std::memory_order_relaxed);
+    }
 }
 
 // Write a special ending NOP packet with N DWs data block
@@ -2329,6 +2335,9 @@ s32 PS4_SYSV_ABI sceGnmSubmitAndFlipCommandBuffersForWorkload(
                                const_cast<const u32**>(ccb_gpu_addrs), ccb_sizes_in_bytes);
         if (result == ORBIS_OK) {
             frame = flips_submitted.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (BbSettings::Get().spider_man) {
+                BbStats::game_flips_submitted.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
     if (max_ahead && frame > max_ahead) {

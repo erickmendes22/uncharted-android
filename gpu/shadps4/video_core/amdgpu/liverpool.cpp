@@ -12,6 +12,7 @@
 #endif
 #include <time.h>
 #include "bbport_copy.h"
+#include "bbport_settings.h"
 #include "bbport_toggles.h"
 #include <cstdio>
 #include <boost/preprocessor/stringize.hpp>
@@ -368,6 +369,8 @@ void Liverpool::Process(std::stop_token stoken) {
     gpu_tid = gettid();
 #endif
 
+    const bool spider_early_submit = BbSettings::Get().spider_man &&
+                                    std::getenv("BB_MIDFRAME_FLUSH") == nullptr;
     while (!stoken.stop_requested()) {
         {
             const auto idle_start = std::chrono::steady_clock::now();
@@ -453,6 +456,16 @@ void Liverpool::Process(std::stop_token stoken) {
                         submits_since_flush = 0;
                         const u8 unused = 0;
                         rasterizer->RunInOrder(&RunMidFrameFlush, &unused, sizeof(unused));
+                    }
+                } else if (spider_early_submit && rasterizer && curr_qid == GfxQueueId &&
+                           ++submits_since_flush >= 4) {
+                    // Feeding an idle GPU before the next synchronous readback overlaps its
+                    // work with the remaining PM4 decoding. Leave queued GPU work grouped.
+                    submits_since_flush = 0;
+                    if (rasterizer->PendingSubmissions() == 0) {
+                        const u8 unused = 0;
+                        rasterizer->RunInOrder(&RunMidFrameFlush, &unused, sizeof(unused));
+                        BbStats::game_early_submits.fetch_add(1, std::memory_order_relaxed);
                     }
                 }
                 // g2-arm64: only the retirement that empties the queue can satisfy a waiter

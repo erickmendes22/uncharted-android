@@ -74,11 +74,11 @@ public class GameActivity extends SDLActivity {
         return out;
     }
 
-    /** The game of a boot image: its folder (files/u2/boot-linked.bin) or U1 (the collection). */
+    /** The game of a boot image, identified by its preparation folder. */
     private static String gameOf(String bootImage) {
         File parent = new File(bootImage).getParentFile();
         String name = parent != null ? parent.getName() : "";
-        return name.equals("u2") || name.equals("u3") ? name : "u1";
+        return name.equals("u2") || name.equals("u3") || name.equals("spiderman") ? name : "u1";
     }
 
     /** U2's or U3's arguments made from U1's: the boot image and content profile from files/u2 or
@@ -110,25 +110,27 @@ public class GameActivity extends SDLActivity {
         // A pending sceSystemServiceLoadExec: the executable to boot and its guest arguments.
         File loadexec = new File(d, "loadexec.txt");
         List<String> guest = lines(loadexec, false);
+        List<String> selectedArgs = lines(new File(d, "args.txt"), true);
         String game = null;
         if (!guest.isEmpty()) {
             loadexec.renameTo(new File(d, "loadexec-last.txt"));
             String exe = new File(guest.get(0)).getName().toLowerCase(Locale.ROOT);
-            game = exe.startsWith("big2") ? "u2" : exe.startsWith("big3") ? "u3" : "u1";
+            boolean spiderman = !selectedArgs.isEmpty() && gameOf(selectedArgs.get(0)).equals("spiderman");
+            game = spiderman ? "spiderman" : exe.startsWith("big2") ? "u2" : exe.startsWith("big3") ? "u3" : "u1";
             // The menu starts U2 and U3 with "eboot.bin ispartofuccollection"; in that mode U2
             // stays on a gray loading screen (2026-10-21, not understood yet). They start as on
             // their own instead: the path only (loadexec-last.txt keeps the whole request).
-            if (!game.equals("u1")) guest = guest.subList(0, 1);
+            if (game.equals("u2") || game.equals("u3")) guest = guest.subList(0, 1);
             bootArgs.addAll(lines(new File(d, "args-" + game + ".txt"), true));
             if (bootArgs.isEmpty() && !game.equals("u1") && new File(d, game + "/boot-linked.bin").isFile())
-                bootArgs.addAll(derived(lines(new File(d, "args.txt"), true), d, game));
+                bootArgs.addAll(derived(selectedArgs, d, game));
             try (FileWriter w = new FileWriter(new File(d, "guest-argv.txt"))) {
                 for (String a : guest) w.write(a + "\n");
             } catch (IOException e) {
                 throw new RuntimeException(e);
             }
         }
-        if (bootArgs.isEmpty()) bootArgs.addAll(lines(new File(d, "args.txt"), true));
+        if (bootArgs.isEmpty()) bootArgs.addAll(selectedArgs);
         if (bootArgs.isEmpty()) {
             // Never configured: the launcher finds the game, prepares its files and writes the
             // arguments. SDL starts the game only once the activity resumes, which it will not.
@@ -152,9 +154,11 @@ public class GameActivity extends SDLActivity {
             // on a PC): the camera velocity pass, the first compute after the lit scene, the
             // first draw into the display buffer. Without them the port never finds the scene and
             // FSR 3.1 / TAA stay off whatever the panel says. env.txt may override them.
-            Os.setenv("BB_VELOCITY_PS", "f4b18264", false);
-            Os.setenv("BB_UPSCALE_BEFORE_CS", "aec539f0", false);
-            Os.setenv("BB_HUDLESS_PS", "484cdbf5", false);
+            if (!game.equals("spiderman")) {
+                Os.setenv("BB_VELOCITY_PS", "f4b18264", false);
+                Os.setenv("BB_UPSCALE_BEFORE_CS", "aec539f0", false);
+                Os.setenv("BB_HUDLESS_PS", "484cdbf5", false);
+            }
             // Extracted native libraries: hook libraries and custom Vulkan drivers for
             // libadrenotools (BB_VK_DRIVER=libvulkan_freedreno.so selects Turnip).
             Os.setenv("BB_NATIVE_LIB_DIR", getApplicationInfo().nativeLibraryDir, true);

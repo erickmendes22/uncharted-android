@@ -1,0 +1,299 @@
+{
+  "author": "erickmendes22",
+  "source": "Bachata S4+ 0.2.7",
+  "source_sha256": "4cefc0f80c7adb0088d108b7d7312389dd0f4ff47551c386bed48c5f4c047548",
+  "base": "0x400000",
+  "patches": [
+    {
+      "id": "720",
+      "label": "720p",
+      "writes": [
+        {
+          "address": "0x1839671",
+          "length": 6,
+          "sha256": "eed28043ee9b3728a8558db2a9c7a11b1861081738ec9c24eb4cf271e4a5d55e",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "e8ac339d0190"
+            }
+          ]
+        },
+        {
+          "address": "0x320ca22",
+          "length": 17,
+          "sha256": "58a8cba7f9e573aefaf3555586fdb0364dade2729cb12a8f38b9d00fb12a1828",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "ba00050000b9d002000089534c894b50c3"
+            }
+          ]
+        },
+        {
+          "address": "0x1675be3",
+          "length": 8,
+          "sha256": "d361d382600e23ec1f0e19e6464dfd3bcf686abbbf64b74d819d6df8fc7c5ade",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "8b4810908b501490"
+            }
+          ]
+        }
+      ],
+      "height": 720
+    },
+    {
+      "id": "900",
+      "label": "900p",
+      "writes": [
+        {
+          "address": "0x1839671",
+          "length": 6,
+          "sha256": "eed28043ee9b3728a8558db2a9c7a11b1861081738ec9c24eb4cf271e4a5d55e",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "e8ac339d0190"
+            }
+          ]
+        },
+        {
+          "address": "0x320ca22",
+          "length": 17,
+          "sha256": "58a8cba7f9e573aefaf3555586fdb0364dade2729cb12a8f38b9d00fb12a1828",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "ba40060000b98403000089534c894b50c3"
+            }
+          ]
+        },
+        {
+          "address": "0x1675be3",
+          "length": 8,
+          "sha256": "d361d382600e23ec1f0e19e6464dfd3bcf686abbbf64b74d819d6df8fc7c5ade",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "8b4810908b501490"
+            }
+          ]
+        }
+      ],
+      "height": 900
+    },
+    {
+      "id": "shadows",
+      "label": "Disable sun shadows",
+      "writes": [
+        {
+          "address": "0x165d12d",
+          "length": 6,
+          "sha256": "aa37540d2bd696f7aaa507a7e9cefbc087a977cc549091a9cb54cee2088f2317",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "e9b600000090"
+            }
+          ]
+        }
+      ],
+      "note": "Disables directional sun shadows. Local lights can still cast shadows."
+    },
+    {
+      "id": "ssao",
+      "label": "Disable SSAO",
+      "writes": [
+        {
+          "address": "0x177b613",
+          "length": 2,
+          "sha256": "ec038e2440148b46154b3c374e298b6f45e0518523a994f6b3b7d512ab7f9d95",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "eb0f"
+            }
+          ]
+        }
+      ],
+      "note": "Reduce contact shading."
+    },
+    {
+      "id": "traffic",
+      "label": "Vehicle density 50%",
+      "writes": [
+        {
+          "address": "0x4905dd",
+          "length": 8,
+          "sha256": "0657e4b66f3046571233946054450c92b7baa976c2d78961a0d2338138c3c469",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "c5fa10055bfa7502"
+            }
+          ]
+        },
+        {
+          "address": "0x49060f",
+          "length": 8,
+          "sha256": "3d5b82e013fe21e974073317f2c9682bbf106fbf4322a8a9872edf1a5971f0af",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "c5fa100529fa7502"
+            }
+          ]
+        },
+        {
+          "address": "0x490641",
+          "length": 8,
+          "sha256": "9052a824666686ab44ccbc5d4e717c95180024d0dac7e5e471b9f9e10ee967a5",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "c5fa1005f7f97502"
+            }
+          ]
+        },
+        {
+          "address": "0x4905f2",
+          "length": 8,
+          "sha256": "be7c07d8481ad3ea9643f74dc8e2c3335228d59e004bddcdca80fec3e8c3a52b",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "c5fa5905beee7702"
+            }
+          ]
+        },
+        {
+          "address": "0x490624",
+          "length": 8,
+          "sha256": "f02380bcd89d4ee9fdcb5e8c64d0ae0319421d3bc0460f2a18188264e8e644eb",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "c5fa59058cee7702"
+            }
+          ]
+        },
+        {
+          "address": "0x490656",
+          "length": 8,
+          "sha256": "91ada71c2f39c32d326ba7eb5ba258ca4c4a8ab250f76fbb28a8cc52e57c02cf",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "c5fa59055aee7702"
+            }
+          ]
+        }
+      ],
+      "note": "Halves ambient traffic spawn density. Scripted vehicles keep their original settings."
+    },
+    {
+      "id": "pedestrians",
+      "label": "Pedestrian density 50%",
+      "writes": [
+        {
+          "address": "0x4ab6e3",
+          "length": 13,
+          "sha256": "1b144bd993de7ec1496ca1c8c0f317bbf01671019943a39659938b447681ebdc",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "8b8520ffffff4431f0a8019090"
+            }
+          ]
+        },
+        {
+          "address": "0x4ab6f0",
+          "length": 10,
+          "sha256": "89dee3ac27e02bd4e905c64c27bef49e011bd344378b74506a4dbc378144588e",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "0f851b04000090909090"
+            }
+          ]
+        },
+        {
+          "address": "0x4abb77",
+          "length": 6,
+          "sha256": "5a717c9c9aa8d8b84b3fcb633d2cf19c1fd59ad7868136c32a9294e4af3ba391",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "0f8266fbffff"
+            }
+          ]
+        },
+        {
+          "address": "0x4d5335",
+          "length": 8,
+          "sha256": "c77ac82061e03ff3ef16b7197401566a170dffe95f4aa40d66155cab94bfcc5a",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "c5fa590503ad7102"
+            }
+          ]
+        }
+      ],
+      "note": "Reduces procedural spawning and the ambient pedestrian cap. Mission characters keep their original settings."
+    },
+    {
+      "id": "fps60",
+      "label": "60 FPS",
+      "writes": [
+        {
+          "address": "0x1685633",
+          "length": 10,
+          "sha256": "4a6bf4469e570901bcaff5d7160bc8178db9fa3c30437f7ca76687203766718e",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "48b80000803f00007041"
+            }
+          ]
+        },
+        {
+          "address": "0x165a866",
+          "length": 8,
+          "sha256": "d4ea9e292f71b9cf64048bfa622424a8e36e5044e2af86a9f3ae6ffff2f94ad1",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "c5fa101d6e8b7501"
+            }
+          ]
+        },
+        {
+          "address": "0x16b9849",
+          "length": 33,
+          "sha256": "729860ea67ef2fe30e8288989261a8bcc960e569f3e6da01260a19ea5a4905e5",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "31c04189442450b80000803f418944241cc5f96ec0c5f82ec14189442420909090"
+            }
+          ]
+        },
+        {
+          "address": "0x16b9ffd",
+          "length": 5,
+          "sha256": "8553d93d9dc9a314b0148990fdb594c51002f3d4bc46dd7d95f5aba6a97a1a82",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "e89e325301"
+            }
+          ]
+        }
+      ],
+      "note": "Uses a one-refresh interval in both live display modes and lets VideoOut pace the flips."
+    }
+  ]
+}

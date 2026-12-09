@@ -407,44 +407,36 @@ void HullShaderTransform(IR::Program& program, const RuntimeInfo& runtime_info) 
                     return ir.BitCast<IR::F32, IR::U32>(IR::U32{data});
                 };
 
-                auto get_factor_attr = [&](u32 gcn_factor_idx) -> IR::Patch {
-                    // The hull outputs tess factors in different formats depending on the shader.
-                    // For triangle domains, it seems to pack the entries into 4 consecutive floats,
-                    // with the 3 edge factors followed by the 1 interior factor.
-                    // For quads, it does 4 edge factors then 2 interior.
-                    // There is a tess factor stride member of the GNMX hull constants struct in
-                    // a hull program shader binary archive, but this doesn't seem to be
-                    // communicated to the driver.
-                    // The layout seems to be implied by the type of the abstract domain.
-                    switch (runtime_info.sw.tcs.tess_type) {
-                    case AmdGpu::TessellationType::Isoline:
-                        ASSERT(gcn_factor_idx < 2);
-                        return IR::PatchFactor(gcn_factor_idx);
-                    case AmdGpu::TessellationType::Triangle:
-                        ASSERT(gcn_factor_idx < 4);
-                        if (gcn_factor_idx == 3) {
-                            return IR::Patch::TessellationLodInteriorU;
-                        }
-                        return IR::PatchFactor(gcn_factor_idx);
-                    case AmdGpu::TessellationType::Quad:
-                        ASSERT(gcn_factor_idx < 6);
-                        return IR::PatchFactor(gcn_factor_idx);
-                    default:
-                        UNREACHABLE();
+                // Ignore padding in a guest write beyond the tessellation domain's factors.
+                const auto tess_type = runtime_info.sw.tcs.tess_type;
+                u32 factor_count;
+                switch (tess_type) {
+                case AmdGpu::TessellationType::Isoline: factor_count = 2; break;
+                case AmdGpu::TessellationType::Triangle: factor_count = 4; break;
+                case AmdGpu::TessellationType::Quad: factor_count = 6; break;
+                default: UNREACHABLE();
+                }
+                const auto set_factor = [&](u32 index, IR::Value value) {
+                    if (index >= factor_count) {
+                        return;
                     }
+                    const auto attr = tess_type == AmdGpu::TessellationType::Triangle && index == 3
+                                          ? IR::Patch::TessellationLodInteriorU
+                                          : IR::PatchFactor(index);
+                    ir.SetPatch(attr, GetValue(value));
                 };
 
                 inst.Invalidate();
                 if (num_dwords == 1) {
-                    ir.SetPatch(get_factor_attr(gcn_factor_idx), GetValue(data));
+                    set_factor(gcn_factor_idx, data);
                     break;
                 }
                 auto* inst = data.TryInst();
                 ASSERT(inst && (inst->GetOpcode() == IR::Opcode::CompositeConstructU32x2 ||
                                 inst->GetOpcode() == IR::Opcode::CompositeConstructU32x3 ||
                                 inst->GetOpcode() == IR::Opcode::CompositeConstructU32x4));
-                for (s32 i = 0; i < num_dwords; i++) {
-                    ir.SetPatch(get_factor_attr(gcn_factor_idx + i), GetValue(inst->Arg(i)));
+                for (u32 i = 0; i < num_dwords; ++i) {
+                    set_factor(gcn_factor_idx + i, inst->Arg(i));
                 }
                 break;
             }
@@ -661,7 +653,29 @@ void TessellationPreprocess(IR::Program& program, RuntimeInfo& runtime_info) {
         }
     }
 
-    ASSERT(info.tess_consts_dword_offset >= 0);
+    // A domain shader may read its constants without using them for LDS addresses.
+    if (info.tess_consts_dword_offset < 0 && info.sw_stage == SwStage::TessellationEval) {
+        for (IR::Block* block : program.blocks) {
+            for (IR::Inst& inst : block->Instructions()) {
+                if (inst.GetOpcode() != IR::Opcode::ReadConstBuffer) {
+                    continue;
+                }
+                if (auto sharp = FindTessConstantSharp(&inst)) {
+                    InitTessConstants(sharp->ptr_base, static_cast<s32>(sharp->dword_off), info,
+                                      runtime_info, tess_constants);
+                    LOG_INFO(Render_Vulkan, "Domain shader {:#x}: tessellation constants from "
+                                            "constant-buffer read (dword {})",
+                             info.pgm_hash, sharp->dword_off);
+                    break;
+                }
+            }
+            if (info.tess_consts_dword_offset >= 0) {
+                break;
+            }
+        }
+    }
+    ASSERT_MSG(info.tess_consts_dword_offset >= 0, "Missing tessellation constants for shader {:#x}",
+               info.pgm_hash);
 
     TessConstantUseWalker walker;
 

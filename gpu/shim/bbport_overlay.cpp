@@ -3,6 +3,7 @@
 #include "bbport_font_loader.h"
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "bbport_overlay.h"
+#include "core/emulator_settings.h"
 
 #include <algorithm>
 #include <atomic>
@@ -191,11 +192,12 @@ void Menu() {
     ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + pad, viewport->WorkPos.y + pad), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(width, height), ImGuiCond_Always);
     bool keep_open = true;
-    if (!ImGui::Begin("UNCHARTED | Daedalus", &keep_open,
+    if (!ImGui::Begin(s.spider_man ? "SPIDER-MAN | Daedalus" : "UNCHARTED | Daedalus", &keep_open,
                       ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize)) {
         ImGui::End(); return;
     }
-    ImGui::TextColored(ImVec4(0.80f, 0.66f, 0.42f, 1.0f), "THE NATHAN DRAKE COLLECTION");
+    if (!s.spider_man)
+        ImGui::TextColored(ImVec4(0.80f, 0.66f, 0.42f, 1.0f), "THE NATHAN DRAKE COLLECTION");
     ImGui::Text("%.0f FPS  |  %.1f ms", frame_ms_avg > 0 ? 1000.0f / frame_ms_avg : 0, frame_ms_avg);
     ImGui::Separator();
     if (ImGui::BeginTabBar("Expedition settings")) {
@@ -313,7 +315,7 @@ void Menu() {
         if (ImGui::Button("Save and restart game")) { BbSettings::Save(); runtime_restart(); }
     }
     ImGui::Spacing();
-    if (ImGui::Button("Export Uncharted log...",ImVec2(-1,38.0f*base_scale))) runtime_mobile_action(0);
+    if (ImGui::Button(BbLocale::Text("Export log"),ImVec2(-1,38.0f*base_scale))) runtime_mobile_action(0);
     if (ImGui::Button("Exit game",ImVec2(-1,38.0f*base_scale))) { BbSettings::Save(); runtime_mobile_action(1); }
     if (ImGui::Button("Save and return to game", ImVec2(-1, 42.0f * base_scale))) keep_open = false;
     ImGui::End();
@@ -836,6 +838,88 @@ static void StartMemoryLog() {
 void NotePresentedFrame(bool original, bool generated) {
     const double now=std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     presented_fps.Presented(now,original,generated);
+#ifdef __ANDROID__
+    if (original && BbSettings::Get().spider_man) {
+        struct Sample {
+            double at = 0;
+            u64 command_cpu_ns = 0;
+            u64 gpu_wait_ns = 0;
+            u64 linear_wait_ns = 0;
+            u64 acquire_ns = 0;
+            u64 requested = 0;
+            u64 submitted = 0;
+            u64 submit_wait_ns = 0;
+            u64 readback_batches = 0;
+            u64 readback_bytes = 0;
+            u64 early_submits = 0;
+            u64 upload_bytes = 0;
+            u64 saved_bytes = 0;
+            u64 images = 0;
+        };
+        static Sample previous;
+        static unsigned frames = 0;
+        static double last = 0;
+        static double worst_ms = 0;
+        const bool resumed = last == 0 || now - last > 5;
+        if (!resumed) {
+            ++frames;
+            worst_ms = std::max(worst_ms, (now - last) * 1000);
+        }
+        last = now;
+        if (resumed || now - previous.at >= 5) {
+            Sample current;
+            current.at = now;
+            const auto clock = BbStats::gpu_thread_clock.load(std::memory_order_relaxed);
+            timespec ts{};
+            if (clock != -1 && clock_gettime(static_cast<clockid_t>(clock), &ts) == 0) {
+                current.command_cpu_ns = u64(ts.tv_sec) * 1000000000ull + u64(ts.tv_nsec);
+            }
+            current.gpu_wait_ns = BbStats::tick_wait_ns.load(std::memory_order_relaxed);
+            current.linear_wait_ns = BbStats::linear_readback_wait_ns.load(std::memory_order_relaxed);
+            current.acquire_ns = BbStats::game_present_acquire_ns.load(std::memory_order_relaxed);
+            current.requested = BbStats::game_flips_requested.load(std::memory_order_relaxed);
+            current.submitted = BbStats::game_flips_submitted.load(std::memory_order_relaxed);
+            current.submit_wait_ns = BbStats::game_submit_wait_ns.load(std::memory_order_relaxed);
+            current.readback_batches = BbStats::linear_readback_batches.load(std::memory_order_relaxed);
+            current.readback_bytes = BbStats::linear_readback_bytes.load(std::memory_order_relaxed);
+            current.early_submits = BbStats::game_early_submits.load(std::memory_order_relaxed);
+            current.upload_bytes = BbStats::image_upload_bytes.load(std::memory_order_relaxed);
+            current.saved_bytes = BbStats::image_upload_bytes_saved.load(std::memory_order_relaxed);
+            current.images = BbStats::images_registered.load(std::memory_order_relaxed);
+            if (!resumed && frames != 0) {
+                const double elapsed = current.at - previous.at;
+                const double ns_to_ms_per_frame = 1e-6 / frames;
+                const double cpu_ms = current.command_cpu_ns >= previous.command_cpu_ns
+                                          ? (current.command_cpu_ns - previous.command_cpu_ns) * ns_to_ms_per_frame
+                                          : 0.0;
+                std::printf("Spider-Man performance: %.1f game FPS, %.1f ms/frame, worst %.1f ms; "
+                            "guest flip submissions %.1f/s, VideoOut ready %.1f/s, host limit %u; "
+                            "guest submit wait %.1f ms/frame, GPU command CPU %.1f ms/frame, "
+                            "scheduler tick waits %.1f ms/frame, linear readback %.1f ms/frame "
+                            "(%.1f batches, %.2f MiB/frame), early GPU submits %.1f/s, "
+                            "swapchain acquire %.1f ms/frame; texture staging %.1f MiB/frame "
+                            "(%.1f MiB/frame avoided), %.1f images/s registered\n",
+                            frames / elapsed, 1000 * elapsed / frames, worst_ms,
+                            (current.submitted - previous.submitted) / elapsed,
+                            (current.requested - previous.requested) / elapsed,
+                            EmulatorSettings.GetFrameLimit(),
+                            (current.submit_wait_ns - previous.submit_wait_ns) * ns_to_ms_per_frame,
+                            cpu_ms, (current.gpu_wait_ns - previous.gpu_wait_ns) * ns_to_ms_per_frame,
+                            (current.linear_wait_ns - previous.linear_wait_ns) * ns_to_ms_per_frame,
+                            double(current.readback_batches - previous.readback_batches) / frames,
+                            (current.readback_bytes - previous.readback_bytes) / 1048576.0 / frames,
+                            (current.early_submits - previous.early_submits) / elapsed,
+                            (current.acquire_ns - previous.acquire_ns) * ns_to_ms_per_frame,
+                            (current.upload_bytes - previous.upload_bytes) / 1048576.0 / frames,
+                            (current.saved_bytes - previous.saved_bytes) / 1048576.0 / frames,
+                            (current.images - previous.images) / elapsed);
+            }
+            previous = current;
+            frames = 0;
+            worst_ms = 0;
+        }
+    }
+#endif
 }
 
 void NotePresent() {

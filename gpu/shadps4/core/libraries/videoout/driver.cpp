@@ -20,6 +20,7 @@
 extern "C" void runtime_mobile_action(int);
 #endif
 #include "bbport_toggles.h"
+#include "bbport_settings.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "common/debug.h"
 #include "common/thread.h"
@@ -605,6 +606,12 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
         port->flip_status.submit_tsc = Libraries::Kernel::sceKernelReadTsc();
     }
 
+    if (index != -1 && BbSettings::Get().spider_man) {
+        BbStats::game_flips_requested.fetch_add(1, std::memory_order_relaxed);
+        if (!is_eop) {
+            BbStats::game_flips_submitted.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     if (!is_eop) {
         // Non EOP flips can arrive from any thread so ask GPU thread to perform them
         liverpool->SendCommand([=, this]() { SubmitFlipInternal(port, index, flip_arg, is_eop); });

@@ -27,6 +27,7 @@
 #include "common/elf_info.h"
 #include "common/logging/log.h"
 #include "common/rdtsc.h"
+#include "core/emulator_settings.h"
 #include "core/libraries/kernel/orbis_error.h"
 #include "core/libraries/libs.h"
 #include "core/memory.h"
@@ -48,6 +49,9 @@ uint64_t runtime_process_time_counter(void);
 uint64_t runtime_tsc_frequency(void);
 int32_t* runtime_errno(void);
 void runtime_memory_set_gpu_hooks(RuntimeGpuRange map, RuntimeGpuRange unmap, RuntimeGpuRange invalidate);
+#ifdef __ANDROID__
+void runtime_dump_startup_threads(void);
+#endif
 }
 
 Frontend::WindowSDL* g_window = nullptr;
@@ -66,6 +70,43 @@ struct Symbol {
 std::vector<Symbol> g_symbols;
 u32 g_sdk_version;
 } // namespace
+
+#ifdef __ANDROID__
+namespace {
+std::atomic<u64> spider_man_game_presents{0};
+
+void WatchSpiderManStartup() {
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    Common::SetCurrentThreadName("bb:boot-watch");
+    const auto deadline = Clock::now() + 120s;
+    auto last_progress = Clock::now();
+    u64 last_frames = 0;
+    while (Clock::now() < deadline) {
+        std::this_thread::sleep_for(1s);
+        const u64 frames = spider_man_game_presents.load(std::memory_order_relaxed);
+        if (frames >= 600) {
+            return;
+        }
+        const auto now = Clock::now();
+        if (frames == 0 || frames != last_frames || g_window->InBackground()) {
+            last_frames = frames;
+            last_progress = now;
+        } else if (now - last_progress >= 15s) {
+            std::printf("Spider-Man startup: no new game frame for 15 s (presented=%llu, GPU frames=%llu)\n",
+                        static_cast<unsigned long long>(frames),
+                        static_cast<unsigned long long>(BbStats::gpu_frames.load(std::memory_order_relaxed)));
+            runtime_dump_startup_threads();
+            return;
+        }
+    }
+}
+} // namespace
+
+extern "C" void bbgpu_note_spider_man_game_present() {
+    spider_man_game_presents.fetch_add(1, std::memory_order_relaxed);
+}
+#endif
 
 namespace Core::Loader {
 void SymbolsResolver::AddSymbol(const char* nid, const char* library, const char* module, SymbolType,
@@ -216,6 +257,20 @@ static void StartProfileWriter() {
 
 extern "C" int bbgpu_init(const BbGpuConfig* config) {
     BbSettings::Load();
+    auto& settings = BbSettings::Get();
+    settings.spider_man = config->spider_man != 0;
+    if (settings.spider_man) {
+        settings.upscaler = BbSettings::UpscalerOff;
+        settings.object_motion = false;
+#ifdef _WIN32
+        if (!std::getenv("BB_READBACK_LINEAR")) _putenv_s("BB_READBACK_LINEAR", "1");
+#else
+        setenv("BB_READBACK_LINEAR", "1", 0);
+#endif
+        std::printf("Spider-Man GPU: readbacks=%u, linear image readback=%s\n",
+                    EmulatorSettings.GetReadbacksMode(),
+                    EmulatorSettings.IsReadbackLinearImagesEnabled() ? "on" : "off");
+    }
 #ifdef BB_PGO_GENERATE
     StartProfileWriter();
 #endif
@@ -262,6 +317,11 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
     // GnmDriver creates the presenter that the VideoOut present thread uses.
     Libraries::GnmDriver::RegisterLib(&resolver);
     Libraries::VideoOut::RegisterLib(&resolver);
+#ifdef __ANDROID__
+    if (settings.spider_man) {
+        std::thread(WatchSpiderManStartup).detach();
+    }
+#endif
     return 0;
 }
 
