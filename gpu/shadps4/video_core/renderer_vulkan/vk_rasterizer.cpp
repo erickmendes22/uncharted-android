@@ -4815,6 +4815,9 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
 
 void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
     DrainDrawPipe();
+    if (num_bytes == 0 || (dst == src && dst_gds == src_gds)) {
+        return;
+    }
     if (const VAddr watch = WatchedGpuWrite(); watch && !dst_gds && dst < watch + 0x1000 && watch < dst + num_bytes) {
         static std::atomic<u32> reported{0};
         if (reported.fetch_add(1, std::memory_order_relaxed) < 20) {
@@ -4833,11 +4836,6 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
             return;
         }
     }
-    if (!dst_gds) {
-        // bbport: the copy writes exactly this range; textures the game moves this way can sit
-        // anywhere in it (#38: blue/white textures until re-uploaded).
-        texture_cache.InvalidateMemoryFromGPU(dst, num_bytes, true);
-    }
     const auto* gds_buffer = buffer_cache.GetGdsBuffer();
     const auto [src_buffer, src_offset] = [&] -> std::pair<const VideoCore::Buffer*, u64> {
         if (src_gds) {
@@ -4845,6 +4843,11 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
         }
         return buffer_cache.ObtainBuffer(src, num_bytes, false, true);
     }();
+    if (!dst_gds) {
+        // Materialize the source first. An overlapping destination can invalidate a view
+        // that the source needs for its image-to-buffer conversion.
+        texture_cache.InvalidateMemoryFromGPU(dst, num_bytes, true);
+    }
     const auto [dst_buffer, dst_offset] = [&] -> std::pair<const VideoCore::Buffer*, u64> {
         if (dst_gds) {
             return {gds_buffer, dst};

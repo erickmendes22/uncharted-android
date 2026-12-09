@@ -855,7 +855,9 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         stable_bindings.try_emplace(device_addr, StableBinding{size, SampleHash(device_addr, size)});
     }
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
-    if (!is_written && size <= STREAM_THRESHOLD && !IsRegionGpuModified(device_addr, size)) {
+    if (!is_written && size <= STREAM_THRESHOLD && !IsRegionGpuModified(device_addr, size) &&
+        (!is_texel_buffer || (!texture_cache.IsMeta(device_addr) &&
+                              !texture_cache.FindImageFromRange(device_addr, size)))) {
         if (ClobberCheckEnabled() && gpu_modified_ranges.Intersects(device_addr, size)) {
             ReportClobber("stream copy", device_addr, size, device_addr, size, false);
         }
@@ -1335,15 +1337,18 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
                "Texel buffer aliases image subresources {:x} : {:x}", device_addr,
                image.info.guest_address);
     const u64 arena_offset = arena->Offset(device_addr);
+    const u64 copy_size = std::min(size, image.info.guest_size);
+    u64 tiled_size = 0;
     boost::container::small_vector<vk::BufferImageCopy, 8> buffer_copies;
     for (u32 mip = 0; mip < image.info.resources.levels; mip++) {
         const auto& mip_info = image.info.mips_layout[mip];
+        if (mip_info.offset >= copy_size) {
+            break;
+        }
         const u32 width = std::max(image.info.size.width >> mip, 1u);
         const u32 height = std::max(image.info.size.height >> mip, 1u);
         const u32 depth = std::max(image.info.size.depth >> mip, 1u);
-        if (arena_offset + mip_info.offset + mip_info.size > arena->size_bytes) {
-            break;
-        }
+        tiled_size = u64(mip_info.offset) + mip_info.size;
         buffer_copies.push_back(vk::BufferImageCopy{
             .bufferOffset = mip_info.offset,
             .bufferRowLength = mip_info.pitch,
@@ -1362,7 +1367,25 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
         return false;
     }
     auto& tile_manager = texture_cache.GetTileManager();
-    tile_manager.TileImage(image, buffer_copies, arena, arena_offset);
+    if (tiled_size <= copy_size) {
+        tile_manager.TileImage(image, buffer_copies, arena, arena_offset);
+    } else {
+        // The tile conversion needs the complete mip. Use scratch so a short buffer view
+        // cannot overwrite (or bind) guest pages beyond the range the caller made resident.
+        static unsigned reported = 0;
+        if (reported < 4) {
+            ++reported;
+            std::printf("Image prefix copy: addr=%#llx, bytes=%#llx, image=%#x, micro mips=%#x\n",
+                        static_cast<unsigned long long>(device_addr),
+                        static_cast<unsigned long long>(copy_size), image.info.guest_size,
+                        image.info.micro_tiled_mips);
+        }
+        const auto scratch = staging_pool.Request(tiled_size, MemoryType::DeviceLocal,
+                                                  instance.StorageMinAlignment());
+        tile_manager.TileImage(image, buffer_copies, scratch.buffer, scratch.offset);
+        const vk::BufferCopy copy{scratch.offset, arena_offset, copy_size};
+        runtime.CopyBuffer(scratch.buffer, arena, std::span{&copy, 1});
+    }
     return true;
 }
 

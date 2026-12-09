@@ -152,6 +152,9 @@ bool ImageInfo::IsCompatible(const ImageInfo& info) const {
 
 void ImageInfo::UpdateSize() {
     guest_size = 0;
+    micro_tiled_mips = 0;
+    const u32 thickness = AmdGpu::GetMicroTileThickness(array_mode);
+    const bool macro_tiled = AmdGpu::IsMacroTiled(array_mode);
     for (s32 mip = 0; mip < resources.levels; ++mip) {
         u32 mip_w = pitch >> mip;
         u32 mip_h = size.height >> mip;
@@ -179,15 +182,20 @@ void ImageInfo::UpdateSize() {
             // Every tiled array mode (1D/2D/3D, thin/thick/xthick, PRT or not) groups
             // GetMicroTileThickness() consecutive depth slices per tile; round mip_d up
             // to a full group so it's counted correctly in mip_info.size below.
-            const u32 thickness = AmdGpu::GetMicroTileThickness(array_mode);
+        if (macro_tiled && IsMacroTiledMip(mip_w, mip_h, num_bits, num_samples,
+                                         tile_mode, mip, alt_tile)) {
             mip_d += (-mip_d) & (thickness - 1);
-            if (AmdGpu::IsMacroTiled(array_mode)) {
                 ASSERT(!props.is_block);
                 std::tie(mip_info.pitch, mip_info.height, mip_info.size) = ImageSizeMacroTiled(
-                    mip_w, mip_h, thickness, num_bits, num_samples, tile_mode, mip, alt_tile);
+                mip_w, mip_h, num_bits, num_samples, tile_mode, alt_tile);
             } else {
+            const u32 micro_thickness = std::min(thickness, 4u);
+            mip_d += (-mip_d) & (micro_thickness - 1);
+            if (macro_tiled) {
+                micro_tiled_mips |= 1u << mip;
+            }
                 std::tie(mip_info.pitch, mip_info.height, mip_info.size) =
-                    ImageSizeMicroTiled(mip_w, mip_h, thickness, num_bits, num_samples);
+                ImageSizeMicroTiled(mip_w, mip_h, micro_thickness, num_bits, num_samples);
             }
         }
         if (props.is_block) {
