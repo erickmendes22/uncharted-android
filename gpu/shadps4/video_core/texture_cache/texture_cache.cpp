@@ -378,13 +378,34 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
         // Inherit image usage
         auto& new_image = slot_images[new_image_id];
         new_image.usage = old_image.usage;
+        RefreshImage(old_image);
+        // As in upstream shadPS4, the overlap copy only supplies shared subresources.
+        // Initialize additional shadow or depth layers and mips from guest memory.
+        if (new_info.num_samples == 1 &&
+            !old_image.info.resources.Contains(new_info.resources)) {
+            RefreshImage(new_image);
+        }
         new_image.flags &= ~ImageFlagBits::Dirty;
         // When creating a depth buffer through overlap resolution don't clear it on first use.
         new_image.info.meta_info.htile_clear_mask = 0;
         runtime.CopyColorAndDepth(&old_image, &new_image);
 
+        if (BbSettings::Get().elden_ring) {
+            static unsigned reported = 0;
+            if (reported < 8) {
+                ++reported;
+                std::printf("Elden depth alias: addr=%#llx, %s %u mips/%u layers -> "
+                            "%s %u mips/%u layers\n",
+                            static_cast<unsigned long long>(new_info.guest_address),
+                            vk::to_string(old_image.info.pixel_format).c_str(),
+                            old_image.info.resources.levels, old_image.info.resources.layers,
+                            vk::to_string(new_info.pixel_format).c_str(),
+                            new_info.resources.levels, new_info.resources.layers);
+            }
+        }
         // Free the cache image.
         FreeImage(cache_image_id);
+        TrackImage(new_image_id);
         return new_image_id;
     }
 
