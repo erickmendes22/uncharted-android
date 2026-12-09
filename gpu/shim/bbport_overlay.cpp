@@ -843,6 +843,7 @@ void NotePresentedFrame(bool original, bool generated) {
         struct Sample {
             double at = 0;
             u64 command_cpu_ns = 0;
+            u64 draw_record_cpu_ns = 0;
             u64 gpu_wait_ns = 0;
             u64 linear_wait_ns = 0;
             u64 acquire_ns = 0;
@@ -851,6 +852,14 @@ void NotePresentedFrame(bool original, bool generated) {
             u64 submit_wait_ns = 0;
             u64 readback_batches = 0;
             u64 readback_bytes = 0;
+            u64 readbacks_in_general = 0;
+            u64 readback_submit_ns = 0;
+            u64 readback_gpu_copy_ns = 0;
+            u64 readback_gpu_copy_samples = 0;
+            u64 detile_flushes_saved = 0;
+            u64 upload_ranges_saved = 0;
+            u64 draws = 0;
+            u64 dispatches = 0;
             u64 expand_copy_bytes_saved = 0;
             u64 barriers_merged = 0;
             u64 staging_freed = 0;
@@ -876,6 +885,10 @@ void NotePresentedFrame(bool original, bool generated) {
             if (clock != -1 && clock_gettime(static_cast<clockid_t>(clock), &ts) == 0) {
                 current.command_cpu_ns = u64(ts.tv_sec) * 1000000000ull + u64(ts.tv_nsec);
             }
+            const auto draw_clock = BbStats::draw_record_clock.load(std::memory_order_relaxed);
+            if (draw_clock != -1 && clock_gettime(static_cast<clockid_t>(draw_clock), &ts) == 0) {
+                current.draw_record_cpu_ns = u64(ts.tv_sec) * 1000000000ull + u64(ts.tv_nsec);
+            }
             current.gpu_wait_ns = BbStats::tick_wait_ns.load(std::memory_order_relaxed);
             current.linear_wait_ns = BbStats::linear_readback_wait_ns.load(std::memory_order_relaxed);
             current.acquire_ns = BbStats::game_present_acquire_ns.load(std::memory_order_relaxed);
@@ -884,6 +897,20 @@ void NotePresentedFrame(bool original, bool generated) {
             current.submit_wait_ns = BbStats::game_submit_wait_ns.load(std::memory_order_relaxed);
             current.readback_batches = BbStats::linear_readback_batches.load(std::memory_order_relaxed);
             current.readback_bytes = BbStats::linear_readback_bytes.load(std::memory_order_relaxed);
+            current.readbacks_in_general =
+                BbStats::linear_readbacks_in_general.load(std::memory_order_relaxed);
+            current.readback_submit_ns =
+                BbStats::linear_readback_submit_ns.load(std::memory_order_relaxed);
+            current.readback_gpu_copy_ns =
+                BbStats::linear_readback_gpu_copy_ns.load(std::memory_order_relaxed);
+            current.readback_gpu_copy_samples =
+                BbStats::linear_readback_gpu_copy_samples.load(std::memory_order_relaxed);
+            current.detile_flushes_saved =
+                BbStats::detile_barrier_flushes_saved.load(std::memory_order_relaxed);
+            current.upload_ranges_saved =
+                BbStats::image_upload_ranges_saved.load(std::memory_order_relaxed);
+            current.draws = BbStats::draws.load(std::memory_order_relaxed);
+            current.dispatches = BbStats::dispatches.load(std::memory_order_relaxed);
             current.expand_copy_bytes_saved =
                 BbStats::image_expand_copy_bytes_saved.load(std::memory_order_relaxed);
             current.barriers_merged = BbStats::image_barriers_merged.load(std::memory_order_relaxed);
@@ -905,7 +932,8 @@ void NotePresentedFrame(bool original, bool generated) {
                             "(%.1f batches, %.2f MiB/frame), swapchain acquire %.1f ms/frame; "
                             "texture staging %.1f MiB/frame (%.1f MiB/frame avoided), "
                             "%.2f MiB/frame redundant GPU image copies avoided, %.1f images/s registered; "
-                            "%.1f image barriers merged/frame, %.1f MiB staging reclaimed\n",
+                            "%.1f image barriers merged/frame, %.1f MiB staging reclaimed; "
+                            "%.1f readbacks without layout transition/frame\n",
                             frames / elapsed, 1000 * elapsed / frames, worst_ms,
                             (current.submitted - previous.submitted) / elapsed,
                             (current.requested - previous.requested) / elapsed,
@@ -922,7 +950,35 @@ void NotePresentedFrame(bool original, bool generated) {
                                 1048576.0 / frames,
                             (current.images - previous.images) / elapsed,
                             double(current.barriers_merged - previous.barriers_merged) / frames,
-                            (current.staging_freed - previous.staging_freed) / 1048576.0);
+                            (current.staging_freed - previous.staging_freed) / 1048576.0,
+                            double(current.readbacks_in_general - previous.readbacks_in_general) /
+                                frames);
+                const u64 copy_samples =
+                    current.readback_gpu_copy_samples - previous.readback_gpu_copy_samples;
+                const double copy_ms =
+                    copy_samples ? (current.readback_gpu_copy_ns - previous.readback_gpu_copy_ns) /
+                                       (1e6 * copy_samples)
+                                 : 0.0;
+                const double draw_record_ms =
+                    current.draw_record_cpu_ns >= previous.draw_record_cpu_ns
+                        ? (current.draw_record_cpu_ns - previous.draw_record_cpu_ns) *
+                              ns_to_ms_per_frame
+                        : 0.0;
+                std::printf("Spider-Man workload: %.1f draws/frame, %.1f direct dispatches/frame; "
+                            "draw recording CPU %.2f ms/frame; %.1f detile barrier flushes and "
+                            "%.1f upload tracking ranges "
+                            "avoided/frame; readback submit %.2f ms/frame, GPU copy %.3f ms/batch "
+                            "(%llu samples)\n",
+                            double(current.draws - previous.draws) / frames,
+                            double(current.dispatches - previous.dispatches) / frames,
+                            draw_record_ms,
+                            double(current.detile_flushes_saved - previous.detile_flushes_saved) /
+                                frames,
+                            double(current.upload_ranges_saved - previous.upload_ranges_saved) /
+                                frames,
+                            (current.readback_submit_ns - previous.readback_submit_ns) *
+                                ns_to_ms_per_frame,
+                            copy_ms, static_cast<unsigned long long>(copy_samples));
             }
             previous = current;
             frames = 0;

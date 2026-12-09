@@ -57,6 +57,25 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
       tile_manager{instance, scheduler, runtime, buffer_cache.GetStreamBuffer()},
       readback_linear_images{EmulatorSettings.IsReadbackLinearImagesEnabled()} {
 
+    if (BbSettings::Get().spider_man && readback_linear_images) {
+        const auto physical_device = instance.GetPhysicalDevice();
+        const auto queues = physical_device.getQueueFamilyProperties();
+        const u32 timestamp_bits =
+            queues[instance.GetGraphicsQueueFamilyIndex()].timestampValidBits;
+        if (timestamp_bits != 0) {
+            const vk::QueryPoolCreateInfo query_info{
+                .queryType = vk::QueryType::eTimestamp,
+                .queryCount = 2,
+            };
+            auto [result, pool] = instance.GetDevice().createQueryPoolUnique(query_info);
+            if (result == vk::Result::eSuccess) {
+                readback_query_pool = std::move(pool);
+                readback_timestamp_mask = ~u64{0} >> (64 - timestamp_bits);
+                readback_timestamp_period = physical_device.getProperties().limits.timestampPeriod;
+            }
+        }
+    }
+
     u32 max_samplers = instance.GetMaxSamplerAllocationCount();
     trigger_gc_samplers = max_samplers * 3 / 4;
     pressure_gc_samplers = max_samplers * 7 / 8;
@@ -94,7 +113,8 @@ static u64 ImageDownloadSize(const Image& image) {
 }
 
 static void RecordImageDownload(Vulkan::Runtime& runtime, Image& image,
-                                const Vulkan::StagingBufferRef& download, u64 offset = 0) {
+                                const Vulkan::StagingBufferRef& download, u64 offset = 0,
+                                bool keep_general_layout = false) {
     const vk::BufferImageCopy copy = {
         .bufferOffset = download.offset + offset,
         .bufferRowLength = image.info.pitch,
@@ -109,7 +129,7 @@ static void RecordImageDownload(Vulkan::Runtime& runtime, Image& image,
         .imageOffset = {0, 0, 0},
         .imageExtent = {image.info.size.width, image.info.size.height, image.info.size.depth},
     };
-    runtime.DownloadImage(&image, download.buffer, std::span{&copy, 1});
+    runtime.DownloadImage(&image, download.buffer, std::span{&copy, 1}, keep_general_layout);
 }
 
 void TextureCache::ProcessDownloadImages() {
@@ -131,12 +151,47 @@ void TextureCache::ProcessDownloadImages() {
             }
             const auto download =
                 runtime.GetStagingPool().Request(size_bytes, MemoryType::HostCached, alignment);
+            // Sample the GPU copy envelope without profiling every draw. Queries are read only
+            // after the existing synchronous wait, and never add a separate submission.
+            // An odd stride samples both surfaces when the game alternates between two batches.
+            const bool sample_copy = readback_query_pool && (++readback_probe_batch % 31) == 0;
+            if (sample_copy) {
+                scheduler.EndRendering();
+                scheduler.Record([pool = *readback_query_pool](vk::CommandBuffer cmd) {
+                    cmd.resetQueryPool(pool, 0, 2);
+                    cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, pool, 0);
+                });
+            }
             for (const auto& copy : pending) {
-                RecordImageDownload(runtime, slot_images[copy.id], download, copy.offset);
+                RecordImageDownload(runtime, slot_images[copy.id], download, copy.offset, true);
+            }
+            if (sample_copy) {
+                scheduler.Record([pool = *readback_query_pool](vk::CommandBuffer cmd) {
+                    cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, pool, 1);
+                });
             }
             {
                 BbStats::WaitTimer timer{BbStats::linear_readback_wait_ns};
-                scheduler.Finish();
+                const u64 tick = scheduler.CurrentTick();
+                scheduler.Flush();
+                const auto submit_ns =
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - timer.start).count();
+                BbStats::linear_readback_submit_ns.fetch_add(submit_ns, std::memory_order_relaxed);
+                scheduler.Wait(tick);
+            }
+            if (sample_copy) {
+                std::array<u64, 2> timestamps{};
+                const auto result = instance.GetDevice().getQueryPoolResults(
+                    *readback_query_pool, 0, timestamps.size(), sizeof(timestamps),
+                    timestamps.data(), sizeof(u64), vk::QueryResultFlagBits::e64);
+                if (result == vk::Result::eSuccess) {
+                    const u64 ticks = (timestamps[1] - timestamps[0]) & readback_timestamp_mask;
+                    BbStats::linear_readback_gpu_copy_ns.fetch_add(
+                        static_cast<u64>(ticks * readback_timestamp_period),
+                        std::memory_order_relaxed);
+                    BbStats::linear_readback_gpu_copy_samples.fetch_add(1, std::memory_order_relaxed);
+                }
             }
             BbStats::linear_readback_batches.fetch_add(1, std::memory_order_relaxed);
             BbStats::linear_readback_bytes.fetch_add(size_bytes, std::memory_order_relaxed);
@@ -1190,7 +1245,8 @@ void TextureCache::RefreshImage(Image& image) {
         copy.bufferOffset += offset;
     }
 
-    runtime.UploadImage(&image, buffer, image_copies);
+    const bool staged = buffer != in_buffer || in_buffer->mem_type == MemoryType::HostUncached;
+    runtime.UploadImage(&image, buffer, image_copies, offset, staged ? upload.guest_size : 0);
 }
 
 vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,

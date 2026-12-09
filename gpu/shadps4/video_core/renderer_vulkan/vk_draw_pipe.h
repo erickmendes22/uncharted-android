@@ -21,6 +21,10 @@
 #include <memory>
 #include <thread>
 #include "bbport_tsc.h"
+#ifdef __ANDROID__
+#include <pthread.h>
+#include "bbport_toggles.h"
+#endif
 
 #include "common/assert.h"
 #include "common/thread.h"
@@ -215,6 +219,11 @@ private:
 
     void Run(std::stop_token stop) {
         Common::SetCurrentThreadName("bb:DrawRec");
+#ifdef __ANDROID__
+        if (clockid_t clock; pthread_getcpuclockid(pthread_self(), &clock) == 0) {
+            BbStats::draw_record_clock.store(static_cast<int>(clock), std::memory_order_relaxed);
+        }
+#endif
         stage_b_thread.SetCurrent();
         stage_b_tid.store(static_cast<u32>(gettid()), std::memory_order_release);
         u64 at = 0;

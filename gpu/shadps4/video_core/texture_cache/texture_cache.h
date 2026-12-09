@@ -434,6 +434,10 @@ private:
     Common::LeastRecentlyUsedCache<ImageId, u64> lru_cache;
     Common::LeastRecentlyUsedCache<u64, u64> sampler_lru_cache;
     const bool readback_linear_images;
+    vk::UniqueQueryPool readback_query_pool;
+    u64 readback_timestamp_mask = 0;
+    double readback_timestamp_period = 0;
+    u32 readback_probe_batch = 0;
     /// bbport: tiny render results (a few pixels) the game reads on the CPU, copied back to
     /// guest memory without waiting (TinyReadback).
     std::unordered_set<ImageId> tiny_download_images;

@@ -198,7 +198,25 @@ bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
                       std::optional<VideoCore::SubresourceRange> subres_range) {
     BeforeImageAccess();
     if (scene_targets) scene_targets->NativeAccess(*image, dst_access);
-    const size_t prev_num_barriers = static_cast<size_t>(image_barriers.size());
+    const size_t prev_num_barriers = image_barriers.size();
+    if (!subres_range && dst_layout == vk::ImageLayout::eGeneral &&
+        dst_access == (vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite) &&
+        prev_num_barriers != 0 && image->backing->subresource_states.empty()) {
+        const auto& pending = image_barriers.back();
+        const auto& state = image->backing->state;
+        const auto& range = pending.subresourceRange;
+        // Different storage views can resolve to the same image. While its transition is
+        // still queued, no GPU work has used it in the new layout. Keep the first barrier's
+        // source masks and let the caller flush it before the draw or dispatch.
+        if (pending.image == image->GetImage() && pending.newLayout == dst_layout &&
+            pending.dstAccessMask == dst_access && pending.dstStageMask == dst_stage &&
+            range.baseMipLevel == 0 && range.levelCount == VK_REMAINING_MIP_LEVELS &&
+            range.baseArrayLayer == 0 && range.layerCount == VK_REMAINING_ARRAY_LAYERS &&
+            state.layout == dst_layout && state.access_mask == dst_access &&
+            state.pl_stage == dst_stage && BbSettings::Get().spider_man) {
+            return true;
+        }
+    }
     image->GetBarriers(image_barriers, dst_layout, dst_access, dst_stage, subres_range);
     return image_barriers.size() != prev_num_barriers;
 }
@@ -240,17 +258,26 @@ SingleCopyRange(std::span<const vk::BufferImageCopy> copies) {
 }
 
 void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
-                          std::span<const vk::BufferImageCopy> upload_copies) {
+                          std::span<const vk::BufferImageCopy> upload_copies,
+                          u64 staging_offset, u64 staging_size) {
     SetBackingSamples(dst, dst->info.num_samples, false);
     scheduler.EndRendering();
     const TransferMark mark{*this, "image upload", *dst};
 
+    // Mips staged in one reserved slice can use a single conservative read range.
+    // Arena-backed images still use the exact intervals of the individual copies.
+    const bool track_slice =
+        BbSettings::Get().spider_man && staging_size != 0 && upload_copies.size() > 1;
     bool needs_flush =
         Transit(dst, vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits2::eCopy,
                 vk::AccessFlagBits2::eTransferWrite, SingleCopyRange(upload_copies));
-    for (const auto& copy : upload_copies) {
-        const auto copy_size = BufferImageCopySize(copy, dst->info.pixel_format);
-        needs_flush |= IsBufferAccessed(src, copy.bufferOffset, copy_size);
+    if (track_slice) {
+        needs_flush |= IsBufferAccessed(src, staging_offset, staging_size);
+    } else {
+        for (const auto& copy : upload_copies) {
+            const auto copy_size = BufferImageCopySize(copy, dst->info.pixel_format);
+            needs_flush |= IsBufferAccessed(src, copy.bufferOffset, copy_size);
+        }
     }
     if (needs_flush) {
         FlushBarriers();
@@ -262,23 +289,41 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
                                  regions.size(), regions.data());
     });
 
-    for (const auto& copy : upload_copies) {
-        const auto copy_size = BufferImageCopySize(copy, dst->info.pixel_format);
-        AccessBuffer(src, copy.bufferOffset, copy_size, vk::PipelineStageFlagBits2::eCopy,
+    if (track_slice) {
+        AccessBuffer(src, staging_offset, staging_size, vk::PipelineStageFlagBits2::eCopy,
                      vk::AccessFlagBits2::eTransferRead);
+        BbStats::image_upload_ranges_saved.fetch_add(upload_copies.size() - 1,
+                                                     std::memory_order_relaxed);
+    } else {
+        for (const auto& copy : upload_copies) {
+            const auto copy_size = BufferImageCopySize(copy, dst->info.pixel_format);
+            AccessBuffer(src, copy.bufferOffset, copy_size, vk::PipelineStageFlagBits2::eCopy,
+                         vk::AccessFlagBits2::eTransferRead);
+        }
     }
 
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
 }
 
 void Runtime::DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
-                            std::span<const vk::BufferImageCopy> download_copies) {
+                            std::span<const vk::BufferImageCopy> download_copies,
+                            bool keep_general_layout) {
     SetBackingSamples(src, src->info.num_samples);
     scheduler.EndRendering();
     const TransferMark mark{*this, "image download", *src};
 
+    // Linear storage images can be copied in GENERAL. Keep shader-write visibility
+    // and transfer-read ordering without cycling the layout at every readback.
+    const bool use_general = keep_general_layout && !src->info.props.is_tiled &&
+                             !src->scene_proxy && src->backing->subresource_states.empty() &&
+                             src->backing->state.layout == vk::ImageLayout::eGeneral;
+    const auto layout =
+        use_general ? vk::ImageLayout::eGeneral : vk::ImageLayout::eTransferSrcOptimal;
+    if (use_general) {
+        BbStats::linear_readbacks_in_general.fetch_add(1, std::memory_order_relaxed);
+    }
     bool needs_flush =
-        Transit(src, vk::ImageLayout::eTransferSrcOptimal, vk::PipelineStageFlagBits2::eCopy,
+        Transit(src, layout, vk::PipelineStageFlagBits2::eCopy,
                 vk::AccessFlagBits2::eTransferRead, SingleCopyRange(download_copies));
     for (const auto& copy : download_copies) {
         const auto copy_size = BufferImageCopySize(copy, src->info.pixel_format);
@@ -288,10 +333,9 @@ void Runtime::DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
         FlushBarriers();
     }
 
-    scheduler.Record([image = src->GetImage(), buffer = dst->Handle(),
+    scheduler.Record([image = src->GetImage(), buffer = dst->Handle(), layout,
                       regions = scheduler.RecordData(download_copies)](vk::CommandBuffer cmdbuf) {
-        cmdbuf.copyImageToBuffer(image, vk::ImageLayout::eTransferSrcOptimal, buffer,
-                                 regions.size(), regions.data());
+        cmdbuf.copyImageToBuffer(image, layout, buffer, regions.size(), regions.data());
     });
 
     for (const auto& copy : download_copies) {
