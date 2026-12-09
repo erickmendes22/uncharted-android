@@ -756,12 +756,15 @@ static SfoValue sfo_lookup(Ctx *c, const Buf *b, const char *wanted) {
     const uint8_t *h = span(c, b->data, b->size, 0, 20);
     if (memcmp(h, "\0PSF", 4)) fail(c, "bad SFO signature");
     uint32_t keys = rd32(h + 8), values = rd32(h + 12), count = rd32(h + 16);
+    if (keys > values || values > b->size || keys < 20 || count > (keys - 20) / 16)
+        fail(c, "bad SFO table bounds");
     for (uint32_t i = 0; i < count; ++i) {
         const uint8_t *e = span(c, b->data, b->size, 20 + i * 16ull, 16);
         uint16_t key = rd16(e), fmt = rd16(e + 2);
         uint32_t size = rd32(e + 4), off = rd32(e + 12);
-        const uint8_t *k = span(c, b->data, b->size, (uint64_t)keys + key, 1);
-        const uint8_t *nul = memchr(k, 0, (size_t)(b->size - (keys + key)));
+        if (key >= values - keys) fail(c, "bad SFO key offset");
+        const uint8_t *k = b->data + keys + key;
+        const uint8_t *nul = memchr(k, 0, values - keys - key);
         if (!nul) fail(c, "bad SFO key");
         const uint8_t *v = span(c, b->data, b->size, (uint64_t)values + off, size);
         if ((size_t)(nul - k) != strlen(wanted) || memcmp(k, wanted, (size_t)(nul - k))) continue;

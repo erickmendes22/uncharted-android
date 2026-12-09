@@ -323,6 +323,9 @@ if (ANDROID)
     add_executable(bb-probe ../src/probe.c ${BB_RUNTIME} ../src/guest_cpu_fex.cpp ../src/vulkan_smoke.c)
     add_library(main SHARED ../src/probe.c ${BB_RUNTIME} ../src/guest_cpu_fex.cpp ../src/vulkan_smoke.c)
     target_compile_definitions(main PRIVATE BB_SDL_MAIN)
+    # The renderer borrows runtime exports from libmain in Android's load group. Reject missing
+    # definitions at the final link, including imports from libbbgpu.so.
+    target_link_options(main PRIVATE -Wl,--no-undefined,--no-allow-shlib-undefined)
     target_link_options(bb-probe PRIVATE -Wl,--export-dynamic) # runtime_*/guest_call for libbbgpu.so
     foreach(loader bb-probe main)
     set_target_properties(${loader} PROPERTIES C_STANDARD 11 C_EXTENSIONS ON CXX_STANDARD 20)

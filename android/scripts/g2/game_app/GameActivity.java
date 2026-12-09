@@ -26,6 +26,7 @@ import org.libsdl.app.SDLActivity;
 public class GameActivity extends SDLActivity {
     @Override protected void attachBaseContext(android.content.Context base) {super.attachBaseContext(AppLanguage.attach(base));}
     private boolean gameReady;
+    private boolean nativeLibrariesLoaded;
     private void gameState(boolean loading,int mode) {
         if(android.os.Build.VERSION.SDK_INT>=33)try{
             android.app.GameManager manager=getSystemService(android.app.GameManager.class);
@@ -112,6 +113,21 @@ public class GameActivity extends SDLActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        if (savedInstanceState == null) LogExport.start(this);
+        try {
+            createGame(savedInstanceState);
+            if (nativeLibrariesLoaded && mBrokenLibraries) {
+                LogExport.startupFailure(this, "Checking SDL version",
+                    new IllegalStateException("SDL native version " + nativeGetVersion()
+                        + " does not match the Java bindings."));
+            }
+        } catch (LinkageError | RuntimeException failure) {
+            LogExport.startupFailure(this, "Starting the game activity", failure);
+            throw failure;
+        }
+    }
+
+    private void createGame(Bundle savedInstanceState) {
         String d = dir().getAbsolutePath();
         new File(d, "user").mkdirs();
         new File(d, "home/.local/share").mkdirs();
@@ -203,6 +219,17 @@ public class GameActivity extends SDLActivity {
         // loads it as a dependency (the bionic linker looks them up in that load group's root).
         return new String[] {"c++_shared", "SDL3", "avutil", "swresample", "swscale", "avcodec", "avformat",
                              "main"};
+    }
+
+    @Override
+    public void loadLibraries() {
+        try {
+            super.loadLibraries();
+            nativeLibrariesLoaded = true;
+        } catch (UnsatisfiedLinkError | RuntimeException failure) {
+            LogExport.startupFailure(this, "Loading SDL native libraries", failure);
+            throw failure;
+        }
     }
 
     @Override

@@ -15,7 +15,30 @@ final class LogExport {
    default: return "Uncharted-Daedalus";
   }
  }
- static File source(Activity a){File root=a.getExternalFilesDir(null);if(root==null)root=a.getFilesDir();File f=new File(root,gameLogName(a));if(f.isFile())return f;f=new File(root,"uncharted-daedalus.log");if(f.isFile())return f;f=new File(root,"uncharted.log");return f.isFile()?f:new File(root,"bb-probe.log");}
+ private static File logDirectory(Activity activity) {
+  File external = activity.getExternalFilesDir(null);
+  return external != null ? external : activity.getFilesDir();
+ }
+ static File source(Activity a){File root=logDirectory(a);File f=new File(root,gameLogName(a));if(f.isFile())return f;f=new File(root,"uncharted-daedalus.log");if(f.isFile())return f;f=new File(root,"uncharted.log");return f.isFile()?f:new File(root,"bb-probe.log");}
+ static void start(Activity activity) {
+  writeStartup(activity, appName(activity) + " startup (Android API " +
+      android.os.Build.VERSION.SDK_INT + ")\n", false);
+ }
+ static void startupFailure(Activity activity, String stage, Throwable error) {
+  android.util.Log.e("DaedalusStartup", stage, error);
+  StringWriter details = new StringWriter();
+  details.append(stage).append('\n');
+  error.printStackTrace(new PrintWriter(details));
+  writeStartup(activity, details.toString(), true);
+ }
+ private static void writeStartup(Activity activity, String message, boolean append) {
+  File log = new File(logDirectory(activity), gameLogName(activity));
+  try (FileOutputStream out = new FileOutputStream(log, append)) {
+   out.write(message.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+  } catch (IOException | SecurityException error) {
+   android.util.Log.w("DaedalusStartup", "Could not write the game log", error);
+  }
+ }
  static void pick(Activity a){if(!source(a).isFile()){Toast.makeText(a,AppLanguage.text("No game log yet."),Toast.LENGTH_LONG).show();return;}
   String app=appName(a);
   a.startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("text/plain").putExtra(Intent.EXTRA_TITLE,app+"-"+new SimpleDateFormat("yyyyMMdd-HHmmss",Locale.ROOT).format(new Date())+".log"),REQUEST);
