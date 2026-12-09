@@ -15,7 +15,8 @@ O primeiro teste usa os gráficos originais e o limite do apresentador em 30 FPS
 | Restante da pasta do jogo | Mantenha a árvore original, incluindo bancos de áudio, arquivos de dados e demais módulos presentes. O runtime monta a pasta inteira em `/app0`. |
 
 O launcher reconhece `CUSA18723`, `CUSA28527` e `CUSA28863`, os três IDs
-usados no [perfil do Bachata R27](https://github.com/erickmendes22/Bachata-S4-Plus/blob/fix/elden024-remove023-r27/tools/core025-compat/README-R27.md).
+usados no [perfil do Bachata R27](https://github.com/erickmendes22/Bachata-S4-Plus/blob/fix/elden024-remove023-r27/tools/core025-compat/README-R27.md),
+e a [edição japonesa `CUSA18581`](https://serialstation.com/contents/groups/dce6df1b-9091-4c31-ae14-a3e875854384).
 Use os arquivos de uma única cópia correspondente à mesma região e atualização.
 Para o primeiro teste, a referência é a versão PS4 **01.00**. O executável
 verificado tem SHA-256

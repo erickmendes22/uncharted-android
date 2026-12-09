@@ -899,9 +899,9 @@ public class Launcher extends Activity {
         if (!missing.isEmpty()) return "Missing in the folder: " + String.join(", ", missing);
         if (games == ELDEN_RING) {
             String titleId = sfoValue(dir, "TITLE_ID");
-            if (!"CUSA18723".equals(titleId) && !"CUSA28527".equals(titleId) &&
-                !"CUSA28863".equals(titleId))
-                return "Choose an Elden Ring PS4 folder (CUSA18723, CUSA28527 or CUSA28863).";
+            if (!"CUSA18581".equals(titleId) && !"CUSA18723".equals(titleId) &&
+                !"CUSA28527".equals(titleId) && !"CUSA28863".equals(titleId))
+                return "Choose a folder with an Elden Ring PS4 copy.";
         }
         return null;
     }
