@@ -3612,10 +3612,13 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             std::fflush(stdout);
         }
     }
+    // CollectRingBindings writes one entry per resource, in increasing resource order.
+    auto ring_bindings = FindRingBindings(stage);
     for (u32 buffer_index = 0; buffer_index < stage.buffers.size(); ++buffer_index) {
         const auto& desc = stage.buffers[buffer_index];
-        const RingBinding* ring = num_ring_stages ? FindRingBinding(stage, buffer_index) : nullptr;
-        if (ring) {
+        if (!ring_bindings.empty() && ring_bindings.front().index == buffer_index) {
+            const auto* ring = &ring_bindings.front();
+            ring_bindings = ring_bindings.subspan(1);
             // Copied by the GPU command thread into the constant ring (read-only).
             static const bool ring_check = std::getenv("BB_RING_CHECK") != nullptr;
             if (ring_check && !desc.IsSpecial() && memory->IsValidGpuMapping(ring->address, 0)) {

@@ -344,13 +344,9 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
                              vk::PipelineStageFlagBits2::eComputeShader,
                              vk::AccessFlagBits2::eShaderRead);
     }
-    // UploadImage consumes this private staging slice immediately. Spider-Man records
-    // that dependency on the slice itself, so it does not need a global buffer barrier.
-    if (!BbSettings::Get().spider_man) {
-        runtime.AccessBuffer(staging.buffer, staging.offset, info.guest_size,
-                             vk::PipelineStageFlagBits2::eComputeShader,
-                             vk::AccessFlagBits2::eShaderWrite);
-    }
+    runtime.AccessBuffer(staging.buffer, staging.offset, info.guest_size,
+                         vk::PipelineStageFlagBits2::eComputeShader,
+                         vk::AccessFlagBits2::eShaderWrite);
 
     return {staging.buffer, staging.offset};
 }

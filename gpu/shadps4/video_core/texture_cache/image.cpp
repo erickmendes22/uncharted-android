@@ -289,52 +289,61 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
         subres_range &&
         (subres_range->base != SubresourceBase{} || subres_range->extent != info.resources);
     const bool partially_transited = !subresource_states.empty();
-    if (subres_range && (!subres_range->extent.levels || !subres_range->extent.layers)) {
-        return;
-    }
 
     if (needs_partial_transition || partially_transited) {
         if (!partially_transited) {
-            subresource_states.resize(info.resources.levels, MipState{last_state, {}});
+            subresource_states.resize(info.resources.levels * info.resources.layers);
+            std::fill(subresource_states.begin(), subresource_states.end(), last_state);
         }
 
-        const u32 first_mip = needs_partial_transition ? subres_range->base.level : 0;
-        const u32 mip_count =
-            needs_partial_transition ? subres_range->extent.levels : info.resources.levels;
-        const u32 first_layer = needs_partial_transition ? subres_range->base.layer : 0;
-        const u32 layer_count =
-            needs_partial_transition ? subres_range->extent.layers : info.resources.layers;
-        const bool full_mip = first_layer == 0 && layer_count == info.resources.layers;
-        ASSERT(first_mip + mip_count <= subresource_states.size());
-        ASSERT(first_layer + layer_count <= info.resources.layers);
-
-        constexpr auto write_flags = vk::AccessFlagBits2::eTransferWrite |
-                                     vk::AccessFlagBits2::eShaderWrite |
-                                     vk::AccessFlagBits2::eMemoryWrite;
-        const State next_state{dst_stage, dst_mask, dst_layout};
-        const auto needs_barrier = [&](const State& state) {
-            return state.layout != dst_layout || state.access_mask != dst_mask ||
-                   bool(state.access_mask & write_flags);
-        };
+        // In case of partial transition, we need to change the specified subresources only.
+        // Otherwise all subresources need to be set to the same state so we can use a full
+        // resource transition for the next time.
+        const auto mips =
+            needs_partial_transition
+                ? std::ranges::views::iota(subres_range->base.level,
+                                           subres_range->base.level + subres_range->extent.levels)
+                : std::views::iota(0u, info.resources.levels);
+        const auto layers =
+            needs_partial_transition
+                ? std::ranges::views::iota(subres_range->base.layer,
+                                           subres_range->base.layer + subres_range->extent.layers)
+                : std::views::iota(0u, info.resources.layers);
 
         const bool merge_layers = BbSettings::Get().spider_man;
         const size_t first_barrier = barriers.size();
         u32 combined = 0;
-        for (u32 mip = first_mip; mip < first_mip + mip_count; ++mip) {
+        for (u32 mip : mips) {
             const size_t mip_begin = barriers.size();
-            auto& mip_state = subresource_states[mip];
-            const auto emit = [&](const State& previous, u32 base, u32 count) {
-                if (merge_layers) {
-                    combined += count - 1;
-                }
-                const u32 step = merge_layers ? count : 1;
-                for (u32 layer = base; layer < base + count; layer += step) {
+            for (u32 layer : layers) {
+                const auto subres_idx = mip * info.resources.layers + layer;
+                ASSERT(subres_idx < subresource_states.size());
+                auto& state = subresource_states[subres_idx];
+
+                constexpr auto write_flags = vk::AccessFlagBits2::eTransferWrite |
+                                             vk::AccessFlagBits2::eShaderWrite |
+                                             vk::AccessFlagBits2::eMemoryWrite;
+                const bool is_write = static_cast<bool>(state.access_mask & write_flags);
+                if (state.layout != dst_layout || state.access_mask != dst_mask || is_write) {
+                    if (merge_layers && barriers.size() > first_barrier) {
+                        auto& prev = barriers.back();
+                        auto& range = prev.subresourceRange;
+                        if (range.baseMipLevel == mip &&
+                            range.baseArrayLayer + range.layerCount == layer &&
+                            prev.oldLayout == state.layout && prev.srcStageMask == state.pl_stage &&
+                            prev.srcAccessMask == state.access_mask) {
+                            ++range.layerCount;
+                            ++combined;
+                            state = {dst_stage, dst_mask, dst_layout};
+                            continue;
+                        }
+                    }
                     barriers.emplace_back(vk::ImageMemoryBarrier2{
-                        .srcStageMask = previous.pl_stage,
-                        .srcAccessMask = previous.access_mask,
+                        .srcStageMask = state.pl_stage,
+                        .srcAccessMask = state.access_mask,
                         .dstStageMask = dst_stage,
                         .dstAccessMask = dst_mask,
-                        .oldLayout = previous.layout,
+                        .oldLayout = state.layout,
                         .newLayout = dst_layout,
                         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -344,47 +353,14 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
                             .baseMipLevel = mip,
                             .levelCount = 1,
                             .baseArrayLayer = layer,
-                            .layerCount = step,
+                            .layerCount = 1,
                         },
                     });
-                }
-            };
-
-            if (mip_state.layers.empty()) {
-                if (!needs_barrier(mip_state.uniform)) {
-                    continue;
-                }
-                emit(mip_state.uniform, first_layer, layer_count);
-                if (full_mip) {
-                    mip_state.uniform = next_state;
-                } else {
-                    mip_state.layers.assign(info.resources.layers, mip_state.uniform);
-                    std::fill_n(mip_state.layers.begin() + first_layer, layer_count, next_state);
-                }
-            } else {
-                const u32 end = first_layer + layer_count;
-                for (u32 layer = first_layer; layer < end;) {
-                    const State previous = mip_state.layers[layer];
-                    if (!needs_barrier(previous)) {
-                        ++layer;
-                        continue;
-                    }
-                    const u32 base = layer++;
-                    while (layer < end && mip_state.layers[layer] == previous) {
-                        ++layer;
-                    }
-                    emit(previous, base, layer - base);
-                    std::fill_n(mip_state.layers.begin() + base, layer - base, next_state);
-                }
-                if (full_mip &&
-                    std::ranges::all_of(mip_state.layers, [&](const State& state) {
-                        return state == next_state;
-                    })) {
-                    mip_state.uniform = next_state;
-                    mip_state.layers.clear();
+                    state.layout = dst_layout;
+                    state.access_mask = dst_mask;
+                    state.pl_stage = dst_stage;
                 }
             }
-
             if (merge_layers && mip_begin > first_barrier && barriers.size() == mip_begin + 1) {
                 auto& previous = barriers[mip_begin - 1];
                 const auto& current = barriers.back();

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <bit>
 #include <cstdlib>
 #include <boost/container/static_vector.hpp>
 #include <xxhash.h>
@@ -170,26 +171,6 @@ void TextureCache::ProcessDownloadImages() {
                     cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, pool, 1);
                 });
             }
-            // Make all copies in the batch visible to the CPU before publishing any of
-            // them to guest memory. This stays in the same submission as the copies.
-            scheduler.Record([buffer = download.buffer->Handle(), offset = download.offset,
-                              size_bytes](vk::CommandBuffer cmd) {
-                const vk::BufferMemoryBarrier2 host_read{
-                    .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
-                    .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-                    .dstStageMask = vk::PipelineStageFlagBits2::eHost,
-                    .dstAccessMask = vk::AccessFlagBits2::eHostRead,
-                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                    .buffer = buffer,
-                    .offset = offset,
-                    .size = size_bytes,
-                };
-                cmd.pipelineBarrier2(vk::DependencyInfo{
-                    .bufferMemoryBarrierCount = 1,
-                    .pBufferMemoryBarriers = &host_read,
-                });
-            });
             {
                 BbStats::WaitTimer timer{BbStats::linear_readback_wait_ns};
                 const u64 tick = scheduler.CurrentTick();
@@ -1265,29 +1246,44 @@ void TextureCache::RefreshImage(Image& image) {
         copy.bufferOffset += offset;
     }
 
-    const bool detiled = image.info.props.is_tiled;
-    const bool staged = detiled || in_buffer->mem_type == MemoryType::HostUncached;
-    runtime.UploadImage(&image, buffer, image_copies, offset, staged ? upload.guest_size : 0,
-                        detiled);
+    const bool staged = buffer != in_buffer || in_buffer->mem_type == MemoryType::HostUncached;
+    runtime.UploadImage(&image, buffer, image_copies, offset, staged ? upload.guest_size : 0);
 }
 
 vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
                                      AmdGpu::BorderColorBuffer border_color_base,
                                      const bool is_depth, float extra_lod_bias) {
-    // Compare and plain uses of one S# need separate samplers; so do extra LOD biases.
-    const u64 hash = HashCombine(HashCombine(XXH3_64bits(&sampler, sizeof(sampler)), is_depth),
-                                 u64(std::bit_cast<u32>(extra_lod_bias)));
+    const u32 bias_bits = std::bit_cast<u32>(extra_lod_bias);
+    const u64 variant = u64(is_depth) << 32 | bias_bits;
 
     std::scoped_lock lock{samplers_mutex};
+    SamplerLookup* recent = nullptr;
+    if (BbSettings::Get().spider_man) {
+        const u64 mixed = (sampler.raw0 ^ std::rotl(sampler.raw1, 17) ^ variant) *
+                          0x9E3779B97F4A7C15ull;
+        recent = &recent_samplers[mixed >> (64 - 5)];
+        if (recent->handle && recent->tick == gc_tick && recent->sharp0 == sampler.raw0 &&
+            recent->sharp1 == sampler.raw1 && recent->variant == variant) {
+            return recent->handle;
+        }
+    }
+
+    // The fast lookup is exact. On a miss, use the existing sampler cache and lifetime rules.
+    const u64 hash = HashCombine(HashCombine(XXH3_64bits(&sampler, sizeof(sampler)), is_depth),
+                                 u64(bias_bits));
     const auto [it, new_sampler] = samplers.try_emplace(hash, instance, sampler, border_color_base,
                                                         is_depth, extra_lod_bias);
     if (new_sampler) {
-        samplers.at(hash).lru_id = sampler_lru_cache.Insert(hash, gc_tick);
+        it.value().lru_id = sampler_lru_cache.Insert(hash, gc_tick);
     } else {
         sampler_lru_cache.Touch(it->second.lru_id, gc_tick);
     }
 
-    return it->second.Handle();
+    const auto handle = it->second.Handle();
+    if (recent) {
+        *recent = {sampler.raw0, sampler.raw1, variant, gc_tick, handle};
+    }
+    return handle;
 }
 
 void TextureCache::RegisterImage(ImageId image_id) {
@@ -1599,6 +1595,7 @@ void TextureCache::GarbageCollectSamplers() {
     bool aggresive = false;
     u64 ticks_to_destroy = 0;
     size_t num_deletions = 0;
+    bool evicted = false;
 
     const auto configure = [&](bool allow_aggressive) {
         pressured = total_used_samplers >= pressure_gc_samplers;
@@ -1614,6 +1611,7 @@ void TextureCache::GarbageCollectSamplers() {
         --num_deletions;
         const size_t lru_id = samplers.at(hash).lru_id;
         samplers.erase(hash);
+        evicted = true;
         sampler_lru_cache.Free(lru_id);
         return false;
     };
@@ -1626,6 +1624,10 @@ void TextureCache::GarbageCollectSamplers() {
         // If we are still over the critical limit, run an aggressive GC
         configure(true);
         sampler_lru_cache.ForEachItemBelow(gc_tick - ticks_to_destroy, clean_up);
+    }
+
+    if (evicted) {
+        recent_samplers.fill({});
     }
 }
 
