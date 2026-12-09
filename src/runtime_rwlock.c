@@ -142,6 +142,11 @@ static ABI int32_t rw_destroy(Rwlock **handle) {
     }
     pthread_mutex_unlock(&registry_lock); return error(e);
 }
+/* The POSIX exports return an errno directly, unlike the scePthread variants. */
+static ABI int32_t posix_rw_read(Rwlock **handle) { return (uint32_t)rw_read(handle) & 0xffff; }
+static ABI int32_t posix_rw_write(Rwlock **handle) { return (uint32_t)rw_write(handle) & 0xffff; }
+static ABI int32_t posix_rw_unlock(Rwlock **handle) { return (uint32_t)rw_unlock(handle) & 0xffff; }
+
 uintptr_t runtime_rwlock_resolve(const char *name) {
     if (!strcmp(name,"6ULAa0fq4jA#p#J")) return (uintptr_t)rw_init;
     if (!strcmp(name,"BB+kb08Tl9A#p#J")) return (uintptr_t)rw_destroy;
@@ -152,6 +157,9 @@ uintptr_t runtime_rwlock_resolve(const char *name) {
     if (!strcmp(name,"+L98PIbGttk#p#J")) return (uintptr_t)rw_unlock;
     if (!strcmp(name,"iPtZRWICjrM#p#J")) return (uintptr_t)rw_timedread;
     if (!strcmp(name,"adh--6nIqTk#p#J")) return (uintptr_t)rw_timedwrite;
+    if (!strcmp(name,"iGjsr1WAtI0#p#J") || !strcmp(name,"iGjsr1WAtI0#I#J")) return (uintptr_t)posix_rw_read;
+    if (!strcmp(name,"sIlRvQqsN2Y#p#J") || !strcmp(name,"sIlRvQqsN2Y#I#J")) return (uintptr_t)posix_rw_write;
+    if (!strcmp(name,"EgmLo6EWgso#p#J") || !strcmp(name,"EgmLo6EWgso#I#J")) return (uintptr_t)posix_rw_unlock;
     return 0;
 }
 void runtime_rwlock_report(void) {
