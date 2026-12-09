@@ -4536,6 +4536,19 @@
     "tr": "HUD konumu",
     "pl": "Pozycja HUD"
   },
+  "Prefer fast CPU cores for rendering": {
+    "pt": "Priorizar núcleos rápidos na renderização",
+    "es": "Priorizar núcleos rápidos para el renderizado",
+    "fr": "Privilégier les cœurs rapides pour le rendu",
+    "de": "Schnelle CPU-Kerne beim Rendern bevorzugen",
+    "it": "Preferisci i core veloci per il rendering",
+    "ru": "Использовать быстрые ядра для рендеринга",
+    "ja": "描画で高速 CPU コアを優先",
+    "ko": "렌더링에 빠른 CPU 코어 우선 사용",
+    "zh": "渲染优先使用高性能 CPU 核心",
+    "tr": "İşleme için hızlı CPU çekirdeklerini tercih et",
+    "pl": "Preferuj szybkie rdzenie CPU podczas renderowania"
+  },
   "Present frames immediately": {
     "pt": "Apresentar quadros imediatamente",
     "es": "Presentar fotogramas inmediatamente",
