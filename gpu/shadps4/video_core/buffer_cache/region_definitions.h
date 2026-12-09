@@ -27,6 +27,8 @@ using RegionBits = Common::BitArray<NUM_PAGES_PER_REGION>;
 
 /// bbport: guest flips so far (Rasterizer::OnGuestFlip); the age of GPU data in pages.
 inline std::atomic<u32> g_guest_frames{0};
+/// Only the optional dead-buffer experiment and fault history use GPU write ages in frames.
+inline std::atomic<bool> g_track_gpu_write_frames{false};
 
 /// bbport: a scheduler tick the GPU reaches only after the work being recorded now (a GPU write
 /// marked now completes by then; BufferCache sets it).
