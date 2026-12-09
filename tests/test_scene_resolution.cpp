@@ -12,6 +12,14 @@
 #include "video_core/texture_cache/blit_helper.h"
 #include <vk_mem_alloc.h>
 
+using enum AmdGpu::ImageType;
+static_assert(!VideoCore::IsViewTypeCompatible(Color1D, Color2D));
+static_assert(!VideoCore::IsViewTypeCompatible(Color1DArray, Color2D));
+static_assert(!VideoCore::IsViewTypeCompatible(Color2D, Color1D));
+static_assert(VideoCore::IsViewTypeCompatible(Color1DArray, Color1D));
+static_assert(VideoCore::IsViewTypeCompatible(Color2DMsaaArray, Color2D));
+static_assert(VideoCore::IsViewTypeCompatible(Color2DArray, Color3D));
+
 int main() {
     using namespace Vulkan;
     Instance instance(0, false);

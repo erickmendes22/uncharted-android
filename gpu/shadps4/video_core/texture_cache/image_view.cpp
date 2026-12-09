@@ -29,26 +29,10 @@ vk::ImageViewType ConvertImageViewType(AmdGpu::ImageType type) {
     case AmdGpu::ImageType::Color2DMsaa:
         return vk::ImageViewType::e2D;
     case AmdGpu::ImageType::Color2DArray:
+    case AmdGpu::ImageType::Color2DMsaaArray:
         return vk::ImageViewType::e2DArray;
     case AmdGpu::ImageType::Color3D:
         return vk::ImageViewType::e3D;
-    default:
-        UNREACHABLE();
-    }
-}
-
-bool IsViewTypeCompatible(AmdGpu::ImageType view_type, AmdGpu::ImageType image_type) {
-    switch (view_type) {
-    case AmdGpu::ImageType::Color1D:
-    case AmdGpu::ImageType::Color1DArray:
-        return image_type == AmdGpu::ImageType::Color1D;
-    case AmdGpu::ImageType::Color2D:
-    case AmdGpu::ImageType::Color2DArray:
-    case AmdGpu::ImageType::Color2DMsaa:
-    case AmdGpu::ImageType::Color2DMsaaArray:
-        return image_type == AmdGpu::ImageType::Color2D || image_type == AmdGpu::ImageType::Color3D;
-    case AmdGpu::ImageType::Color3D:
-        return image_type == AmdGpu::ImageType::Color3D;
     default:
         UNREACHABLE();
     }
@@ -126,6 +110,10 @@ ImageViewInfo::ImageViewInfo(const AmdGpu::DepthBuffer& depth_buffer, AmdGpu::De
 ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info_,
                      const Image& image)
     : info{info_} {
+    ASSERT_MSG(IsViewTypeCompatible(info.type, image.info.type),
+               "image view type {} is incompatible with image type {} at {:#x}",
+               magic_enum::enum_name(info.type), magic_enum::enum_name(image.info.type),
+               image.info.guest_address);
     // bbport: a T# can ask for more mips or layers than the cached image has (a stale cache
     // entry at a reused address, e.g. at a level load). Vulkan does not check this without the
     // validation layer and the GPU then reads past the image's memory (device lost on NVIDIA).
@@ -164,17 +152,17 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
         min_lod_ci.minLod = std::min(static_cast<float>(info.min_lod) / 256.f, last_level);
         usage_ci.pNext = &min_lod_ci;
     }
-    // When sampling D32/D16 texture from shader, the T# specifies R32/R16 format so adjust it.
+    // A depth/stencil view must use the allocated format, including a driver fallback.
+    const vk::Format image_format = image.backing->image.image_ci.format;
+    const bool depth_stencil = static_cast<bool>(
+        image.aspect_mask & (vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil));
     vk::Format format = info.format;
     vk::ImageAspectFlags aspect = image.aspect_mask;
     if (image.aspect_mask & vk::ImageAspectFlagBits::eDepth &&
         Vulkan::LiverpoolToVK::IsFormatDepthCompatible(format)) {
-        format = image.info.pixel_format;
         aspect = vk::ImageAspectFlagBits::eDepth;
-    }
-    if (image.aspect_mask & vk::ImageAspectFlagBits::eStencil &&
-        Vulkan::LiverpoolToVK::IsFormatStencilCompatible(format)) {
-        format = image.info.pixel_format;
+    } else if (image.aspect_mask & vk::ImageAspectFlagBits::eStencil &&
+               Vulkan::LiverpoolToVK::IsFormatStencilCompatible(format)) {
         aspect = vk::ImageAspectFlagBits::eStencil;
     }
 
@@ -207,7 +195,8 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
         .pNext = &usage_ci,
         .image = image.GetImage(),
         .viewType = ConvertImageViewType(info.type),
-        .format = instance.GetSupportedFormat(format, image.format_features),
+        .format = depth_stencil ? image_format
+                                : instance.GetSupportedFormat(format, image.format_features),
         .components = info.mapping,
         .subresourceRange{
             .aspectMask = aspect,
@@ -221,15 +210,11 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
     // memory past the image (Vulkan only allows size-compatible formats).
     {
         const vk::Format view_format = image_view_ci.format;
-        const vk::Format image_format = image.info.pixel_format;
         const auto texel_bytes = [](vk::Format f) {
             const auto extent = vk::blockExtent(f);
             return double(vk::blockSize(f)) / double(extent[0] * extent[1]);
         };
-        const bool depth_image = static_cast<bool>(
-            image.aspect_mask & (vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil));
-        if (view_format != image_format &&
-            (depth_image || texel_bytes(view_format) != texel_bytes(image_format))) {
+        if (view_format != image_format && texel_bytes(view_format) != texel_bytes(image_format)) {
             static std::atomic<u32> reported{0};
             if (reported.fetch_add(1, std::memory_order_relaxed) < 64) {
                 std::printf("Texture cache: view format %s (%.2f bytes/texel) on %s image (%.2f) "
@@ -243,11 +228,6 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
             }
         }
     }
-    if (!IsViewTypeCompatible(info.type, image.info.type)) {
-        LOG_ERROR(Render_Vulkan, "image view type {} is incompatible with image type {}",
-                  magic_enum::enum_name(info.type), magic_enum::enum_name(image.info.type));
-    }
-
     auto [view_result, view] = instance.GetDevice().createImageViewUnique(image_view_ci);
     ASSERT_MSG(view_result == vk::Result::eSuccess, "Failed to create image view: {}",
                vk::to_string(view_result));

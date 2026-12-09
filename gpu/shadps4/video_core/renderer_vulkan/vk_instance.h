@@ -36,6 +36,14 @@ public:
     [[nodiscard]] vk::Format GetSupportedFormat(vk::Format format,
                                                 vk::FormatFeatureFlags2 flags) const;
 
+    [[nodiscard]] vk::Format GetDepthAttachmentFormat(vk::Format format) const {
+        // The texture cache also samples these attachments and transfers their contents.
+        return GetSupportedFormat(format, vk::FormatFeatureFlagBits2::eDepthStencilAttachment |
+                                              vk::FormatFeatureFlagBits2::eSampledImage |
+                                              vk::FormatFeatureFlagBits2::eTransferSrc |
+                                              vk::FormatFeatureFlagBits2::eTransferDst);
+    }
+
     /// Returns the Vulkan instance
     vk::Instance GetInstance() const {
         return *instance;
