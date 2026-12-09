@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "bbport_settings.h"
 #include "bbport_toggles.h"
 #include <cstdio>
 #include <cstdlib>
@@ -309,10 +310,11 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
                                            subres_range->base.layer + subres_range->extent.layers)
                 : std::views::iota(0u, info.resources.layers);
 
+        const bool merge_layers = BbSettings::Get().spider_man;
+        const size_t first_barrier = barriers.size();
+        u32 combined = 0;
         for (u32 mip : mips) {
             for (u32 layer : layers) {
-                // NOTE: these loops may produce a lot of small barriers.
-                // If this becomes a problem, we can optimize it by merging adjacent barriers.
                 const auto subres_idx = mip * info.resources.layers + layer;
                 ASSERT(subres_idx < subresource_states.size());
                 auto& state = subresource_states[subres_idx];
@@ -322,6 +324,19 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
                                              vk::AccessFlagBits2::eMemoryWrite;
                 const bool is_write = static_cast<bool>(state.access_mask & write_flags);
                 if (state.layout != dst_layout || state.access_mask != dst_mask || is_write) {
+                    if (merge_layers && barriers.size() > first_barrier) {
+                        auto& prev = barriers.back();
+                        auto& range = prev.subresourceRange;
+                        if (range.baseMipLevel == mip &&
+                            range.baseArrayLayer + range.layerCount == layer &&
+                            prev.oldLayout == state.layout && prev.srcStageMask == state.pl_stage &&
+                            prev.srcAccessMask == state.access_mask) {
+                            ++range.layerCount;
+                            ++combined;
+                            state = {dst_stage, dst_mask, dst_layout};
+                            continue;
+                        }
+                    }
                     barriers.emplace_back(vk::ImageMemoryBarrier2{
                         .srcStageMask = state.pl_stage,
                         .srcAccessMask = state.access_mask,
@@ -347,6 +362,9 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
             }
         }
 
+        if (combined != 0) {
+            BbStats::image_barriers_merged.fetch_add(combined, std::memory_order_relaxed);
+        }
         if (!needs_partial_transition) {
             subresource_states.clear();
         }

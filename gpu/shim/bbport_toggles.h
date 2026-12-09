@@ -95,7 +95,7 @@ inline std::atomic<std::uint64_t> image_upload_bytes{0};
 inline std::atomic<std::uint64_t> image_upload_bytes_saved{0}, linear_readback_wait_ns{0},
     game_flips_requested{0}, game_flips_submitted{0}, game_submit_wait_ns{0},
     game_present_acquire_ns{0}, linear_readback_batches{0}, linear_readback_bytes{0},
-    image_expand_copy_bytes_saved{0};
+    image_expand_copy_bytes_saved{0}, image_barriers_merged{0}, pressure_staging_bytes_freed{0};
 inline std::atomic<std::uint64_t> buffer_upload_bytes{0};
 inline std::atomic<int> gpu_thread_clock{-1}; ///< clockid_t of the GPU command thread
 inline std::atomic<std::uint64_t> draws{0}, dispatches{0}, submissions{0};
