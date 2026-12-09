@@ -77,6 +77,12 @@ jobs:
             "$sirit"/src/{sirit,stream}.cpp "$sirit"/src/instructions/*.cpp -o "$RUNNER_TEMP/distance-outputs-test"
           "$RUNNER_TEMP/distance-outputs-test" "$RUNNER_TEMP/distance-outputs.spv"
           spirv-val --target-env vulkan1.2 "$RUNNER_TEMP/distance-outputs.spv"
+      - name: Verify volume texture expansion
+        shell: bash
+        run: |
+          g++ -std=c++20 -Igpu/shim -Igpu/shadps4 -I"$WORK/deps/src/vulkan-headers/include" \
+            -I"$WORK/deps/src/fmt/include" tests/test_volume_image.cpp -o "$RUNNER_TEMP/volume-image-test"
+          "$RUNNER_TEMP/volume-image-test"
       - name: Verify shared translations and FSR preset mapping
         shell: bash
         run: |

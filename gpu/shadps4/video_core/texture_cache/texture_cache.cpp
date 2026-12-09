@@ -25,6 +25,7 @@
 #include "video_core/texture_cache/host_compatibility.h"
 #include "video_core/texture_cache/texture_cache.h"
 #include "video_core/texture_cache/tile_manager.h"
+#include "video_core/texture_cache/volume_image.h"
 
 namespace VideoCore {
 
@@ -426,6 +427,10 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
             return {ExpandImage(image_info, cache_image_id), -1, -1};
         }
 
+        if (CanExpandVolumeDepth(cache_image.info, image_info)) {
+            return {ExpandImage(image_info, cache_image_id), -1, -1};
+        }
+
         if (image_info.guest_size == cache_image.info.guest_size &&
             (image_info.type == AmdGpu::ImageType::Color3D ||
              cache_image.info.type == AmdGpu::ImageType::Color3D)) {
@@ -661,11 +666,25 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     auto& src_image = slot_images[image_id];
     auto& new_image = slot_images[new_image_id];
 
+    const bool volume_expansion = CanExpandVolumeDepth(src_image.info, new_image.info);
     const bool upload_is_authoritative =
-        BbSettings::Get().spider_man && UploadCoversExpandedLayers(src_image, new_image) &&
+        !volume_expansion && BbSettings::Get().spider_man &&
+        UploadCoversExpandedLayers(src_image, new_image) &&
         !buffer_cache.IsRegionGpuModified(new_image.info.guest_address, new_image.info.guest_size);
+    if (volume_expansion) {
+        new_image.usage = src_image.usage;
+        if (True(src_image.flags & ImageFlagBits::GpuModified)) {
+            RefreshImage(src_image);
+        }
+    }
     RefreshImage(new_image);
-    if (upload_is_authoritative && False(new_image.flags & ImageFlagBits::Dirty)) {
+    if (volume_expansion) {
+        // The upload supplies all slices, including the added ones. Preserve the shared slices
+        // from the old Vulkan image only when it contains newer GPU-written data.
+        if (src_image.SafeToDownload()) {
+            runtime.CopyImage(&src_image, &new_image);
+        }
+    } else if (upload_is_authoritative && False(new_image.flags & ImageFlagBits::Dirty)) {
         BbStats::image_expand_copy_bytes_saved.fetch_add(src_image.info.guest_size,
                                                          std::memory_order_relaxed);
     } else {
