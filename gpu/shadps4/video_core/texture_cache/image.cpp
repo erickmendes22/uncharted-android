@@ -314,6 +314,7 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
         const size_t first_barrier = barriers.size();
         u32 combined = 0;
         for (u32 mip : mips) {
+            const size_t mip_begin = barriers.size();
             for (u32 layer : layers) {
                 const auto subres_idx = mip * info.resources.layers + layer;
                 ASSERT(subres_idx < subresource_states.size());
@@ -358,6 +359,21 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
                     state.layout = dst_layout;
                     state.access_mask = dst_mask;
                     state.pl_stage = dst_stage;
+                }
+            }
+            if (merge_layers && mip_begin > first_barrier && barriers.size() == mip_begin + 1) {
+                auto& previous = barriers[mip_begin - 1];
+                const auto& current = barriers.back();
+                auto& range = previous.subresourceRange;
+                const auto& next = current.subresourceRange;
+                if (range.baseMipLevel + range.levelCount == next.baseMipLevel &&
+                    range.baseArrayLayer == next.baseArrayLayer &&
+                    range.layerCount == next.layerCount && previous.oldLayout == current.oldLayout &&
+                    previous.srcStageMask == current.srcStageMask &&
+                    previous.srcAccessMask == current.srcAccessMask) {
+                    ++range.levelCount;
+                    barriers.pop_back();
+                    ++combined;
                 }
             }
         }

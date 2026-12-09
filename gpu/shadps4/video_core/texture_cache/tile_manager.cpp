@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "bbport_settings.h"
+#include "bbport_toggles.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -305,7 +307,21 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
     const auto staging = runtime.GetStagingPool().Request(info.guest_size, MemoryType::DeviceLocal);
 
     scheduler.EndRendering();
-    runtime.FlushBarriers();
+    const bool host_upload =
+        BbSettings::Get().spider_man && in_buffer->mem_type == MemoryType::HostUncached;
+    if (host_upload) {
+        // Host staging becomes visible at queue submission. Track both GPU ranges, but
+        // leave unrelated image and buffer barriers queued until an operation needs them.
+        runtime.BeforeImageAccess();
+        if (runtime.IsBufferAccessed(in_buffer, in_offset, info.guest_size) ||
+            runtime.IsBufferAccessed(staging.buffer, staging.offset, info.guest_size, true)) {
+            runtime.FlushBarriers();
+        } else if (runtime.HasPendingBarriers()) {
+            BbStats::detile_barrier_flushes_saved.fetch_add(1, std::memory_order_relaxed);
+        }
+    } else {
+        runtime.FlushBarriers();
+    }
 
     const vk::DescriptorBufferInfo tiled_buffer_info{
         .buffer = in_buffer->Handle(),
@@ -323,6 +339,11 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
     RecordTilingDispatch(GetTilingPipeline(info, false), tiled_buffer_info, linear_buffer_info,
                          params_buffer_info, dim_x);
 
+    if (host_upload) {
+        runtime.AccessBuffer(in_buffer, in_offset, info.guest_size,
+                             vk::PipelineStageFlagBits2::eComputeShader,
+                             vk::AccessFlagBits2::eShaderRead);
+    }
     runtime.AccessBuffer(staging.buffer, staging.offset, info.guest_size,
                          vk::PipelineStageFlagBits2::eComputeShader,
                          vk::AccessFlagBits2::eShaderWrite);

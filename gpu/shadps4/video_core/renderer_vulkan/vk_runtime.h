@@ -67,9 +67,11 @@ public:
         u64 resume = 0;
     };
     void UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
-                     std::span<const vk::BufferImageCopy> upload_copies);
+                     std::span<const vk::BufferImageCopy> upload_copies,
+                     u64 staging_offset, u64 staging_size);
     void DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
-                       std::span<const vk::BufferImageCopy> download_copies);
+                       std::span<const vk::BufferImageCopy> download_copies,
+                       bool keep_general_layout = false);
 
     void CopyImage(VideoCore::Image* src, VideoCore::Image* dst);
     void CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
@@ -99,6 +101,10 @@ public:
     /// g2-arm64: image barriers are waiting for the next FlushBarriers.
     [[nodiscard]] bool HasImageBarriers() const noexcept {
         return !image_barriers.empty();
+    }
+
+    [[nodiscard]] bool HasPendingBarriers() const noexcept {
+        return HasImageBarriers() || bool(memory_barrier.srcStageMask);
     }
 
     /// bbport: runs before this thread changes image state (layouts, pending image
