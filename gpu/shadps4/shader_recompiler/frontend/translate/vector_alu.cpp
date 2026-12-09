@@ -5,6 +5,7 @@
 #include "shader_recompiler/frontend/translate/translate.h"
 #include "shader_recompiler/ir/attribute.h"
 #include "shader_recompiler/profile.h"
+#include "shader_recompiler/spider_man_bc6.h"
 #include <algorithm>
 #include <vector>
 #include <cstdlib>
@@ -2065,10 +2066,22 @@ u32 MovRelRange(u64 pgm_hash) {
 IR::U32 Translator::VMovRelSHelper(u32 src_vgprno, const IR::U32 m0) {
     // Read from VGPR0 by default when src_vgprno + m0 > num_allocated_vgprs
     IR::U32 src_val = ir.GetVectorReg<IR::U32>(IR::VectorReg::V0);
-    const u32 range = MovRelRange(info.pgm_hash);
+    u32 range = MovRelRange(info.pgm_hash);
+    u32 stride = 1;
+    if (info.pgm_hash == SpiderManBc6AdaptiveHash) {
+        // The verified BC6 encoder uses m0 = 3 * texel for the three interleaved color
+        // components (bases v0/v1/v2), and m0 = texel for the indices at base v48.
+        // A BC6 block has 16 texels. These bounds are independent of partition and input.
+        if (src_vgprno < 3) {
+            range = 46;
+            stride = 3;
+        } else if (src_vgprno == 48) {
+            range = 16;
+        }
+    }
     const u32 end = range ? std::min(runtime_info.props.num_allocated_vgprs, src_vgprno + range)
                           : runtime_info.props.num_allocated_vgprs;
-    for (u32 i = src_vgprno; i < end; i++) {
+    for (u32 i = src_vgprno; i < end; i += stride) {
         const IR::U1 cond = ir.IEqual(m0, ir.Imm32(i - src_vgprno));
         src_val =
             IR::U32{ir.Select(cond, ir.GetVectorReg<IR::U32>(IR::VectorReg::V0 + i), src_val)};
