@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <limits>
 #include "bbport_toggles.h"
 #include <algorithm>
 #include <bit>
@@ -43,6 +44,7 @@ constexpr bool FIRST_FIT_RING = false;
 constexpr u64 PREWARM_BLOCKS = 8;
 constexpr u64 LARGE_MIN_GRANULARITY = 64_KB;
 constexpr u64 BLOCK_SIZE = 16_MB;
+constexpr u64 UNLIMITED_RECLAIM = std::numeric_limits<u64>::max();
 
 u64 RoundAllocationSize(u64 size) {
     const u64 step = std::max(std::bit_floor(size) / 4, LARGE_MIN_GRANULARITY);
@@ -176,30 +178,36 @@ void StagingBufferPool::FreeDeferred(const StagingBufferRef& ref) {
 void StagingBufferPool::TickFrame() {
     ++frame;
     for (Ring& ring : rings) {
-        TrimRing(ring, RING_IDLE_FRAMES);
+        TrimRing(ring, RING_IDLE_FRAMES, UNLIMITED_RECLAIM);
     }
     for (auto& cache : large_caches) {
-        TrimLarge(cache, LARGE_IDLE_FRAMES);
+        TrimLarge(cache, LARGE_IDLE_FRAMES, UNLIMITED_RECLAIM);
     }
     PublishStats();
 }
 
-u64 StagingBufferPool::TrimForTexturePressure() {
+u64 StagingBufferPool::TrimForTexturePressure(u64 target_bytes) {
     constexpr u64 pressure_idle_frames = 120;
     u64 reclaimed = 0;
     for (auto& ring : rings) {
-        reclaimed += TrimRing(ring, pressure_idle_frames);
+        reclaimed += TrimRing(ring, pressure_idle_frames, target_bytes - reclaimed);
+        if (reclaimed >= target_bytes) {
+            return reclaimed;
+        }
     }
     for (auto& cache : large_caches) {
-        reclaimed += TrimLarge(cache, pressure_idle_frames);
+        reclaimed += TrimLarge(cache, pressure_idle_frames, target_bytes - reclaimed);
+        if (reclaimed >= target_bytes) {
+            return reclaimed;
+        }
     }
     return reclaimed;
 }
 
-u64 StagingBufferPool::TrimRing(Ring& ring, u64 idle_frames) {
+u64 StagingBufferPool::TrimRing(Ring& ring, u64 idle_frames, u64 target_bytes) {
     u64 reclaimed = 0;
     auto& blocks = ring.blocks;
-    for (size_t i = blocks.size(); i-- > 0;) {
+    for (size_t i = blocks.size(); reclaimed < target_bytes && i-- > 0;) {
         const Block& block = blocks[i];
         if (blocks.size() <= keep_blocks || frame - block.last_used_frame < idle_frames ||
             !scheduler.IsFree(block.buffer->LastTick())) {
@@ -219,10 +227,11 @@ u64 StagingBufferPool::TrimRing(Ring& ring, u64 idle_frames) {
     return reclaimed;
 }
 
-u64 StagingBufferPool::TrimLarge(std::vector<LargeBuffer>& cache, u64 idle_frames) {
+u64 StagingBufferPool::TrimLarge(std::vector<LargeBuffer>& cache, u64 idle_frames,
+                                u64 target_bytes) {
     u64 reclaimed = 0;
     std::erase_if(cache, [&](const LargeBuffer& entry) {
-        if (entry.held || frame - entry.last_used_frame < idle_frames ||
+        if (reclaimed >= target_bytes || entry.held || frame - entry.last_used_frame < idle_frames ||
             !scheduler.IsFree(entry.tick)) {
             return false;
         }

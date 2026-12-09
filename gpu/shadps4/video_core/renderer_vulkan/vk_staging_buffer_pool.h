@@ -49,8 +49,8 @@ public:
     /// Releases idle memory.
     void TickFrame();
 
-    /// Reclaim cold, completed allocations before evicting live textures.
-    u64 TrimForTexturePressure();
+    /// Reclaim cold, completed allocations up to the target, rounded to an allocation.
+    u64 TrimForTexturePressure(u64 target_bytes);
 
 private:
     struct Block {
@@ -76,8 +76,8 @@ private:
                                      VideoCore::MemoryType type);
     StagingBufferRef RequestLarge(u64 size, VideoCore::MemoryType type, bool deferred);
 
-    u64 TrimRing(Ring& ring, u64 idle_frames);
-    u64 TrimLarge(std::vector<LargeBuffer>& cache, u64 idle_frames);
+    u64 TrimRing(Ring& ring, u64 idle_frames, u64 target_bytes);
+    u64 TrimLarge(std::vector<LargeBuffer>& cache, u64 idle_frames, u64 target_bytes);
 
     void PublishStats() const;
 
