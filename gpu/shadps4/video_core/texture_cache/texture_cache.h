@@ -256,46 +256,70 @@ public:
         HTile,
     };
 
+    struct MetaDataInfo {
+        MetaType type;
+        u64 owner_uid;
+        u32 num_samples = 1;
+        u32 clear_mask = ~0u;
+        bool high_slices_dirty = false;
+
+        bool FullyCleared() const {
+            return clear_mask == ~0u && !high_slices_dirty;
+        }
+    };
+
+    std::optional<MetaDataInfo> GetMetaInfo(VAddr address) const {
+        std::scoped_lock lock{metadata_mutex};
+        const auto it = surface_metas.find(address);
+        if (it != surface_metas.end()) {
+            return it->second;
+        }
+        return std::nullopt;
+    }
+
     /// Returns meta type if the specified address is a metadata surface.
     std::optional<MetaType> IsMeta(VAddr address) const {
-        auto it = surface_metas.find(address);
-        if (it != surface_metas.end()) {
-            return it->second.type;
+        if (const auto meta = GetMetaInfo(address)) {
+            return meta->type;
         }
         return std::nullopt;
     }
 
     /// Returns true if a slice of the specified metadata surface has been cleared.
     bool IsMetaCleared(VAddr address, u32 slice) const {
-        const auto& it = surface_metas.find(address);
-        if (it != surface_metas.end()) {
-            return it.value().clear_mask & (1u << slice);
-        }
-        return false;
+        const auto meta = GetMetaInfo(address);
+        return meta && (slice < 32 ? (meta->clear_mask & (1u << slice)) != 0
+                                  : !meta->high_slices_dirty);
     }
 
     /// Clears all slices of the specified metadata surface.
     bool ClearMeta(VAddr address) {
+        std::scoped_lock lock{metadata_mutex};
         auto it = surface_metas.find(address);
-        if (it != surface_metas.end()) {
-            it.value().clear_mask = u32(-1);
-            return true;
+        if (it == surface_metas.end()) {
+            return false;
         }
-        return false;
+        it.value().clear_mask = ~0u;
+        it.value().high_slices_dirty = false;
+        return true;
     }
 
     /// Updates the state of a slice of the specified metadata surface.
     bool TouchMeta(VAddr address, u32 slice, bool is_clear) {
+        std::scoped_lock lock{metadata_mutex};
         auto it = surface_metas.find(address);
-        if (it != surface_metas.end()) {
-            if (is_clear) {
-                it.value().clear_mask |= 1u << slice;
-            } else {
-                it.value().clear_mask &= ~(1u << slice);
-            }
-            return true;
+        if (it == surface_metas.end()) {
+            return false;
         }
-        return false;
+        if (slice >= 32) {
+            // Only a full-surface clear confirms that every untracked slice is clear.
+            it.value().high_slices_dirty |= !is_clear;
+        } else if (is_clear) {
+            it.value().clear_mask |= 1u << slice;
+        } else {
+            it.value().clear_mask &= ~(1u << slice);
+        }
+        return true;
     }
 
     /// Runs the garbage collector.
@@ -464,10 +488,9 @@ private:
     std::atomic<u64> registry_generation{0};
     std::mutex samplers_mutex;
     std::mutex download_images_mutex;
-    struct MetaDataInfo {
-        MetaType type;
-        s32 clear_mask = -1;
-    };
+    void RebindMeta(VAddr& old_address, VAddr new_address, MetaDataInfo info);
+    void RemoveMetaLocked(VAddr address, u64 owner_uid);
+    mutable std::mutex metadata_mutex;
     tsl::robin_map<VAddr, MetaDataInfo> surface_metas;
 };
 

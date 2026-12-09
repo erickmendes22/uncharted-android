@@ -7,20 +7,39 @@
 
 namespace VideoCore {
 
-inline bool CanExpandVolumeDepth(const ImageInfo& current, const ImageInfo& requested) {
+inline bool SameVolumeTiling(const ImageInfo& current, const ImageInfo& requested) {
+    return current.pitch == requested.pitch && current.tile_mode == requested.tile_mode &&
+           current.array_mode == requested.array_mode && current.alt_tile == requested.alt_tile &&
+           current.bank_swizzle == requested.bank_swizzle &&
+           current.props.is_block == requested.props.is_block &&
+           current.props.is_pow2 == requested.props.is_pow2 &&
+           current.props.is_tiled == requested.props.is_tiled;
+}
+
+constexpr Extent3D VolumeCopyExtent(Extent3D source, Extent3D destination, u32 mip) {
+    return {
+        std::max(std::min(source.width, destination.width) >> mip, 1u),
+        std::max(std::min(source.height, destination.height) >> mip, 1u),
+        std::max(std::min(source.depth, destination.depth) >> mip, 1u),
+    };
+}
+
+inline bool CanCopyVolumeAlias(const ImageInfo& current, const ImageInfo& requested) {
     if (!current.props.is_volume || !requested.props.is_volume || current.props.is_depth ||
         requested.props.is_depth || current.guest_address != requested.guest_address ||
         current.pixel_format != requested.pixel_format || current.type != requested.type ||
-        current.size.width != requested.size.width || current.size.height != requested.size.height ||
-        current.size.depth == 0 || current.size.depth >= requested.size.depth ||
+        current.size.depth == 0 || requested.size.depth == 0 ||
         current.resources != SubresourceExtent{} || requested.resources != SubresourceExtent{} ||
         current.num_samples != 1 || requested.num_samples != 1 ||
-        current.num_bits != requested.num_bits || current.pitch != requested.pitch ||
-        current.tile_mode != requested.tile_mode || current.array_mode != requested.array_mode ||
-        current.alt_tile != requested.alt_tile || current.bank_swizzle != requested.bank_swizzle ||
-        current.props.is_block != requested.props.is_block ||
-        current.props.is_pow2 != requested.props.is_pow2 ||
-        current.props.is_tiled != requested.props.is_tiled) {
+        current.num_bits != requested.num_bits || !SameVolumeTiling(current, requested)) {
+        return false;
+    }
+
+    const auto common = VolumeCopyExtent(current.size, requested.size, 0);
+    if (current.props.is_block &&
+        ((current.size.width != requested.size.width && common.width % 4 != 0) ||
+         (current.size.height != requested.size.height && common.height % 4 != 0))) {
+        // A partial BC block must end at the image edge on both sides of the copy.
         return false;
     }
 
@@ -31,10 +50,6 @@ inline bool CanExpandVolumeDepth(const ImageInfo& current, const ImageInfo& requ
            src.height == dst.height && src.size != 0 && src.size == current.guest_size &&
            dst.size == requested.guest_size &&
            u64(src.size) * requested.size.depth == u64(dst.size) * current.size.depth;
-}
-
-constexpr u32 VolumeCopyDepth(u32 source_depth, u32 destination_depth, u32 mip) {
-    return std::max(std::min(source_depth, destination_depth) >> mip, 1u);
 }
 
 } // namespace VideoCore

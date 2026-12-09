@@ -246,12 +246,22 @@ IR::Inst* FindSharpSource(IR::Inst* handle) {
     return handle;
 }
 
+static IR::Value UnwrapSharpLane(IR::Value value) {
+    while (auto* inst = value.TryInst()) {
+        if (inst->GetOpcode() != IR::Opcode::ReadFirstLane) {
+            break;
+        }
+        value = inst->Arg(0);
+    }
+    return value;
+}
+
 void MarkReadConstBufferSharpSources(const SharpReference& sharp) {
     // In cases of bindless sharp fetches mark all producer instructions
     // so the extended userdata flattening pass will include them.
     for (size_t i = 0; i < sharp.num_dwords; i++) {
         IR::Inst* source = sharp.dwords[i].TryInst();
-        if (!source) {
+        if (!source || source->GetOpcode() == IR::Opcode::UndefU32) {
             continue;
         }
         ASSERT(IsSharpSource(source));
@@ -271,11 +281,7 @@ void DiscoverBufferSharp(IR::Block& block, IR::Inst& inst, ResourceDiscoveryList
     // Gather V# dwords
     vsharp.num_dwords = handle->NumArgs();
     for (size_t i = 0; i < handle->NumArgs(); ++i) {
-        vsharp.dwords[i] = handle->Arg(i);
-        if (auto* inst = vsharp.dwords[i].TryInst();
-            inst && inst->GetOpcode() == IR::Opcode::ReadFirstLane) {
-            vsharp.dwords[i] = inst->Arg(0);
-        }
+        vsharp.dwords[i] = UnwrapSharpLane(handle->Arg(i));
     }
 
     // Attempt to "see through" various V# access patterns and have binding reproduce them
@@ -283,7 +289,7 @@ void DiscoverBufferSharp(IR::Block& block, IR::Inst& inst, ResourceDiscoveryList
         vsharp.post_op = SharpFetchPostOp::OffsetByProgramBase;
         vsharp.dwords[0] = dword0;
         vsharp.dwords[1] = IR::Value{0U};
-    } else if (auto [dword1, mask, found] = CheckStridePatchPattern(handle->Arg(1)); found) {
+    } else if (auto [dword1, mask, found] = CheckStridePatchPattern(vsharp.dwords[1]); found) {
         vsharp.post_op = SharpFetchPostOp::BitwiseOrDw1WithImm;
         vsharp.post_op_data.dw1_mask = mask;
         vsharp.dwords[1] = dword1;
@@ -301,11 +307,11 @@ void DiscoverImageSharp(IR::Block& block, IR::Inst& inst, ResourceDiscoveryList&
     // Gather T# dwords
     IR::Inst* tsharp_low = image_handle->Arg(0).Inst();
     for (size_t i = 0; i < tsharp_low->NumArgs(); ++i) {
-        tsharp.dwords[tsharp.num_dwords++] = tsharp_low->Arg(i);
+        tsharp.dwords[tsharp.num_dwords++] = UnwrapSharpLane(tsharp_low->Arg(i));
     }
     if (auto tsharp_high = image_handle->Arg(1).TryInst()) {
         for (size_t i = 0; i < tsharp_high->NumArgs(); ++i) {
-            tsharp.dwords[tsharp.num_dwords++] = tsharp_high->Arg(i);
+            tsharp.dwords[tsharp.num_dwords++] = UnwrapSharpLane(tsharp_high->Arg(i));
         }
     }
 
@@ -327,7 +333,7 @@ void DiscoverImageSharp(IR::Block& block, IR::Inst& inst, ResourceDiscoveryList&
     const IR::Inst* sampler = inst.Arg(1).Inst();
     auto& ssharp = resource.sharps[1];
     for (size_t i = 0; i < sampler->NumArgs(); ++i) {
-        ssharp.dwords[ssharp.num_dwords++] = sampler->Arg(i);
+        ssharp.dwords[ssharp.num_dwords++] = UnwrapSharpLane(sampler->Arg(i));
     }
     if (auto [ssharp_dw0, tsharp_dw3, found] = CheckDisableAnisoLod0Pattern(ssharp.dwords[0]);
         found) {
