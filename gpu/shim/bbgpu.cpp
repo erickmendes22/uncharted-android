@@ -258,10 +258,13 @@ static void StartProfileWriter() {
 extern "C" int bbgpu_init(const BbGpuConfig* config) {
     BbSettings::Load();
     auto& settings = BbSettings::Get();
-    settings.spider_man = config->spider_man != 0;
-    if (settings.spider_man) {
+    settings.spider_man = config->game_profile == BB_PROFILE_SPIDERMAN;
+    settings.elden_ring = config->game_profile == BB_PROFILE_ELDEN_RING;
+    if (settings.spider_man || settings.elden_ring) {
         settings.upscaler = BbSettings::UpscalerOff;
         settings.object_motion = false;
+    }
+    if (settings.spider_man) {
 #ifdef _WIN32
         if (!std::getenv("BB_READBACK_LINEAR")) _putenv_s("BB_READBACK_LINEAR", "1");
 #else

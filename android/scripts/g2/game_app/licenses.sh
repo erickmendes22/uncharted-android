@@ -19,7 +19,9 @@ section() { # <title> <file> [lines]
     if [ -n "${3:-}" ]; then sed -n "$3p" "$2"; else cat "$2"; fi
 }
 {
-    if [ "${SPIDER_MAN:-0}" = 1 ]; then
+    if [ "${ELDEN_RING:-0}" = 1 ]; then
+        echo "Elden Ring Daedalus, based on Spider-Man Daedalus, Uncharted Android and uncharted_pc."
+    elif [ "${SPIDER_MAN:-0}" = 1 ]; then
         echo "Spider-Man Daedalus, based on Uncharted Android (revvv991) and uncharted_pc (Supermedo)."
     else
         echo "uncharted_pc for Android (uncharted-android)."
@@ -28,7 +30,11 @@ section() { # <title> <file> [lines]
     echo "(GPL-2.0-or-later). Source: the uncharted-android repository with its FEX and Mesa patches."
     section "uncharted_pc, uncharted-android, shadPS4 - GNU General Public License v2" "$PORT/LICENSE"
     section "LSFG: Eden, lsfg-vk, ARMSX2, RedVorteX Android integration - GNU GPL v3 or later" "$PORT/LICENSE.GPL-3.0"
-    for license in "$WORK"/orbis-pkg/LICENSE*; do [ ! -f "$license" ] || section "orbis PKG utility (videobitva/orbis)" "$license"; done
+    if [ "${ELDEN_RING:-0}" != 1 ]; then
+        for license in "$WORK"/orbis-pkg/LICENSE*; do
+            [ ! -f "$license" ] || section "orbis PKG utility (videobitva/orbis)" "$license"
+        done
+    fi
     section "FEXCore - MIT" "$FEX/LICENSE"
     section "fmt (FEX) - MIT" "$FEX/External/fmt/LICENSE"
     section "xxHash - BSD-2-Clause" "$FEX/External/xxhash/LICENSE"

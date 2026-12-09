@@ -22,6 +22,12 @@ BOOT_PATHS = (
     "asset_archive/dag",
     "sce_discmap.plt",
 )
+ELDEN_RING_BOOT_PATHS = (
+    "eboot.bin",
+    "sce_sys/param.sfo",
+    "sce_module/libc.prx",
+    "sce_module/libSceFios2.prx",
+)
 EXECUTABLE_EXTENSIONS = {".elf", ".self", ".prx", ".sprx"}
 SFO_FIELDS = {"TITLE", "TITLE_ID", "CONTENT_ID", "APP_VER", "VERSION"}
 SFO_PATH = "sce_sys/param.sfo"
@@ -67,7 +73,7 @@ def fingerprint(path):
     return digest.hexdigest(), formats.get(first_chunk[:4], "desconhecido")
 
 
-def inventory(root, output=None):
+def inventory(root, output=None, reference_paths=BOOT_PATHS):
     files = []
     errors = []
     skipped_links = []
@@ -115,7 +121,7 @@ def inventory(root, output=None):
     return {
         "versao_manifesto": 1,
         "metadados": metadata,
-        "arquivos_de_referencia": {name: name in present for name in BOOT_PATHS},
+        "arquivos_de_referencia": {name: name in present for name in reference_paths},
         "total_arquivos": len(files),
         "total_bytes": sum(item["bytes"] for item in files),
         "arquivos": files,
@@ -162,6 +168,10 @@ def main():
     parser.add_argument("pasta", type=Path, help="pasta extraída do jogo")
     parser.add_argument("-o", "--saida", type=Path, help="arquivo JSON de saída (padrão: terminal)")
     parser.add_argument(
+        "--jogo", choices=("spiderman", "elden-ring"), default="spiderman",
+        help="seleciona os arquivos de referência do port",
+    )
+    parser.add_argument(
         "--imports", action="store_true",
         help="inspeciona imports do eboot e dos módulos usando o código-fonte da base",
     )
@@ -171,7 +181,8 @@ def main():
         parser.error(f"pasta inacessível ou inexistente: {args.pasta}")
     output = args.saida.expanduser().resolve() if args.saida else None
 
-    report = inventory(root, output)
+    reference_paths = ELDEN_RING_BOOT_PATHS if args.jogo == "elden-ring" else BOOT_PATHS
+    report = inventory(root, output, reference_paths)
     if args.imports:
         try:
             from link_modules import module

@@ -1341,7 +1341,8 @@ int main(int argc, char **argv) {
     runtime_memory_reserve();
     runtime_thread_tcb_offset();
 #endif
-    int cpu_only = 0, strict_imports = 0, list_missing = 0, uncharted_fixes = 1;
+    int cpu_only = 0, strict_imports = 0, list_missing = 0;
+    BbGameProfile game_profile = BB_PROFILE_UNCHARTED;
     unsigned timeout_seconds = 10;
     const char *content_profile=NULL, *app0=NULL, *user_dir=NULL, *patch_file=NULL, *guest_argv_file=NULL;
     for (int i = 2; i < argc; ++i) {
@@ -1350,8 +1351,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--list-missing")) list_missing = 1;
         else if (!strcmp(argv[i], "--game-profile") && i+1<argc) {
             const char *profile = argv[++i];
-            if (!strcmp(profile, "spiderman")) uncharted_fixes = 0;
-            else if (!strcmp(profile, "uncharted")) uncharted_fixes = 1;
+            if (!strcmp(profile, "spiderman")) game_profile = BB_PROFILE_SPIDERMAN;
+            else if (!strcmp(profile, "elden-ring")) game_profile = BB_PROFILE_ELDEN_RING;
+            else if (!strcmp(profile, "uncharted")) game_profile = BB_PROFILE_UNCHARTED;
             else fail("unknown game profile");
         }
         else if (!strcmp(argv[i], "--content-profile") && i+1<argc) content_profile=argv[++i];
@@ -1363,12 +1365,16 @@ int main(int argc, char **argv) {
         else { fprintf(stderr, "Unknown option: %s\n", argv[i]); return 1; }
     }
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s boot.bin [--cpu-only] [--strict-imports] [--list-missing] [--game-profile uncharted|spiderman] [--content-profile file] [--app0 dir] [--user dir] [--patches file] [--guest-argv file] [--timeout seconds] | --vulkan-only\n", argv[0]);
+        fprintf(stderr, "Usage: %s boot.bin [--cpu-only] [--strict-imports] [--list-missing] [--game-profile uncharted|spiderman|elden-ring] [--content-profile file] [--app0 dir] [--user dir] [--patches file] [--guest-argv file] [--timeout seconds] | --vulkan-only\n", argv[0]);
         return 1;
     }
+    const int uncharted_fixes = game_profile == BB_PROFILE_UNCHARTED;
+    const char *profile_title = "Uncharted";
+    if (game_profile == BB_PROFILE_SPIDERMAN) profile_title = "Spider-Man";
+    if (game_profile == BB_PROFILE_ELDEN_RING) profile_title = "Elden Ring";
     runtime_memory_use_ps4_flexible_base(!uncharted_fixes);
 #ifdef BB_SDL_MAIN
-    printf("%s Daedalus | diagnostics\n",uncharted_fixes ? "Uncharted" : "Spider-Man");
+    printf("%s Daedalus | diagnostics\n", profile_title);
 #endif
     if (content_profile) {
         FILE *profile=fopen(content_profile,"rb");
@@ -1549,16 +1555,16 @@ int main(int argc, char **argv) {
     fclose(f);
     if (!cpu_only) {
         char title[128], serial[16]="UNKNOWN", sfo[4096];
-        snprintf(title,sizeof(title),"%s",uncharted_fixes ? "Uncharted Collection" : "Spider-Man");
+        snprintf(title,sizeof(title),"%s",uncharted_fixes ? "Uncharted Collection" : profile_title);
         uint32_t attributes=0;
         snprintf(sfo,sizeof(sfo),"%s/sce_sys/param.sfo",app0 ? app0 : ".");
         sfo_value(sfo,"TITLE",title,sizeof(title),NULL);
-        if (uncharted_fixes) sfo_value(sfo,"TITLE_ID",serial,sizeof(serial),NULL);
-        else snprintf(serial,sizeof(serial),"spiderman");
+        if (game_profile == BB_PROFILE_SPIDERMAN) snprintf(serial,sizeof(serial),"spiderman");
+        else sfo_value(sfo,"TITLE_ID",serial,sizeof(serial),NULL);
         sfo_value(sfo,"ATTRIBUTE",NULL,0,&attributes);
         uint64_t sdk=0;
         if (procparam) memcpy(&sdk,image+procparam+16,8); /* procparam: size, magic, count, sdk_version */
-        BbGpuConfig gpu={title,serial,user_dir ? user_dir : "user",(uint32_t)sdk,attributes,1920,1080,!uncharted_fixes};
+        BbGpuConfig gpu={title,serial,user_dir ? user_dir : "user",(uint32_t)sdk,attributes,1920,1080,game_profile};
         gpu_enabled=1; /* page tracking starts while the rasterizer registers guest memory */
         if (bbgpu_init(&gpu)) fail("GPU initialization failed");
         printf("GPU: window and Vulkan presenter ready; SDK 0x%08x, %u HLE symbols\n",(unsigned)sdk,bbgpu_symbol_count());

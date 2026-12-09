@@ -2,7 +2,7 @@ name: Android APK
 
 on:
   push:
-    branches: [main, android-ui-runtime-pending-xml]
+    branches: [main, android-ui-runtime-pending-xml, elden-ring-daedalus-android]
     paths-ignore: ['**/*.md']
   workflow_dispatch:
 
@@ -20,6 +20,7 @@ jobs:
     env:
       WORK: ${{ github.workspace }}/.android-work
       APP_ID: com.daedalus.uncharted
+      ELDEN_RING: ${{ github.ref_name == 'elden-ring-daedalus-android' && '1' || '0' }}
       CMAKE_BUILD_PARALLEL_LEVEL: '2'
       KEYSTORE_PASS: pass:android
     steps:
@@ -59,7 +60,7 @@ jobs:
       - name: Prepare development signing key
         shell: bash
         run: base64 --decode .github/android/development-key.base64 > "$KEYSTORE"
-      - name: Build Uncharted Android
+      - name: Build Android APK
         shell: bash
         run: |
           mkdir -p "$WORK"
@@ -102,28 +103,44 @@ jobs:
           ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 "$RUNNER_TEMP/audio-lifetime-test" > "$RUNNER_TEMP/audio-lifetime.log"
           tail -1 "$RUNNER_TEMP/audio-lifetime.log"
       - name: Verify APK and record source revision
+        id: apk
         shell: bash
         run: |
           mkdir -p dist
-          apk="$WORK/apk/uncharted-android.apk"
+          if [ "$ELDEN_RING" = 1 ]; then
+            apk="$WORK/apk/elden-ring-android.apk"
+            package=com.daedalus.eldenring
+            label='Elden Ring Daedalus'
+            version=$(cat android/ELDEN_RING_VERSION)
+            code=100100
+            artifact="Elden-Ring-Daedalus-$version"
+          else
+            apk="$WORK/apk/uncharted-android.apk"
+            package=com.daedalus.uncharted
+            label='Uncharted Daedalus'
+            version=0.2.5
+            code=100205
+            artifact="Uncharted-Daedalus-$version"
+          fi
           "$SDK/build-tools/35.0.1/apksigner" verify --verbose --print-certs "$apk" > dist/signature.txt
           "$SDK/build-tools/35.0.1/aapt2" dump badging "$apk" > dist/package.txt
           "$SDK/build-tools/35.0.1/aapt2" dump xmltree "$apk" --file AndroidManifest.xml > dist/manifest.txt
           grep -q "appCategory" dist/manifest.txt
           grep -q "isGame" dist/manifest.txt
           grep -q "android.game_mode_config" dist/manifest.txt
-          grep -q "package: name='com.daedalus.uncharted'" dist/package.txt
-          grep -q "application-label:'Uncharted Daedalus'" dist/package.txt
-          grep -q "versionName='0.2.5'" dist/package.txt
-          grep -q "versionCode='100205'" dist/package.txt
+          grep -Fq "package: name='$package'" dist/package.txt
+          grep -Fq "application-label:'$label'" dist/package.txt
+          grep -Fq "versionName='$version'" dist/package.txt
+          grep -Fq "versionCode='$code'" dist/package.txt
           grep -q "native-code: 'arm64-v8a'" dist/package.txt
-          cp "$apk" dist/Uncharted-Daedalus-0.2.5.apk
+          cp "$apk" "dist/$artifact.apk"
+          echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
           git rev-parse HEAD > dist/source-commit.txt
           sha256sum dist/*.apk > dist/SHA256SUMS
       - name: Upload installable APK
         uses: actions/upload-artifact@v4
         with:
-          name: Uncharted-Daedalus-0.2.5
+          name: ${{ steps.apk.outputs.artifact }}
           path: dist/
           if-no-files-found: error
           retention-days: 30

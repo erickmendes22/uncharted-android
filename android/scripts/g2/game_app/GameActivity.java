@@ -78,7 +78,15 @@ public class GameActivity extends SDLActivity {
     private static String gameOf(String bootImage) {
         File parent = new File(bootImage).getParentFile();
         String name = parent != null ? parent.getName() : "";
-        return name.equals("u2") || name.equals("u3") || name.equals("spiderman") ? name : "u1";
+        switch (name) {
+        case "u2":
+        case "u3":
+        case "spiderman":
+        case "elden-ring":
+            return name;
+        default:
+            return "u1";
+        }
     }
 
     /** U2's or U3's arguments made from U1's: the boot image and content profile from files/u2 or
@@ -115,8 +123,12 @@ public class GameActivity extends SDLActivity {
         if (!guest.isEmpty()) {
             loadexec.renameTo(new File(d, "loadexec-last.txt"));
             String exe = new File(guest.get(0)).getName().toLowerCase(Locale.ROOT);
-            boolean spiderman = !selectedArgs.isEmpty() && gameOf(selectedArgs.get(0)).equals("spiderman");
-            game = spiderman ? "spiderman" : exe.startsWith("big2") ? "u2" : exe.startsWith("big3") ? "u3" : "u1";
+            String selected = selectedArgs.isEmpty() ? "u1" : gameOf(selectedArgs.get(0));
+            if (selected.equals("spiderman") || selected.equals("elden-ring")) {
+                game = selected;
+            } else {
+                game = exe.startsWith("big2") ? "u2" : exe.startsWith("big3") ? "u3" : "u1";
+            }
             // The menu starts U2 and U3 with "eboot.bin ispartofuccollection"; in that mode U2
             // stays on a gray loading screen (2026-10-21, not understood yet). They start as on
             // their own instead: the path only (loadexec-last.txt keeps the whole request).
@@ -154,7 +166,7 @@ public class GameActivity extends SDLActivity {
             // on a PC): the camera velocity pass, the first compute after the lit scene, the
             // first draw into the display buffer. Without them the port never finds the scene and
             // FSR 3.1 / TAA stay off whatever the panel says. env.txt may override them.
-            if (!game.equals("spiderman")) {
+            if (!game.equals("spiderman") && !game.equals("elden-ring")) {
                 Os.setenv("BB_VELOCITY_PS", "f4b18264", false);
                 Os.setenv("BB_UPSCALE_BEFORE_CS", "aec539f0", false);
                 Os.setenv("BB_HUDLESS_PS", "484cdbf5", false);
