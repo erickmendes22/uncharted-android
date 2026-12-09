@@ -176,11 +176,18 @@ public:
         vk::PipelineStageFlags2 pl_stage = vk::PipelineStageFlagBits2::eAllCommands;
         vk::AccessFlags2 access_mask = vk::AccessFlagBits2::eNone;
         vk::ImageLayout layout = vk::ImageLayout::eUndefined;
+
+        bool operator==(const State&) const = default;
+    };
+    struct MipState {
+        State uniform;
+        // Populated only when individual layers of this mip differ.
+        std::vector<State> layers;
     };
     struct BackingImage {
         UniqueImage image;
         State state;
-        std::vector<State> subresource_states;
+        std::vector<MipState> subresource_states;
         boost::container::small_vector<ImageViewInfo, 4> image_view_infos;
         boost::container::small_vector<ImageViewId, 4> image_view_ids;
         u32 last_view = 0; ///< bbport: index of the view FindView returned last
