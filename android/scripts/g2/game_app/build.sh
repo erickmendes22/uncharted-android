@@ -58,6 +58,20 @@ cp "$HERE/../../../localization/strings.json" "$W/assets/translations.json"
 mkdir -p "$W/res/drawable"
 cp -r "$HERE/res/". "$W/res/"
 if [ -n "$ASSETS_DIR" ]; then cp -r "$ASSETS_DIR"/. "$W/assets/"; fi
+if [ "$SPIDER_MAN" = 1 ] && [ -n "${SPIDER_AOT_TOOLCHAIN:-}" ]; then
+    mkdir -p "$W/assets/spider-aot"
+    cp -r "$SPIDER_AOT_TOOLCHAIN"/{bundle,licenses,VERSION,README-ANDROID.md} "$W/assets/spider-aot/"
+    cp "$SPIDER_AOT_TOOLCHAIN/libbbrecomp.so" "$W/lib/arm64-v8a/"
+    cp "$HERE/../../../../src/spider_aot/LICENSE.upstream" "$W/assets/spider-aot/licenses/runtime-LICENSE.txt"
+    cat >> "$W/assets/licenses.txt" <<'NOTICE'
+
+ARM64 compiler (bb-recomp 1.3.0)
+Original author: ducvd89
+Source: https://github.com/ducvd89/Bloodborne-android-rebuild-tool
+License: GPL-3.0-or-later. Notices are in assets/spider-aot/licenses.
+AOT CPU runtime source: https://github.com/ducvd89/Bloodborne-Android/tree/b6d4cfb6972c84d4029f54765406ec143df3c30e
+NOTICE
+fi
 if [ "$SPIDER_MAN" != 1 ]; then
     if [ ! -f "$W/assets/art/collection.png" ]; then bash "$HERE/../../fetch_art.sh" "$W/assets"; fi
     cp "$W/assets/art/collection.png" "$W/res/drawable/collection.jpg"
@@ -75,6 +89,11 @@ for lib in "$BUILD/libmain.so" "$BUILD/libbbgpu.so" "$BUILD/libbbprepare.so" "$D
            "$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"; do
     "$STRIP" -o "lib/arm64-v8a/$(basename "$lib")" "$lib"
 done
+if [ "$SPIDER_MAN" = 1 ] && [ -n "${SPIDER_AOT_TOOLCHAIN:-}" ]; then
+    for lib in "$BUILD/libmain_aot.so" "$BUILD/libbbcpu.so"; do
+        "$STRIP" -o "lib/arm64-v8a/$(basename "$lib")" "$lib"
+    done
+fi
 # Diagnostics: EXTRA_LIBS=".../libVkLayer_khronos_validation.so" (the layer is looked up in the app's lib/;
 # enabled by BB_VK_VALIDATION=1).
 # Stripped as the others: the NDK's CMake toolchain builds with -g (debug info with the build's paths).

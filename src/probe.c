@@ -61,6 +61,10 @@ static uint64_t module_count;
 static int entered_game;
 static int gpu_enabled;
 int vulkan_smoke(void);
+#ifdef BB_SPIDER_AOT
+void guest_cpu_code(uintptr_t base, size_t size);
+void spider_aot_register_libc(uint64_t offset, uint64_t size);
+#endif
 
 static void fail(const char *message) { fprintf(stderr, "ERROR: %s\n", message); exit(1); }
 static uint64_t read64(FILE *f) {
@@ -1593,7 +1597,9 @@ int main(int argc, char **argv) {
         memcpy(image + relocs[i].target, &value, 8);
     }
     if (patch_file) apply_patches(patch_file, segments, ns, relocs, nr);
+#ifndef BB_SPIDER_AOT
     install_guest_hooks(segments, ns);
+#endif
     if (uncharted_fixes) {
         uint64_t image_end=0;
         for (uint64_t s=0;s<ns;++s) if (segments[s].address+segments[s].size>image_end) image_end=segments[s].address+segments[s].size;
@@ -1616,6 +1622,12 @@ int main(int argc, char **argv) {
             executable_entry = 1;
     }
     if (!executable_entry) fail("entry is not executable");
+#ifdef BB_SPIDER_AOT
+    guest_cpu_code((uintptr_t)image,size);
+    guest_cpu_code((uintptr_t)traps,round_page((import_count+1)*32));
+    if (native_libc && module_count)
+        spider_aot_register_libc(modules[0].base,modules[0].size);
+#endif
     printf("Mapped %" PRIu64 " bytes, %" PRIu64 " segments; applied %" PRIu64 " relocations\n", size, ns, nr);
     printf("Guest image at %p\n", (void *)image);
     if (native_libc) {

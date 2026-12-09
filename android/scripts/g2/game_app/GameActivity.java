@@ -26,6 +26,9 @@ import org.libsdl.app.SDLActivity;
 public class GameActivity extends SDLActivity {
     @Override protected void attachBaseContext(android.content.Context base) {super.attachBaseContext(AppLanguage.attach(base));}
     private boolean gameReady;
+
+    /** AOT uses a separate process so the Vulkan bridge resolves this loader's runtime symbols. */
+    public static class Aot extends GameActivity {}
     private void gameState(boolean loading,int mode) {
         if(android.os.Build.VERSION.SDK_INT>=33)try{
             android.app.GameManager manager=getSystemService(android.app.GameManager.class);
@@ -178,6 +181,11 @@ public class GameActivity extends SDLActivity {
             }
             // The selected locale must reach Orbis, not just Android/ImGui. Set after
             // old per-game environment files so their stale defaults cannot force English.
+            if (this instanceof Aot) {
+                Os.setenv("BB_AOT", SpiderAot.library(this).getAbsolutePath(), true);
+                Os.setenv("BB_AOT_MISS_LOG", SpiderAot.missLog(this).getAbsolutePath(), true);
+                Os.setenv("BB_READBACK_LINEAR", "1", true);
+            }
             Os.setenv("BB_LANGUAGE",Integer.toString(GameLanguage.id(AppLanguage.code(),android.content.res.Resources.getSystem().getConfiguration().getLocales().get(0))),true);
         } catch (Exception e) {
             throw new RuntimeException(e);
@@ -190,7 +198,7 @@ public class GameActivity extends SDLActivity {
         // libbbgpu.so is not loaded on its own: its runtime_* imports live in libmain.so, which
         // loads it as a dependency (the bionic linker looks them up in that load group's root).
         return new String[] {"c++_shared", "SDL3", "avutil", "swresample", "swscale", "avcodec", "avformat",
-                             "main"};
+                             this instanceof Aot ? "main_aot" : "main"};
     }
 
     @Override
@@ -204,6 +212,7 @@ public class GameActivity extends SDLActivity {
         Intent i = new Intent(this, Restart.class);
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         i.putExtra("pid", Process.myPid());
+        i.putExtra("aot", this instanceof Aot);
         startActivity(i);
     }
 
@@ -224,7 +233,7 @@ public class GameActivity extends SDLActivity {
                     }
                 }
             }
-            Intent i = new Intent(this, GameActivity.class);
+            Intent i = new Intent(this, getIntent().getBooleanExtra("aot", false) ? Aot.class : GameActivity.class);
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
             startActivity(i);
             finish();

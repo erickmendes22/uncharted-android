@@ -349,6 +349,23 @@ if (ANDROID)
     endforeach()
     # runtime_restart: SDL's JNI environment and activity (the app restarts itself)
     target_link_libraries(main PRIVATE PkgConfig::SDL3)
+    option(BB_SPIDER_AOT_ANDROID "Build Spider-Man's native AOT loader" OFF)
+    if (BB_SPIDER_AOT_ANDROID)
+        enable_language(ASM)
+        add_library(bbcpu SHARED ../src/spider_aot/guest_cpu_aot.cpp
+            ../src/spider_aot/guest_cpu_native.cpp ../src/spider_aot/host_call_arm64.S)
+        target_compile_definitions(bbcpu PRIVATE guest_cpu_init=spider_aot_init
+            guest_context_get=spider_aot_context_get guest_context_set=spider_aot_context_set
+            guest_cpu_return_address=spider_aot_return_address)
+        target_compile_options(bbcpu PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-march=armv8.2-a>)
+        target_link_libraries(bbcpu PRIVATE dl atomic m)
+        add_library(main_aot SHARED ../src/probe.c ${BB_RUNTIME}
+            ../src/guest_cpu_spider_aot.cpp ../src/vulkan_smoke.c)
+        target_compile_definitions(main_aot PRIVATE BB_SDL_MAIN BB_SPIDER_AOT)
+        set_target_properties(main_aot PROPERTIES C_STANDARD 11 C_EXTENSIONS ON CXX_STANDARD 20)
+        target_include_directories(main_aot PRIVATE .. ../src)
+        target_link_libraries(main_aot PRIVATE bbgpu bbcpu atrac9 Vulkan::Vulkan PkgConfig::SDL3 dl atomic m log)
+    endif()
     # The app's launcher: the game files from the user's dump (scripts/prepare.py and
     # link_modules.py in C), without loading the game's libraries.
     add_library(bbprepare SHARED ../src/game_prepare.c ../src/game_prepare_jni.c)

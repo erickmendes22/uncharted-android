@@ -31,6 +31,11 @@
             android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
             android:screenOrientation="sensorLandscape" android:launchMode="singleInstance"
             android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation" />
+        <activity android:name="dev.unchartedg2.game.GameActivity$Aot" android:exported="false"
+            android:process=":aot" android:taskAffinity="com.daedalus.uncharted.game"
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
+            android:screenOrientation="sensorLandscape" android:launchMode="singleInstance"
+            android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation" />
         <!-- Restarts the game (sceSystemServiceLoadExec, the port's "apply and restart") once
              the old game process has ended: a process of its own, a black screen meanwhile. -->
         <activity android:name="dev.unchartedg2.game.GameActivity$Restart" android:exported="false"
