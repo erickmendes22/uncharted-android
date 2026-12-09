@@ -14,7 +14,8 @@
 # the port and the APK are rebuilt on every run.
 # The resolution recipes (scripts/g2/recipes, no bytes of the game) go into the APK as assets.
 # KEYSTORE, KEYSTORE_PASS: the signing key; by default a debug key made in WORK.
-# Result: WORK/apk/uncharted-android.apk.
+# With ELDEN_RING=1 the standalone APK is WORK/apk/elden-ring-android.apk.
+# Otherwise the result is WORK/apk/uncharted-android.apk.
 set -euo pipefail
 HERE=$(cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(cd -- "$HERE/../.." && pwd)
@@ -22,6 +23,7 @@ export WORK=${WORK:?WORK=<directory for the sources and the builds>}
 export NDK=${NDK:-$HOME/android/android-ndk-r30}
 SDK=${SDK:-$HOME/android/sdk}
 APP_ID=${APP_ID:-dev.unchartedandroid}
+export ELDEN_RING=${ELDEN_RING:-0}
 PATCHES=$HERE/port-arm64/patches
 
 # The pinned sources (android_deps.sh pins the renderer's dependencies).
@@ -112,13 +114,20 @@ DEPS=$WORK/deps OUT=$WORK/build FEX_SOURCE_DIR=$WORK/fex FEX_BUILD_DIR=$WORK/fex
     { grep -E 'error|FAILED' "$WORK/port.log" | head -20; exit 1; }
 grep -A2 'libadrenotools not found' "$WORK/port.log" || true
 
-echo "== PKG installer"
-bash "$HERE/build_pkg.sh" > "$WORK/pkg.log" 2>&1 || { tail -40 "$WORK/pkg.log"; exit 1; }
+APK=uncharted-android.apk
+PKG_LIB=
+if [ "$ELDEN_RING" = 1 ]; then
+    APK=elden-ring-android.apk
+else
+    echo "== PKG installer"
+    bash "$HERE/build_pkg.sh" > "$WORK/pkg.log" 2>&1 || { tail -40 "$WORK/pkg.log"; exit 1; }
+    PKG_LIB=$WORK/pkg/liborbis_pkg.so
+fi
 echo "== the APK"
 ASSETS=$WORK/assets
 rm -rf "$ASSETS"; mkdir -p "$ASSETS"
 bash "$HERE/fetch_gen8_driver.sh" "$ASSETS"
-bash "$HERE/fetch_art.sh" "$ASSETS"
+[ "$ELDEN_RING" = 1 ] || bash "$HERE/fetch_art.sh" "$ASSETS"
 PORT=$ROOT FEX=$WORK/fex MESA=$WORK/mesa ADRENOTOOLS=$WORK/libadrenotools DEPS=$WORK/deps \
     bash "$HERE/g2/game_app/licenses.sh" "$ASSETS/licenses.txt" > /dev/null
 KEYSTORE=${KEYSTORE:-$WORK/debug.keystore}
@@ -131,10 +140,10 @@ HOOKS=$WORK/adrenotools-android/src/hook
 PUBLIC=1 APP_ID=$APP_ID ASSETS_DIR=$ASSETS GAME_APP_DIR=$WORK/apk BUILD=$WORK/build SDK=$SDK \
     DEPS=$WORK/deps/prefix SDLJAVA=$WORK/deps/src/sdl3/android-project/app/src/main/java \
     KEYSTORE=$KEYSTORE KEYSTORE_PASS=${KEYSTORE_PASS:-pass:android} \
-    EXTRA_LIBS="$WORK/pkg/liborbis_pkg.so $WORK/turnip-android/libvulkan_freedreno.so $HOOKS/libmain_hook.so $HOOKS/libfile_redirect_hook.so
+    EXTRA_LIBS="$PKG_LIB $WORK/turnip-android/libvulkan_freedreno.so $HOOKS/libmain_hook.so $HOOKS/libfile_redirect_hook.so
                 $HOOKS/libgsl_alloc_hook.so $HOOKS/libhook_impl.so" \
     bash "$HERE/g2/game_app/build.sh" > "$WORK/apk.log" 2>&1 || { tail -20 "$WORK/apk.log"; exit 1; }
-ls -la "$WORK/apk/uncharted-android.apk"
+ls -la "$WORK/apk/$APK"
 # What the binaries still say about this machine (should be nothing)
 for lib in "$WORK"/apk/lib/arm64-v8a/*.so; do
     n=$(strings "$lib" | grep -c -e "$HOME" -e "$WORK" -e "$ROOT" || true)

@@ -58,7 +58,9 @@ inline constexpr int OutputCount = 4;
 inline constexpr int OutputDefault = 1; ///< 1920x1080, the game's own size
 
 struct Values {
-    bool spider_man = false; ///< Set at startup before the renderer and overlay are created.
+    /// These are set before the renderer and overlay are created.
+    bool spider_man = false;
+    bool elden_ring = false;
     std::atomic<int> upscaler{UpscalerFsr3};
     std::atomic<int> preset{NativeAA};
     std::atomic<bool> sharpen{true};

@@ -175,8 +175,9 @@ void AndroidMenu(float base_scale, float frame_ms, bool& keep_open) {
     ImGui::GetIO().MouseDrawCursor=false;
     if(ImGui::Begin("##android_menu",nullptr,flags)) {
         const float resume_width=std::max(ImGui::CalcTextSize(BbLocale::Text("Resume")).x+24*scale,ImGui::GetContentRegionAvail().x*.34f);
-        ImGui::TextColored(spider_man ? ImVec4(.98f,.55f,.53f,1) : ImVec4(.85f,.73f,.48f,1),
-                          spider_man ? "SPIDER-MAN DAEDALUS" : "UNCHARTED DAEDALUS");
+        const char* title = s.elden_ring ? "ELDEN RING DAEDALUS" :
+                            spider_man ? "SPIDER-MAN DAEDALUS" : "UNCHARTED DAEDALUS";
+        ImGui::TextColored(spider_man ? ImVec4(.98f,.55f,.53f,1) : ImVec4(.85f,.73f,.48f,1), title);
         ImGui::SameLine(ImGui::GetWindowWidth()-ImGui::GetStyle().WindowPadding.x-resume_width);
         if(ImGui::Button(BbLocale::Text("Resume"),{resume_width,0}))keep_open=false;
 
@@ -191,7 +192,7 @@ void AndroidMenu(float base_scale, float frame_ms, bool& keep_open) {
         if(tab==0) {
             Section("Display");Toggle("Fullscreen",s.fullscreen);
             Note(s.fullscreen?"Fill the entire screen":"Keep the original aspect ratio");
-            if (!spider_man) {
+            if (!spider_man && !s.elden_ring) {
                 Section("Upscaling");
                 const char* upscalers[]={"Off","FSR 3.1","TAA"};const int providers[]={BbSettings::UpscalerOff,BbSettings::UpscalerFsr3,BbSettings::UpscalerTaa};
                 int up=0;for(int i=0;i<3;++i)if(providers[i]==s.upscaler)up=i;

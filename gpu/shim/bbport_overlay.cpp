@@ -192,11 +192,13 @@ void Menu() {
     ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + pad, viewport->WorkPos.y + pad), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(width, height), ImGuiCond_Always);
     bool keep_open = true;
-    if (!ImGui::Begin(s.spider_man ? "SPIDER-MAN | Daedalus" : "UNCHARTED | Daedalus", &keep_open,
+    const char* title = s.elden_ring ? "ELDEN RING | Daedalus" :
+                        s.spider_man ? "SPIDER-MAN | Daedalus" : "UNCHARTED | Daedalus";
+    if (!ImGui::Begin(title, &keep_open,
                       ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize)) {
         ImGui::End(); return;
     }
-    if (!s.spider_man)
+    if (!s.spider_man && !s.elden_ring)
         ImGui::TextColored(ImVec4(0.80f, 0.66f, 0.42f, 1.0f), "THE NATHAN DRAKE COLLECTION");
     ImGui::Text("%.0f FPS  |  %.1f ms", frame_ms_avg > 0 ? 1000.0f / frame_ms_avg : 0, frame_ms_avg);
     ImGui::Separator();

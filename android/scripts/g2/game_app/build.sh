@@ -16,13 +16,24 @@ W=${GAME_APP_DIR:-$HOME/src/game_app}
 # the assets from ASSETS_DIR (licenses.txt, licenses.sh). Otherwise the G2 development app as
 # before. Both carry the resolution recipes (scripts/g2/recipes, made by recipe_from_preset.py:
 # no bytes of the game) as assets. KEYSTORE/KEYSTORE_PASS: the signing key (default: a debug key).
-# SPIDER_MAN=1 builds the standalone launcher for a folder with the extracted PS4 game.
+# SPIDER_MAN=1 or ELDEN_RING=1 builds a standalone launcher for an extracted PS4 game.
 PUBLIC=${PUBLIC:-0}
 APP_ID=${APP_ID:-dev.unchartedandroid}
 SPIDER_MAN=${SPIDER_MAN:-0}
+ELDEN_RING=${ELDEN_RING:-0}
+STANDALONE_NAME=
+if [ "$ELDEN_RING" = 1 ] && [ "$SPIDER_MAN" = 1 ]; then
+    echo "Choose one standalone target." >&2
+    exit 1
+fi
 if [ "$SPIDER_MAN" = 1 ]; then
     PUBLIC=1
     APP_ID=com.daedalus.spiderman
+    STANDALONE_NAME="Spider-Man Daedalus"
+elif [ "$ELDEN_RING" = 1 ]; then
+    PUBLIC=1
+    APP_ID=com.daedalus.eldenring
+    STANDALONE_NAME="Elden Ring Daedalus"
 fi
 ASSETS_DIR=${ASSETS_DIR:-${PRESETS_DIR:-}}
 KEYSTORE=${KEYSTORE:-$HOME/android/debug.keystore}
@@ -31,6 +42,7 @@ MANIFEST=$HERE/AndroidManifest.xml
 # The version: android/VERSION (major.minor.patch); the code is major*10000 + minor*100 + patch.
 VERSION_FILE="$HERE/../../../VERSION"
 [ "$SPIDER_MAN" = 1 ] && VERSION_FILE="$HERE/../../../SPIDER_MAN_VERSION"
+[ "$ELDEN_RING" = 1 ] && VERSION_FILE="$HERE/../../../ELDEN_RING_VERSION"
 VERSION=$(tr -d '[:space:]' < "$VERSION_FILE")
 V1=${VERSION%%.*} V3=${VERSION##*.} V2=${VERSION#*.}
 V2=${V2%.*}
@@ -44,21 +56,23 @@ if [ "$PUBLIC" = 1 ]; then
     LINK_EXTRA+=(--rename-manifest-package "$APP_ID")
 fi
 rm -rf "$W"; mkdir -p "$W/classes" "$W/lib/arm64-v8a" "$W/assets"
-if [ "$SPIDER_MAN" = 1 ]; then
-    sed -e 's/Uncharted Daedalus/Spider-Man Daedalus/' \
+if [ -n "$STANDALONE_NAME" ]; then
+    sed -e "s/Uncharted Daedalus/$STANDALONE_NAME/" \
         -e 's|@drawable/collection|@android:drawable/ic_media_play|' \
-        -e 's/com[.]daedalus[.]uncharted[.]game/com.daedalus.spiderman.game/' \
+        -e "s/com[.]daedalus[.]uncharted[.]game/$APP_ID.game/" \
         "$MANIFEST" > "$W/AndroidManifest.xml"
     MANIFEST="$W/AndroidManifest.xml"
+fi
+if [ "$SPIDER_MAN" = 1 ]; then
     cp "$HERE/spider-man-patches.json" "$W/assets/"
-else
+elif [ "$ELDEN_RING" != 1 ]; then
     cp -r "$HERE/../recipes" "$W/assets/"
 fi
 cp "$HERE/../../../localization/strings.json" "$W/assets/translations.json"
 mkdir -p "$W/res/drawable"
 cp -r "$HERE/res/". "$W/res/"
 if [ -n "$ASSETS_DIR" ]; then cp -r "$ASSETS_DIR"/. "$W/assets/"; fi
-if [ "$SPIDER_MAN" != 1 ]; then
+if [ -z "$STANDALONE_NAME" ]; then
     if [ ! -f "$W/assets/art/collection.png" ]; then bash "$HERE/../../fetch_art.sh" "$W/assets"; fi
     cp "$W/assets/art/collection.png" "$W/res/drawable/collection.jpg"
 fi
@@ -87,5 +101,6 @@ zip -q -0 -r base.apk lib
 APK=uncharted-g2.apk
 [ "$PUBLIC" = 1 ] && APK=uncharted-android.apk
 [ "$SPIDER_MAN" = 1 ] && APK=spider-man-android.apk
+[ "$ELDEN_RING" = 1 ] && APK=elden-ring-android.apk
 "$BT/apksigner" sign --ks "$KEYSTORE" --ks-pass "$KEYSTORE_PASS" --out "$APK" aligned.apk
 ls -la "$APK"

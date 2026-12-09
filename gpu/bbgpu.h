@@ -6,6 +6,12 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+typedef enum {
+    BB_PROFILE_UNCHARTED,
+    BB_PROFILE_SPIDERMAN,
+    BB_PROFILE_ELDEN_RING,
+} BbGameProfile;
+
 typedef struct {
     const char *title;          /* window title */
     const char *serial;         /* CUSA id, names the pipeline cache */
@@ -13,7 +19,7 @@ typedef struct {
     uint32_t sdk_version;       /* from the eboot's procparam */
     uint32_t psf_attributes;    /* param.sfo ATTRIBUTE */
     int32_t width, height;      /* initial window size */
-    int32_t spider_man;         /* selects the Spider-Man graphics configuration and overlay */
+    BbGameProfile game_profile;
 } BbGpuConfig;
 /* Registers kernel event queues (needed with or without graphics). */
 void bbgpu_register_kernel(void);
