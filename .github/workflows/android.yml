@@ -112,7 +112,8 @@ jobs:
             package=com.daedalus.eldenring
             label='Elden Ring Daedalus'
             version=$(cat android/ELDEN_RING_VERSION)
-            code=100100
+            IFS=. read -r major minor patch <<< "$version"
+            code=$((100000 + 10000 * major + 100 * minor + patch))
             artifact="Elden-Ring-Daedalus-$version"
           else
             apk="$WORK/apk/uncharted-android.apk"

@@ -584,6 +584,17 @@ static void watchdog(int sig, siginfo_t *info, void *context) {
     dump_other_threads();
     _exit(128 + sig);
 }
+static void dump_thread_snapshot(const char *reason) {
+    fprintf(stderr, "DUMP: %s\n", reason);
+    dump_exec_maps();
+    dump_other_threads();
+    fputs("DUMP: end\n", stderr);
+}
+#ifdef __ANDROID__
+void runtime_dump_startup_threads(void) {
+    dump_thread_snapshot("thread stacks after startup stalled:");
+}
+#endif
 /* g2-arm64: BB_DUMP_REQUEST=<file>: creating the file (adb shell touch) while the game runs
  * dumps every thread like the watchdog (host frames, guest state) and the game goes on; the
  * file is removed. For hangs on a device without root, where debuggerd cannot attach. */
@@ -593,12 +604,7 @@ static void *dump_on_request(void *arg) {
         sleep(2);
         if (access(path,F_OK)) continue;
         unlink(path);
-        const char head[]="DUMP: thread stacks on request:\n";
-        { ssize_t written_=write(2,head,sizeof(head)-1); (void)written_; }
-        dump_exec_maps();
-        dump_other_threads();
-        const char tail[]="DUMP: end\n";
-        { ssize_t written_=write(2,tail,sizeof(tail)-1); (void)written_; }
+        dump_thread_snapshot("thread stacks on request:");
     }
     return NULL;
 }
@@ -646,17 +652,23 @@ static int sfo_value(const char *path, const char *key, char *text, size_t text_
     if (n<20 || memcmp(data,"\0PSF",4)) return 0;
     uint32_t keys, values, count;
     memcpy(&keys,data+8,4); memcpy(&values,data+12,4); memcpy(&count,data+16,4);
-    for (uint32_t i=0;i<count && 20+i*16+16<=n;++i) {
+    if (keys>values || values>n || keys<20 || count>(keys-20)/16) return 0;
+    for (uint32_t i=0;i<count;++i) {
         const unsigned char *e=data+20+i*16;
         uint16_t key_offset, format; uint32_t length, offset;
         memcpy(&key_offset,e,2); memcpy(&format,e+2,2); memcpy(&length,e+4,4); memcpy(&offset,e+12,4);
-        if (keys+key_offset>=n || values+offset+length>n || strcmp((const char *)data+keys+key_offset,key)) continue;
-        if (format==0x0404 && number && length>=4) { memcpy(number,data+values+offset,4); return 1; }
-        if (text && text_size) {
+        if (key_offset>=values-keys || offset>n-values || length>n-values-offset) continue;
+        const char *entry_key=(const char *)data+keys+key_offset;
+        if (!memchr(entry_key,0,values-keys-key_offset) || strcmp(entry_key,key)) continue;
+        if (number && format==0x0404 && length==4) {
+            memcpy(number,data+values+offset,4);
+            return 1;
+        }
+        if (text && text_size && (format==0x0204 || format==0x0004)) {
             size_t copy=length<text_size-1 ? length : text_size-1;
             memcpy(text,data+values+offset,copy); text[copy]=0;
+            return 1;
         }
-        return 1;
     }
     return 0;
 }
@@ -1312,8 +1324,15 @@ int main(int argc, char **argv) {
     /* --log <file> (g2-arm64: an Android app has no console): stdout and stderr go there. */
     for (int i = 2; i + 1 < argc; ++i)
         if (!strcmp(argv[i], "--log")) {
-            if (!freopen(argv[i+1], "w", stdout)) return 1;
-            dup2(fileno(stdout), 2);
+#ifdef BB_SDL_MAIN
+            const char *mode = "a"; /* Keep the startup diagnostics written by GameActivity. */
+#else
+            const char *mode = "w";
+#endif
+            if (!freopen(argv[i+1], mode, stdout) || dup2(fileno(stdout), STDERR_FILENO)<0) {
+                perror("Opening game log");
+                return 1;
+            }
             for (int j = i; j + 2 <= argc; ++j) argv[j] = argv[j+2];
             argc -= 2;
             break;

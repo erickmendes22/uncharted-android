@@ -988,7 +988,13 @@ public class Launcher extends Activity {
                     break;
                 }
             }
-            if (error == null) writeText(new File(files, "prepared.txt"), stamp(dir));
+            if (error == null) {
+                try {
+                    writeText(new File(files, "prepared.txt"), stamp(dir));
+                } catch (java.io.UncheckedIOException failure) {
+                    error = failure.getMessage();
+                }
+            }
             final String failure = error;
             runOnUiThread(() -> {
                 busy = false;
@@ -1284,6 +1290,16 @@ public class Launcher extends Activity {
     }
 
     private void play() {
+        try {
+            launchGame();
+        } catch (java.io.UncheckedIOException failure) {
+            LogExport.start(this);
+            LogExport.startupFailure(this, "Writing the game startup files", failure);
+            status(failure.getMessage());
+        }
+    }
+
+    private void launchGame() {
         if(!Environment.isExternalStorageManager()){requestStorageAccess();return;}
         if (standaloneApp()) {
             String problem = problems(folder());
@@ -1763,7 +1779,7 @@ public class Launcher extends Activity {
         try (FileWriter w = new FileWriter(f)) {
             w.write(s);
         } catch (IOException e) {
-            throw new RuntimeException(e);
+            throw new java.io.UncheckedIOException("Could not write " + f.getName(), e);
         }
     }
 
