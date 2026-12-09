@@ -1399,6 +1399,9 @@ int main(int argc, char **argv) {
         sfo_value(sfo,"TITLE_ID",serial,sizeof(serial),NULL);
         sfo_value(sfo,"TITLE",title,sizeof(title),NULL);
         sfo_value(sfo,"APP_VER",version,sizeof(version),NULL);
+        uint32_t attributes=0;
+        sfo_value(sfo,"ATTRIBUTE",NULL,0,&attributes);
+        runtime_kernel_configure(attributes);
         bbnet_configure(app0,serial,title,version);
     }
     bbgpu_register_kernel();

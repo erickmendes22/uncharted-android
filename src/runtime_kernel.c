@@ -333,11 +333,21 @@ static ABI uint32_t address_sanitizer_enabled(void) { return 0; }
 /* Guest memory and graphics use the base PS4 hardware profile. */
 static ABI int32_t is_neo_mode(void) { return 0; }
 
+static uint32_t psf_attributes;
+void runtime_kernel_configure(uint32_t attributes) { psf_attributes=attributes; }
+static ABI int32_t cpu_mode(void) {
+    const uint32_t six_cpu = UINT32_C(1) << 15;
+    const uint32_t seven_cpu = UINT32_C(1) << 16;
+    if (!(psf_attributes & seven_cpu)) return 0;
+    return (psf_attributes & six_cpu) ? 2 : 5;
+}
+
 static const RuntimeExport exports[]={
     {"sceKernelGetSanitizerMallocReplaceExternal",sanitizer_external_allocator},
     {"sceKernelGetSanitizerNewReplaceExternal",sanitizer_external_allocator},
     {"sceKernelIsAddressSanitizerEnabled",address_sanitizer_enabled},
     {"sceKernelIsNeoMode",is_neo_mode},
+    {"sceKernelGetCpumode",cpu_mode},
     {"sceKernelClockGettime",kernel_clock_gettime}, {"clock_gettime",posix_clock_gettime},
     {"clock_getres",posix_clock_getres},
     {"sceKernelGetProcessTime",process_time}, {"sceKernelGetProcessTimeCounter",process_time_counter},

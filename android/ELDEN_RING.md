@@ -59,3 +59,8 @@ pasta PS4. O conjunto de imports inclui `libSceGnmDriver`, `libSceVideoOut`,
 `libSceAudio3d` e serviços de sistema. A contagem inclui imports que podem
 ficar fora do fluxo offline. O primeiro log de execução determina quais funções
 o jogo chama durante o boot e onde o port precisa de adaptação.
+
+No teste de CPU em Linux x86-64 com o dump `CUSA18723` 01.00, os três
+inicializadores retornaram sucesso e o executável chegou a `sceVideoOutOpen`.
+Esse teste usa o runtime sem Vulkan. O primeiro frame, o menu e o gameplay
+dependem de validação no Android com a pasta completa.
