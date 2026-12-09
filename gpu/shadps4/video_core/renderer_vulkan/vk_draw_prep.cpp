@@ -12,6 +12,7 @@
 #include "common/thread.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/amdgpu/pm4_cmds.h"
+#include "video_core/amdgpu/pm4_stream.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include <xxhash.h>
@@ -20,30 +21,28 @@ namespace Vulkan {
 
 namespace {
 
-bool IsDirectDraw(AmdGpu::PM4ItOpcode opcode) {
+bool IsDirectDraw(const AmdGpu::PM4Header* header) {
     using AmdGpu::PM4ItOpcode;
+    if (header->type != 3) {
+        return false;
+    }
+    const auto opcode = header->type3.opcode;
     return opcode == PM4ItOpcode::DrawIndex2 || opcode == PM4ItOpcode::DrawIndexOffset2 ||
            opcode == PM4ItOpcode::DrawIndexAuto;
 }
 
-/// Walks the type-3 packets of a command buffer (type-2 padding skipped).
 template <typename Func>
 void ForEachPacket(std::span<const u32> commands, Func&& func) {
-    for (size_t at = 0; at < commands.size();) {
-        const auto* header = reinterpret_cast<const AmdGpu::PM4Header*>(commands.data() + at);
-        if (header->type == 2) {
-            ++at;
-            continue;
-        }
-        if (header->type != 3) {
+    while (!commands.empty()) {
+        const auto packet = AmdGpu::ReadPm4Packet(commands);
+        if (packet.empty()) {
             return;
         }
-        const size_t words = header->type3.NumWords() + 1;
-        if (at + words > commands.size()) {
-            return;
+        const auto* header = reinterpret_cast<const AmdGpu::PM4Header*>(packet.data());
+        if (header->type != 2) {
+            func(packet, header);
         }
-        func(header);
-        at += words;
+        commands = commands.subspan(packet.size());
     }
 }
 
@@ -228,8 +227,8 @@ std::shared_ptr<DrawPreparation::Submission> DrawPreparation::Build(
     }
     auto submission = std::make_shared<Submission>();
     submission->commands.assign(commands.begin(), commands.end());
-    ForEachPacket(submission->commands, [&](const AmdGpu::PM4Header* header) {
-        submission->num_draws += IsDirectDraw(header->type3.opcode);
+    ForEachPacket(submission->commands, [&](auto, const AmdGpu::PM4Header* header) {
+        submission->num_draws += IsDirectDraw(header);
     });
     submission->draws = std::make_unique<PreparedDraw[]>(submission->num_draws);
     return submission;
@@ -364,8 +363,8 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
         }
         submission->start_checksum = checksum;
         dirty.Clear();
-        ForEachPacket(submission->commands, [&](const AmdGpu::PM4Header* header) {
-            AmdGpu::Liverpool::ApplyGraphicsRegisterPacket(*regs, header, checksum, &dirty);
+        ForEachPacket(submission->commands, [&](std::span<const u32> packet, auto*) {
+            AmdGpu::Liverpool::ApplyGraphicsRegisterPacket(*regs, packet, checksum, &dirty);
         });
         submission->delta.Capture(*regs, dirty);
         submission->end_checksum = checksum;
@@ -436,9 +435,9 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
         u64 checksum = target->start_checksum;
         u32 ordinal = 0;
         arena = FlatArena{};
-        ForEachPacket(target->commands, [&](const AmdGpu::PM4Header* header) {
-            AmdGpu::Liverpool::ApplyGraphicsRegisterPacket(*regs, header, checksum);
-            if (!IsDirectDraw(header->type3.opcode)) {
+        ForEachPacket(target->commands, [&](std::span<const u32> packet, const auto* header) {
+            AmdGpu::Liverpool::ApplyGraphicsRegisterPacket(*regs, packet, checksum);
+            if (!IsDirectDraw(header)) {
                 return;
             }
             // Past the GPU thread the draws are no longer worth preparing.
