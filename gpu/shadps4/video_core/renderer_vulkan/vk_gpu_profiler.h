@@ -7,7 +7,6 @@
 #pragma once
 
 #include <array>
-#include <atomic>
 #include <mutex>
 #include <chrono>
 #include <cstdio>
@@ -30,17 +29,11 @@ public:
     /// g2-arm64: the label of the GPU's wait between two submissions (Scheduler::SubmitExecution).
     static constexpr u64 IdleKey = 0x5B317ull;
 
-    /// The full profiler or the bounded Spider-Man sample when it is recording.
+    /// The profiler when BB_GPU_PROFILE=1, else null.
     static GpuProfiler* Get() noexcept {
-        auto* profiler = instance_ptr;
-        return profiler && (!profiler->readback_only ||
-                             profiler->readback_active.load(std::memory_order_relaxed))
-                   ? profiler
-                   : nullptr;
+        return instance_ptr;
     }
     static void Init(const Instance& instance, Scheduler& scheduler);
-    static void BeforeReadbackCopy(Scheduler& scheduler);
-    static void AfterReadbackCopy(Scheduler& scheduler, u64 wait_ns, u64 total_draws);
 
     /// Starts a segment labelled `key`; `describe` names it the first time the key is seen.
     template <typename Describe>
@@ -70,38 +63,22 @@ public:
     void BeginFrame();
 
 private:
-    GpuProfiler(const Instance& instance, Scheduler& scheduler, bool readback_only);
+    GpuProfiler(const Instance& instance, Scheduler& scheduler);
     void WriteTimestamp(u64 key);
     /// g2-arm64: on the thread recording the command buffer, in stream order.
     void Stamp(vk::CommandBuffer cmdbuf, u64 key);
     void NextSlice(vk::CommandBuffer cmdbuf, u64 label);
     void Collect(u32 slice);
     void Print();
-    void StartReadbackSample();
-    void CollectReadbackSample(u64 draws, u64 wait_ns);
 
     static constexpr u32 NumSlices = 8; // g2-arm64: two profiler frames a guest frame (U1)
     static constexpr u32 SliceQueries = 4096;
-    static constexpr u32 ReadbackQueries = 256;
-    static constexpr u64 ReadbackStart = 0x7A125;
-    static constexpr u64 ReadbackEnd = 0x7A126;
-    static constexpr u64 ReadbackTail = 0x7A127;
     static inline GpuProfiler* instance_ptr = nullptr;
 
     vk::Device device;
     Scheduler& scheduler;
-    const bool readback_only;
     vk::UniqueQueryPool pool;
     double period_ns = 1.0;
-    std::atomic<bool> readback_active{false};
-    std::array<u64, ReadbackQueries> readback_keys{};
-    u64 readback_timestamp_mask = 0;
-    u64 readback_previous_draws = 0;
-    u64 readback_batch_count = 0;
-    u32 readback_used = 0;
-    u32 readback_samples_left = 0;
-    bool readback_truncated = false;
-    std::chrono::steady_clock::time_point next_readback_sample{};
     u32 slice = 0;
     std::array<std::vector<u64>, NumSlices> keys; ///< label of each timestamp but the last
     std::array<u32, NumSlices> used{};

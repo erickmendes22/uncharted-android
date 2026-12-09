@@ -119,11 +119,6 @@ public:
     /// Schedules a copy of pending images for download back to CPU memory.
     void ProcessDownloadImages();
 
-    /// Count on the recording front end so readback samples see only draws before the copy.
-    void NoteDrawRecorded() noexcept {
-        ++recorded_draw_calls;
-    }
-
     /// Retrieves the image handle of the image with the provided attributes.
     [[nodiscard]] ImageId FindImage(ImageDesc& desc, bool exact_fmt = false);
 
@@ -443,7 +438,6 @@ private:
     u64 readback_timestamp_mask = 0;
     double readback_timestamp_period = 0;
     u32 readback_probe_batch = 0;
-    u64 recorded_draw_calls = 0;
     /// bbport: tiny render results (a few pixels) the game reads on the CPU, copied back to
     /// guest memory without waiting (TinyReadback).
     std::unordered_set<ImageId> tiny_download_images;

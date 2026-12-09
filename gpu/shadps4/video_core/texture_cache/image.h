@@ -181,7 +181,6 @@ public:
         UniqueImage image;
         State state;
         std::vector<State> subresource_states;
-        u64 pending_storage_barrier_batch = 0;
         boost::container::small_vector<ImageViewInfo, 4> image_view_infos;
         boost::container::small_vector<ImageViewId, 4> image_view_ids;
         u32 last_view = 0; ///< bbport: index of the view FindView returned last
