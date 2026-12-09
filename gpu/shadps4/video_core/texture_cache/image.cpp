@@ -165,7 +165,9 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
     }
 
     constexpr auto tiling = vk::ImageTiling::eOptimal;
-    auto supported_format = instance.GetSupportedFormat(info.pixel_format, format_features);
+    auto supported_format = info.props.is_depth
+                                ? instance.GetDepthAttachmentFormat(info.pixel_format)
+                                : instance.GetSupportedFormat(info.pixel_format, format_features);
     // g2-arm64 experiment (BB_NO_SRGB_IMAGES=1): 8-bit sRGB images are created with their UNORM
     // format (sRGB views stay possible: the image has a mutable format).
     static const bool no_srgb_images = std::getenv("BB_NO_SRGB_IMAGES") != nullptr;

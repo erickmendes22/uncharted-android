@@ -2976,7 +2976,7 @@ bool Rasterizer::TexturesBindableOnHelper(const Shader::Info& stage,
         VideoCore::ImageId image_id = entry.found_id;
         auto* image = &texture_cache.GetImage(image_id);
         if (const auto depth_image_id =
-                texture_cache.GetAssociatedDepth(*image, entry.found_desc.view_info.format)) {
+                texture_cache.GetAssociatedDepth(*image, entry.found_desc.view_info)) {
             image_id = depth_image_id;
             image = &texture_cache.GetImage(image_id);
         }
@@ -3981,7 +3981,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 image_id = texture_cache.FindImage(desc);
                 auto* image = &texture_cache.GetImage(image_id);
                 if (auto depth_image_id =
-                        texture_cache.GetAssociatedDepth(*image, desc.view_info.format)) {
+                        texture_cache.GetAssociatedDepth(*image, desc.view_info)) {
                     image_id = depth_image_id;
                     image = &texture_cache.GetImage(image_id);
                 }
@@ -4060,7 +4060,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 texture_cache.MarkFound(image_id);
                 auto* image = &texture_cache.GetImage(image_id);
                 if (auto depth_image_id = texture_cache.GetAssociatedDepth(
-                        *image, desc_entry.found_desc.view_info.format)) {
+                        *image, desc_entry.found_desc.view_info)) {
                     image_id = depth_image_id;
                     image = &texture_cache.GetImage(image_id);
                 }
@@ -4097,7 +4097,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             }
             auto* image = &texture_cache.GetImage(image_id);
             if (auto depth_image_id =
-                    texture_cache.GetAssociatedDepth(*image, desc.view_info.format)) {
+                    texture_cache.GetAssociatedDepth(*image, desc.view_info)) {
                 // If this image has an associated depth image, it's a stencil attachment.
                 // Redirect the access to the actual depth-stencil buffer.
                 image_id = depth_image_id;

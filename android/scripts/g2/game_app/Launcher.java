@@ -1468,11 +1468,13 @@ public class Launcher extends Activity {
         if (standaloneApp() && !hasBundledTurnip()) return "system";
         if ((gpuChip >>> 24) == 0x44) {
             try {
-                File marker = new File(driversDir(), ".gen8-v37");
+                boolean elden = eldenRingApp();
+                String asset = elden ? "Turnip_Gen8_V39_Patched" : "Turnip_Gen8_V37";
+                File marker = new File(driversDir(), elden ? ".gen8-v39-patched" : ".gen8-v37");
                 String installed = marker.isFile() ? readText(marker).trim() : "";
                 if (!installed.isEmpty() && packageLibrary(new File(driversDir(), installed)) != null) return "pkg:" + installed;
-                try (InputStream in = getAssets().open("drivers/Turnip_Gen8_V37.zip")) {
-                    installed = installDriver(in, "Turnip_Gen8_V37");
+                try (InputStream in = getAssets().open("drivers/" + asset + ".zip")) {
+                    installed = installDriver(in, asset);
                 }
                 writeText(marker, installed);
                 return "pkg:" + installed;
@@ -1511,7 +1513,8 @@ public class Launcher extends Activity {
         boolean turnip = !standaloneApp() || hasBundledTurnip();
         List<String[]> options = new ArrayList<>();
         String automatic = AppLanguage.text("System Vulkan driver");
-        if (turnip && (gpuChip >>> 24) == 0x44) automatic = "Turnip Gen8 V37 (Adreno 8xx)";
+        if (turnip && (gpuChip >>> 24) == 0x44)
+            automatic = eldenRingApp() ? "Turnip Gen8 V39 Patched (Adreno 8xx)" : "Turnip Gen8 V37 (Adreno 8xx)";
         else if (turnip && kgsl) automatic = AppLanguage.text("Bundled Turnip") + " (Adreno)";
         options.add(new String[] {"auto", AppLanguage.text("Automatic") + ": " + automatic});
         if (turnip) options.add(new String[] {"turnip", AppLanguage.text("Bundled Turnip")+" · Mesa 26.2.5 · Adreno"+(kgsl?"":" · "+AppLanguage.text("Adreno GPU not detected"))});

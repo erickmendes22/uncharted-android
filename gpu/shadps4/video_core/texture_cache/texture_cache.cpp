@@ -397,6 +397,13 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
         scheduler.CurrentTick() - cache_image.tick_accessed_last >
         NumFramesBeforeRemoval(cache_image.info);
 
+    // The overlap rules can alias or expand between 2D and 3D images, but a 1D descriptor
+    // needs its own backing even when the guest address and byte layout are identical.
+    if (!IsViewTypeCompatible(image_info.type, cache_image.info.type) &&
+        !IsViewTypeCompatible(cache_image.info.type, image_info.type)) {
+        return {merged_image_id, -1, -1};
+    }
+
     // Equal address
     if (image_info.guest_address == cache_image.info.guest_address) {
         const u32 lhs_block_size = image_info.num_bits * image_info.num_samples;
@@ -706,13 +713,14 @@ void PoolLog(const char* what, const ImageInfo& info, u32 binding, u32 image_ind
 
 ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     const auto& info = desc.info;
+    const auto view_type = desc.view_info.type;
     ASSERT(info.guest_address != 0);
 
     std::scoped_lock lock{mutex};
 
     u64 key_hash = info.guest_address ^ info.guest_size << 17 ^ u64(info.pixel_format) << 40 ^
                    u64(info.size.width) << 24 ^ info.size.height ^ u64(desc.type) << 58 ^
-                   u64(exact_fmt) << 63;
+                   u64(exact_fmt) << 63 ^ u64(view_type) << 36 ^ u64(info.num_samples) << 53;
     key_hash = (key_hash ^ key_hash >> 33) * 0xFF51AFD7ED558CCDull;
     key_hash = (key_hash ^ key_hash >> 33) * 0xC4CEB9FE1A85EC53ull;
     key_hash ^= key_hash >> 33;
@@ -727,12 +735,14 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         return True(image.flags & ImageFlagBits::Registered) &&
                image.info.guest_address == info.guest_address &&
                image.info.guest_size == info.guest_size && image.info.size == info.size &&
-               image.info.pixel_format == info.pixel_format;
+               image.info.pixel_format == info.pixel_format && image.info.type == info.type &&
+               image.info.num_samples == info.num_samples;
     };
     if ((cached.generation == registry_generation.load(std::memory_order_relaxed) || still_exact()) &&
         cached.address == info.guest_address &&
         cached.size == info.guest_size && cached.extent == info.size &&
         cached.format == info.pixel_format && cached.type == info.type &&
+        cached.view_type == view_type && cached.samples == info.num_samples &&
         cached.exact_fmt == exact_fmt && cached.binding == desc.type &&
         cached.levels == info.resources.levels && cached.layers == info.resources.layers &&
         !BbToggle::Disabled(BbToggle::FindImageCache)) {
@@ -771,7 +781,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
             continue;
         }
         if (!IsVulkanFormatCompatible(cache_image.info.pixel_format, info.pixel_format) ||
-            (cache_image.info.type != info.type && info.size != Extent3D{1, 1, 1})) {
+            cache_image.info.type != info.type || cache_image.info.num_samples != info.num_samples ||
+            !IsViewTypeCompatible(view_type, cache_image.info.type)) {
             continue;
         }
         if (exact_fmt && info.pixel_format != cache_image.info.pixel_format) {
@@ -801,7 +812,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
 
     if (image_id) {
         Image& image_resolved = slot_images[image_id];
-        if (exact_fmt && info.pixel_format != image_resolved.info.pixel_format) {
+        if (!IsViewTypeCompatible(view_type, image_resolved.info.type) ||
+            (exact_fmt && info.pixel_format != image_resolved.info.pixel_format)) {
             // Cannot reuse this image as we need the exact requested format.
             image_id = {};
         } else if (image_resolved.info.resources < info.resources) {
@@ -840,8 +852,10 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         .extent = info.size,
         .format = info.pixel_format,
         .type = info.type,
+        .view_type = view_type,
         .exact_fmt = exact_fmt,
         .binding = desc.type,
+        .samples = info.num_samples,
         .levels = info.resources.levels,
         .layers = info.resources.layers,
         .generation = registry_generation.load(std::memory_order_relaxed),

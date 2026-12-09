@@ -225,11 +225,11 @@ public:
     /// starts at the stencil address; once the game reuses that memory for another texture
     /// (Uncharted at level loads), redirecting e.g. an RGBA16F read to the D32S8 image created
     /// an invalid view and the GPU read past the image (device lost).
-    ImageId GetAssociatedDepth(Image& image, vk::Format view_format) {
+    ImageId GetAssociatedDepth(Image& image, const ImageViewInfo& view) {
         if (!image.depth_id) {
             return {};
         }
-        switch (view_format) {
+        switch (view.format) {
         case vk::Format::eS8Uint:
         case vk::Format::eR8Uint:
         case vk::Format::eR8Unorm:
@@ -241,7 +241,8 @@ public:
             auto& depth_image = slot_images[image.depth_id];
             if (depth_image.image_uid == image.depth_uid &&
                 depth_image.flags & ImageFlagBits::Registered) {
-                return image.depth_id;
+                return IsViewTypeCompatible(view.type, depth_image.info.type) ? image.depth_id
+                                                                              : ImageId{};
             }
         }
         // The linked depth image is no longer valid, disassociate it.
@@ -448,8 +449,10 @@ private:
         Extent3D extent{};
         vk::Format format{};
         AmdGpu::ImageType type{};
+        AmdGpu::ImageType view_type{};
         bool exact_fmt = false;
         BindingType binding{};
+        u32 samples = 0;
         u32 levels = 0;
         u32 layers = 0;
         u64 generation = ~0ULL;
