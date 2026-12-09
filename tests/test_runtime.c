@@ -11,6 +11,9 @@ void runtime_restart(void) { abort(); }
 #include <pthread.h>
 #include <stdatomic.h>
 #include <time.h>
+#ifndef _WIN32
+#include <ftw.h>
+#endif
 
 typedef int (ABI *Register)(GuestCallback);
 typedef int (ABI *RegisterCxa)(void (ABI *)(void *), void *, void *);
@@ -554,6 +557,176 @@ static void thread_cleanup_order(void) {
     set_dtors(NULL);
     assert(GET(KeyDelete,"PrdHuuDekhY#p#J")(cleanup_key)==0);
 }
+static void startup_contracts(void) {
+    typedef int32_t (ABI *NoArgs)(void);
+    typedef const char *const *(ABI *Arguments)(void);
+    typedef int32_t (ABI *Name)(void *,char *);
+    typedef int32_t (ABI *Status)(int32_t,int32_t *);
+    const char *args[]={"/app0/eboot.bin","offline",NULL};
+    runtime_kernel_set_args(2,args);
+    assert(GET(NoArgs,"iKJMWrAumPE#p#J")()==2);
+    assert(GET(Arguments,"FJmglmTMdr4#p#J")()==args);
+    assert(GET(Arguments,"FJmglmTMdr4#p#J")()[2]==NULL);
+    runtime_kernel_set_args(0,NULL);
+
+    runtime_thread_attach_main();
+    char name[32];
+    assert(GET(Name,"How7B8Oet6k#p#J")(GET(ThreadSelf,"aI+OeCz8xrQ#p#J")(),name)==0);
+    assert(!strcmp(name,"main"));
+
+    int32_t value=123;
+    assert(GET(Status,"fZo48un7LK4#V#W")(123456,&value)==(int32_t)0x80A10003);
+    assert(value==123);
+    assert(GET(Status,"oPO9U42YpgI#R#S")(1,&value)==0 && value==0);
+    value=123;
+    assert(GET(Status,"e-ZuhGEoeC4#R#S")(1,&value)==0 && value==0);
+    assert(GET(NoArgs,"8Z2Jc5GvGDI#R#S")()==(int32_t)0x80550006);
+}
+
+#ifndef _WIN32
+static int remove_fixture_entry(const char *path,const struct stat *st,int type,struct FTW *ftw) {
+    (void)st; (void)type; (void)ftw;
+    return remove(path);
+}
+static void savedata_lifecycle(void) {
+    typedef int32_t (ABI *NoArgs)(void);
+    typedef int32_t (ABI *Call)(const void *);
+    typedef int32_t (ABI *CallResult)(const void *,void *);
+    typedef int32_t (ABI *SetupV1)(int32_t,uint64_t,const void *);
+    typedef int32_t (ABI *TransferV1)(int32_t,void *,uint64_t,int64_t);
+    typedef int64_t (ABI *Dents)(int,char *,uint64_t);
+    typedef int32_t (ABI *Chmod)(const char *,uint16_t);
+    struct Setup {
+        uint32_t option; int32_t user; uint64_t size, icon_size; const void *param, *icon;
+        uint32_t slot; uint8_t reserved[20];
+    };
+    struct Result { uint64_t prior_size; uint8_t reserved[16]; };
+    struct Data { void *buffer; uint64_t len; int64_t offset; uint8_t reserved[40]; };
+    struct Get {
+        int32_t user, pad; const struct Data *data; void *param, *icon;
+        uint32_t slot; uint8_t reserved[28];
+    };
+    struct Set {
+        int32_t user, pad; const struct Data *data; void *param, *icon;
+        uint32_t count, slot; uint8_t reserved[32];
+    };
+    struct Sync { int32_t user; uint32_t slot, option; uint8_t reserved[28]; };
+    struct Param { char title[128]; uint8_t extra[1200]; };
+    struct Icon { void *buffer; uint64_t capacity,size; uint8_t reserved[32]; };
+    struct Mount {
+        int32_t user, pad; const char (*dir)[32]; uint64_t blocks;
+        uint32_t mode; uint8_t reserved[36];
+    };
+    struct Mounted { char point[16]; uint64_t required; uint32_t unused,status; uint8_t reserved[32]; };
+    struct Backup {
+        int32_t user,pad; const char (*title)[16]; const char (*dir)[32]; const void *fingerprint;
+        uint8_t reserved[32];
+    };
+    struct Check {
+        int32_t user,pad; const char (*title)[16]; const char (*dir)[32]; struct Param *param;
+        struct Icon *icon; uint8_t reserved[32];
+    };
+    struct Event { uint32_t type; int32_t error,user,pad; char title[16],dir[32]; uint8_t reserved[40]; };
+    const int32_t not_found=(int32_t)0x809F0008, not_ready=(int32_t)0x809F0012;
+    const int32_t busy=(int32_t)0x809F0003, bad_parameter=(int32_t)0x809F0000;
+
+    char dir[]="/tmp/bb-save-test-XXXXXX";
+    assert(mkdtemp(dir));
+    runtime_file_configure(dir,dir);
+    runtime_savedata_configure("CUSA18723");
+    assert(GET(Call,"ZkZhskCPXFw#O#P")(NULL)==0);
+
+    CallResult setup=GET(CallResult,"oQySEUfgXRA#O#P");
+    Call get=GET(Call,"QwOO7vegnV8#O#P"), set=GET(Call,"cduy9v4YmT4#O#P");
+    Call sync=GET(Call,"wiT9jeC7xPw#O#P");
+    CallResult poll=GET(CallResult,"j8xKtiFj0SY#O#P");
+    struct Event event;
+    assert(poll(NULL,&event)==not_found);
+    assert(get(&(struct Get){.user=1,.slot=2})==not_ready);
+    /* This is the shape used by the 01.00 caller at guest offset 0xaf4bd0. */
+    assert(setup(&(struct Setup){.option=1,.user=1,.size=64},NULL)==0);
+    struct Param initial={.title="Elden Ring"}, read_param;
+    char icon_data[]="icon", read_icon[5]={0};
+    struct Icon icon={.buffer=icon_data,.capacity=sizeof(icon_data),.size=sizeof(icon_data)};
+    struct Result result;
+    struct Setup slot2={.user=1,.size=64,.slot=2,.param=&initial,.icon=&icon};
+    assert(setup(&slot2,&result)==0 && result.prior_size==0);
+    assert(setup(&slot2,&result)==0 && result.prior_size==64);
+    char a[]="one",b[]="two",readback[4]={0};
+    struct Data parts[]={{.buffer=a,.len=4,.offset=0},{.buffer=b,.len=4,.offset=60}};
+    assert(set(&(struct Set){.user=1,.data=parts,.count=2,.slot=2})==0);
+    struct Data part={.buffer=readback,.len=4,.offset=60};
+    struct Icon icon_out={.buffer=read_icon,.capacity=sizeof(read_icon)};
+    assert(get(&(struct Get){.user=1,.data=&part,.param=&read_param,.icon=&icon_out,.slot=2})==0);
+    assert(!strcmp(readback,b) && !strcmp(read_param.title,initial.title));
+    assert(icon_out.size==sizeof(icon_data) && !strcmp(read_icon,icon_data));
+
+    parts[0].buffer=b; parts[1].offset=INT64_MAX; parts[1].len=UINT64_MAX;
+    assert(set(&(struct Set){.user=1,.data=parts,.count=2,.slot=2})==bad_parameter);
+    part.offset=0;
+    assert(get(&(struct Get){.user=1,.data=&part,.slot=2})==0 && !strcmp(readback,a));
+    assert(get(&(struct Get){.user=1,.data=&part})==0 && readback[0]==0);
+    assert(sync(&(struct Sync){.user=1,.slot=2,.option=1})==0);
+    assert(poll(NULL,&event)==0 && event.type==3 && event.error==0 && event.user==1);
+    assert(!strcmp(event.title,"CUSA18723") && !strcmp(event.dir,"sce_sdmemory2"));
+    assert(poll(NULL,&event)==not_found);
+
+    assert(GET(SetupV1,"v7AAAMo0Lz4#O#P")(2,32,NULL)==0);
+    assert(GET(TransferV1,"h3YURzXGSVQ#O#P")(2,b,4,7)==0);
+    assert(GET(TransferV1,"7Bt5pBC-Aco#O#P")(2,readback,4,7)==0 && !strcmp(readback,b));
+    assert(GET(TransferV1,"7Bt5pBC-Aco#O#P")(1,readback,4,7)==0 && readback[0]==0);
+
+    const char slot[32]="ER0000",title[16]="CUSA18723";
+    struct Mount request={.user=1,.dir=&slot,.blocks=96,.mode=2|32};
+    struct Mounted mounted;
+    struct Backup backup={.user=1,.title=&title,.dir=&slot};
+    struct Check check={.user=1,.dir=&slot,.param=&read_param};
+    CallResult mount=GET(CallResult,"0z45PIH+SNI#O#P");
+    Call backup_save=GET(Call,"z1JA8-iJt3k#O#P"), check_backup=GET(Call,"RQOqDbk3bSU#O#P");
+    Call restore=GET(Call,"lU9YRFsgwSU#O#P");
+    Call umount=GET(Call,"BMR4F-Uek3E#O#P"), umount_backup=GET(Call,"VwadwBBBJ80#O#P");
+    CallResult transfer_mount=GET(CallResult,"WAzWTZm1H+I#O#P");
+    assert(check_backup(&check)==not_found);
+    assert(mount(&request,&mounted)==0 && mounted.status==1);
+    assert(backup_save(&backup)==busy && check_backup(&check)==busy && restore(&backup)==busy);
+    char path[64];
+    snprintf(path,sizeof(path),"%s/userdata",mounted.point);
+    int fd=(int)runtime_file_open(path,2|0x200,0600);
+    assert(fd>=3 && runtime_file_write(fd,a,4)==4 && runtime_file_close(fd)==0);
+    assert(GET(Chmod,"fgIsQ10xYVA#p#J")(path,0640)==0);
+    fd=(int)runtime_file_open(mounted.point,0,0);
+    char dent[512];
+    assert(fd>=3 && GET(Dents,"j2AIqSqJP0w#p#J")(fd,dent,sizeof(dent))>0 && runtime_file_close(fd)==0);
+    assert(umount_backup(mounted.point)==0 && check_backup(&check)==0);
+    assert(poll(NULL,&event)==0 && event.type==1 && event.error==0 && !strcmp(event.dir,slot));
+    assert(backup_save(&backup)==0);
+    assert(poll(NULL,&event)==0 && event.type==2 && event.error==0);
+    assert(transfer_mount(&backup,&mounted)==0);
+    assert(runtime_file_open(path,2,0)<0 && GET(Chmod,"fgIsQ10xYVA#p#J")(path,0644)==(int32_t)0x8002001E);
+    fd=(int)runtime_file_open(path,0,0);
+    assert(fd>=3 && runtime_file_read(fd,readback,4)==4 && !strcmp(readback,a) && runtime_file_close(fd)==0);
+    assert(umount(mounted.point)==0);
+
+    assert(mount(&request,&mounted)==0 && mounted.status==0);
+    fd=(int)runtime_file_open(path,2|0x400,0600);
+    assert(fd>=3 && runtime_file_write(fd,b,4)==4 && runtime_file_close(fd)==0);
+    assert(umount(mounted.point)==0 && restore(&backup)==0);
+    assert(mount(&request,&mounted)==0);
+    fd=(int)runtime_file_open(path,0,0);
+    assert(fd>=3 && runtime_file_read(fd,readback,4)==4 && !strcmp(readback,a) && runtime_file_close(fd)==0);
+    assert(umount(mounted.point)==0);
+
+    NoArgs terminate=GET(NoArgs,"yKDy8S5yLA0#O#P");
+    assert(terminate()==0);
+    assert(GET(Call,"ZkZhskCPXFw#O#P")(NULL)==0);
+    assert(get(&(struct Get){.user=1,.slot=2})==not_ready);
+    assert(setup(&slot2,&result)==0 && result.prior_size==64);
+    assert(get(&(struct Get){.user=1,.data=&part,.slot=2})==0 && !strcmp(readback,a));
+    assert(terminate()==0);
+    assert(nftw(dir,remove_fixture_entry,16,FTW_DEPTH|FTW_PHYS)==0);
+}
+#endif
+
 int main(int argc,char **argv) {
     runtime_start(0); assert(runtime_resolve("bzQExy189ZI#q#q",0)==0);
     runtime_start(1);
@@ -579,6 +752,9 @@ int main(int argc,char **argv) {
     if (argc>1 && !strcmp(argv[1],"--rwlock-lifecycle")) { rw_lifecycle(); return 0; }
     if (argc>1 && !strcmp(argv[1],"--rwlock-concurrency")) { rw_concurrency(); return 0; }
     if (argc>1 && !strcmp(argv[1],"--rwlock-timeouts")) { rw_timeouts(); return 0; }
+#ifndef _WIN32
+    if (argc>1 && !strcmp(argv[1],"--savedata-flow")) { savedata_lifecycle(); return 0; }
+#endif
     libc_support(); posix_mutexes(); posix_thread_inheritance(); thread_scheduling(); system_display_safe_area();
     published_guest_thread_identity();
     wall_time(); imported_clock_and_posix_scope(); offline_http2_contexts();
@@ -588,6 +764,10 @@ int main(int argc,char **argv) {
     flexible_memory_base();
 #endif
     rw_lifecycle(); rw_concurrency(); rw_timeouts(); thread_cleanup_order();
+    startup_contracts();
+#ifndef _WIN32
+    savedata_lifecycle();
+#endif
     puts("PASS: callback lifecycle, guard ABI, mutex errors, shared direct memory, memory primitives, resolver scope");
     return 0;
 }

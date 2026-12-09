@@ -93,7 +93,7 @@ static ABI int32_t system_param(int32_t id,int32_t *value) {
     case 5: *value=0; break;                    /* summer time */
     case 7: *value=0; break;                    /* parental level off */
     case 1000: *value=1; break;                 /* enter button = cross */
-    default: fprintf(stderr,"STOP: unsupported system parameter %d\n",id); exit(21);
+    default: fprintf(stderr,"Runtime: unsupported system parameter %d\n",id); return SYSTEM_PARAMETER;
     }
     return 0;
 }
@@ -231,6 +231,12 @@ static ABI int32_t np_state(int32_t user,int32_t *state) {
     return 0;
 }
 static ABI int32_t np_signed_out(void) { return NP_SIGNED_OUT; }
+static ABI int32_t np_offline_status(int32_t user,int32_t *status) {
+    (void)user;
+    if (!status) return NP_INVALID_ARGUMENT;
+    *status=0;
+    return 0;
+}
 static ABI int32_t np_has_signed_up(int32_t user,uint8_t *signed_up) {
     if (!signed_up) return NP_INVALID_ARGUMENT;
     *signed_up=0;
@@ -586,6 +592,7 @@ static ABI int32_t addcont_mount(uint32_t label,const void *entitlement,char *mo
     (void)label; (void)entitlement; (void)mount; return APP_CONTENT_NOT_FOUND;
 }
 static ABI int32_t addcont_download(uint32_t label,const void *entitlement) { (void)label; (void)entitlement; return APP_CONTENT_NOT_FOUND; }
+static ABI int32_t addcont_unmount(const void *mount) { return mount ? APP_CONTENT_NOT_FOUND : (int32_t)0x80D90002; }
 static ABI int32_t download_space(const char *mount,uint64_t *kb) {
     (void)mount;
     if (!kb) return (int32_t)0x80D90002; /* PARAMETER */
@@ -666,9 +673,16 @@ static const RuntimeExport exports[]={
     {"sceNpPollAsync",np_poll}, {"sceNpCheckNpAvailability",np_signed_out},
     {"sceNpGetParentalControlInfo",np_signed_out}, {"sceNpCheckPlus",np_signed_out},
     {"sceNpGetGamePresenceStatus",np_signed_out},
+    {"sceNpGetGamePresenceStatusA",np_offline_status}, {"sceNpGetNpReachabilityState",np_offline_status},
+    {"sceNpCheckNpAvailabilityA",np_signed_out}, {"sceNpCheckNpReachability",np_signed_out},
+    {"sceNpGetParentalControlInfoA",np_signed_out}, {"sceNpGetAccountCountryA",np_signed_out},
+    {"sceNpGetAccountIdA",np_signed_out},
+    {"sceNpRegisterStateCallbackA",np_register}, {"sceNpUnregisterStateCallbackA",ok_void},
+    {"sceNpRegisterNpReachabilityStateCallback",np_register}, {"sceNpUnregisterNpReachabilityStateCallback",ok_void},
     {"sceNpCmpNpId",np_compare}, {"sceNpCmpOnlineId",np_compare},
     {"sceNpAuthCreateAsyncRequest",np_request}, {"sceNpAuthDeleteRequest",ok_void},
     {"sceNpAuthPollAsync",np_poll}, {"sceNpAuthGetAuthorizationCode",np_signed_out},
+    {"sceNpAuthGetAuthorizationCodeA",np_signed_out}, {"sceNpAuthGetIdTokenV3",np_signed_out},
     {"sceNpLookupCreateTitleCtx",np_request}, {"sceNpLookupDeleteTitleCtx",ok_void},
     {"sceNpLookupCreateAsyncRequest",np_request_ctx}, {"sceNpLookupDeleteRequest",ok_void},
     {"sceNpLookupAbortRequest",ok_void}, {"sceNpLookupPollAsync",np_poll}, {"sceNpLookupNpId",np_signed_out},
@@ -677,6 +691,8 @@ static const RuntimeExport exports[]={
     {"sceNpTusCreateNpTitleCtxA",np_tus_create_offline}, {"sceNpTusCreateRequest",np_tus_invalid_id},
     {"sceNpTusDeleteNpTitleCtx",np_tus_invalid_id}, {"sceNpTusDeleteRequest",np_tus_invalid_id},
     {"sceNpTusGetFriendsVariableAAsync",np_tus_invalid_id}, {"sceNpTusPollAsync",np_tus_invalid_id},
+    {"sceNpTssCreateNpTitleCtxA",np_tus_create_offline}, {"sceNpTssGetDataAsync",np_tus_invalid_id},
+    {"sceNpTusAbortRequest",np_tus_invalid_id},
     {"sceNpWebApiInitialize",lib_init_id}, {"sceNpWebApiTerminate",ok_void},
     {"sceNpWebApiCreateContext",np_signed_out},
     {"sceNpWebApiCreateRequest",np_signed_out}, {"sceNpWebApiSendRequest",np_signed_out},
@@ -747,6 +763,7 @@ static const RuntimeExport exports[]={
     {"sceNpTrophyDestroyContext",trophy_destroy}, {"sceNpTrophyDestroyHandle",trophy_destroy},
     {"sceNpTrophyGetTrophyUnlockState",trophy_unlock_state},
     {"sceAppContentAddcontMount",addcont_mount}, {"sceAppContentAddcontEnqueueDownload",addcont_download},
+    {"sceAppContentAddcontUnmount",addcont_unmount},
     {"sceAppContentDownloadDataGetAvailableSpaceKb",download_space},
     {"sceRemoteplayInitialize",remoteplay_init},
     {"sceMouseInit",ok_void}, {"sceMouseOpen",mouse_open}, {"sceMouseRead",mouse_read}, {"sceMouseClose",mouse_close},

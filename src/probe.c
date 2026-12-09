@@ -1687,6 +1687,7 @@ int main(int argc, char **argv) {
         if (n) { params.argc=n; params.argv[n]=NULL; }
         printf("Guest argv: %s (+%" PRIu64 " arguments)\n",params.argv[0],params.argc-1);
     }
+    runtime_kernel_set_args((int32_t)params.argc,params.argv);
     const uint64_t exit_callback=guest_host_function((const void *)guest_exit,"guest_exit",GUEST_ABI_SYSV);
 #ifdef _WIN32
     GUEST_CALL(image + entry, (uint64_t)(uintptr_t)&params, exit_callback);
