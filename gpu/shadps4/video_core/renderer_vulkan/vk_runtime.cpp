@@ -199,26 +199,28 @@ bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
     BeforeImageAccess();
     if (scene_targets) scene_targets->NativeAccess(*image, dst_access);
     const size_t prev_num_barriers = image_barriers.size();
-    if (!subres_range && dst_layout == vk::ImageLayout::eGeneral &&
-        dst_access == (vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite) &&
-        prev_num_barriers != 0 && image->backing->subresource_states.empty()) {
-        const auto& pending = image_barriers.back();
-        const auto& state = image->backing->state;
-        const auto& range = pending.subresourceRange;
-        // Different storage views can resolve to the same image. While its transition is
-        // still queued, no GPU work has used it in the new layout. Keep the first barrier's
-        // source masks and let the caller flush it before the draw or dispatch.
-        if (pending.image == image->GetImage() && pending.newLayout == dst_layout &&
-            pending.dstAccessMask == dst_access && pending.dstStageMask == dst_stage &&
-            range.baseMipLevel == 0 && range.levelCount == VK_REMAINING_MIP_LEVELS &&
-            range.baseArrayLayer == 0 && range.layerCount == VK_REMAINING_ARRAY_LAYERS &&
-            state.layout == dst_layout && state.access_mask == dst_access &&
-            state.pl_stage == dst_stage && BbSettings::Get().spider_man) {
+    const bool spider_man = BbSettings::Get().spider_man;
+    const bool whole_storage =
+        spider_man && !subres_range && dst_layout == vk::ImageLayout::eGeneral &&
+        dst_access == (vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
+    if (spider_man) {
+        auto& backing = *image->backing;
+        // A complete storage dependency remains queued until FlushBarriers. Other bindings
+        // may queue their own barriers in between without changing this image's dependency.
+        if (whole_storage && backing.pending_storage_barrier_batch == image_barrier_batch &&
+            backing.subresource_states.empty() && backing.state.layout == dst_layout &&
+            backing.state.access_mask == dst_access && backing.state.pl_stage == dst_stage) {
+            BbStats::pending_storage_barriers_saved.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
+        backing.pending_storage_barrier_batch = 0;
     }
     image->GetBarriers(image_barriers, dst_layout, dst_access, dst_stage, subres_range);
-    return image_barriers.size() != prev_num_barriers;
+    const bool queued = image_barriers.size() != prev_num_barriers;
+    if (queued && whole_storage) {
+        image->backing->pending_storage_barrier_batch = image_barrier_batch;
+    }
+    return queued;
 }
 
 Runtime::TransferMark::TransferMark(Runtime& runtime, const char* what,
@@ -425,6 +427,7 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
     }
 
     scheduler.EndRendering();
+    const TransferMark mark{*this, "image to image copy", *src};
 
     bool needs_flush =
         Transit(src, vk::ImageLayout::eTransferSrcOptimal, vk::PipelineStageFlagBits2::eCopy,
@@ -470,6 +473,7 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
     const auto copy_size = BufferImageCopySize(buffer_copy, src->info.pixel_format);
 
     scheduler.EndRendering();
+    const TransferMark mark{*this, "image copy through buffer", *src};
 
     bool needs_flush =
         Transit(src, vk::ImageLayout::eTransferSrcOptimal, vk::PipelineStageFlagBits2::eCopy,
@@ -918,6 +922,7 @@ void Runtime::FlushBarriers() {
     memory_barrier.srcAccessMask = vk::AccessFlagBits2::eNone;
 
     image_barriers.clear();
+    ++image_barrier_batch;
     barrier_tracker.Clear();
     ++access_epoch;
 }
