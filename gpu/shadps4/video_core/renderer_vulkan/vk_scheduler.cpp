@@ -61,10 +61,14 @@ void Scheduler::ReportStall() {
     for (const auto& [scheduler, inst] : g_schedulers) {
         const VkSemaphore timeline = scheduler->work_semaphore.Handle();
         const auto [result, value] = inst->GetDevice().getSemaphoreCounterValue(timeline);
-        std::printf("GPU stall: scheduler %p timeline %p: GPU reached %llu, next tick %llu\n",
+        const bool available = result == vk::Result::eSuccess;
+        const u64 completed = available ? value : scheduler->work_semaphore.KnownGpuTick();
+        std::printf("GPU stall: scheduler %p timeline %p: %s %llu, next tick %llu (%s)\n",
                     static_cast<const void*>(scheduler), static_cast<void*>(timeline),
-                    static_cast<unsigned long long>(value),
-                    static_cast<unsigned long long>(scheduler->work_semaphore.CurrentTick()));
+                    available ? "GPU reached" : "last confirmed",
+                    static_cast<unsigned long long>(completed),
+                    static_cast<unsigned long long>(scheduler->work_semaphore.CurrentTick()),
+                    vk::to_string(result).c_str());
     }
     const u64 count = std::min<u64>(g_recent_count, g_recent.size());
     for (u64 i = g_recent_count - count; i < g_recent_count; ++i) {
