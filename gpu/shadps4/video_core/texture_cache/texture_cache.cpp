@@ -152,6 +152,8 @@ void TextureCache::ProcessDownloadImages() {
             if (pending.empty()) {
                 return;
             }
+            scheduler.ReadbackOverlapBoundary(
+                VideoCore::g_guest_frames.load(std::memory_order_relaxed));
             const auto download =
                 runtime.GetStagingPool().Request(size_bytes, MemoryType::HostCached, alignment);
             auto* profiler = Vulkan::GpuProfiler::ForReadback(scheduler);

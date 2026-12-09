@@ -856,6 +856,8 @@ void NotePresentedFrame(bool original, bool generated) {
             u64 readback_submit_ns = 0;
             u64 readback_gpu_copy_ns = 0;
             u64 readback_gpu_copy_samples = 0;
+            u64 overlap_submits = 0;
+            u64 overlap_submit_ns = 0;
             u64 detile_flushes_saved = 0;
             u64 upload_ranges_saved = 0;
             u64 texture_sets_retained = 0;
@@ -910,6 +912,9 @@ void NotePresentedFrame(bool original, bool generated) {
                 BbStats::linear_readback_gpu_copy_ns.load(std::memory_order_relaxed);
             current.readback_gpu_copy_samples =
                 BbStats::linear_readback_gpu_copy_samples.load(std::memory_order_relaxed);
+            current.overlap_submits = BbStats::spider_overlap_submits.load(std::memory_order_relaxed);
+            current.overlap_submit_ns =
+                BbStats::spider_overlap_submit_ns.load(std::memory_order_relaxed);
             current.detile_flushes_saved =
                 BbStats::detile_barrier_flushes_saved.load(std::memory_order_relaxed);
             current.upload_ranges_saved =
@@ -1000,6 +1005,13 @@ void NotePresentedFrame(bool original, bool generated) {
                             copy_ms, static_cast<unsigned long long>(copy_samples),
                             double(current.texture_sets_retained - previous.texture_sets_retained) /
                                 frames);
+                if (current.overlap_submits != previous.overlap_submits) {
+                    std::printf("Spider-Man readback overlap: %.2f early GPU submissions/frame, "
+                                "%.2f ms/frame CPU submit\n",
+                                double(current.overlap_submits - previous.overlap_submits) / frames,
+                                (current.overlap_submit_ns - previous.overlap_submit_ns) *
+                                    ns_to_ms_per_frame);
+                }
                 const auto bind_samples = [&](size_t kind) {
                     return current.texture_bind_samples[kind] - previous.texture_bind_samples[kind];
                 };

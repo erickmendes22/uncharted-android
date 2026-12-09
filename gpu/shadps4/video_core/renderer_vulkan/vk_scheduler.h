@@ -26,6 +26,7 @@
 #include "common/unique_function.h"
 #include "video_core/amdgpu/regs_color.h"
 #include "video_core/amdgpu/regs_primitive.h"
+#include "video_core/renderer_vulkan/vk_readback_overlap.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 
@@ -917,6 +918,28 @@ public:
         return !(is_rendering && render_state == state);
     }
 
+    void EnableReadbackOverlap() noexcept {
+        readback_overlap_enabled = true;
+    }
+
+    [[nodiscard]] bool CanOverlapAfterCurrentPass() const noexcept {
+        return readback_overlap_enabled && is_rendering;
+    }
+
+    void DrawRecorded() noexcept {
+        if (readback_overlap_enabled) {
+            readback_overlap.DrawRecorded();
+        }
+    }
+
+    void ReadbackOverlapBoundary(u32 guest_frame) noexcept {
+        if (readback_overlap_enabled) {
+            readback_overlap.ReadbackBoundary(guest_frame);
+        }
+    }
+
+    void TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame);
+
     /// CommandBuffer() calls that waited for a recording thread (BB_FRAME_STATS).
     static inline std::atomic<u64> direct_recordings{0};
 
@@ -1004,6 +1027,8 @@ private:
     std::jthread priority_pending_ops_thread;
     RenderState render_state;
     bool is_rendering = false;
+    bool readback_overlap_enabled = false;
+    ReadbackOverlap readback_overlap;
     // bbport: threaded recording
     std::unique_ptr<RecordChunk> record_chunk;
     std::vector<std::unique_ptr<RecordChunk>> full_chunks;

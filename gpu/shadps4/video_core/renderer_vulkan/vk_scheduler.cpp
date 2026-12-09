@@ -515,6 +515,22 @@ void Scheduler::Flush() {
     Flush(info);
 }
 
+void Scheduler::TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame) {
+    if (!readback_overlap.CanSubmit(compute_shader, guest_frame)) {
+        return;
+    }
+    const u64 current_tick = CurrentTick();
+    if (current_tick > 1 && !IsFree(current_tick - 1)) {
+        return;
+    }
+    // The dispatch already closed the render pass. Keep the readback copy and guest publication
+    // at their usual synchronous boundary while the GPU starts this recorded prefix.
+    readback_overlap.Split(guest_frame);
+    BbStats::WaitTimer timer{BbStats::spider_overlap_submit_ns};
+    Flush();
+    BbStats::spider_overlap_submits.fetch_add(1, std::memory_order_relaxed);
+}
+
 void Scheduler::Finish() {
     // When finishing, we need to wait for the submission to have executed on the device.
     const u64 presubmit_tick = CurrentTick();
@@ -670,6 +686,9 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
 
     if (on_submit) {
         on_submit(info);
+    }
+    if (readback_overlap_enabled) {
+        readback_overlap.Submitted();
     }
 
     EndRendering();

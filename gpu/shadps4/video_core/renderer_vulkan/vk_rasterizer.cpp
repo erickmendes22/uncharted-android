@@ -308,6 +308,15 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         draw_pipe = std::make_unique<DrawPipe>(&RunDrawPacket, this);
         InitSkinBatch();
     }
+    const char* overlap = std::getenv("BB_SPIDERMAN_READBACK_OVERLAP");
+    const char* midframe_flush = std::getenv("BB_MIDFRAME_FLUSH");
+    const char* deferred_submit = std::getenv("BB_DEFERRED_SUBMIT");
+    if (UseDrawPipe() && BbSettings::Get().spider_man &&
+        EmulatorSettings.IsReadbackLinearImagesEnabled() && (!overlap || overlap[0] != '0') &&
+        (!midframe_flush || std::strtoul(midframe_flush, nullptr, 10) == 0) &&
+        (!deferred_submit || deferred_submit[0] != '1')) {
+        scheduler.EnableReadbackOverlap();
+    }
     // bbport: this thread joins the texture binding helper before it changes image state.
     runtime.SetImageAccessHook(&JoinBindHelper, this);
     scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
@@ -2434,6 +2443,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
     }
     DebugState.IncDrawCall();
+    scheduler.DrawRecorded();
 
     sample(BbStats::DrawCpuPhase::Reset);
     ResetBindings(false);
@@ -2570,6 +2580,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         }
     });
     DebugState.IncDrawCall();
+    scheduler.DrawRecorded();
 
     ResetBindings(false);
     scheduler.KickRecording();
@@ -2601,6 +2612,8 @@ void Rasterizer::DispatchDirect() {
 }
 
 void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+    const bool overlap_boundary =
+        scheduler.CanOverlapAfterCurrentPass() && DrawPipe::OnStageB();
     // g2-arm64: the skinning batch: other dispatches record it first, its own join it.
     const bool skin_job = IsSkinBatchShader(pipeline->GetStage(Shader::SwStage::Compute).pgm_hash);
     if (!skin_job) {
@@ -2885,6 +2898,10 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     DebugState.IncDispatch();
 
     ResetBindings(true);
+    if (overlap_boundary && dim_x != 0 && dim_y != 0 && dim_z != 0) {
+        const u32 guest_frame = VideoCore::g_guest_frames.load(std::memory_order_relaxed);
+        scheduler.TryOverlapBeforeReadback(cs.pgm_hash, guest_frame);
+    }
     scheduler.KickRecording();
     SyncCheckpoint(scheduler);
 }
