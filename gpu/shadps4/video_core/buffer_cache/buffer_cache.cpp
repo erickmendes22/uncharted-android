@@ -139,6 +139,10 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     block_shift = std::bit_width(block_size) - 1;
     blocks_per_arena_page = arena_page_size / block_size;
     blocks_per_arena_page_shift = arena_page_bits - block_shift;
+    const char* coverage = std::getenv("BB_SPIDERMAN_RESIDENT_COVERAGE");
+    if (BbSettings::Get().spider_man && (!coverage || coverage[0] != '0')) {
+        resident_mask = std::make_unique<ResidentMask>();
+    }
     arena_memory_type_index =
         FindMemoryType(instance.GetMemoryProperties(), vk::MemoryPropertyFlagBits::eDeviceLocal,
                        reqs.memoryTypeBits)
@@ -1023,21 +1027,15 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
 }
 
 void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_block) {
-    static const bool use_coverage = [] {
-        const char* value = std::getenv("BB_SPIDERMAN_RESIDENT_COVERAGE");
-        return BbSettings::Get().spider_man && (!value || value[0] != '0');
-    }();
+    if (resident_mask && resident_mask->AllInRange(first_block, last_block + 1)) {
+        return;
+    }
     u32 resident_blocks{};
     IntervalList bind_ranges;
-    const auto collect_gap = [&](u64 start, u64 end) {
+    resident_ranges.ForEachGap(first_block, last_block + 1, [&](u64 start, u64 end) {
         resident_blocks += end - start;
         bind_ranges.Add({start, end});
-    };
-    if (use_coverage) {
-        resident_coverage.ForEachGap(first_block, last_block + 1, collect_gap);
-    } else {
-        resident_ranges.ForEachGap(first_block, last_block + 1, collect_gap);
-    }
+    });
 
     if (bind_ranges.Empty()) {
         return;
@@ -1117,8 +1115,8 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
         backing.memory = device_memory;
         backing.offset = memory_offset;
         resident_ranges.Add(backing);
-        if (use_coverage) {
-            resident_coverage.Add({backing.start, backing.end});
+        if (resident_mask) {
+            resident_mask->SetRange(backing.start, backing.end);
         }
 
         LOG_INFO(Render, "Making range start={}, end={} resident", backing.start, backing.end);

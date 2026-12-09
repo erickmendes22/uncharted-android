@@ -4,7 +4,9 @@
 #pragma once
 
 #include <array>
+#include <bit>
 #include <cstddef>
+#include <iterator>
 #include "common/types.h"
 
 #ifdef __AVX2__
@@ -231,6 +233,30 @@ public:
             }
         }
         return false;
+    }
+
+    [[nodiscard]] constexpr bool AllInRange(size_t start, size_t end) const {
+        if (start >= end || end > N) {
+            return false;
+        }
+        const size_t first_word = start / BITS_PER_WORD;
+        const size_t last_word = (end - 1) / BITS_PER_WORD;
+        const u64 first_mask = ~u64{0} << (start % BITS_PER_WORD);
+        const u64 last_mask = ~u64{0} >> (BITS_PER_WORD - 1 - (end - 1) % BITS_PER_WORD);
+        if (first_word == last_word) {
+            const u64 mask = first_mask & last_mask;
+            return (data[first_word] & mask) == mask;
+        }
+        if ((data[first_word] & first_mask) != first_mask ||
+            (data[last_word] & last_mask) != last_mask) {
+            return false;
+        }
+        for (size_t word = first_word + 1; word < last_word; ++word) {
+            if (data[word] != ~u64{0}) {
+                return false;
+            }
+        }
+        return true;
     }
 
     Range FirstRangeFrom(size_t start) const {
