@@ -1355,6 +1355,7 @@ int main(int argc, char **argv) {
     int cpu_only = 0, strict_imports = 0, list_missing = 0, uncharted_fixes = 1;
     unsigned timeout_seconds = 10;
     const char *content_profile=NULL, *app0=NULL, *user_dir=NULL, *patch_file=NULL, *guest_argv_file=NULL;
+    const char *patch_labels=NULL;
     for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--cpu-only")) cpu_only = 1;
         else if (!strcmp(argv[i], "--strict-imports")) strict_imports = 1;
@@ -1369,12 +1370,13 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--app0") && i+1<argc) app0=argv[++i];
         else if (!strcmp(argv[i], "--user") && i+1<argc) user_dir=argv[++i];
         else if (!strcmp(argv[i], "--patches") && i+1<argc) patch_file=argv[++i];
+        else if (!strcmp(argv[i], "--patch-labels") && i+1<argc) patch_labels=argv[++i];
         else if (!strcmp(argv[i], "--guest-argv") && i+1<argc) guest_argv_file=argv[++i];
         else if (!strcmp(argv[i], "--timeout") && i+1<argc) timeout_seconds=(unsigned)strtoul(argv[++i],NULL,10);
         else { fprintf(stderr, "Unknown option: %s\n", argv[i]); return 1; }
     }
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s boot.bin [--cpu-only] [--strict-imports] [--list-missing] [--game-profile uncharted|spiderman] [--content-profile file] [--app0 dir] [--user dir] [--patches file] [--guest-argv file] [--timeout seconds] | --vulkan-only\n", argv[0]);
+        fprintf(stderr, "Usage: %s boot.bin [--cpu-only] [--strict-imports] [--list-missing] [--game-profile uncharted|spiderman] [--content-profile file] [--app0 dir] [--user dir] [--patches file] [--patch-labels labels] [--guest-argv file] [--timeout seconds] | --vulkan-only\n", argv[0]);
         return 1;
     }
     runtime_memory_use_ps4_flexible_base(!uncharted_fixes);
@@ -1603,7 +1605,10 @@ int main(int argc, char **argv) {
         }
         memcpy(image + relocs[i].target, &value, 8);
     }
-    if (patch_file) apply_patches(patch_file, segments, ns, relocs, nr);
+    if (patch_file) {
+        apply_patches(patch_file, segments, ns, relocs, nr);
+        if (patch_labels && *patch_labels) printf("Patches active: %s\n",patch_labels);
+    }
 #ifndef BB_SPIDER_AOT
     install_guest_hooks(segments, ns);
 #endif

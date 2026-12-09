@@ -7,7 +7,6 @@
 #include <cstdint>
 namespace bbnative {
 void Init();                                          // TSC scale, core count, MIDR: idempotent
-unsigned TscShift();
 uint64_t Tsc();                                       // the cycle counter scaled to at least 1 GHz
 uint64_t TscFrequency();
 void Cpuid(uint64_t function, uint64_t leaf, uint32_t out[4]);   // cpu/guest_cpu_cpuid.h

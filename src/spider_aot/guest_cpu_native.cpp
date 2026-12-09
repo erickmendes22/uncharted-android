@@ -4,7 +4,7 @@
 //    address), the region is plain memory below 1 TiB;
 //  - the sentinel, the guest address a bottom guest call returns to;
 //  - CPUID / XGETBV (guest_cpu_cpuid.h: the CPUID model the game sees; the host values it needs are read in Init), the TSC (the cycle counter
-//    scaled to at least 1 GHz), and the handler for unaligned `lock` operations (guest_cpu_atomics.h).
+//    shared with the PS4 kernel HLE), and the handler for unaligned `lock` operations (guest_cpu_atomics.h).
 #if defined(__aarch64__)
 #include "guest_cpu_native.h"
 #include "guest_cpu_cpuid.h"
@@ -36,7 +36,6 @@ std::unordered_map<void*, uintptr_t> stub_of;
     std::fflush(nullptr);
     _exit(21);
 }
-unsigned tsc_shift;
 bbaot::CpuidHost cpuid_host;
 uint64_t CounterFrequency() {
 #if defined(__aarch64__)
@@ -54,8 +53,6 @@ void Init() {
     static std::once_flag once;
     std::call_once(once, [] {
         const uint64_t frequency = CounterFrequency();
-        uint64_t scaled = frequency;
-        while (scaled && scaled < 1'000'000'000) { scaled <<= 1; ++tsc_shift; }   // SmallTSCScale (FEX's default): at least 1 GHz
         // The CPUID model, as FEX derives it (FEXCore CPUID.cpp / HostFeatures.cpp / CPUInfo.cpp):
         // - cores: the cpuN directories of /sys/devices/system/cpu, counted from cpu0 up to the first one that is missing
         unsigned cpus = 1;
@@ -65,9 +62,8 @@ void Init() {
             if (access(path, F_OK) != 0) break;
         }
         cpuid_host.cores = cpus;
-        // - leaf 0x15: the counter's own frequency (ECX) and the scale (EBX = 1 << shift); TSC frequency = ECX * EBX
+        // - leaf 0x15: the same raw timer frequency used by sceKernelReadTsc and sceKernelGetTscFrequency
         cpuid_host.tsc_hz = uint32_t(frequency);
-        cpuid_host.tsc_shift = tsc_shift;
         // - brand string: the product name of core 0's MIDR (HideHybrid: every core reports core 0's name); 0 when unreadable
         char data[18] = {};
         if (FILE* f = std::fopen("/sys/devices/system/cpu/cpu0/regs/identification/midr_el1", "r")) {
@@ -84,13 +80,12 @@ void Init() {
         cpuid_host.clzero = !(dczid & 0x10) && (4u << (dczid & 0xF)) == 64;
     });
 }
-unsigned TscShift() { return tsc_shift; }
 uint64_t Tsc() {
     uint64_t v;
     __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
-    return v << tsc_shift;
+    return v;
 }
-uint64_t TscFrequency() { return CounterFrequency() << tsc_shift; }
+uint64_t TscFrequency() { return CounterFrequency(); }
 void Cpuid(uint64_t function, uint64_t leaf, uint32_t out[4]) {
     bbaot::CpuidHost h = cpuid_host;
     unsigned cpu = 0;
@@ -116,7 +111,7 @@ void InitStubs(void* (*map)(size_t size, int prot)) {
     std::memset(stubs, 0xcc, StubBytes);
     stub_count = 2;   // slot 0: the sentinel; slot 1 unused
     Init();
-    std::printf("Guest CPU: ahead-of-time units only, TSC x%u\n", 1u << tsc_shift);
+    std::puts("Guest CPU: ahead-of-time units only, TSC x1");
 }
 uintptr_t HostFunction(void* fn) {
     std::lock_guard<std::mutex> g(stub_lock);
