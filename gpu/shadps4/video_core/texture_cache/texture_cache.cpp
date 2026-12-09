@@ -392,6 +392,65 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
     return cache_image_id;
 }
 
+ImageId TextureCache::ResolveDimensionOverlap(const ImageInfo& requested, ImageId old_id) {
+    using enum AmdGpu::ImageType;
+    const auto& cached = slot_images[old_id].info;
+    const bool changes_dimension =
+        (cached.type == Color1D && requested.type == Color2D) ||
+        (cached.type == Color2D && requested.type == Color1D);
+    if (!changes_dimension || !requested.IsSingleRowAliasOf(cached)) {
+        return {};
+    }
+
+    // core024 preserves the producer when a guest addresses a single row through a view of a
+    // different dimension. Vulkan requires separate images, so copy via a device-local buffer.
+    const ImageInfo new_info = requested;
+    const u64 size = u64(new_info.size.width) * (new_info.num_bits / 8);
+    const ImageId id = slot_images.insert(instance, runtime, slot_image_views, new_info);
+    RegisterImage(id);
+    auto& src = slot_images[old_id];
+    auto& dst = slot_images[id];
+    dst.usage = src.usage;
+    RefreshImage(src);
+    static u32 reports = 0;
+    const bool log_copy = BbSettings::Get().elden_ring && reports < 8;
+    const bool inspect_row = log_copy && src.SafeToDownload() &&
+                             src.info.pixel_format == vk::Format::eR16Sfloat &&
+                             src.info.size.width == 1024;
+    const auto scratch = runtime.GetStagingPool().Request(
+        size, inspect_row ? MemoryType::HostCached : MemoryType::DeviceLocal, 4, inspect_row);
+    runtime.CopyImageWithBuffer(&src, &dst, scratch.buffer, scratch.offset);
+    if (inspect_row) {
+        scheduler.DeferPriorityOperation([this, address = new_info.guest_address, scratch] {
+            scratch.Invalidate();
+            const auto row = std::span(reinterpret_cast<const u16*>(scratch.mapped), 1024u);
+            const auto nonzero = std::ranges::count_if(row, [](u16 x) { return (x & 0x7fff) != 0; });
+            const auto nonfinite =
+                std::ranges::count_if(row, [](u16 x) { return (x & 0x7c00) == 0x7c00; });
+            std::printf("Image row data: addr=%#llx, nonzero=%zu/1024, nonfinite=%zu, hash=%016llx\n",
+                        static_cast<unsigned long long>(address), size_t(nonzero), size_t(nonfinite),
+                        static_cast<unsigned long long>(XXH3_64bits(row.data(), row.size_bytes())));
+            runtime.GetStagingPool().FreeDeferred(scratch);
+        });
+    }
+
+    if (src.binding.is_bound || src.binding.is_target) {
+        src.binding.needs_rebind = 1u;
+    }
+    if (log_copy) {
+        ++reports;
+        std::printf("Image dimension copy: addr=%#llx, %s -> %s, %s %ux1, GPU-written=%d\n",
+                    static_cast<unsigned long long>(dst.info.guest_address),
+                    src.info.type == Color1D ? "1D" : "2D",
+                    dst.info.type == Color1D ? "1D" : "2D",
+                    vk::to_string(dst.info.pixel_format).c_str(), dst.info.size.width,
+                    int(src.SafeToDownload()));
+    }
+    FreeImage(old_id);
+    TrackImage(id);
+    return id;
+}
+
 std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& image_info,
                                                            BindingType binding,
                                                            ImageId cache_image_id,
@@ -401,10 +460,12 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
         scheduler.CurrentTick() - cache_image.tick_accessed_last >
         NumFramesBeforeRemoval(cache_image.info);
 
-    // The overlap rules can alias or expand between 2D and 3D images, but a 1D descriptor
-    // needs its own backing even when the guest address and byte layout are identical.
+    // An incompatible Vulkan view dimension needs another backing.
     if (!IsViewTypeCompatible(image_info.type, cache_image.info.type) &&
         !IsViewTypeCompatible(cache_image.info.type, image_info.type)) {
+        if (const auto recreated = ResolveDimensionOverlap(image_info, cache_image_id)) {
+            return {recreated, -1, -1};
+        }
         return {merged_image_id, -1, -1};
     }
 
@@ -846,17 +907,18 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
             }
         }
         LOG_WARNING(Render_Vulkan,
-                    "Failed to find exact image match for copy addr={:#x}, size={:#x}", address,
-                    size);
+                    "Failed to find exact image match for copy addr={:#x}, size={:#x}, "
+                    "requires GPU data={}", address, size, ensure_valid);
         static unsigned reported = 0;
         if (reported < 4) {
             ++reported;
             for (const auto id : image_ids) {
                 const auto& info = slot_images[id].info;
                 LOG_WARNING(Render_Vulkan, "Copy candidate: size={:#x}, extent={}x{}x{}, "
-                            "format={}, pitch={}, mips={}, layers={}",
+                            "type={}, format={}, pitch={}, mips={}, layers={}",
                             info.guest_size, info.size.width, info.size.height, info.size.depth,
-                            vk::to_string(info.pixel_format), info.pitch, info.resources.levels,
+                            static_cast<u64>(info.type), vk::to_string(info.pixel_format),
+                            info.pitch, info.resources.levels,
                             info.resources.layers);
             }
         }

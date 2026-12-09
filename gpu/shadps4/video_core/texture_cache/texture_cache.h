@@ -192,6 +192,10 @@ public:
     [[nodiscard]] ImageId ResolveDepthOverlap(const ImageInfo& requested_info, BindingType binding,
                                               ImageId cache_img_id);
 
+    /// Recreates a single-row 1D/2D backing while keeping the guest's data on the GPU.
+    [[nodiscard]] ImageId ResolveDimensionOverlap(const ImageInfo& requested_info,
+                                                  ImageId cache_img_id);
+
     /// Creates a new image with provided image info and copies subresources from image_id
     [[nodiscard]] ImageId ExpandImage(const ImageInfo& info, ImageId image_id);
 
