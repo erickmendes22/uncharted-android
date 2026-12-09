@@ -1,11 +1,16 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <span>
 
 #include <boost/container/small_vector.hpp>
 #include <boost/container/static_vector.hpp>
 
+#include "bbport_settings.h"
 #include "shader_recompiler/resource.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
@@ -22,6 +27,104 @@ Pipeline::Pipeline(const Instance& instance_, Scheduler& scheduler_, DescriptorH
 
 Pipeline::~Pipeline() = default;
 
+namespace {
+constexpr u32 MaxTemplateDescriptors = 64;
+}
+
+void Pipeline::CreatePushTemplate(std::span<const vk::DescriptorSetLayoutBinding> bindings) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("BB_SPIDERMAN_PUSH_TEMPLATE");
+        return (!value || value[0] != '0') && !std::getenv("BB_TRACE_SHADER");
+    }();
+    if (!enabled || !BbSettings::Get().spider_man || !uses_push_descriptors || bindings.empty() ||
+        bindings.size() > MaxTemplateDescriptors ||
+        !VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateDescriptorUpdateTemplate ||
+        !VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdPushDescriptorSetWithTemplateKHR) {
+        return;
+    }
+
+    // Buffers are written to one array and sampled/storage images and samplers to the other,
+    // in stage order. Array bindings use the regular writer, which handles guest mip overrides.
+    u32 buffer_count = 0;
+    for (const auto& binding : bindings) {
+        if (binding.descriptorCount != 1) {
+            return;
+        }
+        buffer_count += binding.descriptorType == vk::DescriptorType::eStorageBuffer;
+    }
+    boost::container::static_vector<vk::DescriptorUpdateTemplateEntry, MaxTemplateDescriptors>
+        entries;
+    size_t buffer_offset = 0;
+    size_t image_offset = buffer_count * sizeof(vk::DescriptorBufferInfo);
+    for (const auto& binding : bindings) {
+        const auto type = binding.descriptorType;
+        const bool is_buffer = type == vk::DescriptorType::eStorageBuffer;
+        if (!is_buffer && type != vk::DescriptorType::eSampledImage &&
+            type != vk::DescriptorType::eStorageImage && type != vk::DescriptorType::eSampler) {
+            return;
+        }
+        auto& offset = is_buffer ? buffer_offset : image_offset;
+        const size_t stride =
+            is_buffer ? sizeof(vk::DescriptorBufferInfo) : sizeof(vk::DescriptorImageInfo);
+        entries.push_back({
+            .dstBinding = binding.binding,
+            .dstArrayElement = 0,
+            .descriptorCount = 1,
+            .descriptorType = type,
+            .offset = offset,
+            .stride = stride,
+        });
+        offset += stride;
+    }
+    const vk::DescriptorUpdateTemplateCreateInfo info = {
+        .descriptorUpdateEntryCount = static_cast<u32>(entries.size()),
+        .pDescriptorUpdateEntries = entries.data(),
+        .templateType = vk::DescriptorUpdateTemplateType::ePushDescriptorsKHR,
+        .pipelineBindPoint = vk::PipelineBindPoint::eGraphics,
+        .pipelineLayout = *pipeline_layout,
+        .set = 0,
+    };
+    auto [result, descriptor] = instance.GetDevice().createDescriptorUpdateTemplateUnique(info);
+    if (result == vk::Result::eSuccess) {
+        push_template = std::move(descriptor);
+        template_buffer_count = buffer_count;
+        template_image_count = static_cast<u32>(bindings.size()) - buffer_count;
+    }
+}
+
+void Pipeline::BindPushTemplate(const Shader::PushData& push_data,
+                                std::span<const vk::DescriptorBufferInfo> buffers,
+                                std::span<const vk::DescriptorImageInfo> images) const {
+    ASSERT(buffers.size() == template_buffer_count && images.size() == template_image_count);
+    static const bool first_use = [] {
+        std::printf("Spider-Man GPU: graphics descriptor templates active\n");
+        return true;
+    }();
+    (void)first_use;
+    constexpr size_t DataSize =
+        MaxTemplateDescriptors * std::max(sizeof(vk::DescriptorBufferInfo),
+                                          sizeof(vk::DescriptorImageInfo));
+    static_assert(alignof(u64) >= alignof(vk::DescriptorBufferInfo) &&
+                  alignof(u64) >= alignof(vk::DescriptorImageInfo));
+    static_assert(sizeof(vk::DescriptorBufferInfo) % sizeof(u64) == 0 &&
+                  sizeof(vk::DescriptorImageInfo) % sizeof(u64) == 0);
+    std::array<u64, DataSize / sizeof(u64)> data;
+    if (!buffers.empty()) {
+        std::memcpy(data.data(), buffers.data(), buffers.size_bytes());
+    }
+    if (!images.empty()) {
+        std::memcpy(data.data() + buffers.size_bytes() / sizeof(u64), images.data(),
+                    images.size_bytes());
+    }
+    const auto payload = scheduler.RecordData(std::span<const u64>{
+        data.data(), (buffers.size_bytes() + images.size_bytes()) / sizeof(u64)});
+    scheduler.Record([layout = *pipeline_layout, descriptor = *push_template, push_data,
+                      payload](vk::CommandBuffer cmdbuf) {
+        cmdbuf.pushConstants(layout, AllGraphicsStageBits, 0u, sizeof(push_data), &push_data);
+        cmdbuf.pushDescriptorSetWithTemplateKHR(descriptor, layout, 0,
+                                                static_cast<const void*>(payload.data()));
+    });
+}
 
 void Pipeline::BindResources(DescriptorWrites& set_writes,
                              const Shader::PushData& push_data) const {

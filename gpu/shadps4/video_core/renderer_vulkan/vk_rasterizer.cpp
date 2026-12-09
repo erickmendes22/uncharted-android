@@ -2112,7 +2112,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             });
         }
     }
-    pipeline->BindResources(set_writes, push_data);
+    if (use_push_template) {
+        pipeline->BindPushTemplate(push_data, {buffer_infos.data(), buffer_infos.size()},
+                                  {image_infos.data(), image_infos.size()});
+    } else {
+        pipeline->BindResources(set_writes, push_data);
+    }
     // bbport: jitter geometry drawn with the scene depth, not full-screen passes (a shifted
     // full-screen quad leaves an edge column unwritten).
     draw_jitter = {};
@@ -2451,7 +2456,12 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     push_data.xoffset *= target_scale[0];
     push_data.yscale *= target_scale[1];
     push_data.yoffset *= target_scale[1];
-    pipeline->BindResources(set_writes, push_data);
+    if (use_push_template) {
+        pipeline->BindPushTemplate(push_data, {buffer_infos.data(), buffer_infos.size()},
+                                  {image_infos.data(), image_infos.size()});
+    } else {
+        pipeline->BindResources(set_writes, push_data);
+    }
     draw_jitter = {};
     if (upscaler->Enabled() && db_desc.first && db_desc.first == camera_motion->Depth()) {
         draw_jitter = upscaler->Jitter();
@@ -3017,6 +3027,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     }
 
     set_write_index = 0;
+    use_push_template = pipeline->HasPushTemplate() && !FrameCapture::Active();
     set_writes.clear();
     buffer_infos.clear();
     image_infos.clear();
@@ -3065,8 +3076,10 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
             if (!stage) {
                 continue;
             }
-            set_writes.resize(set_writes.size() + stage->buffers.size() + stage->images.size() +
-                              stage->samplers.size());
+            if (!use_push_template) {
+                set_writes.resize(set_writes.size() + stage->buffers.size() + stage->images.size() +
+                                  stage->samplers.size());
+            }
             stage->PushUd(binding, push_data);
             const PreparedStage* prepared = FindPreparedStage(*stage);
             BindBuffers(*stage, prepared, binding, push_data, set_write_index);
@@ -3095,7 +3108,9 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
             const u32 num_buffers = static_cast<u32>(stage->buffers.size());
             const u32 num_descriptors =
                 num_buffers + static_cast<u32>(stage->images.size() + stage->samplers.size());
-            set_writes.resize(set_writes.size() + num_descriptors);
+            if (!use_push_template) {
+                set_writes.resize(set_writes.size() + num_descriptors);
+            }
             stage->PushUd(binding, push_data);
             const PreparedStage* prepared = FindPreparedStage(*stage);
             buffer_stages[task.count] = {stage, prepared, binding, set_write_index};
@@ -3773,13 +3788,16 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             }
         }
 
-        auto& set_write = set_writes[write_index++];
-        set_write.dstSet = VK_NULL_HANDLE;
-        set_write.dstBinding = binding.unified++;
-        set_write.dstArrayElement = 0;
-        set_write.descriptorCount = 1;
-        set_write.descriptorType = vk::DescriptorType::eStorageBuffer;
-        set_write.pBufferInfo = &buffer_infos.back();
+        if (!use_push_template) {
+            auto& set_write = set_writes[write_index++];
+            set_write.dstSet = VK_NULL_HANDLE;
+            set_write.dstBinding = binding.unified;
+            set_write.dstArrayElement = 0;
+            set_write.descriptorCount = 1;
+            set_write.descriptorType = vk::DescriptorType::eStorageBuffer;
+            set_write.pBufferInfo = &buffer_infos.back();
+        }
+        ++binding.unified;
         ++binding.buffer;
     }
 }
@@ -3980,14 +3998,18 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         bind_sample.memo_hit = true;
 #endif
         // Descriptor writes: one per image (no mip arrays in a memoized set).
-        for (u32 i = 0; i < stage.images.size(); ++i) {
-            auto& set_write = set_writes[write_index++];
-            set_write.dstSet = VK_NULL_HANDLE;
-            set_write.dstBinding = binding.unified++;
-            set_write.dstArrayElement = 0;
-            set_write.descriptorCount = 1;
-            set_write.descriptorType = vk::DescriptorType::eSampledImage;
-            set_write.pImageInfo = &image_infos[first_image_idx + i];
+        if (use_push_template) {
+            binding.unified += static_cast<u32>(stage.images.size());
+        } else {
+            for (u32 i = 0; i < stage.images.size(); ++i) {
+                auto& set_write = set_writes[write_index++];
+                set_write.dstSet = VK_NULL_HANDLE;
+                set_write.dstBinding = binding.unified++;
+                set_write.dstArrayElement = 0;
+                set_write.descriptorCount = 1;
+                set_write.descriptorType = vk::DescriptorType::eSampledImage;
+                set_write.pImageInfo = &image_infos[first_image_idx + i];
+            }
         }
         BindSamplers(stage, prepared, binding, write_index);
         return;
@@ -4283,23 +4305,27 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         set_slot->key = 0;
     }
 
-    u32 image_info_idx = first_image_idx;
-    u32 image_binding_idx = 0;
-    for (u32 array_size : image_descriptor_array_sizes) {
-        const auto& desc = *image_bindings[image_binding_idx].second;
-        const bool is_storage = desc.type == VideoCore::TextureCache::BindingType::Storage;
-        auto& set_write = set_writes[write_index++];
-        set_write.dstSet = VK_NULL_HANDLE;
-        set_write.dstBinding = binding.unified;
-        set_write.dstArrayElement = 0;
-        set_write.descriptorCount = array_size;
-        set_write.descriptorType =
-            is_storage ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eSampledImage;
-        set_write.pImageInfo = &image_infos[image_info_idx];
+    if (use_push_template) {
+        binding.unified += static_cast<u32>(image_infos.size()) - first_image_idx;
+    } else {
+        u32 image_info_idx = first_image_idx;
+        u32 image_binding_idx = 0;
+        for (u32 array_size : image_descriptor_array_sizes) {
+            const auto& desc = *image_bindings[image_binding_idx].second;
+            const bool is_storage = desc.type == VideoCore::TextureCache::BindingType::Storage;
+            auto& set_write = set_writes[write_index++];
+            set_write.dstSet = VK_NULL_HANDLE;
+            set_write.dstBinding = binding.unified;
+            set_write.dstArrayElement = 0;
+            set_write.descriptorCount = array_size;
+            set_write.descriptorType =
+                is_storage ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eSampledImage;
+            set_write.pImageInfo = &image_infos[image_info_idx];
 
-        image_info_idx += array_size;
-        image_binding_idx += array_size;
-        binding.unified += array_size;
+            image_info_idx += array_size;
+            image_binding_idx += array_size;
+            binding.unified += array_size;
+        }
     }
 
     BindSamplers(stage, prepared, binding, write_index);
@@ -4314,13 +4340,16 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
         const auto vk_sampler = texture_cache.GetSampler(
             ssharp, Regs().ta_bc_base, sampler.is_depth, sampler.is_depth ? 0.0f : sampler_lod_bias);
         image_infos.emplace_back(vk_sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
-        auto& set_write = set_writes[write_index++];
-        set_write.dstSet = VK_NULL_HANDLE;
-        set_write.dstBinding = binding.unified++;
-        set_write.dstArrayElement = 0;
-        set_write.descriptorCount = 1;
-        set_write.descriptorType = vk::DescriptorType::eSampler;
-        set_write.pImageInfo = &image_infos.back();
+        if (!use_push_template) {
+            auto& set_write = set_writes[write_index++];
+            set_write.dstSet = VK_NULL_HANDLE;
+            set_write.dstBinding = binding.unified;
+            set_write.dstArrayElement = 0;
+            set_write.descriptorCount = 1;
+            set_write.descriptorType = vk::DescriptorType::eSampler;
+            set_write.pImageInfo = &image_infos.back();
+        }
+        ++binding.unified;
     }
 }
 
