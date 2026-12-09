@@ -3,6 +3,7 @@
 
 #include <bit>
 #include <cstdlib>
+#include <limits>
 #include <boost/container/static_vector.hpp>
 #include <xxhash.h>
 
@@ -1491,7 +1492,13 @@ void TextureCache::GarbageCollectImages() {
     const u64 idle_tick=gc_tick_at_second[(second-idle_seconds)%gc_tick_at_second.size()];
     const u64 recent_tick = gc_tick_at_second[(second - 8) % gc_tick_at_second.size()];
     if (retain_recent && total_used_memory >= pressure_gc_memory) {
-        const u64 reclaimed = runtime.GetStagingPool().TrimForTexturePressure();
+        // Keep reusable staging allocations until the driver reports that more memory is
+        // needed. Recheck after trimming, and keep the full reclaim at critical pressure.
+        constexpr u64 headroom = 32_MB;
+        const u64 target = total_used_memory >= critical_gc_memory
+                               ? std::numeric_limits<u64>::max()
+                               : total_used_memory - pressure_gc_memory + headroom;
+        const u64 reclaimed = runtime.GetStagingPool().TrimForTexturePressure(target);
         if (reclaimed != 0) {
             BbStats::pressure_staging_bytes_freed.fetch_add(reclaimed, std::memory_order_relaxed);
             total_used_memory = instance.CanReportMemoryUsage() ? instance.GetDeviceMemoryUsage()
