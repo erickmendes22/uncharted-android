@@ -56,6 +56,28 @@ struct ImageInfo {
     s32 SliceOf(const ImageInfo& info, s32 mip) const;
 
     bool IsCompatible(const ImageInfo& info) const;
+    bool IsSingleRowAliasOf(const ImageInfo& other) const {
+        if (guest_address == 0 || guest_address != other.guest_address ||
+            guest_size == 0 || guest_size != other.guest_size ||
+            size.width == 0 || size != other.size || size.height != 1 || size.depth != 1 ||
+            resources != SubresourceExtent{} || other.resources != SubresourceExtent{} ||
+            num_samples != 1 || other.num_samples != 1 ||
+            props.is_depth || other.props.is_depth || props.has_stencil ||
+            other.props.has_stencil || props.is_block || other.props.is_block ||
+            props.is_volume || other.props.is_volume ||
+            pixel_format == vk::Format::eUndefined || pixel_format != other.pixel_format ||
+            num_bits == 0 || num_bits % 8 != 0 || num_bits != other.num_bits ||
+            tile_mode != other.tile_mode || array_mode != other.array_mode ||
+            bank_swizzle != other.bank_swizzle || alt_tile != other.alt_tile ||
+            pitch != other.pitch || props.is_tiled != other.props.is_tiled) {
+            return false;
+        }
+        const auto& first = mips_layout[0];
+        const auto& second = other.mips_layout[0];
+        return first.offset == 0 && second.offset == 0 && first.size == guest_size &&
+               second.size == guest_size && first.pitch == second.pitch &&
+               first.height == second.height;
+    }
     void UpdateSize();
 
     struct {
