@@ -12,6 +12,7 @@
 #include <magic_enum/magic_enum.hpp>
 #include "bbport_copy.h"
 #include "bbport_owner_wait.h"
+#include "bbport_settings.h"
 #include "bbport_toggles.h"
 #include "common/alignment.h"
 #include "core/memory.h"
@@ -1022,12 +1023,21 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
 }
 
 void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_block) {
+    static const bool use_coverage = [] {
+        const char* value = std::getenv("BB_SPIDERMAN_RESIDENT_COVERAGE");
+        return BbSettings::Get().spider_man && (!value || value[0] != '0');
+    }();
     u32 resident_blocks{};
     IntervalList bind_ranges;
-    resident_ranges.ForEachGap(first_block, last_block + 1, [&](u64 start, u64 end) {
+    const auto collect_gap = [&](u64 start, u64 end) {
         resident_blocks += end - start;
         bind_ranges.Add({start, end});
-    });
+    };
+    if (use_coverage) {
+        resident_coverage.ForEachGap(first_block, last_block + 1, collect_gap);
+    } else {
+        resident_ranges.ForEachGap(first_block, last_block + 1, collect_gap);
+    }
 
     if (bind_ranges.Empty()) {
         return;
@@ -1107,6 +1117,9 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
         backing.memory = device_memory;
         backing.offset = memory_offset;
         resident_ranges.Add(backing);
+        if (use_coverage) {
+            resident_coverage.Add({backing.start, backing.end});
+        }
 
         LOG_INFO(Render, "Making range start={}, end={} resident", backing.start, backing.end);
 

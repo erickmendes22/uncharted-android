@@ -9,7 +9,9 @@
 #include <ranges>
 #include <string>
 #include <unordered_set>
+#include <xxhash.h>
 
+#include "bbport_settings.h"
 #include "common/hash.h"
 #include "common/io_file.h"
 #include "common/path_util.h"
@@ -36,6 +38,42 @@ using Shader::Output;
 using Shader::SwStage;
 
 constexpr static auto SpirvVersion1_6 = 0x00010600U;
+
+namespace {
+constexpr u64 SpiderManBc6Hash = 0x871ac0b7;
+constexpr u64 SpiderManBc6AdaptiveHash = 0xbc6a1200871ac0b7;
+constexpr size_t SpiderManBc6LoopTail = 0x3334 / sizeof(u32);
+
+bool IsSpiderManBc6Encoder(std::span<const u32> code) {
+    // The fix relocates two relative branches in this particular program.
+    return code.size_bytes() == 0x3370 &&
+           XXH3_64bits(code.data(), code.size_bytes()) == 0xad575aef532dfa0b;
+}
+
+std::vector<u32> TuneSpiderManBc6(std::span<const u32> code) {
+    ASSERT(IsSpiderManBc6Encoder(code));
+    // Keep the best block from the original search. At partition 12, every active lane
+    // must have a squared log error <= 0.01 before the wave can leave the loop.
+    // Waves with larger residuals continue through all 32 partitions.
+    constexpr std::array<u32, 8> tail = {
+        0x7e600281, // v_mov_b32 v48, 1 (the original valid-output flag)
+        0xbf068c22, // s_cmp_eq_u32 s34, 12
+        0xbf840003, // s_cbranch_scc0 to the original loop limit
+        0x7c02e6ff, // v_cmp_lt_f32 vcc, 0.01, v115 (best candidate error)
+        0x3c23d70a, // 0.01f
+        0xbf860002, // s_cbranch_vccz out of the loop
+        0xbf0aa022, // s_cmp_lt_u32 s34, 32
+        0xbf85fa1b, // original s_cbranch_scc1 back to the loop, moved forward 5 dwords
+    };
+    std::vector<u32> tuned;
+    tuned.reserve(code.size() + 5);
+    tuned.insert(tuned.end(), code.begin(), code.begin() + SpiderManBc6LoopTail);
+    tuned[0x64 / sizeof(u32)] = 0xbf880cbb; // initial execz skips the longer loop tail
+    tuned.insert(tuned.end(), tail.begin(), tail.end());
+    tuned.insert(tuned.end(), code.begin() + SpiderManBc6LoopTail + 3, code.end());
+    return tuned;
+}
+} // namespace
 
 constexpr static std::array DescriptorHeapSizes = {
     vk::DescriptorPoolSize{vk::DescriptorType::eUniformBuffer, 512},
@@ -834,8 +872,24 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
 bool PipelineCache::RefreshComputeKey() {
     Shader::Backend::Bindings binding{};
     const auto& cs_pgm = liverpool->GetCsRegs();
-    const auto cs_params = AmdGpu::GetParams(cs_pgm);
+    auto cs_params = AmdGpu::GetParams(cs_pgm);
     compute_split = compute_direct ? CsSplitRequest(cs_params.hash, cs_pgm) : 1;
+    if (cs_params.hash == SpiderManBc6Hash && BbSettings::Get().spider_man &&
+        !EmulatorSettings.IsPatchShaders()) {
+        static const bool enabled = [] {
+            const char* value = std::getenv("BB_SPIDERMAN_BC6_ADAPTIVE");
+            return !value || value[0] != '0';
+        }();
+        if (enabled && IsSpiderManBc6Encoder(cs_params.code)) {
+            // Keep the original module available for an A/B test, including on disk.
+            cs_params.hash = SpiderManBc6AdaptiveHash;
+            static const bool reported = [] {
+                std::printf("Spider-Man BC6 871ac0b7: adaptive 12/32 partition search\n");
+                return true;
+            }();
+            (void)reported;
+        }
+    }
     std::tie(sel.infos[0], sel.modules[0], sel.fetch_shader, compute_key.value) =
         GetProgram(sel, HwStage::Compute, SwStage::Compute, cs_params, binding);
     return true;
@@ -846,10 +900,15 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
                                               Shader::Backend::Bindings& binding) {
     LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
              perm_idx != 0 ? "(permutation)" : "");
-    DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
+    std::vector<u32> tuned_code;
+    if (info.pgm_hash == SpiderManBc6AdaptiveHash) {
+        tuned_code = TuneSpiderManBc6(code);
+    }
+    const auto translated_code = tuned_code.empty() ? code : std::span<const u32>{tuned_code};
+    DumpShader(translated_code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
     CompileTimer timer;
-
-    const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
+    const auto ir_program =
+        Shader::TranslateProgram(translated_code, pools, info, runtime_info, profile);
     auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
 
@@ -871,7 +930,7 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     const auto name = GetShaderName(info.hw_stage, info.pgm_hash, perm_idx);
     Vulkan::SetObjectName(instance.GetDevice(), module, name);
     if (EmulatorSettings.IsShaderCollect()) {
-        DebugState.CollectShader(name, info.sw_stage, module, spv, code,
+        DebugState.CollectShader(name, info.sw_stage, module, spv, translated_code,
                                  patch ? *patch : std::span<const u32>{}, is_patched);
     }
     return module;

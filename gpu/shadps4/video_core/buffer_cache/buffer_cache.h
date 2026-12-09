@@ -243,6 +243,8 @@ private:
         }
     };
     IntervalList<Backing> resident_ranges;
+    // Adjacent bindings share coverage even when their backing allocations differ.
+    IntervalList<> resident_coverage;
 
     u32 arena_memory_type_index{};
     u32 block_size{};
