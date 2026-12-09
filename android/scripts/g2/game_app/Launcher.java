@@ -105,7 +105,7 @@ public class Launcher extends Activity {
     private TextView folderText, folderInfo, statusText;
     private TextView homeFolderInfo;
     private EditText pathEdit, extraEnv;
-    private Button accessButton, playButton;
+    private Button accessButton, playButton, aotPlayButton;
     private Button homeAccessButton;
     private RadioGroup gameSelect;
     private RadioGroup resolution;
@@ -222,7 +222,8 @@ public class Launcher extends Activity {
             try {
                 ActivityManager.RecentTaskInfo info = task.getTaskInfo();
                 if (info.isRunning && info.baseActivity != null
-                        && GameActivity.class.getName().equals(info.baseActivity.getClassName())) {
+                        && (GameActivity.class.getName().equals(info.baseActivity.getClassName())
+                            || GameActivity.Aot.class.getName().equals(info.baseActivity.getClassName()))) {
                     task.moveToFront();
                     return true;
                 }
@@ -432,6 +433,8 @@ public class Launcher extends Activity {
         });
         games.addView(gameSelect);
         playButton = primaryButton(games, spiderMan ? "Play" : "CONTINUE ADVENTURE", v -> play());
+        if (spiderMan && SpiderAot.available(this))
+            aotPlayButton = button(games, "Play with AOT (ARM64)", v -> play(true));
         button(games,"Choose game folder",v->{startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE),PICK_FOLDER);});
         if (spiderMan) {
             homeAccessButton = button(games, "Allow access to all files", v -> requestStorageAccess());
@@ -936,6 +939,7 @@ public class Launcher extends Activity {
             homeFolderInfo.setText(problem == null ? dir : AppLanguage.text(problem));
         }
         playButton.setEnabled(problem == null && !busy);
+        if (aotPlayButton != null) aotPlayButton.setEnabled(problem == null && !busy);
     }
 
     private void status(String s) {
@@ -944,7 +948,9 @@ public class Launcher extends Activity {
 
     // ---- preparing ----
 
-    private void prepare(boolean thenPlay) {
+    private void prepare(boolean thenPlay) { prepare(thenPlay, false); }
+
+    private void prepare(boolean thenPlay, boolean aot) {
         String dir = folder();
         String problem = problems(dir);
         if (problem != null) {
@@ -971,7 +977,7 @@ public class Launcher extends Activity {
                 busy = false;
                 statusText.setText(AppLanguage.text(failure == null ? "The game's files are ready." : "Preparing failed: " + failure));
                 refresh();
-                if (failure == null && thenPlay) play();
+                if (failure == null && thenPlay) play(aot);
             });
         }).start();
     }
@@ -1260,7 +1266,10 @@ public class Launcher extends Activity {
         writeText(f, out.toString());
     }
 
-    private void play() {
+    private void play() { play(false); }
+
+    private void play(boolean aot) {
+        if (busy) return;
         if(!Environment.isExternalStorageManager()){requestStorageAccess();return;}
         if (spiderManApp()) {
             String problem = problems(folder());
@@ -1270,7 +1279,7 @@ public class Launcher extends Activity {
             }
         }
         if (!prepared()) {
-            prepare(true);
+            prepare(true, aot);
             return;
         }
         prefs.edit().putString("extra_env", extraEnv.getText().toString()).apply();
@@ -1287,6 +1296,7 @@ public class Launcher extends Activity {
         StringBuilder report = new StringBuilder();
         String[] env = new String[games.length];
         boolean spiderMan60Hz = false;
+        byte[] aotPatches = null;
         for (int i = 0; i < games.length; i++) {
             String[] g = games[i];
             String out = g[2].isEmpty() ? d : d + "/" + g[2];
@@ -1332,6 +1342,7 @@ public class Launcher extends Activity {
                     }
                 }
             }
+            if (aot && spiderman) aotPatches = made;
             StringBuilder args = new StringBuilder();
             args.append(out).append("/boot-linked.bin\n--content-profile\n").append(out).append("/content.bin\n")
                 .append("--app0\n").append(dir).append("\n--user\n").append(d).append("/user\n")
@@ -1403,7 +1414,37 @@ public class Launcher extends Activity {
         RadioButton pad = touchPad.findViewById(touchPad.getCheckedRadioButtonId());
         if (pad != null) iniPut("touch_pad", (String) pad.getTag());
         if (report.length() > 0) status(report.toString());
-        Intent i = new Intent(this, GameActivity.class);
+        if (aot && spiderman) {
+            final byte[] patches = aotPatches != null ? aotPatches : new byte[0];
+            busy = true;
+            refresh();
+            status("Preparing ARM64 AOT");
+            new Thread(() -> {
+                String failure = null;
+                try {
+                    SpiderAot.compile(this, new File(dir), new File(files, "spiderman/boot-linked.bin"),
+                            patches, stage -> status(AppLanguage.text("Preparing ARM64 AOT") + " · " + stage));
+                } catch (Exception error) {
+                    failure = error.getMessage() != null ? error.getMessage() : error.getClass().getSimpleName();
+                }
+                final String result = failure;
+                runOnUiThread(() -> {
+                    busy = false;
+                    if (isFinishing() || isDestroyed()) return;
+                    if (result == null) launchGame(true);
+                    else {
+                        status(AppLanguage.text("AOT build failed") + " · " + result);
+                        refresh();
+                    }
+                });
+            }, "spiderman-aot-compiler").start();
+        } else {
+            launchGame(false);
+        }
+    }
+
+    private void launchGame(boolean aot) {
+        Intent i = new Intent(this, aot ? GameActivity.Aot.class : GameActivity.class);
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         startActivity(i);
         finish();

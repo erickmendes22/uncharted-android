@@ -333,6 +333,11 @@ void runtime_set_guest_fpu(void) {
     /* TODO(g2-arm64): MXCSR 0x9fc0 / FCW 0x037f in the guest context (guest_cpu). */
 #endif
 }
+#ifdef BB_SPIDER_AOT
+void guest_cpu_abandon(void);
+void guest_cpu_thread_end(void);
+#endif
+
 static void *host_start(void *p) {
     GuestThread *t=p;
 #if !defined(__x86_64__)
@@ -353,6 +358,9 @@ static void *host_start(void *p) {
     const uintptr_t dtors=__atomic_load_n(&guest_thread_dtors,__ATOMIC_ACQUIRE);
     if (dtors) GUEST_CALL0(dtors);
     runtime_thread_keys_cleanup();
+#ifdef BB_SPIDER_AOT
+    guest_cpu_thread_end();
+#endif
     pthread_mutex_lock(&lock); t->finished=1; ++exited; pthread_mutex_unlock(&lock);
     return t->result;
 }
@@ -425,6 +433,9 @@ static ABI __attribute__((noreturn)) void thread_exit(void *value) {
     if (t->exiting) { fputs("STOP: pthread_exit from a thread destructor\n",stderr); exit(21); }
     t->result=value;
     /* No host unwinder: guest frames have no registered FDEs. */
+#ifdef BB_SPIDER_AOT
+    guest_cpu_abandon();
+#endif
     exit_longjmp(t);
 }
 static ABI int32_t thread_yield(void) { sched_yield(); return 0; }

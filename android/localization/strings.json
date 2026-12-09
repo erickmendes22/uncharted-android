@@ -1,4 +1,7 @@
 {
+  "Play with AOT (ARM64)": { "pt": "Jogar com AOT (ARM64)" },
+  "Preparing ARM64 AOT": { "pt": "Preparando AOT ARM64" },
+  "AOT build failed": { "pt": "Falha na compilação AOT" },
   "Language": {
     "es": "Idioma",
     "fr": "Langue",
