@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // bbport: Android Dynamic Performance Framework hints and a thermal readout (bbport_adpf.h).
 //
-// Work duration of a frame: the time the game's main thread and the GPU command processor actually
-// wanted the CPU between two submitted frames, from /proc/self/task/<tid>/schedstat (running time
+// Work duration of a frame: the time critical threads actually wanted the CPU between two
+// submitted frames, from /proc/self/task/<tid>/schedstat (running time
 // plus run-queue wait: a thread descheduled on a busy phone is the case the hint is for; sleeping
 // in the frame limiter, on a vblank or on a semaphore is neither), else from the thread's CPU
-// clock. The longer of the two is reported: they work in parallel. The recorder threads spin while
-// they wait for work, so their CPU time says nothing about the frame and is not measured (they are
-// in the session, which is what the hint's boost applies to).
+// clock. Use the longest duration across the measured threads. For Spider-Man, also sample
+// the guest render thread and the stage that records the draw calls.
 #include "bbport_adpf.h"
+#include "bbport_android_cpu.h"
+#include "bbport_settings.h"
 #include "core/emulator_settings.h"
 
 #include <dlfcn.h>
@@ -18,6 +19,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -27,6 +29,7 @@
 #include <cstring>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace BbAdpf {
@@ -61,10 +64,11 @@ struct Probe {
     int tid = -1;
     int fd = -1;
     bool valid = false;
-    u64 last = 0; ///< running + waiting time at the last frame, ns
+    u64 last_run = 0, last_wait = 0;
+    u64 window_run = 0, window_wait = 0, window_frames = 0;
+    u64 affinity_run = 0, affinity_wait = 0, affinity_frames = 0;
+    cpu_set_t original_affinity{};
 };
-
-enum class Kind { Main, GpuComm, DrawRec, Recorder, RenderThread };
 
 struct State {
     std::mutex lock;
@@ -77,7 +81,8 @@ struct State {
     std::vector<std::int32_t> tids;
     std::size_t session_threads = 0; ///< threads the session has now
     std::atomic<bool> dirty{false};  ///< a thread joined since the session was made
-    Probe main_probe, gpu_probe;
+    Probe main_probe, gpu_probe, draw_probe, render_probe;
+    u64 next_cpu_report = 0;
     int recorders = 0, preparers = 0;
     bool have_main = false, have_gpu = false, have_draw = false, have_render = false;
     i64 target_ns = 0;
@@ -90,6 +95,94 @@ struct State {
 State& S() {
     static State state;
     return state;
+}
+
+u64 ReadCoreValue(unsigned parent_cpu, const char* field) {
+    char path[128];
+    std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/%s", parent_cpu, field);
+    auto* file = std::fopen(path, "r");
+    if (!file) {
+        return 0;
+    }
+    unsigned long long value = 0;
+    const bool valid = std::fscanf(file, "%llu", &value) == 1;
+    std::fclose(file);
+    return valid ? value : 0;
+}
+
+void ApplySpiderManAffinity(const char* name, Probe& probe) {
+    const char* placement = std::getenv("BB_SPIDERMAN_CPU_AFFINITY");
+    const char* explicit_mask = std::getenv("BB_RENDER_CPUS");
+    if (probe.fd < 0 || !placement || std::strcmp(placement, "1") != 0 ||
+        (explicit_mask && *explicit_mask)) {
+        return;
+    }
+    static const cpu_set_t preferred = [] {
+        cpu_set_t allowed{};
+        if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
+            return cpu_set_t{};
+        }
+        std::vector<BbAndroidCpu::Core> ranks;
+        for (unsigned cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+            if (CPU_ISSET(cpu, &allowed)) {
+                ranks.push_back({cpu, ReadCoreValue(cpu, "cpu_capacity"),
+                                 ReadCoreValue(cpu, "cpufreq/cpuinfo_max_freq")});
+            }
+        }
+        return BbAndroidCpu::RenderMask(ranks);
+    }();
+    if (CPU_COUNT(&preferred) == 0) {
+        return;
+    }
+    cpu_set_t current{}, chosen{};
+    if (sched_getaffinity(0, sizeof(current), &current) != 0) {
+        return;
+    }
+    CPU_AND(&chosen, &preferred, &current);
+    if (CPU_COUNT(&chosen) < 2 || CPU_EQUAL(&current, &chosen)) {
+        return;
+    }
+    if (sched_setaffinity(0, sizeof(chosen), &chosen) != 0) {
+        std::printf("Spider-Man CPU placement: %s affinity unavailable\n", name);
+        return;
+    }
+    probe.original_affinity = current;
+    if (sched_getaffinity(0, sizeof(chosen), &chosen) != 0 || CPU_COUNT(&chosen) < 2) {
+        if (sched_setaffinity(0, sizeof(current), &current) == 0) {
+            CPU_ZERO(&probe.original_affinity);
+        }
+        return;
+    }
+    std::printf("Spider-Man CPU placement: %s CPUs", name);
+    for (unsigned cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (CPU_ISSET(cpu, &chosen)) {
+            std::printf(" %u", cpu);
+        }
+    }
+    std::printf("\n");
+}
+
+void CheckSpiderManAffinity(const char* name, Probe& p, u64 run_ns, u64 wait_ns) {
+    if (CPU_COUNT(&p.original_affinity) == 0) {
+        return;
+    }
+    p.affinity_run += run_ns;
+    p.affinity_wait += wait_ns;
+    if (++p.affinity_frames < 30 && p.fd >= 0) {
+        return;
+    }
+    // At most once per window, and revert for the rest of the session if the fast cores
+    // are busy. A lost schedstat probe also restores the original mask.
+    const bool release = p.fd < 0 ||
+                         BbAndroidCpu::RenderCoresContended(p.affinity_run, p.affinity_wait,
+                                                           p.affinity_frames);
+    p.affinity_run = p.affinity_wait = p.affinity_frames = 0;
+    if (release &&
+        sched_setaffinity(p.tid, sizeof(p.original_affinity), &p.original_affinity) == 0) {
+        CPU_ZERO(&p.original_affinity);
+        std::printf("Spider-Man CPU placement: %s restored (%s)\n", name,
+                    p.fd < 0 ? "schedstat unavailable" : "run-queue contention");
+    }
 }
 
 u64 NowNs() {
@@ -156,8 +249,8 @@ void OpenProbe(Probe& p, int tid) {
     p.valid = false;
 }
 
-/// The thread's running + run-queue waiting time, ns; false when it cannot be read.
-bool Sample(Probe& p, u64& total) {
+/// The thread's running and run-queue waiting times, ns.
+bool Sample(Probe& p, u64& run_ns, u64& wait_ns) {
     if (p.tid < 0) {
         return false;
     }
@@ -167,19 +260,20 @@ bool Sample(Probe& p, u64& total) {
         if (n > 0) {
             buf[n] = 0;
             char* end = nullptr;
-            const u64 run = std::strtoull(buf, &end, 10);
-            const u64 wait = end ? std::strtoull(end, nullptr, 10) : 0;
-            total = run + wait;
+            run_ns = std::strtoull(buf, &end, 10);
+            wait_ns = std::strtoull(end, nullptr, 10);
             return true;
         }
         close(p.fd);
         p.fd = -1;
+        p.valid = false;
     }
     // CPU-time clock of the thread: the clock id the kernel gives (~tid << 3 | SCHED | PERTHREAD).
     timespec ts;
     const clockid_t clock = clockid_t((~static_cast<unsigned>(p.tid)) << 3) | 6;
     if (clock_gettime(clock, &ts) == 0) {
-        total = u64(ts.tv_sec) * 1000000000ull + u64(ts.tv_nsec);
+        run_ns = u64(ts.tv_sec) * 1000000000ull + u64(ts.tv_nsec);
+        wait_ns = 0;
         return true;
     }
     p.tid = -1;
@@ -342,10 +436,19 @@ void NoteThreadName(const char* name) {
         return;
     }
     // Cheap rejection before anything is loaded: only these names matter.
-    const bool match = !std::strncmp(name, "shadPS4:GpuComm", 15) || !std::strcmp(name, "bb:DrawRec") ||
-                       !std::strcmp(name,"bb:DrawScan") || !std::strncmp(name,"bb:DrawPrep",11) ||
-                       !std::strncmp(name, "bb:VkRecorder", 13) || !std::strncmp(name, "GXRender", 8);
+    const bool gpu = !std::strncmp(name, "shadPS4:GpuComm", 15);
+    const bool draw = !std::strcmp(name, "bb:DrawRec");
+    const bool scan = !std::strcmp(name, "bb:DrawScan");
+    const bool prep = !std::strncmp(name, "bb:DrawPrep", 11);
+    const bool recorder = !std::strncmp(name, "bb:VkRecorder", 13);
+    const bool spider_render = !std::strcmp(name, "Render Thread");
+    const bool match = gpu || draw || scan || prep || recorder || spider_render ||
+                       !std::strncmp(name, "GXRender", 8);
     if (!match) {
+        return;
+    }
+    const bool spider = BbSettings::Get().spider_man;
+    if ((spider && (scan || prep)) || (!spider && spider_render)) {
         return;
     }
     Init();
@@ -355,20 +458,27 @@ void NoteThreadName(const char* name) {
     }
     const int tid = int(gettid());
     std::scoped_lock lk{s.lock};
-    if (!std::strncmp(name, "shadPS4:GpuComm", 15)) {
+    if (gpu) {
         if (!s.have_gpu) {
             s.have_gpu = true;
             Add(tid);
             OpenProbe(s.gpu_probe, tid);
+            if (spider) {
+                ApplySpiderManAffinity(name, s.gpu_probe);
+            }
         }
-    } else if (!std::strcmp(name,"bb:DrawRec") || !std::strcmp(name,"bb:DrawScan")) {
+    } else if (draw || scan) {
         if (!s.have_draw) {
             s.have_draw = true;
             Add(tid);
+            if (spider) {
+                OpenProbe(s.draw_probe, tid);
+                ApplySpiderManAffinity(name, s.draw_probe);
+            }
         }
-    } else if (!std::strncmp(name,"bb:DrawPrep",11)) {
+    } else if (prep) {
         if(s.preparers<2){++s.preparers;Add(tid);}
-    } else if (!std::strncmp(name, "bb:VkRecorder", 13)) {
+    } else if (recorder) {
         if (s.recorders < 2) { // the first two workers
             ++s.recorders;
             Add(tid);
@@ -376,39 +486,83 @@ void NoteThreadName(const char* name) {
     } else if (!s.have_render) {
         s.have_render = true;
         Add(tid);
+        if (spider_render) {
+            OpenProbe(s.render_probe, tid);
+        }
     }
 }
 
 void FrameSubmitted() {
     State& s = S();
-    if (!s.dlopen_done.load(std::memory_order_acquire) || !s.enabled || s.failed) {
+    const bool spider = BbSettings::Get().spider_man;
+    if (!s.dlopen_done.load(std::memory_order_acquire) || !s.enabled || (s.failed && !spider)) {
         return;
     }
     std::scoped_lock lk{s.lock};
     const u64 now = NowNs();
     if (!s.session || s.dirty.exchange(false, std::memory_order_acquire)) {
         EnsureSession();
-        if (!s.session) {
+        if (!s.session && !spider) {
             return;
         }
     }
+    const u64 interval = s.last_frame_ns ? now - s.last_frame_ns : 0;
+    s.last_frame_ns = now;
+    const bool valid_interval = interval >= 500000ull && interval <= 1000000000ull;
     // The thread times at this frame, whether or not it is reported (the next frame's baseline).
     u64 work = 0;
     bool measured = false;
-    for (Probe* p : {&s.main_probe, &s.gpu_probe}) {
-        u64 total;
-        if (!Sample(*p, total)) {
+    const std::array samples{
+        std::pair{&s.main_probe, "main"},
+        std::pair{&s.gpu_probe, "GPU command"},
+        std::pair{&s.draw_probe, "draw"},
+        std::pair{&s.render_probe, "guest render"},
+    };
+    for (const auto& [p, name] : samples) {
+        u64 run, wait;
+        if (!Sample(*p, run, wait)) {
             continue;
         }
-        if (p->valid && total >= p->last) {
-            work = std::max(work, total - p->last);
+        if (p->valid && valid_interval && run >= p->last_run && wait >= p->last_wait) {
+            const u64 run_delta = run - p->last_run;
+            const u64 wait_delta = wait - p->last_wait;
+            work = std::max(work, run_delta + wait_delta);
+            if (spider) {
+                p->window_run += run_delta;
+                p->window_wait += wait_delta;
+                ++p->window_frames;
+                CheckSpiderManAffinity(name, *p, run_delta, wait_delta);
+            }
             measured = true;
         }
-        p->last = total;
+        p->last_run = run;
+        p->last_wait = wait;
         p->valid = true;
     }
-    const u64 interval = s.last_frame_ns ? now - s.last_frame_ns : 0;
-    s.last_frame_ns = now;
+    if (spider) {
+        if (s.next_cpu_report == 0) {
+            s.next_cpu_report = now + 5000000000ull;
+        } else if (now >= s.next_cpu_report) {
+            const auto report = [](const char* name, Probe& p) {
+                if (p.window_frames == 0) {
+                    return;
+                }
+                const double to_ms = 1e-6 / p.window_frames;
+                std::printf(" %s %.2f/%.2f;", name, p.window_run * to_ms, p.window_wait * to_ms);
+                p.window_run = p.window_wait = p.window_frames = 0;
+            };
+            std::printf("Spider-Man CPU by thread (running/run-queue ms per frame):");
+            report("main", s.main_probe);
+            report("guest render", s.render_probe);
+            report("GPU command", s.gpu_probe);
+            report("draw", s.draw_probe);
+            std::printf("\n");
+            s.next_cpu_report = now + 5000000000ull;
+        }
+    }
+    if (!s.session) {
+        return;
+    }
     // The target follows the frame limit (a change of it is passed on at once).
     const i64 target = TargetNs();
     if (target != s.target_ns) {
@@ -416,7 +570,7 @@ void FrameSubmitted() {
         s.api.update_target(s.session, target);
     }
     // Not a frame of play: the first, a pause or a load (over a second), a doubled flip.
-    if (!measured || interval < 500000ull || interval > 1000000000ull || work == 0) {
+    if (!measured || !valid_interval || work == 0) {
         return;
     }
     work = std::min(work, interval);

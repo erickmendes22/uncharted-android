@@ -537,6 +537,8 @@ public class Launcher extends Activity {
             text(root, "Less than 8 GB RAM detected. Android may close the game.", 14, false);
         uncapped = check(root, "Present frames immediately", "uncapped", true);
         showFps = check(root, "Show the frame rate", "show_fps", true);
+        if (spiderMan)
+            check(root, "Prefer fast CPU cores for rendering", "spider_fast_render_cores", false);
         text(root, "Frame rate limit:", 14, false);
         fpsLimit = new RadioGroup(this);
         fpsLimit.setOrientation(RadioGroup.HORIZONTAL);
@@ -1368,8 +1370,12 @@ public class Launcher extends Activity {
             e.append("BB_CS_SPLIT=256:8f067540\nBB_OBJECT_MOTION=0\nBB_MAX_FRAMES_AHEAD=2\n");
         }
         e.append("BB_DUMP_REQUEST=").append(d).append("/dump-request\n");
-        String cpus = fastCpus();
-        if (cpus != null) e.append("BB_RENDER_CPUS=").append(cpus).append('\n');
+        if (spiderman && prefs.getBoolean("spider_fast_render_cores", false)) {
+            e.append("BB_SPIDERMAN_CPU_AFFINITY=1\n");
+        } else {
+            String cpus = fastCpus();
+            if (cpus != null) e.append("BB_RENDER_CPUS=").append(cpus).append('\n');
+        }
         File lossless = new File(files, "Lossless.dll");
         if (lossless.isFile()) e.append("BB_LSFG_DLL=").append(lossless.getAbsolutePath()).append('\n');
         String driver = driver();
