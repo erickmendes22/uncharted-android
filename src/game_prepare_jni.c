@@ -5,16 +5,15 @@
 
 #include "game_prepare.h"
 
-/* static String prepareGame(String gameDir, String exe, String outDir): null on success, else the
- * reason. */
+/* null on success, otherwise the preparation error. */
 JNIEXPORT jstring JNICALL Java_dev_unchartedg2_game_Launcher_prepareGame(JNIEnv *env, jclass cls, jstring game,
-                                                                        jstring exe, jstring out) {
+                                                                        jstring exe, jstring out, jboolean include_web_api) {
     (void)cls;
     const char *g = (*env)->GetStringUTFChars(env, game, NULL);
     const char *e = (*env)->GetStringUTFChars(env, exe, NULL);
     const char *o = (*env)->GetStringUTFChars(env, out, NULL);
     char error[512] = "";
-    int failed = g && e && o ? game_prepare(g, e, o, error, sizeof(error)) : -1;
+    int failed = g && e && o ? game_prepare(g, e, o, include_web_api == JNI_TRUE, error, sizeof(error)) : -1;
     if (o) (*env)->ReleaseStringUTFChars(env, out, o);
     if (e) (*env)->ReleaseStringUTFChars(env, exe, e);
     if (g) (*env)->ReleaseStringUTFChars(env, game, g);

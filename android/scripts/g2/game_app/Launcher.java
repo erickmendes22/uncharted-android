@@ -67,7 +67,7 @@ public class Launcher extends Activity {
     }
 
     /** null on success, else the reason (game_prepare.c). */
-    static native String prepareGame(String gameDir, String exe, String outDir);
+    static native String prepareGame(String gameDir, String exe, String outDir, boolean includeWebApi);
 
     /** A value of sce_sys/param.sfo as text, null if missing. */
     static native String sfoValue(String gameDir, String key);
@@ -101,6 +101,7 @@ public class Launcher extends Activity {
         {"1920x1080", "1920x1080, the game's own (much slower)"},
     };
     private static final String[] MODULES = {"sce_module/libc.prx", "sce_module/libSceFios2.prx", "sce_sys/param.sfo"};
+    private static final String ELDEN_RING_WEB_API = "sce_module/libSceNpCppWebApi.prx";
     private static final int PICK_FOLDER = 1, PICK_DRIVER = 2, PICK_LOSSLESS = 3;
     /** Where driver packages are downloaded from: the GitHub releases of the community Turnip
      *  builds (the zips the Android emulators share: meta.json and the driver library). */
@@ -890,6 +891,8 @@ public class Launcher extends Activity {
             if (!new File(dir, g[1]).isFile()) missing.add(g[1]);
         for (String m : MODULES)
             if (!new File(dir, m).isFile()) missing.add(m);
+        if (games == ELDEN_RING && !new File(dir, ELDEN_RING_WEB_API).isFile())
+            missing.add(ELDEN_RING_WEB_API);
         if (games == SPIDER_MAN) {
             for (String path : new String[]{"pkg_settings.set", "asset_archive/toc", "asset_archive/dag"}) {
                 File file = new File(dir, path);
@@ -919,6 +922,10 @@ public class Launcher extends Activity {
                 File f = new File(dir, path);
                 b.append(path).append(' ').append(f.length()).append(' ').append(f.lastModified()).append('\n');
             }
+        if (games == ELDEN_RING) {
+            File f = new File(dir, ELDEN_RING_WEB_API);
+            b.append(ELDEN_RING_WEB_API).append(' ').append(f.length()).append(' ').append(f.lastModified()).append('\n');
+        }
         return b.toString();
     }
 
@@ -975,7 +982,7 @@ public class Launcher extends Activity {
                 File out = g[2].isEmpty() ? files : new File(files, g[2]);
                 out.mkdirs();
                 status("Preparing " + g[1] + " ...");
-                error = prepareGame(dir, g[1], out.getAbsolutePath());
+                error = prepareGame(dir, g[1], out.getAbsolutePath(), eldenRingApp());
                 if (error != null) {
                     error = g[1] + ": " + error;
                     break;

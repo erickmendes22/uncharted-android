@@ -27,6 +27,7 @@ ELDEN_RING_BOOT_PATHS = (
     "sce_sys/param.sfo",
     "sce_module/libc.prx",
     "sce_module/libSceFios2.prx",
+    "sce_module/libSceNpCppWebApi.prx",
 )
 EXECUTABLE_EXTENSIONS = {".elf", ".self", ".prx", ".sprx"}
 SFO_FIELDS = {"TITLE", "TITLE_ID", "CONTENT_ID", "APP_VER", "VERSION"}

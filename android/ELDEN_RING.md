@@ -11,7 +11,8 @@ O primeiro teste usa os gráficos originais e o limite do apresentador em 30 FPS
 | --- | --- |
 | `eboot.bin` | Executável x86-64. A preparação atual lê um PS4 SELF já extraído com segmentos em claro. |
 | `sce_sys/param.sfo` | Identifica o jogo e a atualização com `TITLE_ID` e `APP_VER`. |
-| `sce_module/libc.prx` e `sce_module/libSceFios2.prx` | Módulos que o preparador atual vincula ao executável. |
+| `sce_module/libc.prx` e `sce_module/libSceFios2.prx` | Módulos vinculados pelo preparador para a libc e as rotinas de E/S do jogo. |
+| `sce_module/libSceNpCppWebApi.prx` | Módulo vinculado no perfil Elden Ring. O executável 01.00 referencia 328 de suas funções. |
 | Restante da pasta do jogo | Mantenha a árvore original, incluindo bancos de áudio, arquivos de dados e demais módulos presentes. O runtime monta a pasta inteira em `/app0`. |
 
 O launcher reconhece `CUSA18723`, `CUSA28527` e `CUSA28863`, os três IDs
@@ -31,7 +32,7 @@ python3 scripts/spiderman_manifesto.py "/caminho/Elden Ring PS4" \
   --jogo elden-ring --imports -o elden-ring-manifesto.json
 ```
 
-O primeiro diagnóstico pode usar os quatro arquivos das três primeiras linhas
+O primeiro diagnóstico pode usar os cinco arquivos das quatro primeiras linhas
 da tabela. Para testar menu e gameplay, selecione a pasta completa no Android.
 O APK e o repositório contêm apenas o código e os componentes do port.
 
@@ -49,8 +50,10 @@ aparelho. O log da execução pode ser exportado em **Settings → Diagnostics**
 
 ## Estado do runtime
 
-O executável 01.00 contém 1.087 imports externos identificados por biblioteca e
-NID. O binário referencia os bancos de áudio `sd.bhd` e `sd.bdt`; seus caminhos
+O executável 01.00 contém 1.087 símbolos externos identificados por biblioteca e
+NID, dos quais 1.085 são usados nas relocações do executável. A preparação de
+`CUSA18723` 01.00 com os três módulos gerou a imagem de boot, com 573 vínculos
+entre módulos. O binário referencia os bancos de áudio `sd.bhd` e `sd.bdt`; seus caminhos
 no disco e os demais arquivos de dados devem ser confirmados pelo inventário da
 pasta PS4. O conjunto de imports inclui `libSceGnmDriver`, `libSceVideoOut`,
 `libSceAudio3d` e serviços de sistema. A contagem inclui imports que podem
