@@ -259,7 +259,7 @@ SingleCopyRange(std::span<const vk::BufferImageCopy> copies) {
 
 void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
                           std::span<const vk::BufferImageCopy> upload_copies,
-                          u64 staging_offset, u64 staging_size) {
+                          u64 staging_offset, u64 staging_size, bool detiled) {
     SetBackingSamples(dst, dst->info.num_samples, false);
     scheduler.EndRendering();
     const TransferMark mark{*this, "image upload", *dst};
@@ -271,7 +271,24 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
     bool needs_flush =
         Transit(dst, vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits2::eCopy,
                 vk::AccessFlagBits2::eTransferWrite, SingleCopyRange(upload_copies));
-    if (track_slice) {
+
+    const bool isolated_detile = BbSettings::Get().spider_man && detiled;
+    if (isolated_detile) {
+        // This slice belongs to the immediately preceding detile. Preserve the image
+        // transitions, but don't drain the unrelated draws tracked by the global barrier.
+        FlushBarriers(vk::BufferMemoryBarrier2{
+            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = src->Handle(),
+            .offset = staging_offset,
+            .size = staging_size,
+        });
+        BbStats::detile_barrier_flushes_saved.fetch_add(1, std::memory_order_relaxed);
+    } else if (track_slice) {
         needs_flush |= IsBufferAccessed(src, staging_offset, staging_size);
     } else {
         for (const auto& copy : upload_copies) {
@@ -279,7 +296,7 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
             needs_flush |= IsBufferAccessed(src, copy.bufferOffset, copy_size);
         }
     }
-    if (needs_flush) {
+    if (needs_flush && !isolated_detile) {
         FlushBarriers();
     }
 
@@ -884,11 +901,11 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
     memory_barrier.srcAccessMask |= src_access & WRITE_MASK;
 }
 
-void Runtime::FlushBarriers() {
+void Runtime::FlushBarriers(std::optional<vk::BufferMemoryBarrier2> detile_dependency) {
     BeforeImageAccess();
     vk::DependencyInfo dep_info{};
 
-    if (memory_barrier.srcStageMask) {
+    if (!detile_dependency && memory_barrier.srcStageMask) {
         dep_info.pMemoryBarriers = &memory_barrier;
         dep_info.memoryBarrierCount = 1U;
     }
@@ -897,29 +914,32 @@ void Runtime::FlushBarriers() {
         dep_info.imageMemoryBarrierCount = static_cast<u32>(image_barriers.size());
     }
 
-    if (!dep_info.memoryBarrierCount && !dep_info.imageMemoryBarrierCount) {
+    if (!dep_info.memoryBarrierCount && !dep_info.imageMemoryBarrierCount && !detile_dependency) {
         return;
     }
 
     scheduler.EndRendering();
-    scheduler.Record([memory = memory_barrier, has_memory = dep_info.memoryBarrierCount != 0,
+    scheduler.Record([memory = memory_barrier, has_memory = dep_info.memoryBarrierCount != 0, detile_dependency,
                       images = scheduler.RecordData(std::span<const vk::ImageMemoryBarrier2>(
                           image_barriers.data(), image_barriers.size()))](vk::CommandBuffer cmdbuf) {
         const vk::DependencyInfo info = {
             .memoryBarrierCount = has_memory ? 1U : 0U,
             .pMemoryBarriers = has_memory ? &memory : nullptr,
+            .bufferMemoryBarrierCount = detile_dependency ? 1U : 0U,
+            .pBufferMemoryBarriers = detile_dependency ? &*detile_dependency : nullptr,
             .imageMemoryBarrierCount = static_cast<u32>(images.size()),
             .pImageMemoryBarriers = images.data(),
         };
         cmdbuf.pipelineBarrier2(info);
     });
 
-    memory_barrier.srcStageMask = vk::PipelineStageFlagBits2::eNone;
-    memory_barrier.srcAccessMask = vk::AccessFlagBits2::eNone;
-
     image_barriers.clear();
-    barrier_tracker.Clear();
-    ++access_epoch;
+    if (!detile_dependency) {
+        memory_barrier.srcStageMask = vk::PipelineStageFlagBits2::eNone;
+        memory_barrier.srcAccessMask = vk::AccessFlagBits2::eNone;
+        barrier_tracker.Clear();
+        ++access_epoch;
+    }
 }
 
 } // namespace Vulkan

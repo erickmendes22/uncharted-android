@@ -170,6 +170,26 @@ void TextureCache::ProcessDownloadImages() {
                     cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, pool, 1);
                 });
             }
+            // Make all copies in the batch visible to the CPU before publishing any of
+            // them to guest memory. This stays in the same submission as the copies.
+            scheduler.Record([buffer = download.buffer->Handle(), offset = download.offset,
+                              size_bytes](vk::CommandBuffer cmd) {
+                const vk::BufferMemoryBarrier2 host_read{
+                    .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+                    .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+                    .dstAccessMask = vk::AccessFlagBits2::eHostRead,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .buffer = buffer,
+                    .offset = offset,
+                    .size = size_bytes,
+                };
+                cmd.pipelineBarrier2(vk::DependencyInfo{
+                    .bufferMemoryBarrierCount = 1,
+                    .pBufferMemoryBarriers = &host_read,
+                });
+            });
             {
                 BbStats::WaitTimer timer{BbStats::linear_readback_wait_ns};
                 const u64 tick = scheduler.CurrentTick();
@@ -1245,8 +1265,10 @@ void TextureCache::RefreshImage(Image& image) {
         copy.bufferOffset += offset;
     }
 
-    const bool staged = buffer != in_buffer || in_buffer->mem_type == MemoryType::HostUncached;
-    runtime.UploadImage(&image, buffer, image_copies, offset, staged ? upload.guest_size : 0);
+    const bool detiled = image.info.props.is_tiled;
+    const bool staged = detiled || in_buffer->mem_type == MemoryType::HostUncached;
+    runtime.UploadImage(&image, buffer, image_copies, offset, staged ? upload.guest_size : 0,
+                        detiled);
 }
 
 vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
