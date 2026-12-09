@@ -7,9 +7,11 @@ import java.text.SimpleDateFormat;
 import java.util.*;
 final class LogExport {
  static final int REQUEST=5100;
- static File source(Activity a){File root=a.getExternalFilesDir(null);if(root==null)root=a.getFilesDir();File f=new File(root,"uncharted-daedalus.log");if(f.isFile())return f;f=new File(root,"uncharted.log");return f.isFile()?f:new File(root,"bb-probe.log");}
+ static String gameLogName(Activity a){return "com.daedalus.spiderman".equals(a.getPackageName())?"spider-man-daedalus.log":"uncharted-daedalus.log";}
+ static File source(Activity a){File root=a.getExternalFilesDir(null);if(root==null)root=a.getFilesDir();File f=new File(root,gameLogName(a));if(f.isFile())return f;f=new File(root,"uncharted-daedalus.log");if(f.isFile())return f;f=new File(root,"uncharted.log");return f.isFile()?f:new File(root,"bb-probe.log");}
  static void pick(Activity a){if(!source(a).isFile()){Toast.makeText(a,AppLanguage.text("No game log yet."),Toast.LENGTH_LONG).show();return;}
-  a.startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("text/plain").putExtra(Intent.EXTRA_TITLE,"Uncharted-Daedalus-"+new SimpleDateFormat("yyyyMMdd-HHmmss",Locale.ROOT).format(new Date())+".log"),REQUEST);
+  String app="com.daedalus.spiderman".equals(a.getPackageName())?"Spider-Man-Daedalus":"Uncharted-Daedalus";
+  a.startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("text/plain").putExtra(Intent.EXTRA_TITLE,app+"-"+new SimpleDateFormat("yyyyMMdd-HHmmss",Locale.ROOT).format(new Date())+".log"),REQUEST);
  }
  // Read Android's own exit classification only when exporting, with no per-frame work.
  // This is explicitly the previous process, not a diagnosis of the running session.

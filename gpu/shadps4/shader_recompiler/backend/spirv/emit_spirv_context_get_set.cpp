@@ -283,6 +283,10 @@ Id EmitGetAttributeU32(EmitContext& ctx, IR::Attribute attr, u32 comp) {
     case IR::Attribute::PatchVertices:
         ASSERT(ctx.info.sw_stage == SwStage::TessellationControl);
         return ctx.OpLoad(ctx.U32[1], ctx.patch_vertices);
+    case IR::Attribute::OffChipLdsBase:
+    case IR::Attribute::TessFactorsBufferBase:
+        // Base adjustments are encoded in the lowered Vulkan tessellation accesses.
+        return ctx.u32_zero_value;
     case IR::Attribute::PackedHullInvocationInfo: {
         ASSERT(ctx.info.sw_stage == SwStage::TessellationControl);
         // [0:8]: patch id within VGT

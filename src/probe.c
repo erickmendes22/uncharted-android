@@ -145,9 +145,10 @@ static ABI __attribute__((noreturn)) void unresolved(uint32_t id, uintptr_t argu
     if (id >= import_count) fail("bad import trap index");
     printf("STOP: first unsupported PS4 import: %s (index %u)\n", names[id], id);
     printf("API: %s\n", runtime_import_name(names[id]));
-    printf("Caller return offset: 0x%" PRIxPTR "; first argument: 0x%" PRIxPTR "\n",
-           (uintptr_t)__builtin_return_address(0) - (uintptr_t)image, argument);
-    uintptr_t caller=(uintptr_t)__builtin_return_address(0)-(uintptr_t)image;
+    uintptr_t address=guest_cpu_return_address();
+    if (!address) address=(uintptr_t)__builtin_return_address(0);
+    uintptr_t caller=address-(uintptr_t)image;
+    printf("Caller return offset: 0x%" PRIxPTR "; first argument: 0x%" PRIxPTR "\n",caller,argument);
     for (uint64_t m=0;m<module_count;++m)
         if (caller>=modules[m].base && caller-modules[m].base<modules[m].size)
             printf("Caller in linked module %" PRIu64 " (%s): +0x%" PRIxPTR "\n",m,m==0 ? "libc.prx" : "system module",caller-modules[m].base);
@@ -1319,9 +1320,6 @@ int main(int argc, char **argv) {
         }
 #endif
     setvbuf(stdout, NULL, _IONBF, 0);
-#ifdef BB_SDL_MAIN
-    printf("Uncharted Daedalus | diagnostics\n");
-#endif
 #ifndef _WIN32
     /* Keep host heap objects handed to the guest (thread handles, TLS) in the
        non-PIE brk heap, i.e. below 1 TiB: the guest packs pointers into 40 bits. */
@@ -1343,13 +1341,19 @@ int main(int argc, char **argv) {
     runtime_memory_reserve();
     runtime_thread_tcb_offset();
 #endif
-    int cpu_only = 0, strict_imports = 0, list_missing = 0;
+    int cpu_only = 0, strict_imports = 0, list_missing = 0, uncharted_fixes = 1;
     unsigned timeout_seconds = 10;
     const char *content_profile=NULL, *app0=NULL, *user_dir=NULL, *patch_file=NULL, *guest_argv_file=NULL;
     for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--cpu-only")) cpu_only = 1;
         else if (!strcmp(argv[i], "--strict-imports")) strict_imports = 1;
         else if (!strcmp(argv[i], "--list-missing")) list_missing = 1;
+        else if (!strcmp(argv[i], "--game-profile") && i+1<argc) {
+            const char *profile = argv[++i];
+            if (!strcmp(profile, "spiderman")) uncharted_fixes = 0;
+            else if (!strcmp(profile, "uncharted")) uncharted_fixes = 1;
+            else fail("unknown game profile");
+        }
         else if (!strcmp(argv[i], "--content-profile") && i+1<argc) content_profile=argv[++i];
         else if (!strcmp(argv[i], "--app0") && i+1<argc) app0=argv[++i];
         else if (!strcmp(argv[i], "--user") && i+1<argc) user_dir=argv[++i];
@@ -1359,9 +1363,13 @@ int main(int argc, char **argv) {
         else { fprintf(stderr, "Unknown option: %s\n", argv[i]); return 1; }
     }
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s boot.bin [--cpu-only] [--strict-imports] [--list-missing] [--content-profile file] [--app0 dir] [--user dir] [--patches file] [--guest-argv file] [--timeout seconds] | --vulkan-only\n", argv[0]);
+        fprintf(stderr, "Usage: %s boot.bin [--cpu-only] [--strict-imports] [--list-missing] [--game-profile uncharted|spiderman] [--content-profile file] [--app0 dir] [--user dir] [--patches file] [--guest-argv file] [--timeout seconds] | --vulkan-only\n", argv[0]);
         return 1;
     }
+    runtime_memory_use_ps4_flexible_base(!uncharted_fixes);
+#ifdef BB_SDL_MAIN
+    printf("%s Daedalus | diagnostics\n",uncharted_fixes ? "Uncharted" : "Spider-Man");
+#endif
     if (content_profile) {
         FILE *profile=fopen(content_profile,"rb");
         unsigned char data[28];
@@ -1540,15 +1548,17 @@ int main(int argc, char **argv) {
     if (fread(image, 1, size, f) != size || fgetc(f) != EOF) fail("incorrect memory image size");
     fclose(f);
     if (!cpu_only) {
-        char title[128]="Uncharted Collection", serial[16]="UNKNOWN", sfo[4096];
+        char title[128], serial[16]="UNKNOWN", sfo[4096];
+        snprintf(title,sizeof(title),"%s",uncharted_fixes ? "Uncharted Collection" : "Spider-Man");
         uint32_t attributes=0;
         snprintf(sfo,sizeof(sfo),"%s/sce_sys/param.sfo",app0 ? app0 : ".");
         sfo_value(sfo,"TITLE",title,sizeof(title),NULL);
-        sfo_value(sfo,"TITLE_ID",serial,sizeof(serial),NULL);
+        if (uncharted_fixes) sfo_value(sfo,"TITLE_ID",serial,sizeof(serial),NULL);
+        else snprintf(serial,sizeof(serial),"spiderman");
         sfo_value(sfo,"ATTRIBUTE",NULL,0,&attributes);
         uint64_t sdk=0;
         if (procparam) memcpy(&sdk,image+procparam+16,8); /* procparam: size, magic, count, sdk_version */
-        BbGpuConfig gpu={title,serial,user_dir ? user_dir : "user",(uint32_t)sdk,attributes,1920,1080};
+        BbGpuConfig gpu={title,serial,user_dir ? user_dir : "user",(uint32_t)sdk,attributes,1920,1080,!uncharted_fixes};
         gpu_enabled=1; /* page tracking starts while the rasterizer registers guest memory */
         if (bbgpu_init(&gpu)) fail("GPU initialization failed");
         printf("GPU: window and Vulkan presenter ready; SDK 0x%08x, %u HLE symbols\n",(unsigned)sdk,bbgpu_symbol_count());
@@ -1584,7 +1594,7 @@ int main(int argc, char **argv) {
     }
     if (patch_file) apply_patches(patch_file, segments, ns, relocs, nr);
     install_guest_hooks(segments, ns);
-    {
+    if (uncharted_fixes) {
         uint64_t image_end=0;
         for (uint64_t s=0;s<ns;++s) if (segments[s].address+segments[s].size>image_end) image_end=segments[s].address+segments[s].size;
         install_signature_fixes(segments, ns);

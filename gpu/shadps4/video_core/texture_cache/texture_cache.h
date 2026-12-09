@@ -422,6 +422,7 @@ private:
     u64 gc_second=0;
     u64 gc_evictions = 0, gc_downloads = 0; ///< bbport: pressure report
     std::chrono::steady_clock::time_point gc_report_time{};
+    std::chrono::steady_clock::time_point gc_next_image_scan{};
     u64 trigger_gc_memory = 0;
     u64 pressure_gc_memory = 0;
     u64 critical_gc_memory = 0;

@@ -118,6 +118,58 @@ static void cancellation(void) {
     assert(pthread_join(second,NULL)==0 && (uint32_t)b.result==0x8002000d);
     assert((uint32_t)poll_sem(id,1)==0x80020003);
 }
+static void posix_semaphores(void) {
+    typedef int32_t (ABI *Init)(uint64_t *,int32_t,uint32_t);
+    typedef int32_t (ABI *Op)(uint64_t *);
+    typedef int32_t (ABI *Timed)(const uint64_t *,const int64_t *);
+    Init init=GET(Init,"pDuPEf3m4fI#I#J");
+    Op destroy=GET(Op,"cDW233RAwWo#I#J"),wait=GET(Op,"YCV5dGGBcCo#I#J");
+    Op post=GET(Op,"IKP8typ0QUk#I#J");
+    Timed timedwait=GET(Timed,"w5IHyvahg-o#I#J");
+    assert(init && destroy && wait && post && timedwait);
+    struct { uint64_t sem,canary; } storage={UINT64_MAX,UINT64_C(0xfeedfacecafebeef)};
+    assert(init(&storage.sem,0,1)==0 && storage.canary==UINT64_C(0xfeedfacecafebeef));
+    assert(wait(&storage.sem)==0);
+    const int64_t expired[]={0,0};
+    assert(timedwait(&storage.sem,expired)==-1 && *runtime_errno()==60);
+    assert(post(&storage.sem)==0 && timedwait(&storage.sem,expired)==0);
+    assert(destroy(&storage.sem)==0 && storage.sem==0);
+    assert(post(&storage.sem)==-1 && *runtime_errno()==22);
+    assert(init(&storage.sem,0,INT_MAX)==0);
+    assert(post(&storage.sem)==-1 && *runtime_errno()==84);
+    assert(destroy(&storage.sem)==0);
+}
+typedef int32_t (ABI *FlagWait)(uint64_t,uint64_t,uint32_t,uint64_t *,uint32_t *);
+typedef struct { uint64_t id,bits; FlagWait wait; int32_t status; } FlagTask;
+static void *flag_waiter(void *arg) {
+    FlagTask *task=arg;
+    uint32_t timeout=1000000;
+    task->status=task->wait(task->id,4,0x22,&task->bits,&timeout);
+    return NULL;
+}
+static void event_flags(void) {
+    typedef int32_t (ABI *CreateFlag)(uint64_t *,const char *,uint32_t,uint64_t,const void *);
+    typedef int32_t (ABI *FlagOp)(uint64_t,uint64_t);
+    typedef int32_t (ABI *DeleteFlag)(uint64_t);
+    CreateFlag create=GET(CreateFlag,"BpFoboUJoZU#p#J");
+    FlagOp set=GET(FlagOp,"IOnSvHzqu6A#p#J"),clear=GET(FlagOp,"7uhBFWRAS60#p#J");
+    FlagWait wait=GET(FlagWait,"JTvBflhYazQ#p#J");
+    DeleteFlag remove=GET(DeleteFlag,"8mql9OcQnd4#p#J");
+    assert(create && set && clear && wait && remove);
+    uint64_t flag=0,bits=0;
+    assert(create(&flag,"HavokEvent",0x21,2,NULL)==0);
+    uint32_t timeout=0;
+    assert((uint32_t)wait(flag,3,1,&bits,&timeout)==0x8002003c && bits==2);
+    assert(set(flag,1)==0 && wait(flag,3,0x21,&bits,&timeout)==0 && bits==3);
+    assert((uint32_t)wait(flag,1,2,&bits,&timeout)==0x8002003c && bits==0);
+    FlagTask task={.id=flag,.wait=wait};
+    pthread_t thread;
+    assert(pthread_create(&thread,NULL,flag_waiter,&task)==0);
+    assert(set(flag,6)==0 && pthread_join(thread,NULL)==0 && task.status==0 && task.bits==6);
+    assert(wait(flag,2,2,&bits,&timeout)==0 && bits==2);
+    assert(clear(flag,0)==0 && remove(flag)==0);
+    assert((uint32_t)set(flag,1)==0x80020003);
+}
 int main(int argc,char **argv) {
     setup();
     if (argc>1 && !strcmp(argv[1],"--priority")) {
@@ -131,7 +183,7 @@ int main(int argc,char **argv) {
     }
     if (argc>1 && !strcmp(argv[1],"--concurrency")) concurrency();
     else if (argc>1 && !strcmp(argv[1],"--cancel-delete")) cancellation();
-    else lifecycle();
+    else { lifecycle(); posix_semaphores(); event_flags(); }
     puts("PASS: semaphore contracts");
     return 0;
 }

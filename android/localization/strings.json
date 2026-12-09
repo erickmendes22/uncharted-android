@@ -2971,6 +2971,70 @@
     "pl": "Eksportuj ostatni dziennik",
     "pt": "Exportar último log"
   },
+  "Optional patches": {
+    "pt": "Patches opcionais"
+  },
+  "Incompatible patch": {
+    "pt": "Patch incompatível"
+  },
+  "The selected resolution could not be verified.": {
+    "pt": "A resolução selecionada não passou na verificação do executável."
+  },
+  "Patch catalog unavailable.": {
+    "pt": "Catálogo de patches indisponível."
+  },
+  "Disable sun shadows": {
+    "pt": "Desativar sombras do sol"
+  },
+  "Disable SSAO": {
+    "pt": "Desativar SSAO"
+  },
+  "Vehicle density 50%": {
+    "pt": "Densidade de veículos em 50%"
+  },
+  "Pedestrian density 50%": {
+    "pt": "Densidade de pedestres em 50%"
+  },
+  "Keep shadows from local lights.": {
+    "pt": "Mantém as sombras das luzes locais."
+  },
+  "Disables directional sun shadows. Local lights can still cast shadows.": {
+    "pt": "Desativa as sombras direcionais do sol. Luzes locais ainda podem projetar sombras."
+  },
+  "Reduce contact shading.": {
+    "pt": "Reduz o sombreamento de contato."
+  },
+  "Reduces ambient traffic.": {
+    "pt": "Reduz o tráfego ambiente."
+  },
+  "Reduces ambient pedestrians.": {
+    "pt": "Reduz os pedestres ambientes."
+  },
+  "Halves ambient traffic spawn density. Scripted vehicles keep their original settings.": {
+    "pt": "Reduz pela metade a densidade do tráfego ambiente. Veículos de missões mantêm suas configurações."
+  },
+  "Reduces procedural spawning and the ambient pedestrian cap. Mission characters keep their original settings.": {
+    "pt": "Reduz a geração procedural e o limite de pedestres ambientes. Personagens de missões mantêm suas configurações."
+  },
+  "Sets the game's frame pacing to one refresh per frame and uses the 60 FPS rendering reference.": {
+    "pt": "Configura um intervalo de atualização por quadro e usa a referência de renderização de 60 FPS."
+  },
+  "Use the 60 FPS timing reference.": {
+    "pt": "Usa 60 FPS como referência de tempo."
+  },
+  "Play": {
+    "es": "Jugar",
+    "fr": "Jouer",
+    "de": "Spielen",
+    "it": "Gioca",
+    "ru": "Играть",
+    "ja": "プレイ",
+    "ko": "플레이",
+    "zh": "开始游戏",
+    "tr": "Oyna",
+    "pl": "Graj",
+    "pt": "Jogar"
+  },
   "Export Uncharted log...": {
     "es": "Exportar último registro",
     "fr": "Exporter le dernier journal",

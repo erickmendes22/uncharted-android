@@ -161,6 +161,62 @@ static void posix_mutexes(void) {
     assert(unlock(&m)==0 && destroy(&m)==0);
     assert(!runtime_resolve("dQHWEsJtoE4#q#q",0));
 }
+static void posix_thread_inheritance(void) {
+    typedef int32_t (ABI *SetInherit)(void **, int);
+    AttrInit init=GET(AttrInit,"wtkt-teR1so#I#J");
+    HandleOp destroy=GET(HandleOp,"zHchY8ft5pk#I#J");
+    SetInherit set_inherit=GET(SetInherit,"7ZlAakEf0Qg#I#J");
+    void *attr=NULL;
+    assert(set_inherit && set_inherit(NULL,0)==22 && set_inherit(&attr,0)==22);
+    assert(init(&attr)==0);
+    assert(set_inherit(&attr,0)==0 && set_inherit(&attr,4)==0 && set_inherit(&attr,1)==45);
+    assert(destroy(&attr)==0 && set_inherit(&attr,0)==22);
+}
+static void thread_scheduling(void) {
+    typedef void *(ABI *Self)(void);
+    typedef int32_t (ABI *SetSchedule)(void *,int,const int *);
+    typedef int32_t (ABI *GetSchedule)(void *,int *,int *);
+    SetSchedule set=GET(SetSchedule,"oIRFTjoILbg#p#J");
+    GetSchedule get=GET(GetSchedule,"P41kTWUS3EI#p#J");
+    SetSchedule posix_set=GET(SetSchedule,"Xs9hdiD7sAA#I#J");
+    GetSchedule posix_get=GET(GetSchedule,"FIs3-UQT9sg#I#J");
+    assert(set && get && posix_set && posix_get);
+    void *self=GET(Self,"aI+OeCz8xrQ#p#J")();
+    int old_policy,old_priority,policy,priority;
+    assert(get(self,&old_policy,&old_priority)==0);
+    const int normal=700,worker=552;
+    /* Same call contract as the eboot after creating HavokWorkerThread. */
+    assert(set(self,3,&normal)==0);
+    assert(posix_get(self,&policy,&priority)==0 && policy==3 && priority==normal);
+    assert(posix_set(self,2,&worker)==0 && runtime_thread_priority()==worker);
+    assert((uint32_t)set(NULL,3,&normal)==0x80020016);
+    assert(posix_set(self,3,NULL)==22 && posix_get((void *)1,&policy,&priority)==3);
+    assert(set(self,old_policy,&old_priority)==0);
+}
+static void system_display_safe_area(void) {
+    typedef int32_t (ABI *SafeArea)(float *);
+    SafeArea get=GET(SafeArea,"1n37q1Bvc5Y#V#W");
+    struct { float ratio; unsigned char reserved[128]; } data={.ratio=-1.0f,.reserved={0xa5}};
+    assert(get && (uint32_t)get(NULL)==0x80a10003);
+    assert(get(&data.ratio)==0 && data.ratio==1.0f && data.reserved[0]==0xa5);
+}
+typedef int32_t (ABI *GetThreadId)(void);
+static ABI void *guest_thread_identity(void *unused) {
+    (void)unused;
+    return (void *)(uintptr_t)GET(GetThreadId,"EI-5-jlq2dE#p#J")();
+}
+static void published_guest_thread_identity(void) {
+    typedef int32_t (ABI *Create)(void **,void **,void *(ABI *)(void *),void *,const char *);
+    typedef int32_t (ABI *Join)(void *,void **);
+    Create create=GET(Create,"Jmi+9w9u0E4#I#J");
+    Join join=GET(Join,"h9CcP3J0oVM#I#J");
+    const int32_t main_id=GET(GetThreadId,"EI-5-jlq2dE#p#J")();
+    void *worker=NULL,*result=NULL;
+    assert(create(&worker,NULL,guest_thread_identity,NULL,"guest-id-test")==0);
+    const int64_t worker_id=*(const int64_t *)worker;
+    assert(worker_id>1 && worker_id!=main_id);
+    assert(join(worker,&result)==0 && (uintptr_t)result==(uintptr_t)worker_id);
+}
 static void wall_time(void) {
     typedef int (ABI *GetTime)(int64_t *,int32_t *);
     GetTime get=GET(GetTime,"n88vx3C5nW8#I#J");
@@ -202,6 +258,101 @@ static void direct_memory(void) {
     assert(*(uint64_t *)x==0); /* released allocation does not leak previous data */
     assert(release(a,length)==0); /* release also unmaps owned mapping */
 }
+static void prt_aperture(void) {
+    typedef int32_t (ABI *SetAperture)(uint32_t,uint64_t,uint64_t);
+    typedef int32_t (ABI *GetAperture)(uint32_t,uint64_t *,uint64_t *);
+    SetAperture set=GET(SetAperture,"BohYr-F7-is#p#J");
+    GetAperture get=GET(GetAperture,"L0v2Go5jOuM#p#J");
+    const uint64_t base=UINT64_C(0x1600000000),length=UINT64_C(0x8000000);
+    uint64_t address,size;
+    assert(set && get && get(0,&address,&size)==0 && address==0 && size==0);
+    assert(set(0,base,length)==0);
+    assert((uint32_t)set(0,base+1,length)==0x80020016);
+    assert((uint32_t)set(3,base,length)==0x80020016);
+    assert(get(0,&address,&size)==0 && address==base && size==length);
+}
+static void direct_type_protection(void) {
+    typedef int32_t (ABI *TypeProtect)(void *,uint64_t,int,int);
+    typedef int32_t (ABI *QueryType)(uint64_t,int *,void **,void **);
+    typedef struct { uintptr_t start, end; uint64_t offset; int32_t protection, type;
+                     uint32_t flags; char name[32]; } QueryInfo;
+    typedef int32_t (ABI *QueryVirtual)(const void *,int,QueryInfo *,uint64_t);
+    TypeProtect protect=GET(TypeProtect,"9bfdLIyuwCY#p#J");
+    QueryType query=GET(QueryType,"BC+OG5m9+bw#p#J");
+    QueryVirtual virtual_query=GET(QueryVirtual,"rVjRvHJ0X6c#p#J");
+    Allocate allocate=GET(Allocate,"rTXw65xmLIA#p#J");
+    Map map=GET(Map,"L-Q3LEjIbgA#p#J");
+    Unmap unmap=GET(Unmap,"cQke9UuBQOk#p#J");
+    Release release=GET(Release,"MBuItvba6z8#p#J");
+    const uint64_t page=16384;
+    int64_t physical=-1;
+    void *address=NULL,*alias=NULL;
+    assert(protect && query && allocate(0,3*page,3*page,0,0,&physical)==0 && physical==0);
+    assert(map(&address,3*page,3,0,physical,0)==0);
+    unsigned char *middle=(unsigned char *)address+page;
+    assert(map(&alias,page,3,0,physical+page,0)==0);
+    assert((uint32_t)protect(middle,page,3,0x32)==0x80020010);
+    assert(unmap(alias,page)==0);
+    assert((uint32_t)protect(middle,page,10,0x32)==0x8002000d);
+    assert(protect(middle+1,page-1,3,0x32)==0);
+    int type=-1;
+    void *start=NULL,*end=NULL;
+    assert(query(physical+page,&type,&start,&end)==0 &&
+           type==3 && (uintptr_t)start==page && (uintptr_t)end==2*page);
+    assert(query(physical,&type,NULL,NULL)==0 && type==0);
+    assert(unmap(address,3*page)==0);
+    alias=NULL;
+    assert(map(&alias,2*page,3,0,physical+page,0)==0);
+    QueryInfo info;
+    assert(virtual_query(alias,0,&info,sizeof(info))==0 && info.type==3);
+    assert(virtual_query((char *)alias+page,0,&info,sizeof(info))==0 && info.type==0);
+    assert(release(physical,3*page)==0);
+    assert(allocate(0,3*page,3*page,0,0,&physical)==0 && physical==0);
+    assert(query(physical+page,&type,NULL,NULL)==0 && type==0);
+    assert(release(physical,3*page)==0);
+}
+static void offline_title_storage(void) {
+    typedef int32_t (ABI *CreateTitle)(uint32_t,int32_t);
+    typedef int32_t (ABI *CreateRequest)(int32_t);
+    typedef int32_t (ABI *Poll)(int32_t,int32_t *);
+    CreateTitle title=GET(CreateTitle,"1n-dGukBgnY#libSceNpTus");
+    CreateRequest request=GET(CreateRequest,"3bh2aBvvmvM#libSceNpTus");
+    Poll poll=GET(Poll,"t7b6dmpQNiI#libSceNpTus");
+    int32_t result=123;
+    assert(title && (uint32_t)title(0,1)==0x80550006);
+    assert((uint32_t)title(0,-1)==0x80550007);
+    assert(request && (uint32_t)request(0)==0x8055070e);
+    assert(poll && (uint32_t)poll(0,&result)==0x8055070e && result==123);
+}
+#ifndef _WIN32
+static void flexible_memory_base(void) {
+    typedef int32_t (ABI *MapFlexible)(void **,uint64_t,int,int);
+    MapFlexible map_flexible=GET(MapFlexible,"IWIBBdTHit4#p#J");
+    Allocate allocate=GET(Allocate,"rTXw65xmLIA#p#J");
+    Map map_direct=GET(Map,"L-Q3LEjIbgA#p#J");
+    Unmap unmap=GET(Unmap,"cQke9UuBQOk#p#J");
+    Release release=GET(Release,"MBuItvba6z8#p#J");
+    const uint64_t page=16384;
+    void *gpu_base=(void *)(uintptr_t)UINT64_C(0x1000000000);
+    void *flexible=NULL;
+    assert(map_flexible(&flexible,page,3,0)==0 && flexible==gpu_base);
+    assert(unmap(flexible,page)==0);
+
+    runtime_memory_use_ps4_flexible_base(1);
+    flexible=NULL;
+    void *next=NULL;
+    assert(map_flexible(&flexible,page,3,0)==0 && (uintptr_t)flexible==UINT64_C(0x200000000));
+    assert(map_flexible(&next,page,3,0)==0 && (uintptr_t)next==(uintptr_t)flexible+page);
+    *(uint64_t *)flexible=42;
+    int64_t physical=-1;
+    assert(allocate(0,page,page,0,0,&physical)==0);
+    void *direct=gpu_base;
+    assert(map_direct(&direct,page,3,0,physical,0)==0 && direct==gpu_base);
+    assert(*(uint64_t *)flexible==42 && *(uint64_t *)direct==0);
+    assert(release(physical,page)==0 && unmap(next,page)==0 && unmap(flexible,page)==0);
+    runtime_memory_use_ps4_flexible_base(0);
+}
+#endif
 static void memory_primitives(void) {
     typedef void *(ABI *Set)(void *,int,size_t);
     typedef void *(ABI *Copy)(void *,const void *,size_t);
@@ -325,6 +476,43 @@ static void rw_timeouts(void) {
     assert(rw_unlock(&f.lock)==0);
     fixture_destroy(&f);
 }
+static uint32_t cleanup_key;
+static _Thread_local int cleanup_phase;
+static ABI void thread_destructors(void) {
+    assert(cleanup_phase==0);
+    cleanup_phase=1;
+}
+static ABI void key_destructor(void *value) {
+    assert(cleanup_phase==1);
+    cleanup_phase=2;
+    *(int *)value=1;
+}
+static ABI void *cleanup_worker(void *arg) {
+    typedef int32_t (ABI *SetKey)(uint32_t,void *);
+    typedef void (ABI *Leave)(void *);
+    assert(GET(SetKey,"+BzXYkqYeLE#p#J")(cleanup_key,arg)==0);
+    if (*(int *)arg) GET(Leave,"3kg7rT0NQIs#p#J")(arg);
+    return arg;
+}
+static void thread_cleanup_order(void) {
+    typedef void (ABI *SetDtors)(GuestCallback);
+    typedef int32_t (ABI *KeyCreate)(uint32_t *,void (ABI *)(void *));
+    typedef int32_t (ABI *KeyDelete)(uint32_t);
+    typedef int32_t (ABI *Create)(void **,void **,void *(ABI *)(void *),void *,const char *);
+    typedef int32_t (ABI *Join)(void *,void **);
+    SetDtors set_dtors=GET(SetDtors,"rNhWz+lvOMU#p#J");
+    assert(set_dtors && GET(KeyCreate,"geDaqgH9lTg#p#J")(&cleanup_key,key_destructor)==0);
+    set_dtors(thread_destructors);
+    for (int explicit_exit=0;explicit_exit<2;++explicit_exit) {
+        int done=explicit_exit ? -1 : 0;
+        void *worker=NULL,*result=NULL;
+        assert(GET(Create,"6UgtwV+0zb4#p#J")(&worker,NULL,cleanup_worker,&done,"cleanup-test")==0);
+        assert(GET(Join,"onNY9Byn-W8#p#J")(worker,&result)==0);
+        assert(result==&done && done==1);
+    }
+    set_dtors(NULL);
+    assert(GET(KeyDelete,"PrdHuuDekhY#p#J")(cleanup_key)==0);
+}
 int main(int argc,char **argv) {
     runtime_start(0); assert(runtime_resolve("bzQExy189ZI#q#q",0)==0);
     runtime_start(1);
@@ -350,8 +538,14 @@ int main(int argc,char **argv) {
     if (argc>1 && !strcmp(argv[1],"--rwlock-lifecycle")) { rw_lifecycle(); return 0; }
     if (argc>1 && !strcmp(argv[1],"--rwlock-concurrency")) { rw_concurrency(); return 0; }
     if (argc>1 && !strcmp(argv[1],"--rwlock-timeouts")) { rw_timeouts(); return 0; }
-    libc_support(); posix_mutexes(); wall_time(); exit_handlers(); guards(); mutexes(); direct_memory(); memory_primitives();
-    rw_lifecycle(); rw_concurrency(); rw_timeouts();
+    libc_support(); posix_mutexes(); posix_thread_inheritance(); thread_scheduling(); system_display_safe_area();
+    published_guest_thread_identity();
+    wall_time(); exit_handlers(); guards(); mutexes(); direct_memory(); prt_aperture();
+    direct_type_protection(); offline_title_storage(); memory_primitives();
+#ifndef _WIN32
+    flexible_memory_base();
+#endif
+    rw_lifecycle(); rw_concurrency(); rw_timeouts(); thread_cleanup_order();
     puts("PASS: callback lifecycle, guard ABI, mutex errors, shared direct memory, memory primitives, resolver scope");
     return 0;
 }

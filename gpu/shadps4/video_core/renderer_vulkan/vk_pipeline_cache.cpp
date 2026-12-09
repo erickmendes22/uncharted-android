@@ -96,6 +96,11 @@ static u32 MapOutputs(std::span<Shader::OutputMap, 3> outputs, const AmdGpu::VsO
     return num_outputs;
 }
 
+static u32 GraphicsStageLayout(u32 raw) {
+    // Bit 8 allows dynamic hull shaders and does not select a separate pipeline layout.
+    return raw == 0x145 ? 0x45 : raw;
+}
+
 const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& sel, HwStage stage,
                                                              SwStage l_stage) {
     auto& info = sel.runtime_infos[u32(l_stage)];
@@ -132,7 +137,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
         info.hw.gs.output_vertices = regs.vgt_gs_max_vert_out;
         info.hw.gs.num_invocations =
             regs.vgt_gs_instance_cnt.IsEnabled() ? regs.vgt_gs_instance_cnt.count : 1;
-        if (regs.stage_enable.raw == AmdGpu::ShaderStageEnable::LsHsEsGs) {
+        if (GraphicsStageLayout(regs.stage_enable.raw) == AmdGpu::ShaderStageEnable::LsHsEsGs) {
             info.hw.gs.in_primitive = [&]() {
                 switch (regs.tess_config.topology) {
                 case AmdGpu::TessellationTopology::Point:
@@ -744,7 +749,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
     key.mrt_mask = fs_info ? fs_info->mrt_mask : 0u;
     key.num_color_attachments = std::bit_width(key.mrt_mask);
 
-    switch (regs.stage_enable.raw) {
+    switch (GraphicsStageLayout(regs.stage_enable.raw)) {
     case AmdGpu::ShaderStageEnable::VgtStages::EsGs:
         if (!instance.IsGeometryStageSupported()) {
             LOG_WARNING(Render_Vulkan, "Geometry shader stage unsupported, skipping");

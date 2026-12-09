@@ -721,6 +721,14 @@ uint64_t guest_cpu_guest_rsp(void) {
   return st.gregs[REG_RSP];
 }
 
+uint64_t guest_cpu_return_address(void) {
+  const auto* frame = t_host.hle_frame;
+  if (!frame) return 0;
+  uint64_t address;
+  std::memcpy(&address, reinterpret_cast<const void*>(frame->State.gregs[REG_RSP]), sizeof(address));
+  return address;
+}
+
 int guest_cpu_describe_stack(char* out, size_t size) {
   HostThread& t = t_host;
   if (!t.fex || size < 64) return 0;

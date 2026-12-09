@@ -274,7 +274,17 @@ int FrameLimitSetting() {
 
 // The present thread's view of it (core/emulator_settings.h).
 int BbFrameLimitSetting() {
-    return BbSettings::Get().fps_limit.load();
+    const auto& settings = BbSettings::Get();
+    const int rate = settings.fps_limit.load();
+    static const bool spider_pacing = [] {
+        const char* value = std::getenv("BB_SPIDERMAN_FRAME_PACING");
+        return value && value[0] == '1';
+    }();
+    // The validated guest patch lets this limiter pace the actual frame submissions.
+    if (settings.spider_man && spider_pacing && (rate <= 0 || rate > 60)) {
+        return 60;
+    }
+    return rate;
 }
 
 // The game's display buffer size, from sceVideoOutRegisterBuffers (core/emulator_settings.h).

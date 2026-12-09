@@ -197,6 +197,24 @@ static ABI int guest_memcmp(const void *a, const void *b, size_t size) {
     atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed); return memcmp(a, b, size);
 }
 static ABI size_t guest_strlen(const char *text) { return strlen(text); }
+typedef struct {
+    uint64_t size;
+    uint32_t flags;
+    uint32_t get_segment_info;
+    uint64_t *heap_id_mask;
+    uint64_t *heap_state_table;
+} GuestHeapTraceInfo;
+_Static_assert(sizeof(GuestHeapTraceInfo)==32,"PS4 heap trace layout");
+
+/* libc supplies its own heaps and records their state in these process-wide slots. */
+static ABI void guest_heap_trace_info(GuestHeapTraceInfo *info) {
+    static uint64_t heap_id_mask;
+    static uint64_t heap_state_table[64];
+    if (!info || info->size < sizeof(*info)) return;
+    info->get_segment_info = 0;
+    info->heap_id_mask = &heap_id_mask;
+    info->heap_state_table = heap_state_table;
+}
 static ABI __attribute__((noreturn)) void guest_libc_exit(int status) {
     printf("Runtime: guest requested exit(%d)\n", status);
     runtime_finalize(NULL);
@@ -230,6 +248,7 @@ uintptr_t runtime_resolve(const char *name, int is_data) {
     if (!strcmp(name, "vNe1w4diLCs#p#J")) return (uintptr_t)guest_tls_get_addr;
     if (!strcmp(name, "959qrazPIrg#p#J")) return (uintptr_t)guest_procparam;
     if (!strcmp(name, "p5EcQeEeJAE#p#J")) return (uintptr_t)guest_set_heap_api;
+    if (!strcmp(name, "NWtTN10cJzE#libSceLibcInternalExt")) return (uintptr_t)guest_heap_trace_info;
     uintptr_t mutex = runtime_mutex_resolve(name);
     if (mutex) return mutex;
     uintptr_t thread = runtime_thread_resolve(name);

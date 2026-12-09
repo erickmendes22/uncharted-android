@@ -55,6 +55,8 @@ int guest_cpu_describe_stack(char *out, size_t size);
  * the last sync in guest code) and 256 bytes of guest memory at rbx; the guest rsp. */
 int guest_cpu_describe_registers(char *out, size_t size);
 uint64_t guest_cpu_guest_rsp(void);
+/* Guest address pushed by the call into the active host veneer, or 0 for native calls. */
+uint64_t guest_cpu_return_address(void);
 #define GUEST_CALL(entry, ...) \
     guest_call((uintptr_t)(entry), (const uint64_t[]){__VA_ARGS__}, \
                sizeof((const uint64_t[]){__VA_ARGS__}) / sizeof(uint64_t))

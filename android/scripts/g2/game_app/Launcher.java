@@ -1,5 +1,8 @@
 package dev.unchartedg2.game;
 
+import static dev.unchartedg2.game.PatchRecipe.hex;
+import static dev.unchartedg2.game.PatchRecipe.unhex;
+
 import android.app.Activity;
 import android.app.ActivityManager;
 import android.content.Intent;
@@ -77,6 +80,9 @@ public class Launcher extends Activity {
         {"u2", "big2-ps4_Shipping.elf", "u2", "recipes/u2.json"},
         {"u3", "big3-ps4_Shipping.elf", "u3", "recipes/u3.json"},
     };
+    private static final String[][] SPIDER_MAN = {{"spiderman", "eboot.bin", "spiderman", null}};
+    private static final String SPIDER_MAN_PATCHES = "spider-man-patches.json";
+    private boolean spiderManApp() { return "com.daedalus.spiderman".equals(getPackageName()); }
     /** The sizes the game can render at: its own 1920x1080 and three below it, made by the
      *  recipes' byte patches (the display configuration's size pairs and the light tile grid). */
     private static final String[][] RESOLUTIONS = {
@@ -97,8 +103,11 @@ public class Launcher extends Activity {
     private SharedPreferences prefs;
     private File files;
     private TextView folderText, folderInfo, statusText;
+    private TextView homeFolderInfo;
     private EditText pathEdit, extraEnv;
     private Button accessButton, playButton;
+    private Button homeAccessButton;
+    private RadioGroup gameSelect;
     private RadioGroup resolution;
     private RadioGroup fpsLimit;
     private RadioGroup touchPad;
@@ -252,11 +261,13 @@ public class Launcher extends Activity {
     private int accent, muted, cardColor;
 
     private void initPalette() {
-        accent = 0xFFCBA66B;
-        muted = 0xFFB9AC94;
-        cardColor = 0xEF191D1A;
-        getWindow().setStatusBarColor(0xFF101511);
-        getWindow().setNavigationBarColor(0xFF101511);
+        boolean spiderMan = spiderManApp();
+        accent = spiderMan ? 0xFFF88987 : 0xFFCBA66B;
+        muted = spiderMan ? 0xFFD4B6B7 : 0xFFB9AC94;
+        cardColor = spiderMan ? 0xEF251B22 : 0xEF191D1A;
+        int systemBar = spiderMan ? 0xFF151119 : 0xFF101511;
+        getWindow().setStatusBarColor(systemBar);
+        getWindow().setNavigationBarColor(systemBar);
     }
 
     private TextView text(LinearLayout parent, String s, float size, boolean bold) {
@@ -373,17 +384,21 @@ public class Launcher extends Activity {
 
     private void buildViews() {
         initPalette();
+        boolean spiderMan = spiderManApp();
         LinearLayout shell = new LinearLayout(this);
         shell.setOrientation(LinearLayout.VERTICAL);
         shell.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-            new int[] {0xFF26342A, 0xFF111713, 0xFF1D1913}));
-        TextView brand = text(shell, "Uncharted Daedalus", 26, true);
+            spiderMan ? new int[] {0xFF351821, 0xFF14131C, 0xFF241A27}
+                      : new int[] {0xFF26342A, 0xFF111713, 0xFF1D1913}));
+        TextView brand = text(shell, spiderMan ? "Spider-Man Daedalus" : "Uncharted Daedalus", 26, true);
         brand.setTypeface(Typeface.create("serif", Typeface.BOLD));
         brand.setLetterSpacing(0.025f);
         brand.setPadding(dp(22), dp(14), dp(16), 0);
-        TextView subtitle = note(shell, "THE NATHAN DRAKE COLLECTION");
-        subtitle.setTextSize(11);
-        subtitle.setPadding(dp(22), 0, dp(16), dp(8));
+        if (!spiderMan) {
+            TextView subtitle = note(shell, "THE NATHAN DRAKE COLLECTION");
+            subtitle.setTextSize(11);
+            subtitle.setPadding(dp(22), 0, dp(16), dp(8));
+        }
         ScrollView scroll = new ScrollView(this);
         pageScroll=scroll;
         scroll.setFillViewport(true);
@@ -400,22 +415,9 @@ public class Launcher extends Activity {
             pages[n].setVisibility(n == selectedPage ? View.VISIBLE : View.GONE);
         }
         LinearLayout home = pages[0], patches = pages[1], config = pages[2], about = pages[3];
-        android.widget.FrameLayout hero = new android.widget.FrameLayout(this);
-        android.widget.ImageView artwork = new android.widget.ImageView(this);
-        artwork.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
-        try(java.io.InputStream in=getAssets().open("art/hero.png")) {
-            android.graphics.BitmapFactory.Options options=new android.graphics.BitmapFactory.Options();options.inSampleSize=2;
-            artwork.setImageBitmap(android.graphics.BitmapFactory.decodeStream(in,null,options));
-        } catch(Exception ignored) {}
-        hero.addView(artwork,new android.widget.FrameLayout.LayoutParams(-1,-1));
-        TextView heroCaption=new TextView(this);heroCaption.setText(AppLanguage.text("THE NATHAN DRAKE COLLECTION\nUNCHARTED DAEDALUS"));
-        heroCaption.setTextColor(0xFFF3DCA6);heroCaption.setTextSize(15);heroCaption.setTypeface(Typeface.DEFAULT_BOLD);
-        heroCaption.setGravity(android.view.Gravity.BOTTOM);heroCaption.setPadding(dp(18),dp(16),dp(18),dp(16));
-        heroCaption.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,new int[]{0x0015110C,0xE615110C}));
-        hero.addView(heroCaption,new android.widget.FrameLayout.LayoutParams(-1,-1));
-        home.addView(hero,new LinearLayout.LayoutParams(-1,dp(210)));
-        LinearLayout games = card(home, "CHOOSE YOUR ADVENTURE");
-        RadioGroup gameSelect = new RadioGroup(this);
+        if (!spiderMan) addUnchartedArtwork(home);
+        LinearLayout games = card(home, spiderMan ? "GAME INSTALLATION" : "CHOOSE YOUR ADVENTURE");
+        gameSelect = new RadioGroup(this);
         String[] names = {"UNCHARTED  ·  Drake's Fortune", "UNCHARTED 2  ·  Among Thieves", "UNCHARTED 3  ·  Drake's Deception"};
         for (int n = 0; n < GAMES.length; n++) {
             RadioButton game = new RadioButton(this);
@@ -429,10 +431,16 @@ public class Launcher extends Activity {
             if (game != null) prefs.edit().putString("selected_game", (String)game.getTag()).apply();
         });
         games.addView(gameSelect);
-        playButton = primaryButton(games, "CONTINUE ADVENTURE", v -> play());
+        playButton = primaryButton(games, spiderMan ? "Play" : "CONTINUE ADVENTURE", v -> play());
         button(games,"Choose game folder",v->{startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE),PICK_FOLDER);});
-        button(games,"Install game PKG",v->installPkg(false));
-        button(games,"Install update PKG",v->installPkg(true));
+        if (spiderMan) {
+            homeAccessButton = button(games, "Allow access to all files", v -> requestStorageAccess());
+            homeFolderInfo = note(games, "");
+        }
+        if (!spiderMan) {
+            button(games,"Install game PKG",v->installPkg(false));
+            button(games,"Install update PKG",v->installPkg(true));
+        }
         statusText = note(shell, "");
         statusText.setPadding(dp(22), 0, dp(22), dp(4));
         root = home;
@@ -459,38 +467,44 @@ public class Launcher extends Activity {
 
 
         LinearLayout page = root;
-        root = card(patches, "RESOLUTION PATCHES"); // the settings widgets below go into the card
-        text(root, "The game renders at:", 14, false);
-        resolution = new RadioGroup(this); // retained for diagnostic source compatibility
-        Button resolutionChoice=button(root,"Internal resolution · "+chosenResolution(),null);
-        resolutionChoice.setOnClickListener(v->{
-            String[] labels=new String[RESOLUTIONS.length];int selected=0;
-            for(int n=0;n<labels.length;n++){labels[n]=RESOLUTIONS[n][0];if(labels[n].equals(chosenResolution()))selected=n;}
-            new ExpeditionDialog(this).setTitle(AppLanguage.text("Internal resolution")).setSingleChoiceItems(labels,selected,(dialog,which)->{
-                prefs.edit().putString("resolution",RESOLUTIONS[which][0]).apply();
-                resolutionChoice.setText(AppLanguage.text("Internal resolution · "+RESOLUTIONS[which][0]));dialog.dismiss();
-            }).setNegativeButton("Cancel",null).show();
-        });
-        note(root,"Changes apply on the next game start.");
-        buildPatchOptions(patches);
+        if (spiderMan) buildSpiderManPatchOptions(patches);
+        else {
+            root = card(patches, "RESOLUTION PATCHES"); // the settings widgets below go into the card
+            text(root, "The game renders at:", 14, false);
+            resolution = new RadioGroup(this); // retained for diagnostic source compatibility
+            Button resolutionChoice=button(root,"Internal resolution · "+chosenResolution(),null);
+            resolutionChoice.setOnClickListener(v->{
+                String[] labels=new String[RESOLUTIONS.length];int selected=0;
+                for(int n=0;n<labels.length;n++){labels[n]=RESOLUTIONS[n][0];if(labels[n].equals(chosenResolution()))selected=n;}
+                new ExpeditionDialog(this).setTitle(AppLanguage.text("Internal resolution")).setSingleChoiceItems(labels,selected,(dialog,which)->{
+                    prefs.edit().putString("resolution",RESOLUTIONS[which][0]).apply();
+                    resolutionChoice.setText(AppLanguage.text("Internal resolution · "+RESOLUTIONS[which][0]));dialog.dismiss();
+                }).setNegativeButton("Cancel",null).show();
+            });
+            note(root,"Changes apply on the next game start.");
+            buildPatchOptions(patches);
+        }
         LinearLayout displayCard = card(home, "DISPLAY & PERFORMANCE");
         android.widget.Switch fullscreen=new android.widget.Switch(this);
         fullscreen.setText(AppLanguage.text("Fullscreen"));fullscreen.setTextColor(0xFFF4EFDF);fullscreen.setMinHeight(dp(54));
         fullscreen.setChecked("1".equals(iniGet("fullscreen")));
         fullscreen.setOnCheckedChangeListener((view,on)->iniPut("fullscreen",on?"1":"0"));displayCard.addView(fullscreen);
         note(displayCard,"Off: original aspect ratio. On: fill the screen.");
-        Button upscaleChoice=button(displayCard,"Upscale · "+upscaleLabel(prefs.getInt("mobile_upscale",0)),null);
-        upscaleChoice.setOnClickListener(v->{
-            String[] labels={"Off · manual resolution","FSR 3.1 Native AA · 720p","FSR 3.1 Quality · 540p → 720p","FSR 3.1 Balanced · 468p → 720p","FSR 3.1 Performance · 360p → 720p"};
-            int[] values={0,1,2,3,4};int selected=0;
-            for(int n=0;n<values.length;n++)if(values[n]==prefs.getInt("mobile_upscale",0))selected=n;
-            new ExpeditionDialog(this).setTitle(AppLanguage.text("Upscale")).setSingleChoiceItems(labels,selected,(dialog,which)->{
-                prefs.edit().putInt("mobile_upscale",values[which]).apply();
-                upscaleChoice.setText(AppLanguage.text("Upscale · "+upscaleLabel(values[which])));dialog.dismiss();
-            }).setNegativeButton("Cancel",null).show();
-        });
+        if (!spiderMan) {
+            Button upscaleChoice=button(displayCard,"Upscale · "+upscaleLabel(prefs.getInt("mobile_upscale",0)),null);
+            upscaleChoice.setOnClickListener(v->{
+                String[] labels={"Off · manual resolution","FSR 3.1 Native AA · 720p","FSR 3.1 Quality · 540p → 720p","FSR 3.1 Balanced · 468p → 720p","FSR 3.1 Performance · 360p → 720p"};
+                int[] values={0,1,2,3,4};int selected=0;
+                for(int n=0;n<values.length;n++)if(values[n]==prefs.getInt("mobile_upscale",0))selected=n;
+                new ExpeditionDialog(this).setTitle(AppLanguage.text("Upscale")).setSingleChoiceItems(labels,selected,(dialog,which)->{
+                    prefs.edit().putInt("mobile_upscale",values[which]).apply();
+                    upscaleChoice.setText(AppLanguage.text("Upscale · "+upscaleLabel(values[which])));dialog.dismiss();
+                }).setNegativeButton("Cancel",null).show();
+            });
+        }
         button(displayCard,"Performance HUD",v->{
-            String[] labels={"Minimal · FPS","Compact · FPS / GPU / CPU / RAM","Full · FPS / GPU / CPU / RAM / FSR"};
+            String[] labels={"Minimal · FPS","Compact · FPS / GPU / CPU / RAM",
+                spiderMan ? "Full · FPS / GPU / CPU / RAM" : "Full · FPS / GPU / CPU / RAM / FSR"};
             int selected=1;try{selected=Integer.parseInt(iniGet("hud_mode"));}catch(Exception ignored){}
             new ExpeditionDialog(this).setTitle(AppLanguage.text("HUD style")).setSingleChoiceItems(labels,selected,(dialog,which)->{iniPut("hud_mode",Integer.toString(which));dialog.dismiss();}).setNegativeButton("Cancel",null).show();
         });
@@ -513,7 +527,8 @@ public class Launcher extends Activity {
         });
         button(driverRow, "Download...", v -> downloadDriver());
         button(driverRow, "Remove", v -> removeDriver());
-        text(root, "Use bundled Turnip on Adreno. Custom driver ZIPs need compatibility testing.", 14, false);
+        if (!spiderMan || hasBundledTurnip())
+            text(root, "Use bundled Turnip on Adreno. Custom driver ZIPs need compatibility testing.", 14, false);
         root = displayCard;
         ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
         ((ActivityManager) getSystemService(ACTIVITY_SERVICE)).getMemoryInfo(memory);
@@ -619,23 +634,25 @@ public class Launcher extends Activity {
         button(saves, "Restore saves", v -> restoreSaves());
         LinearLayout helpCard = card(config, "DIAGNOSTICS");
         note(helpCard, "Export the game log to a folder of your choice.");
-        button(helpCard, "Export Uncharted log...", v -> LogExport.pick(this));
-        LinearLayout aboutCard=card(about,"Uncharted Daedalus");
+        button(helpCard, "Export log", v -> LogExport.pick(this));
+        LinearLayout aboutCard=card(about,spiderMan ? "Spider-Man Daedalus" : "Uncharted Daedalus");
         String version="0.2.5";try{version=getPackageManager().getPackageInfo(getPackageName(),0).versionName;}catch(Exception ignored){}
         text(aboutCard,AppLanguage.text("Version")+" "+version,20,true);
         note(aboutCard,"Android port with a Bionic runtime.");
         text(aboutCard,"Fork and modifications:",15,true);
         note(aboutCard,"erickmendes22 · Daedalus Emulator");
-        text(aboutCard,"Base project:",15,true);
-        note(aboutCard,"revvv991/uncharted-android · Supermedo/uncharted_pc");
-        note(aboutCard,"No game files or Lossless.dll are included.");
         button(aboutCard,"YouTube · @daedalusemulator",v->openLink("https://www.youtube.com/@daedalusemulator"));
-        button(aboutCard,"GitHub · Uncharted Daedalus",v->openLink("https://github.com/erickmendes22/uncharted-android"));
         LinearLayout credits=card(about,"Project credits");
-        button(credits,"revvv991 · Uncharted Android",v->openLink("https://github.com/revvv991/uncharted-android"));
-        button(credits,"Supermedo · uncharted_pc",v->openLink("https://github.com/Supermedo/uncharted_pc"));
-        button(credits,"ducvd89 · Bloodborne Android",v->openLink("https://github.com/ducvd89/Bloodborne-Android"));
-        button(credits,"RedVorteX-TV · Uncharted-arm",v->openLink("https://github.com/RedVorteX-TV/Uncharted-arm"));
+        if (!spiderMan) {
+            text(aboutCard,"Base project:",15,true);
+            note(aboutCard,"revvv991/uncharted-android · Supermedo/uncharted_pc");
+            note(aboutCard,"No game files or Lossless.dll are included.");
+            button(aboutCard,"GitHub · Uncharted Daedalus",v->openLink("https://github.com/erickmendes22/uncharted-android"));
+            button(credits,"revvv991 · Uncharted Android",v->openLink("https://github.com/revvv991/uncharted-android"));
+            button(credits,"Supermedo · uncharted_pc",v->openLink("https://github.com/Supermedo/uncharted_pc"));
+            button(credits,"ducvd89 · Bloodborne Android",v->openLink("https://github.com/ducvd89/Bloodborne-Android"));
+            button(credits,"RedVorteX-TV · Uncharted-arm",v->openLink("https://github.com/RedVorteX-TV/Uncharted-arm"));
+        }
         button(credits,"Licenses and upstream credits",v->showLicenses());
         LinearLayout help=card(about,"CONTROLS");
         note(help,"Left: movement. Right: camera.");
@@ -675,6 +692,29 @@ public class Launcher extends Activity {
             view.setPadding(bars.left,bars.top,bars.right,bars.bottom);return insets;
         });
         setContentView(shell);shell.requestApplyInsets();
+    }
+
+    private void addUnchartedArtwork(LinearLayout home) {
+        android.widget.FrameLayout hero = new android.widget.FrameLayout(this);
+        android.widget.ImageView artwork = new android.widget.ImageView(this);
+        artwork.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+        try (java.io.InputStream in = getAssets().open("art/hero.png")) {
+            android.graphics.BitmapFactory.Options options = new android.graphics.BitmapFactory.Options();
+            options.inSampleSize = 2;
+            artwork.setImageBitmap(android.graphics.BitmapFactory.decodeStream(in,null,options));
+        } catch (IOException ignored) {}
+        hero.addView(artwork,new android.widget.FrameLayout.LayoutParams(-1,-1));
+        TextView caption = new TextView(this);
+        caption.setText(AppLanguage.text("THE NATHAN DRAKE COLLECTION\nUNCHARTED DAEDALUS"));
+        caption.setTextColor(0xFFF3DCA6);
+        caption.setTextSize(15);
+        caption.setTypeface(Typeface.DEFAULT_BOLD);
+        caption.setGravity(android.view.Gravity.BOTTOM);
+        caption.setPadding(dp(18),dp(16),dp(18),dp(16));
+        caption.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+            new int[]{0x0015110C,0xE615110C}));
+        hero.addView(caption,new android.widget.FrameLayout.LayoutParams(-1,-1));
+        home.addView(hero,new LinearLayout.LayoutParams(-1,dp(210)));
     }
 
     private final class ExpeditionDialog extends android.app.AlertDialog.Builder {
@@ -741,6 +781,19 @@ public class Launcher extends Activity {
     private void setFolder(String path) {
         while (path.length() > 1 && path.endsWith("/")) path = path.substring(0, path.length() - 1);
         prefs.edit().putString("game_dir", path).apply();
+    }
+
+    private String[][] gamesIn(String dir) {
+        if (spiderManApp() || (!dir.isEmpty() && new File(dir, "asset_archive").isDirectory()))
+            return SPIDER_MAN;
+        return GAMES;
+    }
+
+    private void findSpiderManFolder() {
+        File games = new File(Environment.getExternalStorageDirectory(), "PS4Games");
+        File[] matches = games.listFiles(dir -> new File(dir, "asset_archive/toc").isFile()
+            && new File(dir, "asset_archive/dag").isFile() && new File(dir, "eboot.bin").isFile());
+        if (matches != null && matches.length == 1) setFolder(matches[0].getAbsolutePath());
     }
 
     @Override
@@ -811,7 +864,7 @@ public class Launcher extends Activity {
         return rest.isEmpty() ? base : base + "/" + rest;
     }
 
-    /** What is missing in the folder, or null when it has the three games and their modules. */
+    /** What is missing in the selected game's content layout. */
     private String problems(String dir) {
         // FEXCore manages memory in 4 KB pages (FEX_PAGE_SIZE); a kernel with 16 KB pages refuses it.
         long page = Os.sysconf(OsConstants._SC_PAGESIZE);
@@ -820,10 +873,17 @@ public class Launcher extends Activity {
         if (dir.isEmpty()) return "Choose the folder of your decrypted game.";
         if (!new File(dir).isDirectory()) return "Not a folder the app can open: " + dir;
         List<String> missing = new ArrayList<>();
-        for (String[] g : GAMES)
+        String[][] games = gamesIn(dir);
+        for (String[] g : games)
             if (!new File(dir, g[1]).isFile()) missing.add(g[1]);
         for (String m : MODULES)
             if (!new File(dir, m).isFile()) missing.add(m);
+        if (games == SPIDER_MAN) {
+            for (String path : new String[]{"pkg_settings.set", "asset_archive/toc", "asset_archive/dag"}) {
+                File file = new File(dir, path);
+                if (!file.isFile() || !file.canRead() || file.length() == 0) missing.add(path);
+            }
+        }
         if (!missing.isEmpty()) return "Missing in the folder: " + String.join(", ", missing);
         return null;
     }
@@ -831,17 +891,23 @@ public class Launcher extends Activity {
     /** The stamp of a preparation: the folder and its executables' sizes and times. */
     private String stamp(String dir) {
         StringBuilder b = new StringBuilder(dir).append('\n');
-        for (String[] g : GAMES) {
+        String[][] games = gamesIn(dir);
+        for (String[] g : games) {
             File f = new File(dir, g[1]);
             b.append(g[1]).append(' ').append(f.length()).append(' ').append(f.lastModified()).append('\n');
         }
+        if (games == SPIDER_MAN)
+            for (String path : MODULES) {
+                File f = new File(dir, path);
+                b.append(path).append(' ').append(f.length()).append(' ').append(f.lastModified()).append('\n');
+            }
         return b.toString();
     }
 
     private boolean prepared() {
         String dir = folder();
         if (dir.isEmpty()) return false;
-        for (String[] g : GAMES) {
+        for (String[] g : gamesIn(dir)) {
             File out = g[2].isEmpty() ? files : new File(files, g[2]);
             if (!new File(out, "boot-linked.bin").isFile() || !new File(out, "content.bin").isFile()) return false;
         }
@@ -849,8 +915,10 @@ public class Launcher extends Activity {
     }
 
     private void refresh() {
-        String dir = folder();
         boolean access = Environment.isExternalStorageManager();
+        if (access && spiderManApp() && folder().isEmpty()) findSpiderManFolder();
+        String dir = folder();
+        gameSelect.setVisibility(gamesIn(dir) == SPIDER_MAN ? View.GONE : View.VISIBLE);
         accessButton.setVisibility(access ? View.GONE : View.VISIBLE);
         folderText.setText(AppLanguage.text(dir.isEmpty() ? "(none)" : dir));
         String problem = access ? problems(dir) : "Allow the app to read all files first (the game's folder is opened by path).";
@@ -860,6 +928,10 @@ public class Launcher extends Activity {
             folderInfo.setText(AppLanguage.text((title != null ? title : "?") + "  " + (id != null ? id : "?")));
         } else {
             folderInfo.setText(AppLanguage.text(problem));
+        }
+        if (homeFolderInfo != null) {
+            homeAccessButton.setVisibility(access ? View.GONE : View.VISIBLE);
+            homeFolderInfo.setText(problem == null ? dir : AppLanguage.text(problem));
         }
         playButton.setEnabled(problem == null && !busy);
     }
@@ -881,7 +953,7 @@ public class Launcher extends Activity {
         refresh();
         new Thread(() -> {
             String error = null;
-            for (String[] g : GAMES) {
+            for (String[] g : gamesIn(dir)) {
                 File out = g[2].isEmpty() ? files : new File(files, g[2]);
                 out.mkdirs();
                 status("Preparing " + g[1] + " ...");
@@ -909,6 +981,43 @@ public class Launcher extends Activity {
         return prefs.getString("resolution", prefs.getBoolean("native", false) ? "1920x1080" : "1280x720");
     }
 
+    private String spiderManResolution() {
+        return prefs.getInt("spider_man_resolution", 720) == 900 ? "1600x900" : "1280x720";
+    }
+
+    private void buildSpiderManPatchOptions(LinearLayout page) {
+        LinearLayout resolutionCard = card(page, "RESOLUTION PATCHES");
+        RadioGroup choices = new RadioGroup(this);
+        choices.setOrientation(RadioGroup.HORIZONTAL);
+        for (int height : new int[]{720, 900}) {
+            RadioButton choice = new RadioButton(this);
+            choice.setText(height == 720 ? "720p · 1280×720" : "900p · 1600×900");
+            choice.setId(View.generateViewId());
+            choice.setTag(height);
+            choices.addView(choice, new RadioGroup.LayoutParams(0, dp(48), 1));
+            if (height == prefs.getInt("spider_man_resolution", 720)) choices.check(choice.getId());
+        }
+        choices.setOnCheckedChangeListener((group, id) -> {
+            RadioButton choice = group.findViewById(id);
+            if (choice != null) prefs.edit().putInt("spider_man_resolution", (int)choice.getTag()).apply();
+        });
+        resolutionCard.addView(choices);
+        note(resolutionCard, "Changes apply on the next game start.");
+
+        LinearLayout options = card(page, "Optional patches");
+        try {
+            JSONArray patches = new JSONObject(readAsset(SPIDER_MAN_PATCHES)).getJSONArray("patches");
+            for (int i = 0; i < patches.length(); i++) {
+                JSONObject patch = patches.getJSONObject(i);
+                if (patch.has("height")) continue;
+                check(options, patch.getString("label"), "spider_man_patch_" + patch.getString("id"), false);
+                note(options, patch.getString("note"));
+            }
+        } catch (org.json.JSONException | NullPointerException error) {
+            note(options, "Patch catalog unavailable.");
+        }
+    }
+
     /** Whether a recipe fits the prepared executable: every write's original bytes hash as the
      *  recipe says (another version of the game has other bytes there). */
     private boolean recipeFits(String recipe, File boot) {
@@ -923,54 +1032,9 @@ public class Launcher extends Activity {
     private byte[] makeBasePreset(String recipe, File boot, int width, int height) {
         String text = readAsset(recipe);
         if (text == null) return null;
-        try (RandomAccessFile f = new RandomAccessFile(boot, "r")) {
-            byte[] head = new byte[16];
-            f.readFully(head);
-            long imageSize = ByteBuffer.wrap(head, 8, 8).order(ByteOrder.LITTLE_ENDIAN).getLong();
-            long imageAt = f.length() - imageSize;
-            JSONObject json = new JSONObject(text);
-            long base = Long.decode(json.getString("base"));
-            JSONArray writes = json.getJSONArray("writes");
-            MessageDigest sha = MessageDigest.getInstance("SHA-256");
-            List<long[]> places = new ArrayList<>();
-            List<byte[]> contents = new ArrayList<>();
-            int total = 0;
-            for (int i = 0; i < writes.length(); i++) {
-                JSONObject w = writes.getJSONObject(i);
-                if (w.getString("when").equals("below_1080p") && height >= 1080) continue;
-                long offset = Long.decode(w.getString("address")) - base;
-                int length = w.getInt("length");
-                if (offset < 0 || offset + length > imageSize) return null;
-                byte[] data = new byte[length];
-                f.seek(imageAt + offset);
-                f.readFully(data);
-                if (!hex(sha.digest(data)).equals(w.getString("sha256"))) return null;
-                JSONArray edits = w.optJSONArray("edits");
-                for (int j = 0; edits != null && j < edits.length(); j++) {
-                    JSONObject e = edits.getJSONObject(j);
-                    byte[] b = unhex(e.getString("bytes"));
-                    System.arraycopy(b, 0, data, e.getInt("offset"), b.length);
-                }
-                JSONArray fields = w.optJSONArray("fields");
-                for (int j = 0; fields != null && j < fields.length(); j++) {
-                    JSONObject fd = fields.getJSONObject(j);
-                    String formula = fd.getString("value");
-                    int value = formula.equals("W") ? width : formula.equals("H") ? height
-                              : formula.equals("W/8") ? width / 8 : formula.equals("H/4") ? height / 4 : -1;
-                    if (value < 0) return null;
-                    int at = fd.getInt("offset"), bytes = fd.getInt("width");
-                    for (int k = 0; k < bytes; k++) data[at + k] = (byte) (value >> (8 * k));
-                }
-                places.add(new long[] {offset, length});
-                contents.add(data);
-                total += length;
-            }
-            ByteBuffer out = ByteBuffer.allocate(24 + places.size() * 16 + total).order(ByteOrder.LITTLE_ENDIAN);
-            out.put("BBPATCH2".getBytes("US-ASCII")).putLong(base).putLong(places.size());
-            for (int i = 0; i < places.size(); i++)
-                out.putLong(places.get(i)[0]).putLong(places.get(i)[1]).put(contents.get(i));
-            return out.array();
-        } catch (Exception e) {
+        try {
+            return PatchRecipe.build(new JSONObject(text), boot, width, height);
+        } catch (org.json.JSONException e) {
             return null;
         }
     }
@@ -1122,18 +1186,6 @@ public class Launcher extends Activity {
         }
     }
 
-    private static String hex(byte[] bytes) {
-        StringBuilder s = new StringBuilder();
-        for (byte b : bytes) s.append(String.format(Locale.ROOT, "%02x", b));
-        return s.toString();
-    }
-
-    private static byte[] unhex(String s) {
-        byte[] out = new byte[s.length() / 2];
-        for (int i = 0; i < out.length; i++) out[i] = (byte) Integer.parseInt(s.substring(2 * i, 2 * i + 2), 16);
-        return out;
-    }
-
     /** The CPUs of every cluster but the slowest (the port's GPU threads: BB_RENDER_CPUS), when
      *  the slowest is little cores (under 3/4 of the fastest clock; the G2's run at 0.68). Else
      *  none: on a Snapdragon 8 Elite (2 + 6 big cores, 0.79) it put them all on two (issue #8). */
@@ -1208,29 +1260,62 @@ public class Launcher extends Activity {
 
     private void play() {
         if(!Environment.isExternalStorageManager()){requestStorageAccess();return;}
+        if (spiderManApp()) {
+            String problem = problems(folder());
+            if (problem != null) {
+                status(problem);
+                return;
+            }
+        }
         if (!prepared()) {
             prepare(true);
             return;
         }
         prefs.edit().putString("extra_env", extraEnv.getText().toString()).apply();
         String dir = folder(), d = files.getAbsolutePath();
-        int upscale=prefs.getInt("mobile_upscale",0);
-        String[] size = UpscalePreset.input(upscale,chosenResolution()).split("x");
+        String[][] games = gamesIn(dir);
+        boolean spiderman = games == SPIDER_MAN;
+        String selected = spiderman ? "spiderman" : prefs.getString("selected_game", "u1");
+        int upscale = spiderman ? 0 : prefs.getInt("mobile_upscale", 0);
+        String[] size = (spiderman ? spiderManResolution() : UpscalePreset.input(upscale,chosenResolution())).split("x");
         int width = Integer.parseInt(size[0]), height = Integer.parseInt(size[1]);
         boolean below1080 = height < 1080;
         new File(files, "patches").mkdirs();
         new File(files, "user").mkdirs();
         StringBuilder report = new StringBuilder();
-        String[] env = new String[GAMES.length];
-        for (int i = 0; i < GAMES.length; i++) {
-            String[] g = GAMES[i];
+        String[] env = new String[games.length];
+        boolean spiderMan60Hz = false;
+        for (int i = 0; i < games.length; i++) {
+            String[] g = games[i];
             String out = g[2].isEmpty() ? d : d + "/" + g[2];
             String preset = null;
             // The preset for the chosen size, made from the recipe and the prepared executable;
             // at 1920x1080 it holds only the writes that apply at every size (empty for U1).
-            byte[] made = makePreset(g[3], new File(out, "boot-linked.bin"), width, height);
+            File boot = new File(out, "boot-linked.bin");
+            byte[] made;
+            List<String> includedPatches = new ArrayList<>();
+            if (spiderman) {
+                List<String> skipped = new ArrayList<>();
+                try {
+                    JSONObject catalog = new JSONObject(readAsset(SPIDER_MAN_PATCHES));
+                    made = PatchRecipe.spiderMan(catalog, boot, width, height,
+                        id -> prefs.getBoolean("spider_man_patch_" + id, false), skipped, includedPatches);
+                } catch (org.json.JSONException | NullPointerException error) {
+                    made = null;
+                }
+                for (String label : skipped) {
+                    report.append(AppLanguage.text("Incompatible patch")).append(" · ")
+                          .append(AppLanguage.text(label)).append(". ");
+                }
+                if (made == null) {
+                    status(report.append(AppLanguage.text("The selected resolution could not be verified.")).toString());
+                    return;
+                }
+            } else {
+                made = makePreset(g[3], boot, width, height);
+            }
             if (made == null) {
-                if (below1080)
+                if (g[3] != null && below1080)
                     report.append(g[0].toUpperCase(Locale.ROOT)).append(": the resolution recipe does not fit this version of the executable, it runs at 1920x1080 without patches. ");
             } else if (made.length > 24) {
                 File p = new File(files, "patches/" + g[0] + "-" + width + "x" + height + ".bin");
@@ -1239,17 +1324,28 @@ public class Launcher extends Activity {
                     preset = p.getAbsolutePath();
                 } catch (IOException e) {
                     report.append(g[0].toUpperCase(Locale.ROOT)).append(": cannot write its patches. ");
+                    if (spiderman) {
+                        status(report.toString());
+                        return;
+                    }
                 }
             }
             StringBuilder args = new StringBuilder();
             args.append(out).append("/boot-linked.bin\n--content-profile\n").append(out).append("/content.bin\n")
                 .append("--app0\n").append(dir).append("\n--user\n").append(d).append("/user\n")
-                .append("--timeout\n0\n--log\n").append(d).append("/uncharted-daedalus.log\n");
-            if (preset != null) args.append("--patches\n").append(preset).append('\n');
+                .append("--timeout\n0\n--log\n").append(new File(files,LogExport.gameLogName(this))).append('\n');
+            if (spiderman) args.append("--game-profile\nspiderman\n");
+            if (preset != null) {
+                args.append("--patches\n").append(preset).append('\n');
+                if (!includedPatches.isEmpty()) {
+                    args.append("--patch-labels\n").append(String.join(", ", includedPatches)).append('\n');
+                    spiderMan60Hz = includedPatches.contains("60 FPS");
+                }
+            }
             writeText(new File(files, "args-" + g[0] + ".txt"), args.toString());
-            if (g[0].equals(prefs.getString("selected_game", "u1"))) writeText(new File(files, "args.txt"), args.toString());
+            if (g[0].equals(selected)) writeText(new File(files, "args.txt"), args.toString());
             // The movie decoder's picture size goes with a size below 1080p (port 0015).
-            env[i] = preset != null && below1080 ? "BB_VDEC_CONTENT=" + width + "x" + height + "\n" : "-BB_VDEC_CONTENT\n";
+            env[i] = !spiderman && preset != null && below1080 ? "BB_VDEC_CONTENT=" + width + "x" + height + "\n" : "-BB_VDEC_CONTENT\n";
             if(upscale>0 && made!=null)env[i]+="BB_RENDER_RES="+width+"x"+height+"\nBB_OUTPUT_RES="+UpscalePreset.OUTPUT+"\n";
             else env[i]+="-BB_RENDER_RES\n-BB_OUTPUT_RES\n";
             if(upscale>0 && made==null)env[i]+="BB_UPSCALER=none\n";
@@ -1263,12 +1359,14 @@ public class Launcher extends Activity {
         if(upscale>0){iniPut("output_res","1280x720");iniPut("upscaler","fsr3");iniPut("preset",Integer.toString(upscale-1));}
         else {iniPut("preset","0");iniPut("upscaler","off");}
         e.append("# Written by the launcher on every start; edit the settings there.\n");
-        e.append("BB_FULLSCREEN=1\nBB_FPS_LOG=0\nBB_THERMAL_LOG=0\nBB_MIDFRAME_FLUSH=10\nBB_DEFERRED_SUBMIT=1\nBB_SKIN_BATCH=1\n");
-        e.append("BB_CS_SPLIT=256:8f067540\nBB_OBJECT_MOTION=0\nBB_THREAD_NICE=0\n");
+        e.append("BB_FULLSCREEN=1\nBB_FPS_LOG=0\nBB_THERMAL_LOG=0\nBB_THREAD_NICE=0\n");
         // The game waits when it is two frames ahead of the GPU side (gnmdriver.cpp): a GPU that
         // falls behind (shaders compiling, a slow device) made it trip its own command buffer
         // check (issue #5); no cost on the G2.
-        e.append("BB_MAX_FRAMES_AHEAD=2\n");
+        if (!spiderman) {
+            e.append("BB_MIDFRAME_FLUSH=10\nBB_DEFERRED_SUBMIT=1\nBB_SKIN_BATCH=1\n");
+            e.append("BB_CS_SPLIT=256:8f067540\nBB_OBJECT_MOTION=0\nBB_MAX_FRAMES_AHEAD=2\n");
+        }
         e.append("BB_DUMP_REQUEST=").append(d).append("/dump-request\n");
         String cpus = fastCpus();
         if (cpus != null) e.append("BB_RENDER_CPUS=").append(cpus).append('\n');
@@ -1284,13 +1382,18 @@ public class Launcher extends Activity {
             else report.append("The chosen driver package is missing or broken: the system driver is used. ");
         }
         if (uncapped.isChecked()) e.append("BB_VBLANK_HZ=0\n");
+        if (spiderMan60Hz) e.append("BB_SPIDERMAN_FRAME_PACING=1\n");
         e.append("BB_SHOW_FPS=").append(showFps.isChecked()?1:0).append('\n');
         e.append(extraEnv.getText().toString().trim()).append('\n');
         writeText(new File(files, "env.txt"), e.toString());
-        for (int i = 0; i < GAMES.length; i++) writeText(new File(files, "env-" + GAMES[i][0] + ".txt"), env[i]);
+        for (int i = 0; i < games.length; i++) writeText(new File(files, "env-" + games[i][0] + ".txt"), env[i]);
         new File(files, "loadexec.txt").delete();
         RadioButton limit = fpsLimit.findViewById(fpsLimit.getCheckedRadioButtonId());
-        if (limit != null) iniPut("fps_limit", (String) limit.getTag());
+        if (limit != null) {
+            String fps = (String) limit.getTag();
+            // An active 60 FPS guest patch and the older 30 FPS host preset conflict.
+            iniPut("fps_limit", spiderMan60Hz && fps.equals("30") ? "60" : fps);
+        }
         RadioButton pad = touchPad.findViewById(touchPad.getCheckedRadioButtonId());
         if (pad != null) iniPut("touch_pad", (String) pad.getTag());
         if (report.length() > 0) status(report.toString());
@@ -1318,6 +1421,7 @@ public class Launcher extends Activity {
     }
 
     private String automaticDriver() {
+        if (spiderManApp() && !hasBundledTurnip()) return "system";
         if ((gpuChip >>> 24) == 0x44) {
             try {
                 File marker = new File(driversDir(), ".gen8-v37");
@@ -1334,6 +1438,10 @@ public class Launcher extends Activity {
             }
         }
         return new File("/dev/kgsl-3d0").exists() ? "turnip" : "system";
+    }
+
+    private boolean hasBundledTurnip() {
+        return new File(getApplicationInfo().nativeLibraryDir, "libvulkan_freedreno.so").isFile();
     }
 
     private static JSONObject packageMeta(File dir) {
@@ -1356,9 +1464,13 @@ public class Launcher extends Activity {
         driverList.removeAllViews();
         drivers = new RadioGroup(this);
         boolean kgsl = new File("/dev/kgsl-3d0").exists();
+        boolean turnip = !spiderManApp() || hasBundledTurnip();
         List<String[]> options = new ArrayList<>();
-        options.add(new String[] {"auto", AppLanguage.text("Automatic")+": "+((gpuChip>>>24)==0x44?"Turnip Gen8 V37 (Adreno 8xx)":kgsl?AppLanguage.text("Bundled Turnip")+" (Adreno)":AppLanguage.text("System Vulkan driver"))});
-        options.add(new String[] {"turnip", AppLanguage.text("Bundled Turnip")+" · Mesa 26.2.5 · Adreno"+(kgsl?"":" · "+AppLanguage.text("Adreno GPU not detected"))});
+        String automatic = AppLanguage.text("System Vulkan driver");
+        if (turnip && (gpuChip >>> 24) == 0x44) automatic = "Turnip Gen8 V37 (Adreno 8xx)";
+        else if (turnip && kgsl) automatic = AppLanguage.text("Bundled Turnip") + " (Adreno)";
+        options.add(new String[] {"auto", AppLanguage.text("Automatic") + ": " + automatic});
+        if (turnip) options.add(new String[] {"turnip", AppLanguage.text("Bundled Turnip")+" · Mesa 26.2.5 · Adreno"+(kgsl?"":" · "+AppLanguage.text("Adreno GPU not detected"))});
         options.add(new String[] {"system", AppLanguage.text("System Vulkan driver")+(kgsl?" · "+AppLanguage.text("Untested with these games"):"")});
         File[] installed = driversDir().listFiles(File::isDirectory);
         if (installed != null) {
@@ -1496,24 +1608,25 @@ public class Launcher extends Activity {
             .setMessage(AppLanguage.text("Remove " + dir.getName() + "?"))
             .setPositiveButton("Remove", (dl, w) -> {
                 deleteTree(dir);
-                prefs.edit().putString("driver", new File("/dev/kgsl-3d0").exists() ? "turnip" : "system").apply();
+                prefs.edit().putString("driver", spiderManApp() ? "auto" :
+                    new File("/dev/kgsl-3d0").exists() ? "turnip" : "system").apply();
                 buildDriverList();
                 status("Removed " + dir.getName());
             })
             .setNegativeButton("Cancel", null).show();
     }
 
-    private static HttpURLConnection open(String url) throws IOException {
+    private HttpURLConnection open(String url) throws IOException {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setConnectTimeout(15000);
         c.setReadTimeout(60000);
-        c.setRequestProperty("User-Agent", "uncharted-android");
+        c.setRequestProperty("User-Agent", spiderManApp() ? "spider-man-android" : "uncharted-android");
         c.setRequestProperty("Accept", "application/vnd.github+json, */*");
         if (c.getResponseCode() != 200) throw new IOException("HTTP " + c.getResponseCode() + " from " + new URL(url).getHost());
         return c;
     }
 
-    private static String fetch(String url) throws IOException {
+    private String fetch(String url) throws IOException {
         try (InputStream in = open(url).getInputStream()) {
             return new String(in.readAllBytes(), "UTF-8");
         }
@@ -1522,8 +1635,9 @@ public class Launcher extends Activity {
     // ---- saves ----
 
     /** Where save backups go: shared storage survives the app (all files access). */
-    private static File backups() {
-        return new File(Environment.getExternalStorageDirectory(), "Documents/uncharted-android");
+    private File backups() {
+        return new File(Environment.getExternalStorageDirectory(),
+            spiderManApp() ? "Documents/spider-man-daedalus" : "Documents/uncharted-android");
     }
 
     /** files/user (the PS4 user profile: saves, settings) copied to backups()/saves-<time>; the
@@ -1535,22 +1649,6 @@ public class Launcher extends Activity {
         File to = new File(backups(), "saves-" + stamp);
         try {
             copyTree(user, to);
-            return to.getAbsolutePath();
-        } catch (IOException e) {
-            return null;
-        }
-    }
-
-    /** files/bb-probe.log copied to backups() (other apps cannot read the app's folder on recent
-     *  Android); the copy's path, or null. */
-    private String exportLog() {
-        File log = new File(files, "uncharted.log");
-        if (!log.isFile()) return null;
-        String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new java.util.Date());
-        File to = new File(backups(), "Uncharted-" + stamp + ".log");
-        try {
-            backups().mkdirs();
-            copyTree(log, to);
             return to.getAbsolutePath();
         } catch (IOException e) {
             return null;

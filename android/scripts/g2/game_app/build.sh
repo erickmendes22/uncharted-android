@@ -16,14 +16,22 @@ W=${GAME_APP_DIR:-$HOME/src/game_app}
 # the assets from ASSETS_DIR (licenses.txt, licenses.sh). Otherwise the G2 development app as
 # before. Both carry the resolution recipes (scripts/g2/recipes, made by recipe_from_preset.py:
 # no bytes of the game) as assets. KEYSTORE/KEYSTORE_PASS: the signing key (default: a debug key).
+# SPIDER_MAN=1 builds the standalone launcher for a folder with the extracted PS4 game.
 PUBLIC=${PUBLIC:-0}
 APP_ID=${APP_ID:-dev.unchartedandroid}
+SPIDER_MAN=${SPIDER_MAN:-0}
+if [ "$SPIDER_MAN" = 1 ]; then
+    PUBLIC=1
+    APP_ID=com.daedalus.spiderman
+fi
 ASSETS_DIR=${ASSETS_DIR:-${PRESETS_DIR:-}}
 KEYSTORE=${KEYSTORE:-$HOME/android/debug.keystore}
 KEYSTORE_PASS=${KEYSTORE_PASS:-pass:android}
 MANIFEST=$HERE/AndroidManifest.xml
 # The version: android/VERSION (major.minor.patch); the code is major*10000 + minor*100 + patch.
-VERSION=$(tr -d '[:space:]' < "$HERE/../../../VERSION")
+VERSION_FILE="$HERE/../../../VERSION"
+[ "$SPIDER_MAN" = 1 ] && VERSION_FILE="$HERE/../../../SPIDER_MAN_VERSION"
+VERSION=$(tr -d '[:space:]' < "$VERSION_FILE")
 V1=${VERSION%%.*} V3=${VERSION##*.} V2=${VERSION#*.}
 V2=${V2%.*}
 # Public release numbering stays newer than development 0.2.10 (code 210), even
@@ -36,13 +44,24 @@ if [ "$PUBLIC" = 1 ]; then
     LINK_EXTRA+=(--rename-manifest-package "$APP_ID")
 fi
 rm -rf "$W"; mkdir -p "$W/classes" "$W/lib/arm64-v8a" "$W/assets"
-cp -r "$HERE/../recipes" "$W/assets/"
+if [ "$SPIDER_MAN" = 1 ]; then
+    sed -e 's/Uncharted Daedalus/Spider-Man Daedalus/' \
+        -e 's|@drawable/collection|@android:drawable/ic_media_play|' \
+        -e 's/com[.]daedalus[.]uncharted[.]game/com.daedalus.spiderman.game/' \
+        "$MANIFEST" > "$W/AndroidManifest.xml"
+    MANIFEST="$W/AndroidManifest.xml"
+    cp "$HERE/spider-man-patches.json" "$W/assets/"
+else
+    cp -r "$HERE/../recipes" "$W/assets/"
+fi
 cp "$HERE/../../../localization/strings.json" "$W/assets/translations.json"
 mkdir -p "$W/res/drawable"
 cp -r "$HERE/res/". "$W/res/"
 if [ -n "$ASSETS_DIR" ]; then cp -r "$ASSETS_DIR"/. "$W/assets/"; fi
-if [ ! -f "$W/assets/art/collection.png" ]; then bash "$HERE/../../fetch_art.sh" "$W/assets"; fi
-cp "$W/assets/art/collection.png" "$W/res/drawable/collection.jpg"
+if [ "$SPIDER_MAN" != 1 ]; then
+    if [ ! -f "$W/assets/art/collection.png" ]; then bash "$HERE/../../fetch_art.sh" "$W/assets"; fi
+    cp "$W/assets/art/collection.png" "$W/res/drawable/collection.jpg"
+fi
 "$BT/aapt2" compile --dir "$W/res" -o "$W/resources.zip"
 LINK_EXTRA+=(-A "$W/assets")
 cd "$W"
@@ -67,5 +86,6 @@ zip -q -0 -r base.apk lib
 "$BT/zipalign" -f -P 16 4 base.apk aligned.apk
 APK=uncharted-g2.apk
 [ "$PUBLIC" = 1 ] && APK=uncharted-android.apk
+[ "$SPIDER_MAN" = 1 ] && APK=spider-man-android.apk
 "$BT/apksigner" sign --ks "$KEYSTORE" --ks-pass "$KEYSTORE_PASS" --out "$APK" aligned.apk
 ls -la "$APK"
