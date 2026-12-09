@@ -347,6 +347,8 @@ if (ANDROID)
         target_link_libraries(${loader} PRIVATE bbgpu atrac9 -Wl,--start-group ${FEX_LIBS} -Wl,--end-group
             Vulkan::Vulkan dl atomic m log)
     endforeach()
+    # Check libbbgpu's runtime imports against the loader that owns them.
+    target_link_options(main PRIVATE -Wl,--no-undefined,--no-allow-shlib-undefined)
     # runtime_restart: SDL's JNI environment and activity (the app restarts itself)
     target_link_libraries(main PRIVATE PkgConfig::SDL3)
     option(BB_SPIDER_AOT_ANDROID "Build Spider-Man's native AOT loader" OFF)
@@ -364,6 +366,7 @@ if (ANDROID)
         target_compile_definitions(main_aot PRIVATE BB_SDL_MAIN BB_SPIDER_AOT)
         set_target_properties(main_aot PROPERTIES C_STANDARD 11 C_EXTENSIONS ON CXX_STANDARD 20)
         target_include_directories(main_aot PRIVATE .. ../src)
+        target_link_options(main_aot PRIVATE -Wl,--no-undefined,--no-allow-shlib-undefined)
         target_link_libraries(main_aot PRIVATE bbgpu bbcpu atrac9 Vulkan::Vulkan PkgConfig::SDL3 dl atomic m log)
     endif()
     # The app's launcher: the game files from the user's dump (scripts/prepare.py and
