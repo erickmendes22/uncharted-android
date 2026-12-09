@@ -101,7 +101,6 @@ static void set_gs(void *base) {
     runtime_thread_tcb_offset();
     if (!TlsSetValue(tls_slot,base)) { fprintf(stderr,"STOP: TlsSetValue failed (%lu)\n",GetLastError()); exit(21); }
 }
-#define tls_block_alloc(size) _aligned_malloc(size,64)
 #else
 static void set_gs(void *base) {
 #if defined(__x86_64__)
@@ -110,28 +109,29 @@ static void set_gs(void *base) {
     guest_set_gs_base((uint64_t)(uintptr_t)base); /* GS base of this thread's guest context */
 #endif
 }
-#define tls_block_alloc(size) aligned_alloc(64,size)
 #endif
 /* Build TCB/static TLS for the calling host thread and point GS at it. */
 static void attach(GuestThread *t) {
-    uint64_t offset=tls_offset();
-    size_t total=offset+256;
-    unsigned char *block=tls_block_alloc((total+63)&~(size_t)63);
-    if (!block) { fputs("Cannot allocate guest TLS\n",stderr); exit(1); }
-    memset(block,0,total);
-    if (tls_filesz) memcpy(block,tls_template,tls_filesz);
-    uint64_t *tcb=(uint64_t *)(block+offset);
+    if (tls_filesz) memcpy(t->tls_block,tls_template,tls_filesz);
+    uint64_t *tcb=t->tcb;
     static uint64_t dtv[3];
     tcb[0]=(uint64_t)(uintptr_t)tcb;         /* tcb_self */
     tcb[1]=(uint64_t)(uintptr_t)dtv;         /* tcb_dtv (static module only) */
     tcb[2]=(uint64_t)(uintptr_t)t;           /* tcb_thread */
-    t->tls_block=block; t->tcb=tcb;
     set_gs(tcb);
     current=t;
 }
 static GuestThread *new_thread(void) {
-    GuestThread *t=calloc(1,sizeof(*t));
+    const size_t align=tls_align>64 ? tls_align : 64;
+    const size_t block_offset=(sizeof(GuestThread)+align-1)&~(align-1);
+    const size_t tcb_offset=block_offset+tls_offset();
+    /* The guest stores pthread_self() in the low bits of its lock owner word.
+       Android malloc pointers can already have bits set that guest code uses as flags.
+       Use the same untagged guest address space as the stacks for the record and TLS. */
+    GuestThread *t=runtime_low_map(tcb_offset+256,PROT_READ|PROT_WRITE);
     if (!t) return NULL;
+    t->tls_block=(unsigned char *)t+block_offset;
+    t->tcb=(uint64_t *)((unsigned char *)t+tcb_offset);
     t->guest_id=__atomic_add_fetch(&next_guest_id,1,__ATOMIC_RELAXED);
     t->attr=(ThreadAttr){.magic=ATTR_MAGIC,.policy=1,.prio=DEFAULT_PRIO,.stack=DEFAULT_STACK,.affinity=0x7f};
     t->nice=NICE_UNSET;
