@@ -861,6 +861,8 @@ void NotePresentedFrame(bool original, bool generated) {
             u64 texture_sets_retained = 0;
             std::array<u64, 2> texture_bind_cpu_ns{};
             std::array<u64, 2> texture_bind_samples{};
+            std::array<u64, BbStats::DrawCpuPhaseCount> draw_phase_cpu_ns{};
+            u64 draw_phase_samples = 0;
             u64 draws = 0;
             u64 dispatches = 0;
             u64 expand_copy_bytes_saved = 0;
@@ -921,6 +923,12 @@ void NotePresentedFrame(bool original, bool generated) {
                     BbStats::spider_texture_bind_samples[kind].load(std::memory_order_relaxed);
             }
             current.draws = BbStats::draws.load(std::memory_order_relaxed);
+            current.draw_phase_samples =
+                BbStats::spider_draw_cpu_samples.load(std::memory_order_acquire);
+            for (size_t phase = 0; phase < current.draw_phase_cpu_ns.size(); ++phase) {
+                current.draw_phase_cpu_ns[phase] =
+                    BbStats::spider_draw_cpu_ns[phase].load(std::memory_order_relaxed);
+            }
             current.dispatches = BbStats::dispatches.load(std::memory_order_relaxed);
             current.expand_copy_bytes_saved =
                 BbStats::image_expand_copy_bytes_saved.load(std::memory_order_relaxed);
@@ -1006,6 +1014,24 @@ void NotePresentedFrame(bool original, bool generated) {
                                 "cached %.2f us (%llu samples)\n",
                                 bind_cpu_us(0), static_cast<unsigned long long>(bind_samples(0)),
                                 bind_cpu_us(1), static_cast<unsigned long long>(bind_samples(1)));
+                }
+                const u64 draw_samples = current.draw_phase_samples - previous.draw_phase_samples;
+                if (draw_samples != 0) {
+                    const auto us_per_draw = [&](BbStats::DrawCpuPhase phase_id) {
+                        const auto phase = static_cast<size_t>(phase_id);
+                        return (current.draw_phase_cpu_ns[phase] -
+                                previous.draw_phase_cpu_ns[phase]) / (1000. * draw_samples);
+                    };
+                    using Phase = BbStats::DrawCpuPhase;
+                    std::printf("Spider-Man direct draw CPU (%llu samples, us/draw): targets %.2f, "
+                                "resource setup %.2f, buffers %.2f, textures %.2f, attachments "
+                                "%.2f, vertex/index %.2f, commands %.2f, reset %.2f, other %.2f\n",
+                                static_cast<unsigned long long>(draw_samples),
+                                us_per_draw(Phase::Targets), us_per_draw(Phase::ResourceSetup),
+                                us_per_draw(Phase::Buffers), us_per_draw(Phase::Textures),
+                                us_per_draw(Phase::Attachments), us_per_draw(Phase::VertexIndex),
+                                us_per_draw(Phase::Commands), us_per_draw(Phase::Reset),
+                                us_per_draw(Phase::Other));
                 }
             }
             previous = current;

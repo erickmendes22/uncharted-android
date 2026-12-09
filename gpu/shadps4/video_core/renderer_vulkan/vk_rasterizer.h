@@ -31,6 +31,7 @@ namespace Vulkan {
 
 class GraphicsPipeline;
 class Runtime;
+struct SpiderDrawCpuSample;
 
 class Rasterizer {
 public:
@@ -282,7 +283,7 @@ private:
     void BindTextures(const Shader::Info& stage, const PreparedStage* prepared,
                       Shader::Backend::Bindings& binding, u32& write_index, bool& barrier,
                       bool on_helper = false);
-    bool BindResources(const Pipeline* pipeline);
+    bool BindResources(const Pipeline* pipeline, SpiderDrawCpuSample* sample = nullptr);
     void BindSamplers(const Shader::Info& stage, const PreparedStage* prepared,
                       Shader::Backend::Bindings& binding, u32& write_index);
     /// bbport: a stage's resolved textures remembered by its prepared T# hashes
@@ -423,6 +424,7 @@ private:
     boost::container::static_vector<VideoCore::TextureCache::ImageDesc, Shader::NUM_IMAGES * 2>
         image_desc_storage;
     u64 bind_epoch = 0;
+    u32 spider_draw_cpu_countdown = 257;
     // bbport: render/depth target lookups memoized by their raw register bytes while image
     // registrations are unchanged (the descriptions depend only on those registers).
     struct TargetMemo {
