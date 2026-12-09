@@ -289,6 +289,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
       desc_heap{instance, scheduler.GetWorkSemaphore(), DescriptorHeapSizes} {
     sel.regs = &liverpool->regs;
     const auto& vk12_props = instance.GetVk12Properties();
+    const auto& limits = instance.GetLimits();
     profile = Shader::Profile{
         .max_viewport_width = instance.GetMaxViewportWidth(),
         .max_viewport_height = instance.GetMaxViewportHeight(),
@@ -302,6 +303,11 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         // of each tile), through LDS slots outside the declared workgroup memory.
         .subgroup_size = instance.IsSubgroupSize64Supported() ? 64u : instance.SubgroupSize(),
         .sparse_page_shift = sparse_page_shift,
+        .max_clip_distances =
+            instance.IsShaderClipDistanceSupported() ? limits.maxClipDistances : 0,
+        .max_cull_distances =
+            instance.IsShaderCullDistanceSupported() ? limits.maxCullDistances : 0,
+        .max_combined_clip_cull_distances = limits.maxCombinedClipAndCullDistances,
         .support_int8 = instance.IsShaderInt8Supported(),
         .support_int16 = instance.IsShaderInt16Supported(),
         .support_int64 = instance.IsShaderInt64Supported(),

@@ -66,6 +66,15 @@ jobs:
           mkdir -p "$WORK"
           set -o pipefail
           bash android/scripts/build_all.sh 2>&1 | tee "$WORK/build.log"
+      - name: Validate packed clip and cull shader outputs
+        shell: bash
+        run: |
+          sirit=gpu/third_party/sirit
+          g++ -std=c++20 -Igpu/shadps4 -I"$sirit/include" -I"$sirit/src" \
+            -I"$sirit/externals/SPIRV-Headers/include" tests/test_shader_distance_outputs.cpp \
+            "$sirit"/src/{sirit,stream}.cpp "$sirit"/src/instructions/*.cpp -o "$RUNNER_TEMP/distance-outputs-test"
+          "$RUNNER_TEMP/distance-outputs-test" "$RUNNER_TEMP/distance-outputs.spv"
+          spirv-val --target-env vulkan1.2 "$RUNNER_TEMP/distance-outputs.spv"
       - name: Verify shared translations and FSR preset mapping
         shell: bash
         run: |

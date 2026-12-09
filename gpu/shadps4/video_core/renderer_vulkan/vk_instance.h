@@ -445,6 +445,14 @@ public:
         return features.shaderClipDistance;
     }
 
+    bool IsShaderCullDistanceSupported() const {
+        return features.shaderCullDistance;
+    }
+
+    const vk::PhysicalDeviceLimits& GetLimits() const {
+        return properties.limits;
+    }
+
     /// Returns the maximim viewport width.
     u32 GetMaxViewportWidth() const {
         return properties.limits.maxViewportDimensions[0];

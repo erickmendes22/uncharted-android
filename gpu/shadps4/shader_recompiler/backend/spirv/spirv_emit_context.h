@@ -8,6 +8,7 @@
 #include <sirit/sirit.h>
 
 #include "shader_recompiler/backend/bindings.h"
+#include "shader_recompiler/backend/spirv/distance_outputs.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/value.h"
 #include "shader_recompiler/profile.h"
@@ -286,6 +287,11 @@ public:
     Id sample_index{};
     Id clip_distances{};
     Id cull_distances{};
+    DistanceOutputs native_distances{};
+    [[nodiscard]] bool UsesEmulatedClipDistances() const {
+        return sw_stage == SwStage::Vertex && hw_stage == HwStage::Vertex &&
+               profile.needs_clip_distance_emulation;
+    }
 
     Id patch_vertices{};
     Id output_tess_level_outer{};
