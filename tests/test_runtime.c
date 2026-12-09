@@ -204,8 +204,21 @@ static void system_display_safe_area(void) {
     assert(get(&data.ratio)==0 && data.ratio==1.0f && data.reserved[0]==0xa5);
 }
 typedef int32_t (ABI *GetThreadId)(void);
-static ABI void *guest_thread_identity(void *unused) {
-    (void)unused;
+static void check_guest_thread_handle(void *handle) {
+    const uint64_t waiter=UINT64_C(1)<<63;
+    const uint64_t self=(uintptr_t)handle;
+    assert(self>=UINT64_C(0x0800000000) && self<UINT64_C(0x1000000000));
+    /* Bink packs the owner and the waiter flag into a single mutex word. */
+    atomic_uint_fast64_t owner=0;
+    uint_fast64_t observed=0;
+    assert(atomic_compare_exchange_strong(&owner,&observed,self));
+    atomic_fetch_or(&owner,waiter);
+    assert((atomic_load(&owner)&~waiter)==self);
+}
+static ABI void *guest_thread_identity(void *published) {
+    void *self=GET(ThreadSelf,"aI+OeCz8xrQ#p#J")();
+    assert(self==*(void **)published);
+    check_guest_thread_handle(self);
     return (void *)(uintptr_t)GET(GetThreadId,"EI-5-jlq2dE#p#J")();
 }
 static void published_guest_thread_identity(void) {
@@ -214,8 +227,9 @@ static void published_guest_thread_identity(void) {
     Create create=GET(Create,"Jmi+9w9u0E4#I#J");
     Join join=GET(Join,"h9CcP3J0oVM#I#J");
     const int32_t main_id=GET(GetThreadId,"EI-5-jlq2dE#p#J")();
+    check_guest_thread_handle(GET(ThreadSelf,"aI+OeCz8xrQ#p#J")());
     void *worker=NULL,*result=NULL;
-    assert(create(&worker,NULL,guest_thread_identity,NULL,"guest-id-test")==0);
+    assert(create(&worker,NULL,guest_thread_identity,&worker,"guest-id-test")==0);
     const int64_t worker_id=*(const int64_t *)worker;
     assert(worker_id>1 && worker_id!=main_id);
     assert(join(worker,&result)==0 && (uintptr_t)result==(uintptr_t)worker_id);
