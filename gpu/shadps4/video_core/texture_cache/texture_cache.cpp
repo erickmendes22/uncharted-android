@@ -601,6 +601,34 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
     return {merged_image_id, -1, -1};
 }
 
+static bool UploadCoversExpandedLayers(const Image& old_image, const Image& expanded) {
+    const auto& src = old_image.info;
+    const auto& dst = expanded.info;
+    if (True(old_image.flags & (ImageFlagBits::Dirty | ImageFlagBits::GpuModified)) ||
+        src.guest_address != dst.guest_address || src.pixel_format != dst.pixel_format ||
+        src.size != dst.size || src.pitch != dst.pitch || src.type != dst.type ||
+        src.tile_mode != dst.tile_mode || src.array_mode != dst.array_mode ||
+        src.bank_swizzle != dst.bank_swizzle || src.alt_tile != dst.alt_tile ||
+        src.props.is_pow2 != dst.props.is_pow2 || src.props.is_tiled != dst.props.is_tiled ||
+        src.props.is_block != dst.props.is_block || src.props.is_depth || dst.props.is_depth ||
+        src.props.is_volume || dst.props.is_volume || src.num_bits != dst.num_bits ||
+        src.num_samples != 1 || dst.num_samples != 1 ||
+        src.resources.levels != 1 || dst.resources.levels != 1 ||
+        src.resources.layers == 0 || src.resources.layers >= dst.resources.layers) {
+        return false;
+    }
+
+    const auto& old_level = src.mips_layout[0];
+    const auto& new_level = dst.mips_layout[0];
+    // Both images use the same CPU bytes for their common array layers.
+    return old_level.offset == 0 && new_level.offset == 0 &&
+           old_level.pitch == new_level.pitch && old_level.height == new_level.height &&
+           old_level.pitch >= src.size.width && old_level.height >= src.size.height &&
+           old_level.size != 0 && old_level.size == src.guest_size &&
+           new_level.size == dst.guest_size &&
+           u64(old_level.size) * dst.resources.layers == u64(new_level.size) * src.resources.layers;
+}
+
 ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     const auto new_image_id = slot_images.insert(instance, runtime, slot_image_views, info);
     RegisterImage(new_image_id);
@@ -608,8 +636,16 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     auto& src_image = slot_images[image_id];
     auto& new_image = slot_images[new_image_id];
 
+    const bool upload_is_authoritative =
+        BbSettings::Get().spider_man && UploadCoversExpandedLayers(src_image, new_image) &&
+        !buffer_cache.IsRegionGpuModified(new_image.info.guest_address, new_image.info.guest_size);
     RefreshImage(new_image);
-    runtime.CopyImage(&src_image, &new_image);
+    if (upload_is_authoritative && False(new_image.flags & ImageFlagBits::Dirty)) {
+        BbStats::image_expand_copy_bytes_saved.fetch_add(src_image.info.guest_size,
+                                                         std::memory_order_relaxed);
+    } else {
+        runtime.CopyImage(&src_image, &new_image);
+    }
 
     if (src_image.binding.is_bound || src_image.binding.is_target) {
         src_image.binding.needs_rebind = 1u;

@@ -851,7 +851,7 @@ void NotePresentedFrame(bool original, bool generated) {
             u64 submit_wait_ns = 0;
             u64 readback_batches = 0;
             u64 readback_bytes = 0;
-            u64 early_submits = 0;
+            u64 expand_copy_bytes_saved = 0;
             u64 upload_bytes = 0;
             u64 saved_bytes = 0;
             u64 images = 0;
@@ -882,7 +882,8 @@ void NotePresentedFrame(bool original, bool generated) {
             current.submit_wait_ns = BbStats::game_submit_wait_ns.load(std::memory_order_relaxed);
             current.readback_batches = BbStats::linear_readback_batches.load(std::memory_order_relaxed);
             current.readback_bytes = BbStats::linear_readback_bytes.load(std::memory_order_relaxed);
-            current.early_submits = BbStats::game_early_submits.load(std::memory_order_relaxed);
+            current.expand_copy_bytes_saved =
+                BbStats::image_expand_copy_bytes_saved.load(std::memory_order_relaxed);
             current.upload_bytes = BbStats::image_upload_bytes.load(std::memory_order_relaxed);
             current.saved_bytes = BbStats::image_upload_bytes_saved.load(std::memory_order_relaxed);
             current.images = BbStats::images_registered.load(std::memory_order_relaxed);
@@ -896,9 +897,9 @@ void NotePresentedFrame(bool original, bool generated) {
                             "guest flip submissions %.1f/s, VideoOut ready %.1f/s, host limit %u; "
                             "guest submit wait %.1f ms/frame, GPU command CPU %.1f ms/frame, "
                             "scheduler tick waits %.1f ms/frame, linear readback %.1f ms/frame "
-                            "(%.1f batches, %.2f MiB/frame), early GPU submits %.1f/s, "
-                            "swapchain acquire %.1f ms/frame; texture staging %.1f MiB/frame "
-                            "(%.1f MiB/frame avoided), %.1f images/s registered\n",
+                            "(%.1f batches, %.2f MiB/frame), swapchain acquire %.1f ms/frame; "
+                            "texture staging %.1f MiB/frame (%.1f MiB/frame avoided), "
+                            "%.2f MiB/frame redundant GPU image copies avoided, %.1f images/s registered\n",
                             frames / elapsed, 1000 * elapsed / frames, worst_ms,
                             (current.submitted - previous.submitted) / elapsed,
                             (current.requested - previous.requested) / elapsed,
@@ -908,10 +909,11 @@ void NotePresentedFrame(bool original, bool generated) {
                             (current.linear_wait_ns - previous.linear_wait_ns) * ns_to_ms_per_frame,
                             double(current.readback_batches - previous.readback_batches) / frames,
                             (current.readback_bytes - previous.readback_bytes) / 1048576.0 / frames,
-                            (current.early_submits - previous.early_submits) / elapsed,
                             (current.acquire_ns - previous.acquire_ns) * ns_to_ms_per_frame,
                             (current.upload_bytes - previous.upload_bytes) / 1048576.0 / frames,
                             (current.saved_bytes - previous.saved_bytes) / 1048576.0 / frames,
+                            (current.expand_copy_bytes_saved - previous.expand_copy_bytes_saved) /
+                                1048576.0 / frames,
                             (current.images - previous.images) / elapsed);
             }
             previous = current;
