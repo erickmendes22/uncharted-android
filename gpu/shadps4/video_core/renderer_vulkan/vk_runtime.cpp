@@ -100,7 +100,11 @@ static u32 BufferImageCopySize(const vk::BufferImageCopy& copy, const vk::Format
 }
 
 Runtime::Runtime(const Instance& instance_, Scheduler& scheduler_)
-    : instance{instance_}, scheduler{scheduler_}, staging_pool{instance_, scheduler_} {
+    : instance{instance_}, scheduler{scheduler_}, staging_pool{instance_, scheduler_},
+      use_buffer_read_pages{BbSettings::Get().spider_man && [] {
+          const char* value = std::getenv("BB_SPIDERMAN_BUFFER_READ_PAGES");
+          return !value || value[0] != '0';
+      }()} {
     blit_helper = std::make_unique<VideoCore::BlitHelper>(instance, scheduler);
 
     memory_barrier.dstStageMask = vk::PipelineStageFlagBits2::eAllCommands;
@@ -823,7 +827,8 @@ bool Runtime::IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 
     };
     bool has_access = barrier_tracker.FindRange(range, Access::Write);
     if (check_read_access && !has_access) {
-        has_access |= barrier_tracker.FindRange(range, Access::Read);
+        has_access = (use_buffer_read_pages && buffer_read_pages.Overlaps(range)) ||
+                     barrier_tracker.FindRange(range, Access::Read);
     }
     return has_access;
 }
@@ -852,7 +857,9 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
     // at a new offset every draw; rounded, they land in ranges already present and the
     // insert returns early instead of growing the tree until the next barrier flush.
     // Wider read ranges only add barriers, never drop one.
-    if (!(src_access & WRITE_MASK) && !BbToggle::Disabled(BbToggle::CoarseReadTracking)) {
+    const bool page_read = !(src_access & WRITE_MASK) &&
+                           !BbToggle::Disabled(BbToggle::CoarseReadTracking);
+    if (page_read) {
         range.range_start &= ~u64{0xFFF};
         range.range_end |= 0xFFF;
     }
@@ -876,7 +883,8 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
     if (src_access & WRITE_MASK) {
         insert(Access::Write);
     }
-    if (src_access & READ_MASK) {
+    if ((src_access & READ_MASK) &&
+        !(page_read && use_buffer_read_pages && buffer_read_pages.Insert(range))) {
         insert(Access::Read);
     }
 
@@ -919,6 +927,9 @@ void Runtime::FlushBarriers() {
 
     image_barriers.clear();
     barrier_tracker.Clear();
+    if (use_buffer_read_pages) {
+        buffer_read_pages.Clear();
+    }
     ++access_epoch;
 }
 
