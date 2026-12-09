@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdatomic.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -96,7 +97,9 @@ void runtime_file_configure(const char *app0,const char *user) {
     }
 }
 /* Resolve a guest path to a host path; returns 0 or a host errno. */
-static int translate_mode(const char *guest,char *out,size_t size,int *readonly) {
+static int translate_mode(const char *guest,char *out,size_t size,int *readonly,
+                          size_t *package_root) {
+    if (package_root) *package_root=0;
     if (!guest || !*guest) return ENOENT;
     char buffer[1024];
     int length=guest[0]!='/' ? snprintf(buffer,sizeof(buffer),"/app0/%s",guest)
@@ -114,16 +117,90 @@ static int translate_mode(const char *guest,char *out,size_t size,int *readonly)
     if (!m) result=ENOENT;
     else {
         if (readonly) *readonly=m->readonly;
+#ifndef _WIN32
+        if (package_root && m->readonly &&
+            (!strcmp(m->guest,"/app0") || !strcmp(m->guest,"/hostapp")))
+            *package_root=strlen(m->host);
+#endif
         if ((size_t)snprintf(out,size,"%s%s",m->host,buffer+best)>=size) result=ENAMETOOLONG;
     }
     pthread_mutex_unlock(&lock);
     if (result==ENOENT) fprintf(stderr,"Runtime: no mount for guest path %s\n",guest);
     return result;
 }
-static int translate(const char *guest,char *out,size_t size) { return translate_mode(guest,out,size,NULL); }
+static int case_equal(const char *a,const char *b,size_t length) {
+    if (strlen(b)!=length) return 0;
+    for (size_t i=0;i<length;++i) {
+        unsigned char x=a[i], y=b[i];
+        if (x>='A' && x<='Z') x+='a'-'A';
+        if (y>='A' && y<='Z') y+='a'-'A';
+        if (x!=y) return 0;
+    }
+    return 1;
+}
+
+/* libSceFios2 can request lowercase paths even when the extracted package preserves
+ * mixed-case names. Try the requested spelling before walking the file's components. */
+static int resolve_package_case(char *path,size_t size,size_t root) {
+    char resolved[1024];
+    if (!root || root>=sizeof(resolved) || !path[root]) return 0;
+    size_t used=root;
+    memcpy(resolved,path,root);
+    const char *part=path+root;
+    int changed=0;
+    while (*part) {
+        const size_t separators=strspn(part,"/");
+        if (used+separators>=sizeof(resolved)) return 0;
+        memcpy(resolved+used,part,separators);
+        used+=separators;
+        part+=separators;
+        resolved[used]=0;
+        if (!*part) break;
+        const size_t len=strcspn(part,"/");
+        if (used+len>=sizeof(resolved)) return 0;
+        memcpy(resolved+used,part,len);
+        resolved[used+len]=0;
+        HostStat info;
+        if (host_stat(resolved,&info)) {
+            if (errno!=ENOENT) return 0;
+            resolved[used]=0;
+            DIR *dir=opendir(resolved);
+            if (!dir) return 0;
+            struct dirent *entry;
+            int matches=0;
+            while ((entry=readdir(dir))) {
+                if (case_equal(part,entry->d_name,len)) {
+                    memcpy(resolved+used,entry->d_name,len+1);
+                    if (++matches>1) break;
+                }
+            }
+            closedir(dir);
+            if (matches!=1) return 0;
+            changed=1;
+        }
+        used+=len;
+        part+=len;
+    }
+    if (!changed || used>=size) return 0;
+    static _Atomic unsigned reports;
+    if (atomic_load_explicit(&reports,memory_order_relaxed)<16 &&
+        atomic_fetch_add_explicit(&reports,1,memory_order_relaxed)<16)
+        printf("Runtime: package path matched %s -> %s\n",path+root,resolved+root);
+    memcpy(path,resolved,used+1);
+    return 1;
+}
+
+static int translate(const char *guest,char *out,size_t size) {
+    size_t root;
+    int e=translate_mode(guest,out,size,NULL,&root);
+    HostStat info;
+    if (!e && root && host_stat(out,&info) && errno==ENOENT)
+        resolve_package_case(out,size,root);
+    return e;
+}
 static int translate_writable(const char *guest,char *out,size_t size) {
     int readonly=0;
-    int e=translate_mode(guest,out,size,&readonly);
+    int e=translate_mode(guest,out,size,&readonly,NULL);
     return e ? e : readonly ? EROFS : 0;
 }
 static int host_flags(int flags) {
@@ -217,14 +294,17 @@ static void trace_bank_read(int fd, uint64_t size, int64_t offset, int64_t n) {
 static int64_t do_open(const char *guest,int flags,int mode) {
     char path[1024];
     int readonly=0;
-    int e=translate_mode(guest,path,sizeof(path),&readonly);
+    size_t root;
+    int e=translate_mode(guest,path,sizeof(path),&readonly,&root);
     if (e) return -e;
     if (readonly && (flags & (3|0x8|0x400|0x800))) return -EROFS;
     /* O_CREAT on a read-only mount opens an existing file for reading, as FreeBSD does (U1
        reads its sound configuration this way); only creating a new file fails. */
     if (readonly && (flags & 0x200)) {
         HostStat existing;
-        if (host_stat(path,&existing)) return -EROFS;
+        if (host_stat(path,&existing) &&
+            (errno!=ENOENT || !resolve_package_case(path,sizeof(path),root) ||
+             host_stat(path,&existing))) return -EROFS;
         flags&=~0x200;
     }
 #ifdef _WIN32
@@ -250,7 +330,13 @@ static int64_t do_open(const char *guest,int flags,int mode) {
         if (host_fstat(host,&s)) memset(&s,0,sizeof(s));
     }
 #else
-    int host=open(path,host_flags(flags),mode ? mode : 0644);
+    const int oflags=host_flags(flags);
+    const int omode=mode ? mode : 0644;
+    int host=open(path,oflags,omode);
+    if (host<0 && errno==ENOENT) {
+        if (resolve_package_case(path,sizeof(path),root)) host=open(path,oflags,omode);
+        else errno=ENOENT;
+    }
     if (host<0) {
         e=errno;
         if (e==ENOENT) { ++missing; printf("Runtime: open(%s) -> not found\n",guest); }
@@ -402,10 +488,15 @@ static int64_t do_fstat(int fd,GuestStat *out) {
 }
 static int64_t do_stat(const char *guest,GuestStat *out) {
     char path[1024]; HostStat s;
-    int e=translate(guest,path,sizeof(path));
+    size_t root;
+    int e=translate_mode(guest,path,sizeof(path),NULL,&root);
     if (e) return -e;
     if (!out) return -EFAULT;
-    if (host_stat(path,&s)) return -errno;
+    if (host_stat(path,&s)) {
+        e=errno;
+        if (e!=ENOENT || !resolve_package_case(path,sizeof(path),root)) return -e;
+        if (host_stat(path,&s)) return -errno;
+    }
     convert_stat(&s,out); return 0;
 }
 static int64_t do_getdents(int fd,char *buffer,uint64_t size,int64_t *basep) {
@@ -483,13 +574,18 @@ static int64_t do_truncate(const char *guest,int64_t length) {
 static int64_t do_fsync(int fd) { int h=host_fd(fd); if (h<0) return -EBADF; return fsync(h) ? -errno : 0; }
 static int64_t do_access(const char *guest,int mode) {
     char path[1024];
-    int e=translate(guest,path,sizeof(path));
+    size_t root;
+    int e=translate_mode(guest,path,sizeof(path),NULL,&root);
     if (e) return -e;
 #ifdef _WIN32
-    return access(path,mode&6) ? -errno : 0; /* X_OK is invalid for the CRT */
+    mode&=6; /* X_OK is invalid for the CRT */
 #else
-    return access(path,mode&7) ? -errno : 0;
+    mode&=7;
 #endif
+    if (access(path,mode)==0) return 0;
+    e=errno;
+    if (e!=ENOENT || !resolve_package_case(path,sizeof(path),root)) return -e;
+    return access(path,mode) ? -errno : 0;
 }
 
 /* Convention adapters: sceKernel* -> Orbis error codes, POSIX -> -1 + errno. */

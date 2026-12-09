@@ -988,8 +988,17 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
     while (!ccb.empty()) {
         ProcessCommands();
 
-        const auto* header = reinterpret_cast<const PM4Header*>(ccb.data());
+        const auto packet = ReadPm4Packet(ccb);
+        if (packet.empty()) {
+            LOG_ERROR(Lib_GnmDriver, "Invalid constant-engine PM4 header {:#010x}", ccb.front());
+            break;
+        }
+        ccb = ccb.subspan(packet.size());
+        const auto* header = reinterpret_cast<const PM4Header*>(packet.data());
         const u32 type = header->type;
+        if (type == 2) {
+            continue;
+        }
         if (type != 3) {
             // No other types of packets were spotted so far
             UNREACHABLE_MSG("Invalid PM4 type {}", type);
@@ -1024,21 +1033,27 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
         }
         case PM4ItOpcode::WaitOnDeCounterDiff: {
             const auto diff = it_body[0];
-            while ((cblock.de_count - cblock.ce_count) >= diff) {
+            while (Pm4CeWaitsForDe(cblock.ce_count, cblock.de_count, diff)) {
                 YIELD_CE();
             }
             break;
         }
         case PM4ItOpcode::IndirectBufferConst: {
             const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
-            auto task =
-                ProcessCeUpdate({indirect_buffer->Address<const u32>(), indirect_buffer->ib_size});
+            const std::span<const u32> target{indirect_buffer->Address<const u32>(),
+                                             indirect_buffer->ib_size};
+            if (IsPm4IndirectChain(packet)) {
+                ccb = target;
+                continue;
+            }
+            auto task = ProcessCeUpdate(target);
             RESUME_CE(task);
 
             while (!task.handle.done()) {
                 YIELD_CE();
                 RESUME_CE(task);
             }
+            task.handle.destroy();
             break;
         }
         default:
@@ -1046,7 +1061,6 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
             UNREACHABLE_MSG("Unknown PM4 type 3 opcode {:#x} with count {}",
                             static_cast<u32>(opcode), count);
         }
-        ccb = NextPacket(ccb, header->type3.NumWords() + 1);
     }
 
     FIBER_EXIT;
@@ -1262,6 +1276,9 @@ void ScanDcb(std::span<const u32> dcb, int depth) {
             ++dispatches;
         } else if (op == PM4ItOpcode::IndirectBuffer) {
             ++ibs;
+            if (IsPm4IndirectChain(packet)) {
+                break;
+            }
         } else if (draws == 0) {
             if (op == PM4ItOpcode::ClearState) {
                 clear_first = true;
@@ -1315,7 +1332,7 @@ void ScanDcb(std::span<const u32> dcb, int depth) {
 } // namespace
 
 Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb,
-                                           u64 seq) {
+                                           u64 seq, Task* parent_ce) {
     FIBER_ENTER(dcb_task_name);
     // Top-level buffers enqueued for the draw preparation workers (nested IBs are not).
     Vulkan::DrawPreparation* draw_prep =
@@ -1329,19 +1346,17 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
         ScanDcb(dcb, dcb_depth);
     }
 
-    cblock.Reset();
-
-    // TODO: potentially, ASCs also can depend on CE and in this case the
-    // CE task should be moved into more global scope
-    Task ce_task{};
-
-    if (!ccb.empty()) {
-        // In case of CCB provided kick off CE asap to have the constant heap ready to use
-        ce_task = ProcessCeUpdate(ccb);
-        RESUME_GFX(ce_task);
+    Task local_ce{};
+    Task& ce_task = parent_ce ? *parent_ce : local_ce;
+    if (!parent_ce) {
+        cblock.Reset();
+        if (!ccb.empty()) {
+            ce_task = ProcessCeUpdate(ccb);
+            RESUME_GFX(ce_task);
+        }
     }
 
-    const auto base_addr = reinterpret_cast<uintptr_t>(dcb.data());
+    auto base_addr = reinterpret_cast<uintptr_t>(dcb.data());
     while (!dcb.empty()) {
         ProcessCommands();
 
@@ -1997,8 +2012,22 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::IndirectBuffer: {
                 const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
-                auto task = ProcessGraphics(
-                    {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size}, {});
+                const std::span<const u32> target{indirect_buffer->Address<const u32>(),
+                                                 indirect_buffer->ib_size};
+                if (IsPm4IndirectChain(packet)) {
+                    // A chain replaces the current buffer. Its unused tail may hold
+                    // register writes and draws left over from the previous submission.
+                    static bool reported = false;
+                    if (!reported) {
+                        reported = true;
+                        std::printf("PM4: followed graphics chain, skipped %zu trailing DWORDs\n",
+                                    dcb.size() - packet.size());
+                    }
+                    dcb = target;
+                    base_addr = reinterpret_cast<uintptr_t>(dcb.data());
+                    continue;
+                }
+                auto task = ProcessGraphics(target, {}, NoSeq, &ce_task);
                 // Tasks start suspended: the nested body (and its scan) runs on this resume.
                 g_dcb_depth = dcb_depth + 1;
                 RESUME_GFX(task);
@@ -2062,7 +2091,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
         }
     }
 
-    if (ce_task.handle) {
+    if (!parent_ce && ce_task.handle) {
         while (!ce_task.handle.done()) {
             RESUME_GFX(ce_task);
         }
@@ -2204,8 +2233,17 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         }
         case PM4ItOpcode::IndirectBuffer: {
             const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
-            auto task = ProcessCompute<true>(
-                {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size}, vqid);
+            const std::span<const u32> target{indirect_buffer->Address<const u32>(),
+                                             indirect_buffer->ib_size};
+            if constexpr (is_indirect) {
+                if (indirect_buffer->chain) {
+                    acb = target;
+                    base_addr = reinterpret_cast<VAddr>(acb.data());
+                    acb_size = acb.size_bytes();
+                    continue;
+                }
+            }
+            auto task = ProcessCompute<true>(target, vqid);
             RESUME_ASC(task, vqid);
 
             while (!task.handle.done()) {

@@ -798,17 +798,23 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     return image_id;
 }
 
-ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure_valid) {
+ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure_valid,
+                                         bool* registered_at_address) {
     ImageIds image_ids;
+    bool registered = false;
     ForEachImageInRegion(address, size, [&](ImageId image_id, Image& image) {
         if (image.info.guest_address != address) {
             return;
         }
+        registered = true;
         if (ensure_valid && !image.SafeToDownload()) {
             return;
         }
         image_ids.push_back(image_id);
     });
+    if (registered_at_address) {
+        *registered_at_address = registered;
+    }
     if (image_ids.size() == 1) {
         // Sometimes image size might not exactly match with requested buffer size
         // If we only found 1 candidate image use it without too many questions.
@@ -824,6 +830,18 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
         LOG_WARNING(Render_Vulkan,
                     "Failed to find exact image match for copy addr={:#x}, size={:#x}", address,
                     size);
+        static unsigned reported = 0;
+        if (reported < 4) {
+            ++reported;
+            for (const auto id : image_ids) {
+                const auto& info = slot_images[id].info;
+                LOG_WARNING(Render_Vulkan, "Copy candidate: size={:#x}, extent={}x{}x{}, "
+                            "format={}, pitch={}, mips={}, layers={}",
+                            info.guest_size, info.size.width, info.size.height, info.size.depth,
+                            vk::to_string(info.pixel_format), info.pitch, info.resources.levels,
+                            info.resources.layers);
+            }
+        }
     }
     return {};
 }

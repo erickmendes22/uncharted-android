@@ -49,4 +49,18 @@ int main() {
     constexpr std::array<u32, 2> truncated_draw{0xc0012d00, 3};
     assert(ReadPm4Packet(unsupported_type).empty());
     assert(ReadPm4Packet(truncated_draw).empty());
+
+    // A chain ends this segment even if old commands still follow it.
+    constexpr std::array<u32, 6> chained{0xc0023f00, 0x1000, 0, 0x00100002, 8, 42};
+    constexpr std::array<u32, 4> called{0xc0023f00, 0x1000, 0, 2};
+    constexpr std::array<u32, 4> ce_chain{0xc0023300, 0x1000, 0, 0x00100002};
+    static_assert(IsPm4IndirectChain(ReadPm4Packet(chained)));
+    static_assert(IsPm4IndirectChain(ReadPm4Packet(ce_chain)));
+    static_assert(!IsPm4IndirectChain(ReadPm4Packet(called)));
+    static_assert(!IsPm4IndirectChain(ReadPm4Packet(truncated_draw)));
+
+    // CE waits when it is too far ahead, not when DE has already passed it.
+    static_assert(Pm4CeWaitsForDe(5, 3, 2));
+    static_assert(!Pm4CeWaitsForDe(5, 4, 2));
+    static_assert(!Pm4CeWaitsForDe(3, 5, 2));
 }

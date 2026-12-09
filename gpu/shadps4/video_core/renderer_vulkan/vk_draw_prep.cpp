@@ -42,6 +42,10 @@ void ForEachPacket(std::span<const u32> commands, Func&& func) {
         if (header->type != 2) {
             func(packet, header);
         }
+        if (AmdGpu::IsPm4IndirectChain(packet)) {
+            // The GPU thread handles the target at execution time, just like a nested IB.
+            return;
+        }
         commands = commands.subspan(packet.size());
     }
 }

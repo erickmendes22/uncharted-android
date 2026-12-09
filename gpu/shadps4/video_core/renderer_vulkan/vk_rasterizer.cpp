@@ -3464,28 +3464,30 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
     }
 
     // Find images the buffer alias
-    const auto image0_id = texture_cache.FindImageFromRange(buf0.base_address, buf0.GetSize());
-    if (!image0_id) {
+    const auto& src_buffer = desc0.is_written ? buf1 : buf0;
+    const auto& dst_buffer = desc0.is_written ? buf0 : buf1;
+    const auto src_id =
+        texture_cache.FindImageFromRange(src_buffer.base_address, src_buffer.GetSize());
+    if (!src_id) {
         return false;
     }
-    const auto image1_id =
-        texture_cache.FindImageFromRange(buf1.base_address, buf1.GetSize(), false);
-    if (!image1_id) {
+    const auto dst_id =
+        texture_cache.FindImageFromRange(dst_buffer.base_address, dst_buffer.GetSize(), false);
+    if (!dst_id || src_id == dst_id) {
         return false;
     }
 
     // Image copy must be valid
-    VideoCore::Image& image0 = texture_cache.GetImage(image0_id);
-    VideoCore::Image& image1 = texture_cache.GetImage(image1_id);
-    if (image0.info.guest_size != image1.info.guest_size ||
-        image0.info.pitch != image1.info.pitch || image0.info.guest_size != buf0.GetSize() ||
-        image0.info.num_bits != image1.info.num_bits) {
+    VideoCore::Image& src_image = texture_cache.GetImage(src_id);
+    VideoCore::Image& dst_image = texture_cache.GetImage(dst_id);
+    if (src_image.info.guest_size != dst_image.info.guest_size ||
+        src_image.info.pitch != dst_image.info.pitch ||
+        src_image.info.guest_size != src_buffer.GetSize() ||
+        src_image.info.num_bits != dst_image.info.num_bits) {
         return false;
     }
 
     // Perform image copy
-    VideoCore::Image& src_image = desc0.is_written ? image1 : image0;
-    VideoCore::Image& dst_image = desc0.is_written ? image0 : image1;
     runtime.CopyColorAndDepth(&src_image, &dst_image);
     return true;
 }

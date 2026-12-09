@@ -6,6 +6,7 @@
 #include <span>
 
 #include "common/types.h"
+#include "video_core/amdgpu/pm4_opcodes.h"
 
 namespace AmdGpu {
 
@@ -34,6 +35,19 @@ constexpr std::span<const u32> ReadPm4Packet(std::span<const u32> commands) {
 
 constexpr u32 Pm4Type0Base(u32 header) {
     return header & 0xffff;
+}
+
+constexpr bool IsPm4IndirectChain(std::span<const u32> packet) {
+    if (packet.size() != 4 || packet.front() >> 30 != 3) {
+        return false;
+    }
+    const auto opcode = static_cast<PM4ItOpcode>((packet.front() >> 8) & 0xff);
+    return (opcode == PM4ItOpcode::IndirectBuffer || opcode == PM4ItOpcode::IndirectBufferConst) &&
+           (packet[3] & (1u << 20)) != 0;
+}
+
+constexpr bool Pm4CeWaitsForDe(u32 ce_count, u32 de_count, u32 max_lead) {
+    return ce_count >= de_count && ce_count - de_count >= max_lead;
 }
 
 constexpr bool WritePm4Type0Registers(std::span<u32> registers, std::span<const u32> packet) {
