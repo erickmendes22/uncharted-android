@@ -48,6 +48,14 @@ namespace VideoCore {
 static constexpr size_t GDS_BUFFER_SIZE = 64_KB;
 static constexpr size_t STREAM_BUFFER_SIZE = 128_MB;
 
+static u32 DeadGpuFrames() {
+    static const u32 frames = [] {
+        const char* env = std::getenv("BB_DEAD_GPU_FRAMES");
+        return env ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 0u;
+    }();
+    return frames;
+}
+
 static constexpr auto ARENA_USAGE =
     vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst |
     vk::BufferUsageFlagBits::eUniformBuffer | vk::BufferUsageFlagBits::eStorageBuffer |
@@ -164,6 +172,9 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     static Vulkan::Scheduler* write_scheduler;
     write_scheduler = &scheduler;
     g_gpu_write_done_tick = [] { return write_scheduler->CurrentTick() + 1; };
+    if (DeadGpuFrames()) {
+        g_track_gpu_write_frames.store(true, std::memory_order_relaxed);
+    }
     const char* side_env = std::getenv("BB_SIDE_DOWNLOAD");
     if (instance.GetSideQueue() && !(side_env && side_env[0] == '0')) {
         side_queue = std::make_unique<SideQueue>(instance, instance.GetSideQueue());
@@ -293,14 +304,6 @@ void BufferCache::ForceUpload(VAddr device_addr, u64 size) {
 }
 
 namespace {
-u32 DeadGpuFrames() {
-    static const u32 frames = [] {
-        const char* env = std::getenv("BB_DEAD_GPU_FRAMES");
-        return env ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 0u;
-    }();
-    return frames;
-}
-
 /// bbport: the guest frame (g_guest_frames) in which the GPU last bound each 4 KiB page of the
 /// GPU heap window, used by the dead-data experiment and the fault history.
 constexpr VAddr GpuUseLow = 0x1000000000ull, GpuUseHigh = 0x1200000000ull;
@@ -433,6 +436,7 @@ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_lock
 /// bbport diagnosis: starts the fault history (BB_GPU_CHECKPOINTS=1).
 void EnableFaultHistory() {
     fault_history = std::make_unique<FaultEvent[]>(FaultHistorySize);
+    g_track_gpu_write_frames.store(true, std::memory_order_relaxed);
 }
 
 /// bbport diagnosis: the recorded fault resolutions on pages of [address, address + size),

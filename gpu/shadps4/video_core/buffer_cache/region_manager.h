@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdlib>
@@ -100,11 +101,19 @@ public:
         if constexpr (enable) {
             bits.SetRange(start_page, end_page);
             if constexpr (type == Type::GPU) {
-                const u32 frame = g_guest_frames.load(std::memory_order_relaxed);
+                if (g_track_gpu_write_frames.load(std::memory_order_relaxed)) {
+                    std::fill(gpu_frame.begin() + start_page, gpu_frame.begin() + end_page,
+                              g_guest_frames.load(std::memory_order_relaxed));
+                }
                 const u64 tick = g_gpu_write_done_tick ? g_gpu_write_done_tick() : 0;
-                for (size_t page = start_page; page < end_page; ++page) {
-                    gpu_frame[page] = frame;
-                    gpu_tick[page] = tick;
+                // Clearing a dirty bit doesn't touch the stored tick. When another binding
+                // repeats this span under the same GPU fence, the tick is already exact.
+                if (tick != last_tick_written || start_page < last_tick_start ||
+                    end_page > last_tick_end) {
+                    std::fill(gpu_tick.begin() + start_page, gpu_tick.begin() + end_page, tick);
+                    last_tick_written = tick;
+                    last_tick_start = static_cast<u32>(start_page);
+                    last_tick_end = static_cast<u32>(end_page);
                 }
                 DropHotPages(start_page, end_page);
             }
@@ -391,6 +400,9 @@ private:
     std::array<u32, NUM_PAGES_PER_REGION> gpu_frame{}; ///< bbport: g_guest_frames at the last GPU write
     std::array<u64, NUM_PAGES_PER_REGION> gpu_tick{}; ///< bbport: g_gpu_write_done_tick() then
     RegionBits readable;
+    u64 last_tick_written = 0;
+    u32 last_tick_start = 0;
+    u32 last_tick_end = 0;
 };
 
 } // namespace VideoCore

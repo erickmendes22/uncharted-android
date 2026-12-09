@@ -364,14 +364,24 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
 
 void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size, bool whole_range) {
     std::scoped_lock lock{mutex};
-    ForEachImageInRegion(address, max_size, [&](ImageId image_id, Image& image) {
-        // Only consider images that match base address, or with whole_range every image
-        // overlapping the written range.
-        // TODO: Maybe also consider subresources
-        if (whole_range ? !image.Overlaps(address, max_size) : image.info.guest_address != address) {
+    if (!whole_range) {
+        if (max_size == 0 || max_size > std::numeric_limits<VAddr>::max() - address) {
             return;
         }
-        // Ensure image is reuploaded when accessed again.
+        // Storage-buffer binding invalidates images starting at exactly this address.
+        // Only its first page can hold a match, even when the binding spans the whole pool.
+        if (const auto* images = page_table.find(address >> Traits::PageBits)) {
+            for (const ImageId image_id : *images) {
+                auto& image = slot_images[image_id];
+                if (image.info.guest_address == address && image.Overlaps(address, max_size) &&
+                    False(image.flags & ImageFlagBits::Picked)) {
+                    image.flags |= ImageFlagBits::GpuDirty;
+                }
+            }
+        }
+        return;
+    }
+    ForEachImageInRegion(address, max_size, [](ImageId, Image& image) {
         image.flags |= ImageFlagBits::GpuDirty;
     });
 }
