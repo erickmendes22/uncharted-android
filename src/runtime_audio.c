@@ -8,6 +8,7 @@
  * ports only follow the clock. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -77,7 +78,7 @@ static void sleep_until(uint64_t deadline) {
     for (uint64_t now=now_ns(); now<deadline; now=now_ns()) compat_sleep_ns(deadline-now);
 #else
     struct timespec t={(time_t)(deadline/1000000000u),(long)(deadline%1000000000u)};
-    while (clock_nanosleep(CLOCK_MONOTONIC,TIMER_ABSTIME,&t,NULL)) {}
+    while (clock_nanosleep(CLOCK_MONOTONIC,TIMER_ABSTIME,&t,NULL)==EINTR) {}
 #endif
 }
 static int sdl_audio(void) {
@@ -193,114 +194,140 @@ static ABI int32_t audio_close(int32_t handle) {
     pthread_mutex_unlock(&table_lock);
     return p ? 0 : error;
 }
-/* `pace`: wait for this port's next period. sceAudioOutOutputs waits once for all its ports. */
+/* Caller holds the port lock. A null buffer drains the previous period. */
+static int32_t output_locked(Port *p, const void *data, int pace) {
+    size_t samples=(size_t)p->frames*(size_t)p->channels, bytes=samples*(size_t)p->sample_bytes;
+    uint64_t period=(uint64_t)p->frames*1000000000u/48000u;
+    uint64_t now=now_ns();
+    if (pace && p->next_deadline_ns>now) sleep_until(p->next_deadline_ns);
+    if (!data) return 0;
+    if (!pace || !p->next_deadline_ns ||
+        (now>p->next_deadline_ns && now-p->next_deadline_ns>8*period)) {
+        p->next_deadline_ns=now;
+    }
+    p->next_deadline_ns+=period;
+    /* Apply per-channel volume and map PS4 8ch (L R C LFE SL SR BL BR) to SDL 7.1 order. */
+    unsigned char converted[2048*8*4];
+    static const int remap[8]={0,1,2,3,6,7,4,5};
+    for (size_t f=0;f<(size_t)p->frames;++f) for (int c=0;c<p->channels;++c) {
+        int target=p->channels==8 && !p->std_layout ? remap[c] : c;
+        size_t from=f*(size_t)p->channels+(size_t)c, to=f*(size_t)p->channels+(size_t)target;
+        float gain=(float)p->volume[c]/VOLUME_0DB;
+        if (p->is_float) { float v; memcpy(&v,(const char *)data+from*4,4); v*=gain; memcpy(converted+to*4,&v,4); }
+        else { int16_t v; memcpy(&v,(const char *)data+from*2,2); v=(int16_t)((float)v*gain); memcpy(converted+to*2,&v,2); }
+    }
+    if (p->dump) fwrite(converted,1,bytes,p->dump);
+    /* Stereo device: FL/FR at full level, centre and surrounds at -3 dB (LFE dropped). */
+    const unsigned char *queue_data=converted;
+    size_t queue_bytes=bytes;
+    unsigned char folded[2048*2*4];
+    if (p->fold_stereo) {
+        for (size_t f=0;f<(size_t)p->frames;++f) {
+            float s[8];
+            for (int c=0;c<8;++c) {
+                if (p->is_float) memcpy(&s[c],converted+(f*8+(size_t)c)*4,4);
+                else { int16_t v; memcpy(&v,converted+(f*8+(size_t)c)*2,2); s[c]=(float)v/32768.0f; }
+            }
+            /* SDL 7.1 order: FL FR FC LFE BL BR SL SR */
+            float l=s[0]+0.7071f*(s[2]+s[4]+s[6]), r=s[1]+0.7071f*(s[2]+s[5]+s[7]);
+            l=l>1.0f ? 1.0f : l<-1.0f ? -1.0f : l;
+            r=r>1.0f ? 1.0f : r<-1.0f ? -1.0f : r;
+            if (p->is_float) { memcpy(folded+f*8,&l,4); memcpy(folded+f*8+4,&r,4); }
+            else { int16_t a=(int16_t)(l*32767.0f), b=(int16_t)(r*32767.0f); memcpy(folded+f*4,&a,2); memcpy(folded+f*4+2,&b,2); }
+        }
+        queue_data=folded;
+        queue_bytes=(size_t)p->frames*2*(size_t)p->sample_bytes;
+    }
+    if (p->stats) {
+        uint64_t now=now_ns();
+        if (!p->stat_start_ns) { p->stat_start_ns=now; p->stat_min_queued=1<<30; }
+        else if (now-p->stat_last_ns>p->stat_max_gap_ns) p->stat_max_gap_ns=now-p->stat_last_ns;
+        p->stat_last_ns=now; ++p->stat_buffers;
+        if (p->stream) {
+            int queued=SDL_GetAudioStreamQueued(p->stream);
+            if (queued<p->stat_min_queued) p->stat_min_queued=queued;
+            if (queued==0) ++p->stat_starved;
+        }
+        if (now-p->stat_start_ns>=5000000000u) {
+            printf("Audio stats port %d: %u buffers/5s (expected %u), max gap %.2f ms, min queued %d bytes, starved %u\n",
+                   (int)(p-ports),p->stat_buffers,(unsigned)(5u*48000u/(unsigned)p->frames),p->stat_max_gap_ns/1e6,
+                   p->stat_min_queued,p->stat_starved);
+            p->stat_start_ns=now; p->stat_max_gap_ns=0; p->stat_starved=0; p->stat_buffers=0; p->stat_min_queued=1<<30;
+        }
+    }
+    if (p->stream && !atomic_load(&app_background)) {
+        /* The device drains the queue in quanta (21 ms on PipeWire), so the level
+           is a sawtooth: its minimum over ~32 buffers is what gets controlled. */
+        static const unsigned char silence[2048*8*4];
+        int qb=(int)queue_bytes, low=2*qb, queued=SDL_GetAudioStreamQueued(p->stream);
+        /* g2-arm64: back from the background, or 250 ms over the target (the device stopped
+           taking audio: a device switch): what is queued is stale, drop it. */
+        int generation=atomic_load(&foreground_generation), frame=qb/p->frames;
+        int resumed=p->generation!=generation, stalled=queued>low+12000*frame;
+        if (resumed || stalled) {
+            if (resumed || !(p->drops++ & 63))
+                printf("Audio: port %d: %s, %d ms of queued audio dropped\n",(int)(p-ports),
+                       resumed ? "back from the background" : "the device stopped taking audio",queued/frame/48);
+            p->generation=generation;
+            SDL_ClearAudioStream(p->stream);
+            queued=0; p->window_count=0; p->adjust_ns=0;
+        }
+        if (queued<qb) {
+            SDL_PutAudioStreamData(p->stream,silence,low-queued<qb ? low-queued : qb);
+            queued=low;
+        }
+        if (!p->window_count || queued<p->window_min) p->window_min=queued;
+        if (++p->window_count==32) {
+            p->adjust_ns=p->window_min>low+2*qb ? (int64_t)(period/32) : p->window_min<low ? -(int64_t)(period/32) : 0;
+            p->window_count=0;
+        }
+        p->next_deadline_ns+=(uint64_t)p->adjust_ns;
+        SDL_PutAudioStreamData(p->stream,queue_data,qb);
+    }
+    ++buffers_out;
+    p->last_output_us=runtime_process_time_us();
+    return p->frames;
+}
 static int32_t output_port(int32_t handle, const void *data, int pace) {
     int32_t error=0;
     Port *p=lock_port(handle,&error);
     if (!p) return error;
-    size_t samples=(size_t)p->frames*(size_t)p->channels, bytes=samples*(size_t)p->sample_bytes;
-    uint64_t period=(uint64_t)p->frames*1000000000u/48000u;
-    if (data) {
-        /* Apply per-channel volume and map PS4 8ch (L R C LFE SL SR BL BR) to SDL 7.1 order. */
-        unsigned char converted[2048*8*4];
-        static const int remap[8]={0,1,2,3,6,7,4,5};
-        for (size_t f=0;f<(size_t)p->frames;++f) for (int c=0;c<p->channels;++c) {
-            int target=p->channels==8 && !p->std_layout ? remap[c] : c;
-            size_t from=f*(size_t)p->channels+(size_t)c, to=f*(size_t)p->channels+(size_t)target;
-            float gain=(float)p->volume[c]/VOLUME_0DB;
-            if (p->is_float) { float v; memcpy(&v,(const char *)data+from*4,4); v*=gain; memcpy(converted+to*4,&v,4); }
-            else { int16_t v; memcpy(&v,(const char *)data+from*2,2); v=(int16_t)((float)v*gain); memcpy(converted+to*2,&v,2); }
-        }
-        if (p->dump) fwrite(converted,1,bytes,p->dump);
-        /* Stereo device: FL/FR at full level, centre and surrounds at -3 dB (LFE dropped). */
-        const unsigned char *queue_data=converted;
-        size_t queue_bytes=bytes;
-        unsigned char folded[2048*2*4];
-        if (p->fold_stereo) {
-            for (size_t f=0;f<(size_t)p->frames;++f) {
-                float s[8];
-                for (int c=0;c<8;++c) {
-                    if (p->is_float) memcpy(&s[c],converted+(f*8+(size_t)c)*4,4);
-                    else { int16_t v; memcpy(&v,converted+(f*8+(size_t)c)*2,2); s[c]=(float)v/32768.0f; }
-                }
-                /* SDL 7.1 order: FL FR FC LFE BL BR SL SR */
-                float l=s[0]+0.7071f*(s[2]+s[4]+s[6]), r=s[1]+0.7071f*(s[2]+s[5]+s[7]);
-                l=l>1.0f ? 1.0f : l<-1.0f ? -1.0f : l;
-                r=r>1.0f ? 1.0f : r<-1.0f ? -1.0f : r;
-                if (p->is_float) { memcpy(folded+f*8,&l,4); memcpy(folded+f*8+4,&r,4); }
-                else { int16_t a=(int16_t)(l*32767.0f), b=(int16_t)(r*32767.0f); memcpy(folded+f*4,&a,2); memcpy(folded+f*4+2,&b,2); }
-            }
-            queue_data=folded;
-            queue_bytes=(size_t)p->frames*2*(size_t)p->sample_bytes;
-        }
-        if (p->stats) {
-            uint64_t now=now_ns();
-            if (!p->stat_start_ns) { p->stat_start_ns=now; p->stat_min_queued=1<<30; }
-            else if (now-p->stat_last_ns>p->stat_max_gap_ns) p->stat_max_gap_ns=now-p->stat_last_ns;
-            p->stat_last_ns=now; ++p->stat_buffers;
-            if (p->stream) {
-                int queued=SDL_GetAudioStreamQueued(p->stream);
-                if (queued<p->stat_min_queued) p->stat_min_queued=queued;
-                if (queued==0) ++p->stat_starved;
-            }
-            if (now-p->stat_start_ns>=5000000000u) {
-                printf("Audio stats port %d: %u buffers/5s (expected %u), max gap %.2f ms, min queued %d bytes, starved %u\n",
-                       (int)(p-ports),p->stat_buffers,(unsigned)(5u*48000u/(unsigned)p->frames),p->stat_max_gap_ns/1e6,
-                       p->stat_min_queued,p->stat_starved);
-                p->stat_start_ns=now; p->stat_max_gap_ns=0; p->stat_starved=0; p->stat_buffers=0; p->stat_min_queued=1<<30;
-            }
-        }
-        if (pace) {
-            uint64_t now=now_ns();
-            if (!p->next_deadline_ns || now>p->next_deadline_ns+8*period) p->next_deadline_ns=now; /* start or stall: restart cadence */
-            else sleep_until(p->next_deadline_ns);
-            p->next_deadline_ns+=period;
-        }
-        if (p->stream && !atomic_load(&app_background)) {
-            /* The device drains the queue in quanta (21 ms on PipeWire), so the level
-               is a sawtooth: its minimum over ~32 buffers is what gets controlled. */
-            static const unsigned char silence[2048*8*4];
-            int qb=(int)queue_bytes, low=2*qb, queued=SDL_GetAudioStreamQueued(p->stream);
-            /* g2-arm64: back from the background, or 250 ms over the target (the device stopped
-               taking audio: a device switch): what is queued is stale, drop it. */
-            int generation=atomic_load(&foreground_generation), frame=qb/p->frames;
-            int resumed=p->generation!=generation, stalled=queued>low+12000*frame;
-            if (resumed || stalled) {
-                if (resumed || !(p->drops++ & 63))
-                    printf("Audio: port %d: %s, %d ms of queued audio dropped\n",(int)(p-ports),
-                           resumed ? "back from the background" : "the device stopped taking audio",queued/frame/48);
-                p->generation=generation;
-                SDL_ClearAudioStream(p->stream);
-                queued=0; p->window_count=0; p->adjust_ns=0;
-            }
-            if (queued<qb) {
-                SDL_PutAudioStreamData(p->stream,silence,low-queued<qb ? low-queued : qb);
-                queued=low;
-            }
-            if (!p->window_count || queued<p->window_min) p->window_min=queued;
-            if (++p->window_count==32) {
-                p->adjust_ns=p->window_min>low+2*qb ? (int64_t)(period/32) : p->window_min<low ? -(int64_t)(period/32) : 0;
-                p->window_count=0;
-            }
-            p->next_deadline_ns+=(uint64_t)p->adjust_ns;
-            SDL_PutAudioStreamData(p->stream,queue_data,qb);
-        }
-        ++buffers_out;
-    }
-    p->last_output_us=now_ns()/1000;
+    int32_t result=output_locked(p,data,pace);
     pthread_mutex_unlock(&p->lock);
-    return data ? (int32_t)samples : 0;
+    return result;
 }
 static ABI int32_t audio_output(int32_t handle, const void *data) { return output_port(handle,data,1); }
 typedef struct { int32_t handle; const void *data; } OutputParam;
 static ABI int32_t audio_outputs(const OutputParam *params, uint32_t count) {
     if (!params) return ERR_INVALID_POINTER;
     if (!count || count>PORTS) return ERR_PORT_FULL;
-    int32_t result=0;
-    /* One period per call for all ports (FMOD feeds main and BGM together): pacing every
-       port would halve the rate and starve both. */
-    for (uint32_t i=0;i<count;++i) { int32_t r=output_port(params[i].handle,params[i].data,i==0); if (r<0) return r; result=r; }
-    return result;
+    if (!initialized) return ERR_NOT_INIT;
+    Port *ordered[PORTS], *by_slot[PORTS]={0};
+    int32_t error=0, frames=0;
+    pthread_mutex_lock(&table_lock);
+    for (uint32_t i=0;i<count;++i) {
+        Port *p=port_of(params[i].handle,&error);
+        if (!p) break;
+        size_t slot=(size_t)(p-ports);
+        if (by_slot[slot]) { error=ERR_INVALID_PORT; break; }
+        if (i && p->frames!=frames) { error=ERR_INVALID_SIZE; break; }
+        frames=p->frames;
+        ordered[i]=p;
+        by_slot[slot]=p;
+    }
+    if (error) { pthread_mutex_unlock(&table_lock); return error; }
+    for (size_t i=0;i<PORTS;++i)
+        if (by_slot[i]) pthread_mutex_lock(&by_slot[i]->lock);
+    pthread_mutex_unlock(&table_lock);
+    /* The ports share a period, so pace the batch once. */
+    uint64_t deadline=0;
+    for (uint32_t i=0;i<count;++i)
+        if (ordered[i]->next_deadline_ns>deadline) deadline=ordered[i]->next_deadline_ns;
+    if (deadline>now_ns()) sleep_until(deadline);
+    for (uint32_t i=0;i<count;++i) output_locked(ordered[i],params[i].data,0);
+    for (size_t i=0;i<PORTS;++i)
+        if (by_slot[i]) pthread_mutex_unlock(&by_slot[i]->lock);
+    return frames;
 }
 static ABI int32_t audio_volume(int32_t handle, int32_t flags, const int32_t *volume) {
     int32_t error=0;

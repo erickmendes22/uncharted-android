@@ -31,6 +31,7 @@ struct SDL_AudioStream { atomic_int alive; struct SDL_AudioStream* next; };
 static struct SDL_AudioStream* allocated;
 static atomic_int current_handle,stop,stream_count,destroy_count;
 static pthread_mutex_t allocated_lock=PTHREAD_MUTEX_INITIALIZER;
+static atomic_uint_fast64_t process_clock=1000;
 bool SDL_InitSubSystem(SDL_InitFlags flags){(void)flags;return true;}
 const char* SDL_GetCurrentAudioDriver(void){return "mock";}
 const char* SDL_GetError(void){return "mock error";}
@@ -46,6 +47,7 @@ bool SDL_ClearAudioStream(SDL_AudioStream* s){assert(atomic_load(&s->alive));ret
 bool SDL_PutAudioStreamData(SDL_AudioStream* s,const void* data,int len){(void)data;(void)len;assert(atomic_load(&s->alive));sched_yield();assert(atomic_load(&s->alive));return true;}
 int runtime_thread_system_priority_begin(void){return 0;}
 void runtime_thread_system_priority_end(int old){(void)old;}
+uint64_t runtime_process_time_us(void){return atomic_fetch_add(&process_clock,1);}
 uintptr_t runtime_lookup(const RuntimeExport* t,size_t n,const char* name){(void)t;(void)n;(void)name;return 0;}
 static void* render(void* unused){
     (void)unused;rendering=1;float data[2048*8]={0};const int32_t volumes[8]={32768,32768,32768,32768,32768,32768,32768,32768};
@@ -55,8 +57,38 @@ static void* render(void* unused){
     }
     return NULL;
 }
+static void test_output_contract(void) {
+    int32_t movie=audio_open(255,0,0,256,48000,2);
+    int32_t second=audio_open(255,0,0,256,48000,5);
+    int32_t larger=audio_open(255,0,0,512,48000,5);
+    assert(movie>0 && second>0 && larger>0);
+    int16_t audio[256*8]={0};
+    float audio_float[256*8]={0};
+    uint64_t before=99, after=99;
+    assert(audio_last_time(movie,&before)==0 && before==0);
+    assert(audio_output(movie,audio)==256);
+    assert(audio_last_time(movie,&before)==0 && before==1000);
+    uint64_t deadline=ports[movie & 0xff].next_deadline_ns;
+    assert(audio_output(movie,NULL)==0 && now_ns()>=deadline);
+    assert(audio_last_time(movie,&after)==0 && after==before);
+
+    size_t submitted=atomic_load(&buffers_out);
+    const OutputParam mismatched[]={{movie,audio},{larger,audio_float}};
+    const OutputParam duplicate[]={{movie,audio},{movie,audio}};
+    assert(audio_outputs(mismatched,2)==ERR_INVALID_SIZE);
+    assert(audio_outputs(duplicate,2)==ERR_INVALID_PORT);
+    assert(atomic_load(&buffers_out)==submitted);
+
+    const OutputParam batch[]={{movie,NULL},{second,audio_float}};
+    assert(audio_outputs(batch,2)==256);
+    assert(atomic_load(&buffers_out)==submitted+1);
+    assert(audio_last_time(movie,&after)==0 && after==before);
+    assert(audio_last_time(second,&after)==0 && after==1001);
+    assert(audio_close(movie)==0 && audio_close(second)==0 && audio_close(larger)==0);
+}
 int main(void){
     assert(audio_init()==0);assert(audio_init()==ERR_ALREADY_INIT);
+    test_output_contract();
     atomic_store(&current_handle,-1);pthread_t workers[3];for(int n=0;n<3;++n)assert(!pthread_create(&workers[n],NULL,render,NULL));
     int retired=-1;
     for(int n=0;n<500;++n) {
@@ -68,7 +100,7 @@ int main(void){
         assert(audio_close(h)==0);atomic_store(&current_handle,-1);retired=h;
     }
     atomic_store(&stop,1);for(int n=0;n<3;++n)pthread_join(workers[n],NULL);
-    assert(stream_count==500 && destroy_count==500);
+    assert(stream_count==503 && destroy_count==503);
     while(allocated){struct SDL_AudioStream* next=allocated->next;free(allocated);allocated=next;}
-    puts("Audio lifetime: PASS (500 reopen cycles, 256/1024-frame buffers, stale handles rejected, concurrent queries, foreground transitions)");
+    puts("Audio output: PASS (8-channel frame counts, drain and batch timing, 500 concurrent reopen cycles)");
 }
