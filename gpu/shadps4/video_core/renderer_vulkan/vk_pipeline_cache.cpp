@@ -21,6 +21,7 @@
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/recompiler.h"
 #include "shader_recompiler/runtime_info.h"
+#include "shader_recompiler/spider_man_bc6.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/cache_storage.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
@@ -40,8 +41,6 @@ using Shader::SwStage;
 constexpr static auto SpirvVersion1_6 = 0x00010600U;
 
 namespace {
-constexpr u64 SpiderManBc6Hash = 0x871ac0b7;
-constexpr u64 SpiderManBc6AdaptiveHash = 0xbc68'0c18'871a'c0b7;
 constexpr size_t SpiderManBc6LoopTail = 0x3334 / sizeof(u32);
 
 bool IsSpiderManBc6Encoder(std::span<const u32> code) {
@@ -883,7 +882,7 @@ bool PipelineCache::RefreshComputeKey() {
     const auto& cs_pgm = liverpool->GetCsRegs();
     auto cs_params = AmdGpu::GetParams(cs_pgm);
     compute_split = compute_direct ? CsSplitRequest(cs_params.hash, cs_pgm) : 1;
-    if (cs_params.hash == SpiderManBc6Hash && BbSettings::Get().spider_man &&
+    if (cs_params.hash == Shader::SpiderManBc6Hash && BbSettings::Get().spider_man &&
         !EmulatorSettings.IsPatchShaders()) {
         static const bool enabled = [] {
             const char* value = std::getenv("BB_SPIDERMAN_BC6_ADAPTIVE");
@@ -891,9 +890,9 @@ bool PipelineCache::RefreshComputeKey() {
         }();
         if (enabled && IsSpiderManBc6Encoder(cs_params.code)) {
             // Keep the original module available for an A/B test, including on disk.
-            cs_params.hash = SpiderManBc6AdaptiveHash;
+            cs_params.hash = Shader::SpiderManBc6AdaptiveHash;
             static const bool reported = [] {
-                std::printf("Spider-Man BC6 871ac0b7: adaptive 8/12/24/32 partition search\n");
+                std::printf("Spider-Man BC6 871ac0b7: adaptive 8/12/24/32 search, bounded VGPR reads\n");
                 return true;
             }();
             (void)reported;
@@ -910,7 +909,7 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
              perm_idx != 0 ? "(permutation)" : "");
     std::vector<u32> tuned_code;
-    if (info.pgm_hash == SpiderManBc6AdaptiveHash) {
+    if (info.pgm_hash == Shader::SpiderManBc6AdaptiveHash) {
         tuned_code = TuneSpiderManBc6(code);
     }
     const auto translated_code = tuned_code.empty() ? code : std::span<const u32>{tuned_code};
