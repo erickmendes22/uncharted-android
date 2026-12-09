@@ -579,6 +579,13 @@ static void dump_other_threads(void) {
     if (dir>=0) close(dir);
     usleep(100000);
 }
+#ifdef __ANDROID__
+/* Called by libbbgpu's startup watchdog while the game stays running. */
+void runtime_dump_startup_threads(void) {
+    dump_exec_maps();
+    dump_other_threads();
+}
+#endif
 static void watchdog(int sig, siginfo_t *info, void *context) {
     (void)info;
     const char head[]="STOP: watchdog timeout; thread stacks:\n";
