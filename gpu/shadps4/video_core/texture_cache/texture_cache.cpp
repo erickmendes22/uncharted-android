@@ -786,7 +786,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
                image.info.guest_size == info.guest_size && image.info.size == info.size &&
                image.info.pixel_format == info.pixel_format;
     };
-    if ((cached.generation == registry_generation.load(std::memory_order_relaxed) || still_exact()) &&
+    if ((cached.generation == RegistryGeneration() || still_exact()) &&
         cached.address == info.guest_address &&
         cached.size == info.guest_size && cached.extent == info.size &&
         cached.format == info.pixel_format && cached.type == info.type &&
@@ -901,7 +901,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         .binding = desc.type,
         .levels = info.resources.levels,
         .layers = info.resources.layers,
-        .generation = registry_generation.load(std::memory_order_relaxed),
+        .generation = RegistryGeneration(),
         .image_id = image_id,
         .view_mip = view_mip,
         .view_slice = view_slice,
@@ -1293,7 +1293,8 @@ void TextureCache::RegisterImage(ImageId image_id) {
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered),
                "Trying to register an already registered image");
     image.flags |= ImageFlagBits::Registered;
-    ++registry_generation;
+    image_registry.Change(image.info.guest_address, image.info.guest_size,
+                          BbSettings::Get().spider_man);
     total_used_memory += Common::AlignUp(image.info.guest_size, 1024);
     registered_image_bytes += Common::AlignUp(image.info.guest_size, 1024);
     image.lru_id = lru_cache.Insert(image_id, gc_tick);
@@ -1307,7 +1308,8 @@ void TextureCache::UnregisterImage(ImageId image_id) {
     ASSERT_MSG(True(image.flags & ImageFlagBits::Registered),
                "Trying to unregister an already unregistered image");
     image.flags &= ~ImageFlagBits::Registered;
-    ++registry_generation;
+    image_registry.Change(image.info.guest_address, image.info.guest_size,
+                          BbSettings::Get().spider_man);
     lru_cache.Free(image.lru_id);
     total_used_memory -= Common::AlignUp(image.info.guest_size, 1024);
     registered_image_bytes -= Common::AlignUp(image.info.guest_size, 1024);
