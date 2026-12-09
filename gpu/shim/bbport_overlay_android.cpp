@@ -177,7 +177,7 @@ void AndroidMenu(float base_scale, float frame_ms, bool& keep_open) {
         const float resume_width=std::max(ImGui::CalcTextSize(BbLocale::Text("Resume")).x+24*scale,ImGui::GetContentRegionAvail().x*.34f);
         const char* title = s.elden_ring ? "ELDEN RING DAEDALUS" :
                             spider_man ? "SPIDER-MAN DAEDALUS" : "UNCHARTED DAEDALUS";
-        ImGui::TextColored(spider_man ? ImVec4(.98f,.55f,.53f,1) : ImVec4(.85f,.73f,.48f,1), title);
+        ImGui::TextColored(spider_man ? ImVec4(.98f,.55f,.53f,1) : ImVec4(.85f,.73f,.48f,1), "%s", title);
         ImGui::SameLine(ImGui::GetWindowWidth()-ImGui::GetStyle().WindowPadding.x-resume_width);
         if(ImGui::Button(BbLocale::Text("Resume"),{resume_width,0}))keep_open=false;
 
