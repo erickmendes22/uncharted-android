@@ -122,8 +122,9 @@ public:
     /// Retrieves the image handle of the image with the provided attributes.
     [[nodiscard]] ImageId FindImage(ImageDesc& desc, bool exact_fmt = false);
 
-    /// Retrieves image whose address matches provided
-    [[nodiscard]] ImageId FindImageFromRange(VAddr address, size_t size, bool ensure_valid = true);
+    /// Retrieves an image at this address. A registered image can acquire valid GPU data later.
+    [[nodiscard]] ImageId FindImageFromRange(VAddr address, size_t size, bool ensure_valid = true,
+                                            bool* registered_at_address = nullptr);
 
     /// bbport: a FindView result remembered by the caller for the same image and view info.
     struct ViewMemo {

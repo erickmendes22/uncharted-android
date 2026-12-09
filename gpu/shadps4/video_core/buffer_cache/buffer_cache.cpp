@@ -1316,9 +1316,15 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
         !BbToggle::Disabled(BbToggle::TextureBindingMemo)) {
         return false;
     }
-    const ImageId image_id = texture_cache.FindImageFromRange(device_addr, size);
+    bool registered_at_address = false;
+    const ImageId image_id =
+        texture_cache.FindImageFromRange(device_addr, size, true, &registered_at_address);
     if (!image_id) {
-        miss = {device_addr, size, generation};
+        // A sampled texture can become a render target or a compute output without being
+        // registered again. Only a structurally absent image is a stable miss.
+        if (!registered_at_address) {
+            miss = {device_addr, size, generation};
+        }
         return false;
     }
     // bbport: the lookups above only read what the texture binding helper leaves alone; the

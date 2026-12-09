@@ -602,6 +602,43 @@ static int remove_fixture_entry(const char *path,const struct stat *st,int type,
     (void)st; (void)type; (void)ftw;
     return remove(path);
 }
+
+static void package_path_case(void) {
+    char dir[]="/tmp/bb-package-case-XXXXXX";
+    assert(mkdtemp(dir));
+    char path[256];
+    snprintf(path,sizeof(path),"%s/Common",dir);
+    assert(mkdir(path,0755)==0);
+    snprintf(path,sizeof(path),"%s/Common/GI_Env_m10.tpfbdt",dir);
+    FILE *file=fopen(path,"wb");
+    assert(file && fputc('G',file)=='G' && fclose(file)==0);
+    runtime_file_configure(dir,dir);
+
+    const char *guest="/app0/common/gi_env_m10.tpfbdt";
+    int fd=(int)runtime_file_open(guest,0,0);
+    char value;
+    assert(fd>=3 && runtime_file_read(fd,&value,1)==1 && value=='G');
+    assert(runtime_file_close(fd)==0);
+    uint64_t stat_record[15];
+    assert(runtime_file_stat(guest,stat_record)==0);
+    char translated[256];
+    assert(runtime_file_translate(guest,translated,sizeof(translated))==0);
+    assert(!strcmp(translated,path));
+    assert(runtime_file_open("/hostapp/common/missing.tpfbdt",0,0)<0);
+    assert(runtime_file_open("/app0/../Common/GI_Env_m10.tpfbdt",0,0)<0);
+    assert(runtime_file_open(guest,2,0)<0);
+
+    snprintf(path,sizeof(path),"%s/Common/gi_env_m10.tpfbdt",dir);
+    file=fopen(path,"wb");
+    assert(file && fputc('e',file)=='e' && fclose(file)==0);
+    fd=(int)runtime_file_open("/app0/Common/gi_env_m10.tpfbdt",0,0);
+    assert(fd>=3 && runtime_file_read(fd,&value,1)==1 && value=='e');
+    assert(runtime_file_close(fd)==0);
+    assert(runtime_file_open("/app0/Common/GI_ENV_M10.TPFBDT",0,0)<0);
+    assert(nftw(dir,remove_fixture_entry,16,FTW_DEPTH|FTW_PHYS)==0);
+    puts("PASS: PS4 package path casing, exact-name priority and readonly mounts");
+}
+
 static void savedata_lifecycle(void) {
     typedef int32_t (ABI *NoArgs)(void);
     typedef int32_t (ABI *Call)(const void *);
@@ -767,6 +804,7 @@ int main(int argc,char **argv) {
     if (argc>1 && !strcmp(argv[1],"--rwlock-concurrency")) { rw_concurrency(); return 0; }
     if (argc>1 && !strcmp(argv[1],"--rwlock-timeouts")) { rw_timeouts(); return 0; }
 #ifndef _WIN32
+    if (argc>1 && !strcmp(argv[1],"--package-path-case")) { package_path_case(); return 0; }
     if (argc>1 && !strcmp(argv[1],"--savedata-flow")) { savedata_lifecycle(); return 0; }
 #endif
     libc_support(); posix_mutexes(); posix_thread_inheritance(); thread_scheduling(); system_display_safe_area();
@@ -780,6 +818,7 @@ int main(int argc,char **argv) {
     rw_lifecycle(); rw_concurrency(); rw_timeouts(); thread_cleanup_order();
     startup_contracts();
 #ifndef _WIN32
+    package_path_case();
     savedata_lifecycle();
 #endif
     puts("PASS: callback lifecycle, guard ABI, mutex errors, shared direct memory, memory primitives, resolver scope");
