@@ -6,11 +6,13 @@
 #include "bbport_copy.h"
 
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
 #include <boost/container/small_vector.hpp>
 
+#include "common/bit_array.h"
 #include "common/interval_set.h"
 #include "common/types.h"
 #include "video_core/buffer_cache/buffer.h"
@@ -243,8 +245,9 @@ private:
         }
     };
     IntervalList<Backing> resident_ranges;
-    // Adjacent bindings share coverage even when their backing allocations differ.
-    IntervalList<> resident_coverage;
+    // One bit per minimum-size sparse block, used to quickly recognize fully backed requests.
+    using ResidentMask = Common::BitArray<(u64{1} << ADDRESS_SPACE_BITS) / MIN_BLOCK_SIZE>;
+    std::unique_ptr<ResidentMask> resident_mask;
 
     u32 arena_memory_type_index{};
     u32 block_size{};
