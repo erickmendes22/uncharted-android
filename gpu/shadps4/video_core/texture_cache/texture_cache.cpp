@@ -412,6 +412,9 @@ ImageId TextureCache::ResolveDimensionOverlap(const ImageInfo& requested, ImageI
     auto& dst = slot_images[id];
     dst.usage = src.usage;
     RefreshImage(src);
+    // The guest memory range and layout are identical across the two views.
+    dst.hash = src.hash;
+    dst.mip_hashes = src.mip_hashes;
     static u32 reports = 0;
     const bool log_copy = BbSettings::Get().elden_ring && reports < 8;
     const bool inspect_row = log_copy && src.SafeToDownload() &&
