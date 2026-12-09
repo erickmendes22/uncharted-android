@@ -2,18 +2,19 @@
 
 #include <cassert>
 #include "video_core/amdgpu/resource.h"
+#include "video_core/texture_cache/cmask.h"
 #include "video_core/texture_cache/volume_image.h"
 
 using namespace VideoCore;
 
-static ImageInfo Bc7Volume(u32 depth) {
+static ImageInfo Bc7Volume(u32 width, u32 height, u32 depth) {
     ImageInfo info{};
     info.type = AmdGpu::ImageType::Color3D;
     info.props.is_volume = true;
     info.props.is_block = true;
     info.props.is_tiled = true;
     info.pixel_format = vk::Format::eBc7UnormBlock;
-    info.size = {24, 28, depth};
+    info.size = {width, height, depth};
     info.num_bits = 128;
     info.pitch = 32;
     info.tile_mode = AmdGpu::TileMode::Thin1DThin;
@@ -25,28 +26,41 @@ static ImageInfo Bc7Volume(u32 depth) {
 }
 
 int main() {
-    const auto cached = Bc7Volume(16);
-    const auto requested = Bc7Volume(20);
+    const auto cached = Bc7Volume(24, 28, 16);
+    const auto requested = Bc7Volume(24, 28, 20);
     assert(cached.guest_size == 0x4000 && requested.guest_size == 0x5000);
-    assert(CanExpandVolumeDepth(cached, requested));
-    assert(!CanExpandVolumeDepth(requested, cached));
-    assert(!CanExpandVolumeDepth(cached, cached));
-    static_assert(VolumeCopyDepth(16, 20, 0) == 16);
-    static_assert(VolumeCopyDepth(20, 16, 0) == 16);
-    static_assert(VolumeCopyDepth(16, 20, 1) == 8);
-    static_assert(VolumeCopyDepth(16, 20, 5) == 1);
+    assert(CanCopyVolumeAlias(cached, requested));
+    assert(CanCopyVolumeAlias(requested, cached));
+    assert((VolumeCopyExtent(cached.size, requested.size, 0) == Extent3D{24, 28, 16}));
+    assert((VolumeCopyExtent(requested.size, cached.size, 1) == Extent3D{12, 14, 8}));
+    assert((VolumeCopyExtent(cached.size, requested.size, 5) == Extent3D{1, 1, 1}));
+
+    const auto narrower = Bc7Volume(16, 28, 16);
+    const auto wider_and_deeper = Bc7Volume(24, 28, 28);
+    assert(wider_and_deeper.guest_size == 0x7000);
+    assert(CanCopyVolumeAlias(narrower, wider_and_deeper));
+    assert(CanCopyVolumeAlias(wider_and_deeper, narrower));
+    assert((VolumeCopyExtent(narrower.size, wider_and_deeper.size, 0) ==
+            Extent3D{16, 28, 16}));
+    assert(CanCopyVolumeAlias(cached, Bc7Volume(32, 32, 16)));
+    assert(!CanCopyVolumeAlias(narrower, Bc7Volume(13, 28, 28)));
+    assert(!CanCopyVolumeAlias(narrower, Bc7Volume(24, 26, 28)));
 
     auto mismatch = requested;
     mismatch.resources.levels = 2;
-    assert(!CanExpandVolumeDepth(cached, mismatch));
+    assert(!CanCopyVolumeAlias(cached, mismatch));
     mismatch = requested;
     mismatch.bank_swizzle = 1;
-    assert(!CanExpandVolumeDepth(cached, mismatch));
+    assert(!CanCopyVolumeAlias(cached, mismatch));
     mismatch = requested;
     mismatch.size.height = 29;
-    assert(!CanExpandVolumeDepth(cached, mismatch));
+    mismatch.mips_layout[0].height = 64;
+    assert(!CanCopyVolumeAlias(cached, mismatch));
     mismatch = requested;
     mismatch.guest_size += 0x400;
     mismatch.mips_layout[0].size = mismatch.guest_size;
-    assert(!CanExpandVolumeDepth(cached, mismatch));
+    assert(!CanCopyVolumeAlias(cached, mismatch));
+    static_assert(!SubresourceExtent{4, 1}.Contains({2, 6}));
+    static_assert(!SubresourceExtent{2, 6}.Contains({4, 1}));
+    static_assert(SubresourceExtent{4, 6}.Contains({2, 6}));
 }

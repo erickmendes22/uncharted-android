@@ -329,7 +329,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
     const bool bpp_match = requested_info.num_bits == cache_image.info.num_bits;
 
     // If an image in the cache has less slices we need to expand it
-    bool recreate = cache_image.info.resources < requested_info.resources;
+    bool recreate = !cache_image.info.resources.Contains(requested_info.resources);
 
     switch (binding) {
     case BindingType::Texture:
@@ -363,7 +363,10 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
 
     if (recreate) {
         auto new_info = requested_info;
-        new_info.resources = std::max(requested_info.resources, cache_image.info.resources);
+        new_info.resources = {
+            std::max(requested_info.resources.levels, cache_image.info.resources.levels),
+            std::max(requested_info.resources.layers, cache_image.info.resources.layers),
+        };
         new_info.UpdateSize();
         const auto new_image_id = slot_images.insert(instance, runtime, slot_image_views, new_info);
         RegisterImage(new_image_id);
@@ -407,6 +410,20 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
 
     // Equal address
     if (image_info.guest_address == cache_image.info.guest_address) {
+        if (image_info.props.is_volume && cache_image.info.props.is_volume &&
+            (image_info.size != cache_image.info.size ||
+             !SameVolumeTiling(cache_image.info, image_info))) {
+            // The extent of a Vulkan 3D image is part of its sampling coordinates. A
+            // descriptor for another extent needs its own backing, even at the same address.
+            if (CanCopyVolumeAlias(cache_image.info, image_info)) {
+                return {ExpandImage(image_info, cache_image_id), -1, -1};
+            }
+            if (safe_to_delete && !cache_image.SafeToDownload()) {
+                FreeImage(cache_image_id);
+            }
+            return {merged_image_id, -1, -1};
+        }
+
         const u32 lhs_block_size = image_info.num_bits * image_info.num_samples;
         const u32 rhs_block_size = cache_image.info.num_bits * cache_image.info.num_samples;
         if (image_info.BlockDim() != cache_image.info.BlockDim() ||
@@ -427,10 +444,6 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
             return {ExpandImage(image_info, cache_image_id), -1, -1};
         }
 
-        if (CanExpandVolumeDepth(cache_image.info, image_info)) {
-            return {ExpandImage(image_info, cache_image_id), -1, -1};
-        }
-
         if (image_info.guest_size == cache_image.info.guest_size &&
             (image_info.type == AmdGpu::ImageType::Color3D ||
              cache_image.info.type == AmdGpu::ImageType::Color3D)) {
@@ -446,8 +459,11 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
             cache_image.info.resources.layers == 1;
 
         // Size and resources are less than or equal, use image view.
-        if (image_info.pixel_format != cache_image.info.pixel_format ||
-            image_info.guest_size <= cache_image.info.guest_size || pow2_padding_only) {
+        const bool contains_resources =
+            cache_image.info.resources.Contains(image_info.resources);
+        if (contains_resources && (image_info.pixel_format != cache_image.info.pixel_format ||
+                                   image_info.guest_size <= cache_image.info.guest_size ||
+                                   pow2_padding_only)) {
             auto result_id = merged_image_id ? merged_image_id : cache_image_id;
             const auto& result_image = slot_images[result_id];
             const bool is_compatible =
@@ -456,8 +472,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
         }
 
         // Size and resources are greater, expand the image.
-        if (image_info.type == cache_image.info.type &&
-            image_info.resources > cache_image.info.resources) {
+        if (image_info.type == cache_image.info.type && !contains_resources) {
             return {ExpandImage(image_info, cache_image_id), -1, -1};
         }
 
@@ -470,122 +485,12 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
             return {merged_image_id, -1, -1};
         }
 
-        // Enhanced debug logging for unreachable case
-        // Calculate expected size based on format and dimensions
-        u64 expected_size =
-            (static_cast<u64>(image_info.size.width) * static_cast<u64>(image_info.size.height) *
-             static_cast<u64>(image_info.size.depth) * static_cast<u64>(image_info.num_bits) / 8);
-        LOG_ERROR(Render_Vulkan,
-                  "Unresolvable image overlap with equal memory address:\n"
-                  "=== OLD IMAGE (cached) ===\n"
-                  "  Address:        {:#x}\n"
-                  "  Size:           {:#x} bytes\n"
-                  "  Format:         {}\n"
-                  "  Type:           {}\n"
-                  "  Width:          {}\n"
-                  "  Height:         {}\n"
-                  "  Depth:          {}\n"
-                  "  Pitch:          {}\n"
-                  "  Mip levels:     {}\n"
-                  "  Array layers:   {}\n"
-                  "  Samples:        {}\n"
-                  "  Tile mode:      {:#x}\n"
-                  "  Block size:     {} bits\n"
-                  "  Is block-comp:  {}\n"
-                  "  Guest size:     {:#x}\n"
-                  "  Last accessed:  tick {}\n"
-                  "  Safe to delete: {}\n"
-                  "  isPow2:         {}\n"
-                  "  Alt tile:       {}\n"
-                  "\n"
-                  "=== NEW IMAGE (requested) ===\n"
-                  "  Address:        {:#x}\n"
-                  "  Size:           {:#x} bytes\n"
-                  "  Format:         {}\n"
-                  "  Type:           {}\n"
-                  "  Width:          {}\n"
-                  "  Height:         {}\n"
-                  "  Depth:          {}\n"
-                  "  Pitch:          {}\n"
-                  "  Mip levels:     {}\n"
-                  "  Array layers:   {}\n"
-                  "  Samples:        {}\n"
-                  "  Tile mode:      {:#x}\n"
-                  "  Block size:     {} bits\n"
-                  "  Is block-comp:  {}\n"
-                  "  Guest size:     {:#x}\n"
-                  "  isPow2:         {}\n"
-                  "  Alt tile:       {}\n"
-                  "\n"
-                  "=== COMPARISON ===\n"
-                  "  Same format:           {}\n"
-                  "  Same type:             {}\n"
-                  "  Same tile mode:        {}\n"
-                  "  Same block size:       {}\n"
-                  "  Same BlockDim:         {}\n"
-                  "  Same pitch:            {}\n"
-                  "  Same pow2:             {}\n"
-                  "  Same alt tile:         {}\n"
-                  "  Old resources <= new:  {} (old: {}, new: {})\n"
-                  "  Old size <= new size:  {}\n"
-                  "  Expected size (calc):  {} bytes\n"
-                  "  Size ratio (new/expected): {:.2f}x\n"
-                  "  Size ratio (new/old):  {:.2f}x\n"
-                  "  Old vs expected diff:  {} bytes ({:+.2f}%)\n"
-                  "  New vs expected diff:  {} bytes ({:+.2f}%)\n"
-                  "  Merged image ID:       {}\n"
-                  "  Binding type:          {}\n"
-                  "  Current tick:          {}\n"
-                  "  Age (ticks since last access): {}",
-
-                  // Old image details
-                  cache_image.info.guest_address, cache_image.info.guest_size,
-                  vk::to_string(cache_image.info.pixel_format),
-                  static_cast<int>(cache_image.info.type), cache_image.info.size.width,
-                  cache_image.info.size.height, cache_image.info.size.depth, cache_image.info.pitch,
-                  cache_image.info.resources.levels, cache_image.info.resources.layers,
-                  cache_image.info.num_samples, static_cast<u32>(cache_image.info.tile_mode),
-                  cache_image.info.num_bits, +cache_image.info.props.is_block,
-                  cache_image.info.guest_size, cache_image.tick_accessed_last, safe_to_delete,
-                  bool(cache_image.info.props.is_pow2), cache_image.info.alt_tile,
-
-                  // New image details
-                  image_info.guest_address, image_info.guest_size,
-                  vk::to_string(image_info.pixel_format), static_cast<int>(image_info.type),
-                  image_info.size.width, image_info.size.height, image_info.size.depth,
-                  image_info.pitch, image_info.resources.levels, image_info.resources.layers,
-                  image_info.num_samples, static_cast<u32>(image_info.tile_mode),
-                  image_info.num_bits, image_info.props.is_block, image_info.guest_size,
-                  bool(image_info.props.is_pow2), image_info.alt_tile,
-
-                  // Comparison
-                  (image_info.pixel_format == cache_image.info.pixel_format),
-                  (image_info.type == cache_image.info.type),
-                  (image_info.tile_mode == cache_image.info.tile_mode),
-                  (image_info.num_bits == cache_image.info.num_bits),
-                  (image_info.BlockDim() == cache_image.info.BlockDim()),
-                  (image_info.pitch == cache_image.info.pitch),
-                  (image_info.props.is_pow2 == cache_image.info.props.is_pow2),
-                  (image_info.alt_tile == cache_image.info.alt_tile),
-                  (cache_image.info.resources <= image_info.resources),
-                  cache_image.info.resources.levels, image_info.resources.levels,
-                  (cache_image.info.guest_size <= image_info.guest_size), expected_size,
-
-                  // Size ratios
-                  static_cast<double>(image_info.guest_size) / expected_size,
-                  static_cast<double>(image_info.guest_size) / cache_image.info.guest_size,
-
-                  // Difference between actual and expected sizes with percentages
-                  static_cast<s64>(cache_image.info.guest_size) - static_cast<s64>(expected_size),
-                  (static_cast<double>(cache_image.info.guest_size) / expected_size - 1.0) * 100.0,
-
-                  static_cast<s64>(image_info.guest_size) - static_cast<s64>(expected_size),
-                  (static_cast<double>(image_info.guest_size) / expected_size - 1.0) * 100.0,
-
-                  merged_image_id.index, static_cast<int>(binding), scheduler.CurrentTick(),
-                  scheduler.CurrentTick() - cache_image.tick_accessed_last);
-
-        UNREACHABLE_MSG("Encountered unresolvable image overlap with equal memory address.");
+        // A pool can reuse the same address for incompatible descriptors. Keep a
+        // backing with outstanding GPU data and let FindImage allocate the requested layout.
+        if (safe_to_delete && !cache_image.SafeToDownload()) {
+            FreeImage(cache_image_id);
+        }
+        return {merged_image_id, -1, -1};
     }
 
     // Right overlap, the image requested is a possible subresource of the image from cache.
@@ -666,36 +571,38 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     auto& src_image = slot_images[image_id];
     auto& new_image = slot_images[new_image_id];
 
-    const bool volume_expansion = CanExpandVolumeDepth(src_image.info, new_image.info);
+    const bool volume_alias = src_image.info.size != new_image.info.size &&
+                              CanCopyVolumeAlias(src_image.info, new_image.info);
+    const bool retain_source = volume_alias &&
+                               VolumeCopyExtent(src_image.info.size, new_image.info.size, 0) !=
+                                   src_image.info.size;
     const bool upload_is_authoritative =
-        !volume_expansion && BbSettings::Get().spider_man &&
+        !volume_alias && BbSettings::Get().spider_man &&
         UploadCoversExpandedLayers(src_image, new_image) &&
         !buffer_cache.IsRegionGpuModified(new_image.info.guest_address, new_image.info.guest_size);
-    if (volume_expansion) {
+    if (volume_alias) {
         new_image.usage = src_image.usage;
         if (True(src_image.flags & ImageFlagBits::GpuModified)) {
             RefreshImage(src_image);
         }
     }
     RefreshImage(new_image);
-    if (volume_expansion) {
-        // The upload supplies all slices, including the added ones. Preserve the shared slices
-        // from the old Vulkan image only when it contains newer GPU-written data.
-        if (src_image.SafeToDownload()) {
-            runtime.CopyImage(&src_image, &new_image);
-        }
+    // The upload supplies the requested extent. Only preserve the old texels when
+    // the cached image owns GPU-written data that the guest upload cannot recover.
+    if (src_image.SafeToDownload()) {
+        runtime.CopyImage(&src_image, &new_image);
     } else if (upload_is_authoritative && False(new_image.flags & ImageFlagBits::Dirty)) {
         BbStats::image_expand_copy_bytes_saved.fetch_add(src_image.info.guest_size,
                                                          std::memory_order_relaxed);
-    } else {
-        runtime.CopyImage(&src_image, &new_image);
     }
 
-    if (src_image.binding.is_bound || src_image.binding.is_target) {
-        src_image.binding.needs_rebind = 1u;
+    if (!retain_source) {
+        if (src_image.binding.is_bound || src_image.binding.is_target) {
+            src_image.binding.needs_rebind = 1u;
+        }
+        FreeImage(image_id);
     }
 
-    FreeImage(image_id);
     TrackImage(new_image_id);
     return new_image_id;
 }
@@ -747,7 +654,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     // An exact match stays valid while that image is registered with the same description;
     // resolved overlaps (views into other images) only until any image registration changes.
     const auto still_exact = [&] {
-        if (cached.view_mip >= 0 || cached.view_slice >= 0 || !cached.image_id) {
+        if (cached.view_mip >= 0 || cached.view_slice >= 0 || !cached.image_id ||
+            !slot_images.is_allocated(cached.image_id)) {
             return false;
         }
         const Image& image = slot_images[cached.image_id];
@@ -764,6 +672,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         cached.view_type == view_type && cached.samples == info.num_samples &&
         cached.exact_fmt == exact_fmt && cached.binding == desc.type &&
         cached.levels == info.resources.levels && cached.layers == info.resources.layers &&
+        (!info.props.is_volume || SameVolumeTiling(slot_images[cached.image_id].info, info)) &&
         !BbToggle::Disabled(BbToggle::FindImageCache)) {
         Image& image = slot_images[cached.image_id];
         image.tick_accessed_last = scheduler.CurrentTick();
@@ -797,6 +706,10 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
             continue;
         }
         if (cache_image.info.size != info.size) {
+            continue;
+        }
+        if (!cache_image.info.resources.Contains(info.resources) ||
+            (info.props.is_volume && !SameVolumeTiling(cache_image.info, info))) {
             continue;
         }
         if (!IsVulkanFormatCompatible(cache_image.info.pixel_format, info.pixel_format) ||
@@ -835,7 +748,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
             (exact_fmt && info.pixel_format != image_resolved.info.pixel_format)) {
             // Cannot reuse this image as we need the exact requested format.
             image_id = {};
-        } else if (image_resolved.info.resources < info.resources) {
+        } else if (!image_resolved.info.resources.Contains(info.resources)) {
             // The image was clearly picked up wrong.
             FreeImage(image_id);
             image_id = {};
@@ -948,6 +861,32 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, Vi
     return image.FindView(desc.view_info);
 }
 
+void TextureCache::RebindMeta(VAddr& old_address, VAddr new_address, MetaDataInfo info) {
+    std::scoped_lock lock{metadata_mutex};
+    if (old_address != new_address) {
+        RemoveMetaLocked(old_address, info.owner_uid);
+        old_address = new_address;
+    }
+    if (!new_address) {
+        return;
+    }
+    auto it = surface_metas.find(new_address);
+    if (it == surface_metas.end()) {
+        surface_metas.emplace(new_address, info);
+    } else if (it->second.owner_uid != info.owner_uid || it->second.type != info.type) {
+        it.value() = info;
+    } else {
+        it.value().num_samples = info.num_samples;
+    }
+}
+
+void TextureCache::RemoveMetaLocked(VAddr address, u64 owner_uid) {
+    const auto it = surface_metas.find(address);
+    if (it != surface_metas.end() && it->second.owner_uid == owner_uid) {
+        surface_metas.erase(it);
+    }
+}
+
 ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& desc) {
     Image& image = slot_images[image_id];
     image.flags |= ImageFlagBits::GpuModified;
@@ -961,18 +900,10 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
     image.usage.render_target = 1u;
     UpdateImage(image_id);
 
-    // Register meta data for this color buffer
-    if (desc.info.meta_info.cmask_addr) {
-        surface_metas.emplace(desc.info.meta_info.cmask_addr,
-                              MetaDataInfo{.type = MetaType::CMask});
-        image.info.meta_info.cmask_addr = desc.info.meta_info.cmask_addr;
-    }
-
-    if (desc.info.meta_info.fmask_addr) {
-        surface_metas.emplace(desc.info.meta_info.fmask_addr,
-                              MetaDataInfo{.type = MetaType::FMask});
-        image.info.meta_info.fmask_addr = desc.info.meta_info.fmask_addr;
-    }
+    RebindMeta(image.info.meta_info.cmask_addr, desc.info.meta_info.cmask_addr,
+               {MetaType::CMask, image.image_uid, desc.info.num_samples});
+    RebindMeta(image.info.meta_info.fmask_addr, desc.info.meta_info.fmask_addr,
+               {MetaType::FMask, image.image_uid, desc.info.num_samples});
 
     return image.FindView(desc.view_info, false);
 }
@@ -983,13 +914,9 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
     image.usage.depth_target = 1u;
     UpdateImage(image_id);
 
-    // Register meta data for this depth buffer
-    if (desc.info.meta_info.htile_addr) {
-        surface_metas.emplace(desc.info.meta_info.htile_addr,
-                              MetaDataInfo{.type = MetaType::HTile,
-                                           .clear_mask = image.info.meta_info.htile_clear_mask});
-        image.info.meta_info.htile_addr = desc.info.meta_info.htile_addr;
-    }
+    RebindMeta(image.info.meta_info.htile_addr, desc.info.meta_info.htile_addr,
+               {MetaType::HTile, image.image_uid, desc.info.num_samples,
+                static_cast<u32>(image.info.meta_info.htile_clear_mask)});
 
     // If there is a stencil attachment, link depth and stencil.
     if (desc.info.stencil_addr != 0) {
@@ -1606,16 +1533,12 @@ void TextureCache::DeleteImage(ImageId image_id) {
     ASSERT_MSG(!image.IsTracked(), "Image was not untracked");
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered), "Image was not unregistered");
 
-    // Remove any registered meta areas.
-    const auto& meta_info = image.info.meta_info;
-    if (meta_info.cmask_addr) {
-        surface_metas.erase(meta_info.cmask_addr);
-    }
-    if (meta_info.fmask_addr) {
-        surface_metas.erase(meta_info.fmask_addr);
-    }
-    if (meta_info.htile_addr) {
-        surface_metas.erase(meta_info.htile_addr);
+    {
+        std::scoped_lock lock{metadata_mutex};
+        const auto& meta_info = image.info.meta_info;
+        RemoveMetaLocked(meta_info.cmask_addr, image.image_uid);
+        RemoveMetaLocked(meta_info.fmask_addr, image.image_uid);
+        RemoveMetaLocked(meta_info.htile_addr, image.image_uid);
     }
 
     {

@@ -77,7 +77,7 @@ jobs:
             "$sirit"/src/{sirit,stream}.cpp "$sirit"/src/instructions/*.cpp -o "$RUNNER_TEMP/distance-outputs-test"
           "$RUNNER_TEMP/distance-outputs-test" "$RUNNER_TEMP/distance-outputs.spv"
           spirv-val --target-env vulkan1.2 "$RUNNER_TEMP/distance-outputs.spv"
-      - name: Verify volume texture expansion
+      - name: Verify texture aliasing and CMask values
         shell: bash
         run: |
           g++ -std=c++20 -Igpu/shim -Igpu/shadps4 -I"$WORK/deps/src/vulkan-headers/include" \

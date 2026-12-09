@@ -206,6 +206,9 @@ static std::optional<u32> OffsetWithLanePartsZero(const IR::Value& value, int de
 }
 
 SharpLocation SharpLocationFromSource(const IR::Inst* inst, const Info& info) {
+    if (inst->GetOpcode() == IR::Opcode::UndefU32) {
+        return UNKNOWN_LOCATION;
+    }
     SharpLocation location{};
     if (inst->GetOpcode() == IR::Opcode::GetUserData) {
         return static_cast<SharpLocation>(inst->Arg(0).ScalarReg());

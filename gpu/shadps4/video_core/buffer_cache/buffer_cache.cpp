@@ -23,6 +23,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/texture_cache/cmask.h"
 #include "video_core/texture_cache/texture_cache.h"
 
 #include <vk_mem_alloc.h>
@@ -1288,13 +1289,24 @@ bool BufferCache::SyncImageToBuffer(VAddr addr, u32 size) {
 }
 
 bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_addr, u32 size) {
-    if (auto type = texture_cache.IsMeta(device_addr)) {
-        if (*type == TextureCache::MetaType::HTile) {
+    if (const auto meta = texture_cache.GetMetaInfo(device_addr)) {
+        if (meta->type == TextureCache::MetaType::HTile) {
             static constexpr u32 ZmaskUncompressed = 0xf;
             runtime.FillBuffer(arena, arena->Offset(device_addr), size, ZmaskUncompressed);
             return true;
+        } else if (meta->type == TextureCache::MetaType::CMask) {
+            const auto value = CmaskReadValue(meta->num_samples, meta->FullyCleared());
+            const u64 offset = arena->Offset(device_addr);
+            if (!value || size == 0 || ((offset | size) & 3) != 0) {
+                LOG_WARNING(Render_Vulkan, "Unsupported CMask read: samples={}, size={}, offset={}",
+                            meta->num_samples, size, offset);
+                return false;
+            }
+            runtime.FillBuffer(arena, offset, size, *value);
+            return true;
         } else {
-            LOG_WARNING(Render_Vulkan, "Unhandled metadata type {}", magic_enum::enum_name(*type));
+            LOG_WARNING(Render_Vulkan, "Unhandled metadata type {}",
+                        magic_enum::enum_name(meta->type));
         }
     }
     // bbport: most texel buffers alias no image; remember misses until images change.
