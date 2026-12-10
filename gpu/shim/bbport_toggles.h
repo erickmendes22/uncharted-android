@@ -118,6 +118,12 @@ inline bool Enabled() {
     }();
     return enabled;
 }
+// Legacy call sites must retain boolean semantics without evaluating the
+// environment at shared-library load time.
+struct LazyEnabledFlag {
+    operator bool() const { return Enabled(); }
+};
+inline constexpr LazyEnabledFlag enabled{};
 inline std::atomic<std::uint64_t> arena_requests{0}, arena_bound_bytes{0}, t_sparse_alloc{0},
     t_bind_resources{0}, t_bind_buffers{0}, t_bind_textures{0},
     find_image_hits{0}, find_image_misses{0}, scatter_ranges{0}, scatter_saved{0},

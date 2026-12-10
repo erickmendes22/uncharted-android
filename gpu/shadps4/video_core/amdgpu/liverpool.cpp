@@ -2117,7 +2117,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
     if (draw_prep) {
         draw_prep->EndSubmission();
     }
-    if (seq != NoSeq && BbStats::enabled) {
+    if (seq != NoSeq && BbStats::Enabled()) {
         BbStats::submissions.fetch_add(1, std::memory_order_relaxed);
 #ifndef _WIN32 // bbport: per-thread rusage statistics are Linux-only
         if (rusage usage{}; getrusage(RUSAGE_THREAD, &usage) == 0) {
