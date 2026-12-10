@@ -6,7 +6,7 @@ import java.io.*;
 import java.text.SimpleDateFormat;
 import java.util.*;
 final class LogExport {
- static final int REQUEST=5100;
+ private static final int REQUEST_LOG=5100, REQUEST_CAPTURE=5101;
  static String gameLogName(Activity a){return appName(a).toLowerCase(Locale.ROOT)+".log";}
  private static String appName(Activity a){
   switch (a.getPackageName()) {
@@ -40,9 +40,32 @@ final class LogExport {
    android.util.Log.w("DaedalusStartup", "Could not write the game log", error);
   }
  }
- static void pick(Activity a){if(!source(a).isFile()){Toast.makeText(a,AppLanguage.text("No game log yet."),Toast.LENGTH_LONG).show();return;}
-  String app=appName(a);
-  a.startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("text/plain").putExtra(Intent.EXTRA_TITLE,app+"-"+new SimpleDateFormat("yyyyMMdd-HHmmss",Locale.ROOT).format(new Date())+".log"),REQUEST);
+ static void pick(Activity a) {
+  if (!source(a).isFile()) {
+   Toast.makeText(a, AppLanguage.text("No game log yet."), Toast.LENGTH_LONG).show();
+   return;
+  }
+  String timestamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
+  pickDocument(a, appName(a) + "-" + timestamp + ".log", REQUEST_LOG);
+ }
+ static void pickCapture(Activity a) {
+  File capture = latestCapture(a);
+  if (capture == null) {
+   Toast.makeText(a, AppLanguage.text("No GPU capture yet."), Toast.LENGTH_LONG).show();
+   return;
+  }
+  pickDocument(a, capture.getName(), REQUEST_CAPTURE);
+ }
+ private static File latestCapture(Activity a) {
+  File[] captures = new File(logDirectory(a), "captures").listFiles(
+      (dir, name) -> name.startsWith("frame_") && name.endsWith(".txt"));
+  return captures == null ? null : Arrays.stream(captures)
+      .filter(File::isFile).max(Comparator.comparingLong(File::lastModified)).orElse(null);
+ }
+ private static void pickDocument(Activity a, String filename, int request) {
+  a.startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+      .addCategory(Intent.CATEGORY_OPENABLE).setType("text/plain")
+      .putExtra(Intent.EXTRA_TITLE, filename), request);
  }
  // Read Android's own exit classification only when exporting, with no per-frame work.
  // This is explicitly the previous process, not a diagnosis of the running session.
@@ -74,21 +97,31 @@ final class LogExport {
   }catch(RuntimeException unavailable){}
   return "";
  }
- static boolean result(Activity a,int request,int result,Intent intent){
-  if(request!=REQUEST)return false;
-  if(result!=Activity.RESULT_OK||intent==null||intent.getData()==null)return true;
-  android.net.Uri uri=intent.getData();
-  new Thread(()->{String message;try(InputStream in=new FileInputStream(source(a));OutputStream out=a.getContentResolver().openOutputStream(uri,"wt")){
-   if(out==null)throw new IOException("Cannot open destination");
-   out.write(previousExit(a).getBytes(java.nio.charset.StandardCharsets.UTF_8));byte[] buf=new byte[65536];for(int n;(n=in.read(buf))!=-1;)out.write(buf,0,n);
-   File[] captures=new File(logDirectory(a),"captures").listFiles((dir,name)->name.startsWith("frame_")&&name.endsWith(".txt"));
-   if(captures!=null){Arrays.sort(captures,Comparator.comparingLong(File::lastModified).reversed());for(int i=0;i<Math.min(2,captures.length);i++){
-    out.write(("\n--- GPU FRAME CAPTURE: "+captures[i].getName()+" ---\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
-    try(InputStream capture=new FileInputStream(captures[i])){for(int n;(n=capture.read(buf))!=-1;)out.write(buf,0,n);}
-   }}
-   message=AppLanguage.text("Log exported successfully.");
-  }catch(Exception e){message=AppLanguage.text("Log export failed")+": "+e.getMessage();}
-  final String text=message;a.runOnUiThread(()->Toast.makeText(a,text,Toast.LENGTH_LONG).show());
-  },"uncharted-log-export").start();return true;
+ static boolean result(Activity a, int request, int result, Intent intent) {
+  if (request != REQUEST_LOG && request != REQUEST_CAPTURE) return false;
+  if (result != Activity.RESULT_OK || intent == null || intent.getData() == null) return true;
+  android.net.Uri uri = intent.getData();
+  boolean capture = request == REQUEST_CAPTURE;
+  new Thread(() -> {
+   String message;
+   try {
+    File file = capture ? latestCapture(a) : source(a);
+    if (file == null) throw new IOException(AppLanguage.text("No GPU capture yet."));
+    try (InputStream in = new FileInputStream(file);
+         OutputStream out = a.getContentResolver().openOutputStream(uri, "wt")) {
+     if (out == null) throw new IOException("Cannot open destination");
+     if (!capture) out.write(previousExit(a).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+     byte[] buffer = new byte[65536];
+     for (int n; (n = in.read(buffer)) != -1;) out.write(buffer, 0, n);
+    }
+    message = AppLanguage.text(capture ? "GPU capture exported." : "Log exported successfully.");
+   } catch (Exception e) {
+    message = AppLanguage.text(capture ? "GPU capture export failed" : "Log export failed")
+        + ": " + e.getMessage();
+   }
+   final String text = message;
+   a.runOnUiThread(() -> Toast.makeText(a, text, Toast.LENGTH_LONG).show());
+  }, "daedalus-log-export").start();
+  return true;
  }
 }

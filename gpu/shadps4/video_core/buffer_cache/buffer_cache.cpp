@@ -12,6 +12,7 @@
 #include <magic_enum/magic_enum.hpp>
 #include "bbport_copy.h"
 #include "bbport_owner_wait.h"
+#include "bbport_settings.h"
 #include "bbport_toggles.h"
 #include "common/alignment.h"
 #include "core/memory.h"
@@ -560,12 +561,15 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
 
         // GPU-modified ranges come as many small scattered islands,
         // so the download is widened to a window around the request
-        constexpr u64 WindowSize = 512_KB;
+        // On a CPU write fault, Elden Ring needs the pages it is taking back.
+        // Pulling unrelated GPU buffers in a 512 KiB window delays the faulting thread.
+        const u64 window_size =
+            is_write && BbSettings::Get().elden_ring ? TRACKER_BYTES_PER_PAGE : 512_KB;
         const VAddr arena_end = arena->cpu_addr + arena->size_bytes;
         const VAddr window_start =
-            std::max<VAddr>(Common::AlignDown(device_addr, WindowSize), arena->cpu_addr);
+            std::max<VAddr>(Common::AlignDown(device_addr, window_size), arena->cpu_addr);
         const VAddr window_end = std::min<VAddr>(
-            std::max<VAddr>(window_start + WindowSize, device_addr + size), arena_end);
+            std::max<VAddr>(window_start + window_size, device_addr + size), arena_end);
         DownloadMemory(arena, window_start, window_end - window_start);
         if (is_write) {
             memory_tracker->MarkRegionAsCpuModified(device_addr, size);
@@ -616,10 +620,10 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
         const char* env = std::getenv("BB_DOWNLOAD_CHECK");
         return env && env[0] == '1';
     }();
-    // Shadowed pages (ShadowGpuData) in the range: the blocks the guest changed since stay
-    // (ForEachShadowRun), and the pages need no shadow afterwards (their GPU data is in guest
-    // memory).
-    std::vector<std::pair<VAddr, std::vector<u8>>> guest_bytes;
+    // Exclude CPU-owned blocks before writing through the shared guest mapping.
+    // Writing the entire GPU range and restoring CPU bytes afterwards temporarily
+    // exposed old GPU data to threads using the already-writable guest page.
+    RangeSet guest_owned;
     if (shadow_pages.load(std::memory_order_relaxed)) {
         std::scoped_lock lk{shadow_mutex};
         for (VAddr page = Common::AlignDown(device_addr, TRACKER_BYTES_PER_PAGE);
@@ -629,11 +633,9 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
                 continue;
             }
             for (const auto& shadow : it->second) {
-                const auto* guest = reinterpret_cast<const u8*>(shadow.start);
-                ForEachShadowRun(shadow, [&](size_t begin, size_t end, bool guest_owned) {
-                    if (guest_owned) {
-                        guest_bytes.emplace_back(shadow.start + begin,
-                                                 std::vector<u8>(guest + begin, guest + end));
+                ForEachShadowRun(shadow, [&](size_t begin, size_t end, bool is_guest_owned) {
+                    if (is_guest_owned) {
+                        guest_owned.Add(shadow.start + begin, end - begin);
                     }
                 });
             }
@@ -642,26 +644,24 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
         }
     }
     for (const auto& copy : copies) {
-        auto* dst_addr = std::bit_cast<u8*>(arena_base + copy.srcOffset);
+        const VAddr start = arena_base + copy.srcOffset;
         const u8* data = download.mapped + (copy.dstOffset - download.offset);
-        if (download_check) {
-            const VAddr address = reinterpret_cast<VAddr>(dst_addr);
-            const bool cpu_modified = memory_tracker->IsRegionCpuModified(address, copy.size);
-            const bool differs = std::memcmp(dst_addr, data, copy.size) != 0;
-            static std::atomic<u32> reports{0};
-            if (differs && cpu_modified && reports.fetch_add(1) < 300) {
-                std::printf("Download check: %#llx (%llu bytes) written back over CPU-modified "
-                            "guest data that differs (request %#llx, %llu bytes)\n",
-                            static_cast<unsigned long long>(address),
-                            static_cast<unsigned long long>(copy.size),
-                            static_cast<unsigned long long>(device_addr),
-                            static_cast<unsigned long long>(size));
+        guest_owned.ForEachNotInRange(start, copy.size, [&](VAddr address, size_t length) {
+            auto* dst = reinterpret_cast<u8*>(address);
+            const u8* source = data + (address - start);
+            if (download_check && memory_tracker->IsRegionCpuModified(address, length) &&
+                std::memcmp(dst, source, length) != 0) {
+                static std::atomic<u32> reports{0};
+                if (reports.fetch_add(1) < 300) {
+                    std::printf("Download check: %#llx (%zu bytes) differs on a CPU-modified page "
+                                "(request %#llx, %llu bytes)\n",
+                                static_cast<unsigned long long>(address), length,
+                                static_cast<unsigned long long>(device_addr),
+                                static_cast<unsigned long long>(size));
+                }
             }
-        }
-        memory->TryWriteBacking(dst_addr, data, copy.size);
-    }
-    for (const auto& [address, bytes] : guest_bytes) {
-        memory->TryWriteBacking(reinterpret_cast<void*>(address), bytes.data(), bytes.size());
+            memory->TryWriteBacking(dst, source, length);
+        });
     }
     memory_tracker->UnmarkRegionAsGpuModified(device_addr, size);
 }
@@ -842,7 +842,8 @@ void BufferCache::CheckStableBindings() {
 }
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
-                                                        bool is_written, bool is_texel_buffer) {
+                                                        bool is_written, bool is_texel_buffer,
+                                                        bool stream_scene_data) {
     const bool stats = BufferStatsEnabled();
     if (stats) {
         PrintBufferStats();
@@ -854,8 +855,19 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         std::scoped_lock lk{stable_mutex};
         stable_bindings.try_emplace(device_addr, StableBinding{size, SampleHash(device_addr, size)});
     }
+    if (stream_scene_data) {
+        const u32 frame = g_guest_frames.load(std::memory_order_relaxed);
+        if (scene_stream_frame != frame) {
+            scene_stream_frame = frame;
+            scene_stream_bytes = 0;
+        }
+    }
+    const bool large_scene_stream =
+        stream_scene_data && !is_written && size > STREAM_THRESHOLD && size <= 64_KB &&
+        scene_stream_bytes + size <= 512_KB && IsRegionCpuModified(device_addr, size);
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
-    if (!is_written && size <= STREAM_THRESHOLD && !IsRegionGpuModified(device_addr, size) &&
+    if (!is_written && (size <= STREAM_THRESHOLD || large_scene_stream) &&
+        !IsRegionGpuModified(device_addr, size) &&
         (!is_texel_buffer || (!texture_cache.IsMeta(device_addr) &&
                               !texture_cache.FindImageFromRange(device_addr, size)))) {
         if (ClobberCheckEnabled() && gpu_modified_ranges.Intersects(device_addr, size)) {
@@ -866,11 +878,22 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             ++region.stream_count;
             region.stream_bytes += size;
         }
+        if (large_scene_stream) {
+            scene_stream_bytes += size;
+            static unsigned reports = 0;
+            if (reports++ < 4) {
+                std::printf("Elden G-buffer: streamed %u CPU-backed bytes without an arena upload\n",
+                            size);
+            }
+        }
+        const u64 alignment = large_scene_stream
+            ? std::max(instance.UniformMinAlignment(), instance.StorageMinAlignment())
+            : instance.UniformMinAlignment();
         // bbport: the guest data is copied on a copy thread, started now; submission and
         // guest-visible fences wait for it (Scheduler::WaitHostCopies).
         if (!stream_buffer.mapped_data.empty() &&
             !BbToggle::Disabled(BbToggle::DeferredStreamCopies)) {
-            if (const auto offset = stream_buffer.Reserve(size, instance.UniformMinAlignment())) {
+            if (const auto offset = stream_buffer.Reserve(size, alignment)) {
                 SmallGuestCopy({
                     .run = &RunGuestCopy,
                     .context = this,
@@ -882,7 +905,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                 return {&stream_buffer, *offset};
             }
         }
-        const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
+        const auto [data, offset] = stream_buffer.Map(size, alignment);
         memory->CopySparseMemory(device_addr, data, size);
         stream_buffer.Commit();
         return {&stream_buffer, offset};

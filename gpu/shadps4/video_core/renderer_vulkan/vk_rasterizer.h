@@ -270,8 +270,7 @@ private:
     /// g2-arm64: the factor for the profile of the depth of field blur dispatched now, 0 for none.
     float DofBlurScale(const Shader::Info& stage) const;
     void CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
-                             boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out,
-                             bool elden_gbuffer);
+                             boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out);
     void PrintPipeStats();
     /// The registers of the draw being recorded: stage B's copy there, else Liverpool's.
     const AmdGpu::Regs& Regs() const;
@@ -281,7 +280,7 @@ private:
     void BindBuffers(const Shader::Info& stage, const PreparedStage* prepared,
                      Shader::Backend::Bindings& binding,
                      Shader::PushData& push_data, u32& write_index, u32 copy_records = 0,
-                     u32 copy_slot = ~0u);
+                     u32 copy_slot = ~0u, bool stream_scene_data = false);
     u32 BoundEldenCopyDestination(const Shader::Info& stage, const PreparedStage* prepared,
                                   u32& destination_slot);
     /// `on_helper`: run by the texture binding helper; out-of-date images are not refreshed.
@@ -534,8 +533,6 @@ private:
     std::vector<PendingWrite> pending_writes;
     VAddr pending_min = ~VAddr{0}, pending_max = 0; ///< bounds of pending_writes
     u32 pending_checks = 0;
-    u32 gbuffer_ring_frame = ~u32{0};
-    u32 gbuffer_ring_bytes = 0;
     u64 proxy_samples = 0; ///< texture bindings that read a scene proxy (statistics)
     float sampler_lod_bias = 0.0f; ///< bbport: extra bias of this draw's samplers
     bool scene_debug_frame = false; ///< BB_SCENE_DEBUG: this frame's passes are printed

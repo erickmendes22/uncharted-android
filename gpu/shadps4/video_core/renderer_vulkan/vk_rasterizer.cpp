@@ -944,22 +944,28 @@ float Rasterizer::DofBlurScale(const Shader::Info& stage) const {
     return float(display_h) / 1080.0f;
 }
 
-static bool IsEldenGbufferDraw(const Pipeline* pipeline) {
-    if (!BbSettings::Get().elden_ring || !pipeline || pipeline->IsCompute()) {
-        return false;
-    }
+static bool EldenGbufferOptimizationEnabled() {
     static const bool enabled = [] {
         const auto* env = std::getenv("BB_ELDEN_GBUFFER");
         return !env || env[0] != '0';
     }();
+    return enabled;
+}
+
+static bool IsEldenGbufferDraw(const GraphicsPipeline* pipeline) {
+    if (!BbSettings::Get().elden_ring || !EldenGbufferOptimizationEnabled()) {
+        return false;
+    }
+    if (pipeline->IsEldenGbuffer()) {
+        return true;
+    }
     const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-    return enabled && ps && EldenEffects::IsGbufferDraw(
-                                pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash, ps->pgm_hash);
+    return ps && EldenEffects::IsGbufferDraw(
+                     pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash, ps->pgm_hash);
 }
 
 void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
-                           boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out,
-                           bool elden_gbuffer) {
+                           boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out) {
     const PreparedStage* prepared_stage = nullptr;
     if (prepared && !BbToggle::Disabled(BbToggle::PreparedResources)) {
         for (u32 i = 0; i < prepared->num_stages; ++i) {
@@ -1057,34 +1063,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
         }
         // The stream path of BufferCache::ObtainBuffer, taken here: small, read-only, not
         // written by the GPU (now or by work still queued for the recording thread).
-        if (size == 0) {
-            continue;
-        }
-        if (size > VideoCore::BufferCache::STREAM_THRESHOLD) {
-            if (!elden_gbuffer || desc.is_formatted || size > 64_KB ||
-                size != vsharp.GetSize() || !memory->IsHostMapped(address, size)) {
-                continue;
-            }
-            const u32 frame = VideoCore::g_guest_frames.load(std::memory_order_relaxed);
-            if (frame != gbuffer_ring_frame) {
-                gbuffer_ring_frame = frame;
-                gbuffer_ring_bytes = 0;
-            }
-            // Larger read-only data in these draws would otherwise stage an arena upload.
-            // Bound the extra CPU copies and only take the path for dirty guest data.
-            if (gbuffer_ring_bytes + size > 512_KB || PendingWriteOverlaps(address, size) ||
-                buffer_cache.IsRegionGpuModified(address, size) ||
-                !buffer_cache.IsRegionCpuModified(address, size)) {
-                continue;
-            }
-            gbuffer_ring_bytes += static_cast<u32>(size);
-            const auto before = out.size();
-            copy(index, nullptr, address, size);
-            static unsigned reported_gbuffer_ring = 0;
-            if (out.size() > before && reported_gbuffer_ring++ < 6) {
-                std::printf("Elden G-buffer: streamed %llu bytes for shader %08x\n",
-                            static_cast<unsigned long long>(size), u32(stage.pgm_hash));
-            }
+        if (!size || size > VideoCore::BufferCache::STREAM_THRESHOLD) {
             continue;
         }
         if (PendingWriteOverlaps(address, size) || buffer_cache.IsRegionGpuModified(address, size)) {
@@ -1161,13 +1140,12 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         }
         constant_ring->NextEpochIfFull();
     }
-    const bool elden_gbuffer = IsEldenGbufferDraw(pipeline);
     for (const auto* stage : stages) {
         if (stage) {
             auto& ring = rings[num_stages];
             ring.clear();
             if (constant_ring && !BbToggle::Disabled(BbToggle::ConstantRing)) {
-                CollectRingBindings(*stage, used_prepared, ring, elden_gbuffer);
+                CollectRingBindings(*stage, used_prepared, ring);
             }
             ++num_stages;
             size += sizeof(PacketStage) +
@@ -2490,7 +2468,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             }
         }
     }
-    if (!attachment_feedback_loop && (pipeline->IsEldenGbuffer() || IsEldenGbufferDraw(pipeline)) &&
+    if (!attachment_feedback_loop && IsEldenGbufferDraw(pipeline) &&
         scheduler.ContinueClearedRendering(state)) {
         static bool reported = false;
         if (!reported) {
@@ -3313,6 +3291,8 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, bool direct_compute) {
     Shader::Backend::Bindings binding{};
     push_data = MakeUserData(Regs());
     if (!HelperEligible(pipeline)) {
+        const bool stream_scene_data =
+            !pipeline->IsCompute() && IsEldenGbufferDraw(static_cast<const GraphicsPipeline*>(pipeline));
         ++helper_serial;
         for (const auto* stage : pipeline->GetStages()) {
             if (!stage) {
@@ -3325,7 +3305,8 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, bool direct_compute) {
             u32 copy_slot = EldenCopy::InvalidSlot;
             const u32 copy_records = direct_compute
                 ? BoundEldenCopyDestination(*stage, prepared, copy_slot) : 0;
-            BindBuffers(*stage, prepared, binding, push_data, set_write_index, copy_records, copy_slot);
+            BindBuffers(*stage, prepared, binding, push_data, set_write_index, copy_records,
+                        copy_slot, stream_scene_data);
             BindTextures(*stage, prepared, binding, set_write_index, needs_barrier);
             uses_dma |= stage->uses_dma;
         }
@@ -3953,7 +3934,8 @@ u32 Rasterizer::BoundEldenCopyDestination(const Shader::Info& stage,
 
 void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* prepared,
                              Shader::Backend::Bindings& binding,
-                             Shader::PushData& push_data, u32& write_index, u32 copy_records, u32 copy_slot) {
+                             Shader::PushData& push_data, u32& write_index, u32 copy_records,
+                             u32 copy_slot, bool stream_scene_data) {
     const u64 alignment = instance.StorageMinAlignment();
     // bbport diagnosis: BB_TRACE_BUFFERS=<hash> prints the V# of every buffer binding of that
     // shader and the first bytes of guest memory behind it (first 6 draws).
@@ -4148,7 +4130,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                     buffer_cache.ForceUpload(vsharp.base_address, size);
                 }
                 const auto [buffer, offset] = buffer_cache.ObtainBuffer(
-                    vsharp.base_address, size, desc.is_written, desc.is_formatted);
+                    vsharp.base_address, size, desc.is_written, desc.is_formatted,
+                    stream_scene_data && size == vsharp.GetSize());
                 const u64 offset_aligned = Common::AlignDown(offset, alignment);
                 const u64 adjust = offset - offset_aligned;
                 if (adjust % 4 != 0) {

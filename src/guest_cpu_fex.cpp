@@ -670,6 +670,12 @@ int guest_context_set(const GuestContext* in) {
   return 1;
 }
 
+uint64_t guest_cpu_fault_rip(uintptr_t host_pc) {
+  HostThread& t = t_host;
+  if (!t.fex || !g_context->IsAddressInCodeBuffer(t.fex, host_pc)) return 0;
+  return g_context->RestoreRIPFromHostPC(t.fex, host_pc);
+}
+
 int guest_cpu_describe_thread(char* out, size_t size) {
   HostThread& t = t_host;
   if (!t.fex) return 0;
