@@ -18,6 +18,10 @@
 #include "guest_cpu_native.h"
 #include "guest_cpu.h"
 
+#if defined(__ANDROID__) && defined(__aarch64__)
+#include "spider_cpu_wait.h"
+#endif
+
 #include <dlfcn.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -732,10 +736,17 @@ uint64_t UnitEnd(uint64_t i) {
 
 #include "guest_cpu_aot_hooks.inc"  // patch variants and native hook slots (docs/RECOMP_ABI.md)
 
+#if defined(__ANDROID__) && defined(__aarch64__)
+#include "guest_cpu_spider_wait.inc"
+#endif
+
 void MarkDirty(uintptr_t address, size_t size) {
     if (!E.on || !E.base || !size || address + size <= E.base || address >= E.base + E.size) return;
     const uint64_t lo = std::max<uintptr_t>(address, E.base) - E.base;
     const uint64_t hi = std::min<uintptr_t>(address + size, E.base + E.size) - E.base;
+#if defined(__ANDROID__) && defined(__aarch64__)
+    SpiderWait::CodeChanged(lo, hi);
+#endif
     std::lock_guard<std::mutex> guard(E.lock);
     for (auto& part : parts)
         if (lo < part.function.end && hi > part.function.start)
@@ -965,6 +976,9 @@ void PrepareImage() {
         for (uint64_t i : bad_units) std::printf("AOT:   patched unit +%#llx\n", (unsigned long long)E.units[i].vaddr);
     ValidateSpiderLibc();
     LoadParts();
+#if defined(__ANDROID__) && defined(__aarch64__)
+    SpiderWait::Install();
+#endif
     E.ready = true;
 }
 
@@ -1109,7 +1123,22 @@ BBR_EXPORT void spider_aot_register_libc(uint64_t offset, uint64_t size) {
     }
 }
 
+#if defined(__ANDROID__) && defined(__aarch64__)
+BBR_EXPORT void spider_aot_register_readable_segment(uint64_t offset, uint64_t size) {
+    if (offset < E.size && size <= E.size - offset) {
+        SpiderWait::readable_segments.emplace_back(offset, offset + size);
+    }
+}
+
+BBR_EXPORT void spider_aot_cond_signaled(const void* cond) {
+    SpiderWait::CondSignaled(reinterpret_cast<uintptr_t>(cond));
+}
+#endif
+
 BBR_EXPORT void bbr_dirty_entry(GuestState* s, uint64_t vaddr) {
+#if defined(__ANDROID__) && defined(__aarch64__)
+    if (SpiderWait::PauseIfKnown(s, vaddr)) return;
+#endif
     if (RunSpiderLibc(s, vaddr)) return;
     if (UnitFn variant = VariantRedirect(vaddr)) { variant(s); return; }  // a patch variant of this unit is active (guest_cpu_aot_hooks.inc)
     if (PartEntry(s, E.base + vaddr, true)) return;
