@@ -30,6 +30,7 @@
 #include "bbport_write_log.h"
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/amdgpu/pm4_stream.h"
+#include "video_core/amdgpu/submit_policy.h"
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
@@ -336,6 +337,7 @@ u32 MidFrameFlushInterval() {
 struct AdaptiveFlush {
     bool on = false;
     u64 low = 1, high = 3;
+    u32 minimum = 1;
 };
 const AdaptiveFlush& AdaptiveFlushSettings() {
     static const AdaptiveFlush settings = [] {
@@ -345,6 +347,9 @@ const AdaptiveFlush& AdaptiveFlushSettings() {
             s.low = std::strtoull(env, &end, 10);
             s.high = *end == ',' ? std::strtoull(end + 1, nullptr, 10) : s.low + 2;
             s.on = s.high > s.low;
+        }
+        if (const char* env = std::getenv("BB_ADAPTIVE_FLUSH_MIN")) {
+            s.minimum = std::clamp<u32>(static_cast<u32>(std::strtoul(env, nullptr, 10)), 1, 64);
         }
         return s;
     }();
@@ -443,15 +448,19 @@ void Liverpool::Process(std::stop_token stoken) {
                     ++submits_since_flush;
                     bool flush = submits_since_flush >= interval;
                     if (const auto& adaptive = AdaptiveFlushSettings(); adaptive.on) {
-                        const u64 pending = rasterizer->PendingSubmissions();
-                        if (pending <= adaptive.low) {
-                            flush = true;
-                        } else if (pending >= adaptive.high && submits_since_flush < 2 * interval) {
+                        // Do not poll the Vulkan timeline before the minimum batch.
+                        // The upper bound guarantees forward progress even when the GPU is busy.
+                        if (submits_since_flush < adaptive.minimum) {
                             flush = false;
+                        } else {
+                            const u64 pending = rasterizer->PendingSubmissions();
+                            flush = EldenSubmit::ShouldFlush(submits_since_flush, interval,
+                                adaptive.minimum, pending, adaptive.low, adaptive.high);
                         }
                     }
                     if (flush) {
                         submits_since_flush = 0;
+                        BbStats::midframe_flushes.fetch_add(1, std::memory_order_relaxed);
                         const u8 unused = 0;
                         rasterizer->RunInOrder(&RunMidFrameFlush, &unused, sizeof(unused));
                     }

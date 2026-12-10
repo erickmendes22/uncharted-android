@@ -482,8 +482,8 @@ void VideoOutDriver::Flip(const Request& req) {
                         frames ? double(BbStats::scene_draws.exchange(0)) / frames : 0.0);
             // These are window totals divided by presented frames, not per-thread critical-path sums.
             // Nested timers overlap. Cumulative counters remain available to other reporters.
-            static u64 previous[20]{};
-            const u64 values[20] = {
+            static u64 previous[21]{};
+            const u64 values[21] = {
                 BbStats::t_protect.load(), BbStats::t_write_faults.load(), BbStats::t_read_faults.load(),
                 BbStats::t_resident.load(), BbStats::t_sparse_alloc.load(), BbStats::t_refresh.load(),
                 BbStats::t_bind_resources.load(), BbStats::t_bind_buffers.load(),
@@ -492,19 +492,19 @@ void VideoOutDriver::Flip(const Request& req) {
                 BbStats::find_image_hits.load(), BbStats::find_image_misses.load(),
                 BbStats::scatter_ranges.load(), BbStats::scatter_saved.load(),
                 BbStats::scatter_candidates.load(), BbStats::scatter_eligible.load(),
-                BbStats::scene_stream_size.load()
+                BbStats::scene_stream_size.load(), BbStats::midframe_flushes.load()
             };
-            double delta[20]{};
-            for (u32 i=0; i<20; ++i) {
+            double delta[21]{};
+            for (u32 i=0; i<21; ++i) {
                 delta[i] = double(values[i] - previous[i]) / frames;
                 previous[i] = values[i];
             }
             std::printf("Elden costs per presented frame (thread-ms, nested): protect %.3f (%0.1f calls), write fault %.3f, read fault %.3f, resident %.3f (allocate %.3f), refresh %.3f, bind %.3f (buffers %.3f, textures %.3f)\n",
                 delta[0]/1e6,delta[9],delta[1]/1e6,delta[2]/1e6,delta[3]/1e6,delta[4]/1e6,
                 delta[5]/1e6,delta[6]/1e6,delta[7]/1e6,delta[8]/1e6);
-            std::printf("Elden work per presented frame: residency %.2f requests -> %.2f allocs, %.2f KiB bound; image cache %.1f hits / %.1f misses; scatter %.1f ranges, %.1f saved, %.1f candidates / %.1f eligible; scene stream %.1f KiB\n",
+            std::printf("Elden work per presented frame: residency %.2f requests -> %.2f allocs, %.2f KiB bound; image cache %.1f hits / %.1f misses; scatter %.1f ranges, %.1f saved, %.1f candidates / %.1f eligible; scene stream %.1f KiB; midframe flush %.2f\n",
                 delta[10],delta[11],delta[12]/1024,delta[13],delta[14],delta[15],delta[16],
-                delta[17],delta[18],delta[19]/1024);
+                delta[17],delta[18],delta[19]/1024,delta[20]);
             // Frame pacing: spread of the guest flip intervals (judder that the mean hides).
             if (intervals.size() > 2) {
                 std::vector<double> sorted = intervals;

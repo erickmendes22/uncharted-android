@@ -121,7 +121,7 @@ inline bool Enabled() {
 inline std::atomic<std::uint64_t> arena_requests{0}, arena_bound_bytes{0}, t_sparse_alloc{0},
     t_bind_resources{0}, t_bind_buffers{0}, t_bind_textures{0},
     find_image_hits{0}, find_image_misses{0}, scatter_ranges{0}, scatter_saved{0},
-    scatter_candidates{0}, scatter_eligible{0}, scene_stream_count{0}, scene_stream_size{0};
+    scatter_candidates{0}, scatter_eligible{0}, scene_stream_count{0}, scene_stream_size{0}, midframe_flushes{0};
 struct Timer {
     std::atomic<std::uint64_t>& total;
     std::chrono::steady_clock::time_point start =
