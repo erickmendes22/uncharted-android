@@ -103,6 +103,42 @@ jobs:
             -Igpu/third_party/magic_enum/include -Igpu/third_party/half/include \
             tests/test_texture_binding_memo.cpp -o "$RUNNER_TEMP/texture-binding-memo-test"
           "$RUNNER_TEMP/texture-binding-memo-test"
+      - name: Validate tracker protection faults and lock diagnostics
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-error=sign-compare \
+            -DFMT_HEADER_ONLY -pthread -Igpu/shim -Igpu/shadps4 \
+            -isystem "$WORK/deps/prefix/include" tests/test_tracker_contention.cpp \
+            gpu/shadps4/common/spin_lock.cpp -o "$RUNNER_TEMP/tracker-contention-test"
+          BB_FRAME_STATS=0 BB_TRACKER_LOCK_STATS=0 "$RUNNER_TEMP/tracker-contention-test"
+          BB_FRAME_STATS=1 BB_TRACKER_LOCK_STATS=0 "$RUNNER_TEMP/tracker-contention-test"
+          BB_FRAME_STATS=1 BB_TRACKER_LOCK_STATS=1 "$RUNNER_TEMP/tracker-contention-test"
+      - name: Validate image lookup order and registry invalidation
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unknown-pragmas \
+            -Igpu/shim -Igpu/shadps4 -isystem "$WORK/deps/prefix/include" \
+            tests/test_image_lookup.cpp \
+            gpu/shadps4/video_core/texture_cache/host_compatibility.cpp \
+            -o "$RUNNER_TEMP/image-lookup-test"
+          BB_FRAME_STATS=0 "$RUNNER_TEMP/image-lookup-test"
+          BB_FRAME_STATS=1 "$RUNNER_TEMP/image-lookup-test"
+      - name: Validate immutable image descriptor decoding
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -ffunction-sections -fdata-sections -DFMT_HEADER_ONLY \
+            -Wno-unknown-pragmas -Wno-unused-value -Igpu/shim -Igpu/shadps4 \
+            -Igpu/third_party/magic_enum/include -Igpu/third_party/half/include \
+            -Igpu/third_party/sirit/include -Igpu/third_party/sirit/externals/SPIRV-Headers/include \
+            -isystem "$WORK/deps/prefix/include" tests/test_image_desc_cache.cpp \
+            gpu/shadps4/video_core/texture_cache/image_info.cpp \
+            gpu/shadps4/video_core/texture_cache/image_view.cpp \
+            gpu/shadps4/video_core/renderer_vulkan/liverpool_to_vk.cpp \
+            gpu/shadps4/video_core/amdgpu/pixel_format.cpp \
+            gpu/shadps4/video_core/amdgpu/tiling.cpp gpu/shim/common/logging/log.cpp \
+            -Wl,--gc-sections -o "$RUNNER_TEMP/image-desc-cache-test"
+          BB_FRAME_STATS=0 "$RUNNER_TEMP/image-desc-cache-test"
+          BB_FRAME_STATS=1 "$RUNNER_TEMP/image-desc-cache-test"
       - name: Verify texture aliasing and CMask values
         shell: bash
         run: |

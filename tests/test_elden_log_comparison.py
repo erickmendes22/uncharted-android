@@ -73,6 +73,51 @@ class LogComparisonTests(unittest.TestCase):
         self.assertEqual(parsed["profiles"], [])
         self.assertNotIn("gpu_active_ms", parsed["windows"][0])
 
+    def test_elapsed_labels_preserve_old_metrics_and_optional_lock_data(self):
+        legacy = self.parse(window(1200))["windows"][0]
+        text = window(1200).replace("thread-ms", "elapsed-ms")
+        text += ("Elden buffer invalidation lock: 64.0 requests/frame, "
+                 "8.0 contended/frame, 0.125 elapsed-ms/frame waiting\n")
+        text += ("Elden extended T# decode cache: 80.0 hits/frame, "
+                 "20.0 misses/frame (subset of total T#)\n")
+        text += ("Elden CPU execution process: 80.000 on-CPU-ms/frame, 400.0% of one core\n"
+                 "Elden CPU execution stage A: 4.000 on-CPU-ms/frame, 20.0% of one core\n"
+                 "Elden CPU execution stage B: 6.000 on-CPU-ms/frame, 30.0% of one core\n"
+                 "Elden image region lookup (sampled 1/64 misses): 32 samples, "
+                 "8.00 entries/lookup, 2.00 unique overlaps/lookup, 50.0% exact, "
+                 "25.0% aliased exact\n")
+        build_label = "0.9.0 (100900), package example.synthetic"
+        parsed = self.parse("Installed build: " + build_label + "\n" + text)
+        self.assertEqual(parsed["startup"]["installed_build"]["value"], build_label)
+        current = parsed["windows"][0]
+        for key in ("bind_ms", "bind_buffers_ms", "bind_textures_ms", "protect_ms",
+                    "fault_buffer_ms", "gbuffer_binds", "gbuffer_bind_ms"):
+            self.assertEqual(legacy[key], current[key])
+        # Older captures did not measure contention. Missing is not zero.
+        self.assertNotIn("fault_lock_wait_ms", legacy)
+        self.assertEqual(current["fault_lock_requests"], 64)
+        self.assertEqual(current["fault_lock_contended"], 8)
+        self.assertEqual(current["fault_lock_wait_ms"], .125)
+        self.assertNotIn("process_on_cpu_ms", legacy)
+        self.assertEqual(current["process_on_cpu_ms"], 80)
+        self.assertEqual(current["stage_a_on_cpu_ms"], 4)
+        self.assertEqual(current["stage_b_on_cpu_ms"], 6)
+        self.assertEqual(current["process_single_core_pct"], 400)
+        self.assertEqual(current["region_samples"], 32)
+        self.assertEqual(current["region_overlaps_per_lookup"], 2)
+        self.assertEqual(current["region_aliased_exact_pct"], 25)
+        self.assertEqual(current["decode_extended_hits"], 80)
+        self.assertEqual(current["decode_extended_misses"], 20)
+        self.assertNotIn("decode_extended_hits", legacy)
+        # Optional metrics are summarized only when both captures measured them.
+        mixed = comparison.summarize([{"old": legacy, "new": current}])
+        self.assertNotIn("fault_lock_wait_ms", mixed)
+        self.assertNotIn("process_on_cpu_ms", mixed)
+        measured = comparison.summarize([{"old": current, "new": current}])
+        self.assertEqual(measured["fault_lock_wait_ms"]["n"], 1)
+        self.assertEqual(measured["stage_b_on_cpu_ms"]["paired_median_delta"], 0)
+        self.assertEqual(measured["region_overlaps_per_lookup"]["old_median"], 2)
+
     @staticmethod
     def record(line, draws, epoch=1, fps=50):
         return {"line": line, "index": line, "run": 1, "scene_epoch": epoch, "fps": fps,
