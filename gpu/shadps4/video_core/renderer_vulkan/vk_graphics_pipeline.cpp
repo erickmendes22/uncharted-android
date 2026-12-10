@@ -482,6 +482,23 @@ GraphicsPipeline::GraphicsPipeline(
     ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create graphics pipeline: {}",
                vk::to_string(pipeline_result));
     pipeline = std::move(pipe);
+    if (elden_gbuffer && fragment) {
+        const u32 hash = u32(fragment->pgm_hash);
+        if (hash == 0x9c0e8998 || hash == 0x455f6cb8 || hash == 0xb572822e ||
+            hash == 0x7910cdc9 || hash == 0x8fb80459) {
+            static std::atomic<unsigned> shader_reports{};
+            if (shader_reports.fetch_add(1, std::memory_order_relaxed) < 48) {
+                std::printf("Elden shader workload ps %08x: VRS=%d discard=%d sampleIndex=%d sampleMaskIn=%d depthOut=%d stencilOut=%d sampleMaskOut=%d buffers=%zu images=%zu samplers=%zu storageImages=%d gather=%d query=%d blend=%d\n",
+                    hash,int(use_vrs),int(fragment->has_discard),int(fragment->loads.GetAny(Attribute::SampleIndex)),
+                    int(fragment->loads.GetAny(Attribute::SampleMask)),int(fragment->stores.GetAny(Attribute::Depth)),
+                    int(fragment->stores.GetAny(Attribute::StencilRef)),int(fragment->stores.GetAny(Attribute::SampleMask)),
+                    fragment->buffers.size(),fragment->images.size(),fragment->samplers.size(),
+                    int(fragment->has_storage_images),int(fragment->has_image_gather),int(fragment->has_image_query),
+                    int(std::ranges::any_of(std::span{attachments}.first(key.num_color_attachments),
+                        &vk::PipelineColorBlendAttachmentState::blendEnable)));
+            }
+        }
+    }
     if (use_vrs) {
         static std::atomic<unsigned> reports{};
         if (reports.fetch_add(1, std::memory_order_relaxed) < 4) {

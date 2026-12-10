@@ -880,10 +880,15 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             scene_stream_bytes = 0;
         }
     }
-    const bool large_scene_stream =
-        stream_scene_data && !is_written && size > STREAM_THRESHOLD && size <= 64_KB &&
-        EldenPerf::FitsSceneStream(scene_stream_bytes, size) &&
+    const bool scene_candidate = stream_scene_data && !is_written &&
+        size > STREAM_THRESHOLD && size <= 64_KB;
+    const bool budget_ok = EldenPerf::FitsSceneStream(scene_stream_bytes, size);
+    const bool large_scene_stream = scene_candidate && budget_ok &&
         IsRegionCpuModified(device_addr, size);
+    if (scene_candidate && !budget_ok && IsRegionCpuModified(device_addr,size)) {
+        BbStats::scene_stream_budget_denied.fetch_add(1,std::memory_order_relaxed);
+        BbStats::scene_stream_budget_bytes.fetch_add(size,std::memory_order_relaxed);
+    }
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
     if (!is_written && (size <= STREAM_THRESHOLD || large_scene_stream) &&
         !IsRegionGpuModified(device_addr, size) &&

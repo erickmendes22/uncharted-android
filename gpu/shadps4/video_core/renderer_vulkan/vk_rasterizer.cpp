@@ -3253,7 +3253,6 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, bool direct_compute) {
              : BbStats::CpuLoad::OtherGraphics;
     }
     BbStats::WorkloadTimer binding_timer{load, elden_profile};
-    BbStats::Timer binding_total{BbStats::t_bind_resources};
     if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
         IsComputeImageClear(pipeline)) {
         return false;
