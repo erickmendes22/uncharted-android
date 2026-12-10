@@ -207,57 +207,51 @@ struct PageManager::Impl {
         size_t base_page = (base_addr >> PM_PAGE_BITS);
         ASSERT(base_page % PAGES_PER_LOCK == 0);
         std::scoped_lock lk(locks[base_page / PAGES_PER_LOCK]);
-        auto perms = cached_pages[base_page + start_range.first].Perms();
-        u64 range_begin = 0;
-        u64 range_bytes = 0;
-        u64 potential_range_bytes = 0;
+        auto perms = Core::MemoryPermission::None;
+        size_t range_begin = 0;
+        size_t range_end = 0;
 
         const auto release_pending = [&] {
-            if (range_bytes > 0) {
+            if (range_end != 0) {
                 RENDERER_TRACE;
-                // Perform pending (un)protect action
-                Protect((range_begin << PM_PAGE_BITS), range_bytes, perms);
-                range_bytes = 0;
-                potential_range_bytes = 0;
+                Protect((base_page + range_begin) << PM_PAGE_BITS,
+                        (range_end - range_begin) << PM_PAGE_BITS, perms);
+                range_end = 0;
             }
         };
 
-        // Iterate pages
-        for (size_t page = start_range.first; page < end_range.second; ++page) {
-            PageState& state = cached_pages[base_page + page];
-            const bool update = mask.Get(page);
-
-            // Apply the change to the page state
-            const u8 new_count =
-                update ? state.AddDelta<track ? 1 : -1, is_read>() : state.AddDelta<0, is_read>();
-
-            if (auto new_perms = state.Perms(); new_perms != perms) [[unlikely]] {
-                // If the protection changed add pending (un)protect action
-                release_pending();
-                perms = new_perms;
-            } else if (range_bytes != 0) {
-                // If the protection did not change, extend the potential range
-                potential_range_bytes += PM_PAGE_SIZE;
-            }
-
-            // If the page is not being updated, skip it
-            if (!update) {
-                continue;
-            }
-
-            // If the page must be (un)protected
-            if ((new_count == 0 && !track) || (new_count == 1 && track)) {
-                if (range_bytes == 0) {
-                    // Start a new potential range
-                    range_begin = base_page + page;
-                    potential_range_bytes = PM_PAGE_SIZE;
+        // An unchanged gap only matters if it might join two protection calls.
+        // Keep that coalescing when every page in the gap has the same permissions.
+        size_t previous_end = start_range.first;
+        const auto* pages = cached_pages.data() + base_page;
+        for (const auto& [begin, end] : mask) {
+            if (range_end != 0) {
+                bool mixed = false;
+                for (size_t gap = previous_end; gap < begin; ++gap) {
+                    mixed |= pages[gap].Perms() != perms;
                 }
-                // Extend current rango up to potential range
-                range_bytes = potential_range_bytes;
+                if (mixed) {
+                    release_pending();
+                }
             }
+            for (size_t page = begin; page < end; ++page) {
+                auto& state = cached_pages[base_page + page];
+                const u8 new_count = state.AddDelta<track ? 1 : -1, is_read>();
+                const auto new_perms = state.Perms();
+                if (range_end != 0 && new_perms != perms) {
+                    release_pending();
+                }
+                if (new_count == (track ? 1 : 0)) {
+                    if (range_end == 0) {
+                        range_begin = page;
+                        perms = new_perms;
+                    }
+                    range_end = page + 1;
+                }
+            }
+            previous_end = end;
         }
 
-        // Add pending (un)protect action
         release_pending();
     }
 
