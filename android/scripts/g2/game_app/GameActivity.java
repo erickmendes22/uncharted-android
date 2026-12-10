@@ -184,6 +184,7 @@ public class GameActivity extends SDLActivity {
             if (this instanceof Aot) {
                 Os.setenv("BB_AOT", SpiderAot.library(this).getAbsolutePath(), true);
                 Os.setenv("BB_AOT_MISS_LOG", SpiderAot.missLog(this).getAbsolutePath(), true);
+                Os.setenv("BB_AOT_PARTS", SpiderAot.repairPath(this), true);
                 Os.setenv("BB_READBACK_LINEAR", "1", true);
             }
             Os.setenv("BB_LANGUAGE",Integer.toString(GameLanguage.id(AppLanguage.code(),android.content.res.Resources.getSystem().getConfiguration().getLocales().get(0))),true);

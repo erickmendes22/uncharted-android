@@ -12,6 +12,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/time.h>
+#include <sys/stat.h>
 #if defined(__x86_64__)
 #include <x86intrin.h>
 static inline uint64_t host_tsc(void) { return __rdtsc(); }
@@ -333,7 +334,26 @@ static ABI uint32_t address_sanitizer_enabled(void) { return 0; }
 /* Guest memory and graphics use the base PS4 hardware profile. */
 static ABI int32_t is_neo_mode(void) { return 0; }
 
+/* Optional game PRXs are probed through the guest filesystem. This runtime
+ * links its supported modules at boot, so there is no handle for a new PRX. */
+static ABI int32_t load_start_module(const char *name,uint64_t args,const void *argp,
+                                      uint32_t flags,const void *options,int32_t *result) {
+    (void)args; (void)argp; (void)result;
+    if (!name) return ERR(14);
+    if (flags || options || !*name) return ERR(22);
+    char path[1024];
+    if (strnlen(name,sizeof(path))==sizeof(path)) return ERR(63);
+    int error=runtime_file_translate(name,path,sizeof(path));
+    if (error) return ERR(runtime_guest_errno(error));
+    struct stat info;
+    if (stat(path,&info)) return ERR(runtime_guest_errno(errno));
+    if (!S_ISREG(info.st_mode)) return ERR(8);
+    fprintf(stderr,"Runtime: dynamic PRX unavailable: %s\n",name);
+    return ERR(78);
+}
+
 static const RuntimeExport exports[]={
+    {"sceKernelLoadStartModule",load_start_module},
     {"sceKernelGetSanitizerMallocReplaceExternal",sanitizer_external_allocator},
     {"sceKernelGetSanitizerNewReplaceExternal",sanitizer_external_allocator},
     {"sceKernelIsAddressSanitizerEnabled",address_sanitizer_enabled},
