@@ -40,6 +40,20 @@ int main() {
     static_assert(IsLinearU32Word(0x28024004)); // memory type does not change linear access
     static_assert(!IsLinearU32Word(0x00824004)); // ADD_TID changes address calculation
     static_assert(!IsLinearU32Word(0x40024004)); // not a buffer
+    constexpr std::array<u32, 4> params{0x70000000, 0x00040010, 201, 0x24004};
+    constexpr std::array<u32, 4> src{0x71000000, 0x00040010, 13176, 0x24004};
+    constexpr std::array<u32, 4> dst{0x861ab340, 0x00040010, 473497667, 0x24004};
+    constexpr std::array<BoundDescriptor, 3> usage_order{{
+        {params, true, false}, {src, true, false}, {dst, true, true},
+    }};
+    constexpr std::array<BoundDescriptor, 4> sgpr_order{{
+        {src, true, false}, {params, true, false}, {{}, false, false}, {dst, true, true},
+    }};
+    static_assert(FindSlot(usage_order, params, false) == 0);
+    static_assert(FindSlot(usage_order, dst, true) == 2);
+    static_assert(FindSlot(sgpr_order, params, false) == 1);
+    static_assert(FindSlot(sgpr_order, dst, true) == 3);
+    static_assert(FindSlot(usage_order, params, true) == InvalidSlot);
     static_assert(FitsParameterWindow(0, 199, 201));
     static_assert(!FitsParameterWindow(1, 199, 201));
     static_assert(!FitsParameterWindow(0xffffffffu, 199, 201));

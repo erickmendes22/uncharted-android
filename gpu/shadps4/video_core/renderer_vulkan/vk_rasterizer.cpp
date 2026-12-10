@@ -3081,8 +3081,10 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, bool direct_compute) {
                               stage->samplers.size());
             stage->PushUd(binding, push_data);
             const PreparedStage* prepared = FindPreparedStage(*stage);
-            const u32 copy_records = direct_compute ? BoundEldenCopyDestination(*stage, prepared) : 0;
-            BindBuffers(*stage, prepared, binding, push_data, set_write_index, copy_records);
+            u32 copy_slot = EldenCopy::InvalidSlot;
+            const u32 copy_records = direct_compute
+                ? BoundEldenCopyDestination(*stage, prepared, copy_slot) : 0;
+            BindBuffers(*stage, prepared, binding, push_data, set_write_index, copy_records, copy_slot);
             BindTextures(*stage, prepared, binding, set_write_index, needs_barrier);
             uses_dma |= stage->uses_dma;
         }
@@ -3575,15 +3577,9 @@ VAddr WatchedGpuWrite() {
 } // namespace
 
 u32 Rasterizer::BoundEldenCopyDestination(const Shader::Info& stage,
-                                         const PreparedStage* prepared) {
+                                         const PreparedStage* prepared, u32& destination_slot) {
     if (stage.pgm_hash != EldenCopy::ShaderHash || !BbSettings::Get().elden_ring ||
-        stage.buffers.size() != 3) {
-        return 0;
-    }
-    const auto& parameters = stage.buffers[EldenCopy::ParameterSlot];
-    const auto& destination = stage.buffers[EldenCopy::DestinationSlot];
-    if (parameters.IsSpecial() || !parameters.is_formatted || parameters.is_written ||
-        destination.IsSpecial() || !destination.is_formatted || !destination.is_written) {
+        stage.buffers.size() > Shader::NUM_BUFFERS) {
         return 0;
     }
     const auto& cs = CsRegs();
@@ -3592,10 +3588,29 @@ u32 Rasterizer::BoundEldenCopyDestination(const Shader::Info& stage,
         cs.start_z || !cs.dim_x || !cs.dim_y || !cs.dim_z) {
         return 0;
     }
-    const auto input = prepared ? prepared->buffer_sharps[EldenCopy::ParameterSlot]
-                                : parameters.GetSharp(stage);
-    const auto output = prepared ? prepared->buffer_sharps[EldenCopy::DestinationSlot]
-                                 : destination.GetSharp(stage);
+    const auto user_data = stage.UserData();
+    if (user_data.size() < 12) return 0;
+    std::array<u32, 4> parameter_words{}, destination_words{};
+    std::copy_n(user_data.begin() + EldenCopy::ParameterSgpr, 4, parameter_words.begin());
+    std::copy_n(user_data.begin() + EldenCopy::DestinationSgpr, 4, destination_words.begin());
+    std::array<EldenCopy::BoundDescriptor, Shader::NUM_BUFFERS> bindings{};
+    for (u32 index = 0; index < stage.buffers.size(); ++index) {
+        const auto& resource = stage.buffers[index];
+        if (resource.IsSpecial() || !resource.is_formatted) continue;
+        const auto sharp = prepared ? prepared->buffer_sharps[index] : resource.GetSharp(stage);
+        bindings[index] = {std::bit_cast<std::array<u32, 4>>(sharp), true, resource.is_written};
+    }
+    const auto active = std::span{bindings}.first(stage.buffers.size());
+    const u32 parameter_slot = EldenCopy::FindSlot(active, parameter_words, false);
+    destination_slot = EldenCopy::FindSlot(active, destination_words, true);
+    if (parameter_slot == EldenCopy::InvalidSlot || destination_slot == EldenCopy::InvalidSlot) {
+        static unsigned reports = 0;
+        if (reports++ < 8) std::printf("Elden copy: SGPR descriptor match failed, params=%u dst=%u\n",
+                                      parameter_slot, destination_slot);
+        return 0;
+    }
+    const auto input = std::bit_cast<AmdGpu::Buffer>(bindings[parameter_slot].words);
+    const auto output = std::bit_cast<AmdGpu::Buffer>(bindings[destination_slot].words);
     const auto is_linear_u32 = [](const AmdGpu::Buffer& buffer) {
         return buffer.GetStride() == sizeof(u32) && !buffer.swizzle_enable &&
                !buffer.cache_swizzle && buffer.base_address && !(buffer.base_address & 3) &&
@@ -3633,7 +3648,7 @@ u32 Rasterizer::BoundEldenCopyDestination(const Shader::Info& stage,
     // the guest page's later GPU ownership. A page-wide flag alone is not proof
     // that these parameter bytes were written by a preceding GPU command.
     if (const auto* ring = num_ring_stages
-                               ? FindRingBinding(stage, EldenCopy::ParameterSlot) : nullptr) {
+                               ? FindRingBinding(stage, parameter_slot) : nullptr) {
         if (ring->address != input.base_address || u64(first) * sizeof(u32) + bytes > ring->size) {
             return 0;
         }
@@ -3672,17 +3687,18 @@ u32 Rasterizer::BoundEldenCopyDestination(const Shader::Info& stage,
     auto& reported = groups >= 128 ? large_reports : small_reports;
     if (reported < 12) {
         ++reported;
-        std::printf("Elden copy a3dcd95b: dst=%#llx bytes=%llu -> %llu, groups=%u, source=%s\n",
+        std::printf("Elden copy a3dcd95b: dst=%#llx bytes=%llu -> %llu, groups=%u, source=%s, slots=%u/%u\n",
                     static_cast<unsigned long long>(output.base_address),
                     static_cast<unsigned long long>(u64(output.num_records) * sizeof(u32)),
-                    static_cast<unsigned long long>(u64(records) * sizeof(u32)), groups, source);
+                    static_cast<unsigned long long>(u64(records) * sizeof(u32)), groups, source,
+                    parameter_slot, destination_slot);
     }
     return records;
 }
 
 void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* prepared,
                              Shader::Backend::Bindings& binding,
-                             Shader::PushData& push_data, u32& write_index, u32 copy_records) {
+                             Shader::PushData& push_data, u32& write_index, u32 copy_records, u32 copy_slot) {
     const u64 alignment = instance.StorageMinAlignment();
     // bbport diagnosis: BB_TRACE_BUFFERS=<hash> prints the V# of every buffer binding of that
     // shader and the first bytes of guest memory behind it (first 6 draws).
@@ -3821,7 +3837,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
         } else {
             auto vsharp =
                 prepared ? prepared->buffer_sharps[buffer_index] : desc.GetSharp(stage);
-            if (copy_records && buffer_index == EldenCopy::DestinationSlot) {
+            if (copy_records && buffer_index == copy_slot) {
                 vsharp.num_records = copy_records;
             }
             if (vsharp.GetSize() == 864 && gbuffer_draw &&
@@ -3851,7 +3867,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             } else {
                 const u64 size = memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
                 if (BbSettings::Get().elden_ring && stage.pgm_hash == EldenCopy::ShaderHash &&
-                    buffer_index == EldenCopy::DestinationSlot && size >= 256ull * 1024 * 1024) {
+                    desc.is_written && size >= 256ull * 1024 * 1024) {
                     static unsigned remaining_reports = 0;
                     if (remaining_reports++ < 16) {
                         std::printf("Elden copy oversized fallback: groups=%u dst=%#llx bytes=%llu raw=%#x\n",

@@ -17,9 +17,30 @@ constexpr std::array<u32, 20> ShaderCode{
     0xe0002000, 0x80000202, 0xd2ba0000, 0x04010101, 0xd1a80000,
     0x0002000a, 0xbf8c0f70, 0xe0102000, 0x80020200, 0xbf810000,
 };
-constexpr u32 DestinationSlot = 2;
 constexpr u32 MaxGroups = 4096;
-constexpr u32 ParameterSlot = 1;
+constexpr u32 InvalidSlot = ~0u;
+constexpr u32 ParameterSgpr = 4; // BUFFER_LOAD_FORMAT_XYZ: s[4:7]
+constexpr u32 DestinationSgpr = 8; // BUFFER_STORE_FORMAT_X: s[8:11]
+
+struct BoundDescriptor {
+    std::array<u32, 4> words{};
+    bool valid{};
+    bool written{};
+};
+
+// The recompiler may number the two read descriptors in instruction-use order,
+// not SGPR order. Match the descriptor actually used by the known shader.
+constexpr u32 FindSlot(std::span<const BoundDescriptor> bindings,
+                       const std::array<u32, 4>& expected, bool written) {
+    u32 result = InvalidSlot;
+    for (u32 i = 0; i < bindings.size(); ++i) {
+        if (!bindings[i].valid || bindings[i].written != written ||
+            bindings[i].words != expected) continue;
+        if (result != InvalidSlot) return InvalidSlot;
+        result = i;
+    }
+    return result;
+}
 
 // V# fields used by BUFFER_LOAD_FORMAT_X/XYZ and BUFFER_STORE_FORMAT_X.
 // Memory type and inactive swizzle/element/index fields do not change a linear
