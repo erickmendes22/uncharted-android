@@ -6,17 +6,27 @@
 
 namespace Vulkan::EldenEffects {
 
-enum class DrawAction { None, SkipVolumeComposite, SkipNoiseFog, ClearFogIntermediate, CopyCurrentHdr };
+enum class DrawAction {
+    None,
+    SkipVolumeComposite,
+    SkipNoiseFog,
+    ClearFogIntermediate,
+    ResolveNoiseFog,
+    CopyCurrentHdr,
+};
 
 constexpr DrawAction Action(u64 vertex, u64 pixel) {
     if (vertex == 0x8af5628d && pixel == 0x44d8355d) {
         return DrawAction::SkipVolumeComposite;
     }
-    if (vertex == 0x94ccd458 && pixel == 0x36431c64) {
+    if (vertex == 0x94ccd458 && (pixel == 0x36431c64 || pixel == 0x00b5045b)) {
         return DrawAction::SkipNoiseFog;
     }
     if (vertex == 0xbb6763bc && pixel == 0x44236b15) {
         return DrawAction::ClearFogIntermediate;
+    }
+    if (vertex == 0xbb6763bc && pixel == 0xc0d21719) {
+        return DrawAction::ResolveNoiseFog;
     }
     if (vertex == 0x37e9fb2c && pixel == 0xb86a58ce) {
         return DrawAction::CopyCurrentHdr;
@@ -26,5 +36,11 @@ constexpr DrawAction Action(u64 vertex, u64 pixel) {
 
 // Slots 4 and 5 of b86a58ce are current scene color and previous accumulation, respectively.
 constexpr u32 CurrentHdrSlot = 4;
+
+// The same PS4 copy program is also dispatched over full-size surfaces.
+// Its 1x1 RG32F output is the exposure result copied to the game's readback allocation.
+constexpr bool IsExposureReadbackDispatch(u64 shader, u32 x, u32 y, u32 z) {
+    return shader == 0x23a45031 && x == 1 && y == 1 && z == 1;
+}
 
 } // namespace Vulkan::EldenEffects

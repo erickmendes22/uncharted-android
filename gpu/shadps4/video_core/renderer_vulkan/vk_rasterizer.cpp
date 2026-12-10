@@ -1833,12 +1833,34 @@ bool Rasterizer::HandleEldenEffects(const GraphicsPipeline* pipeline) {
         return false;
     }
     VideoCore::TextureCache::ImageDesc target{regs.color_buffers[0], CbExtent(0)};
-    const bool clear_fog = action == ClearFogIntermediate;
+    if (target.info.num_samples != 1 || target.info.resources != VideoCore::SubresourceExtent{} ||
+        target.view_info.range != VideoCore::SubresourceRange{}) {
+        return false;
+    }
+    const bool clear_fog = action == ClearFogIntermediate || action == ResolveNoiseFog;
+    if (action == ResolveNoiseFog) {
+        // The upsample has only two depth inputs and the 320x180 or 640x360 fog texture.
+        // The next transparent draw starts from unit transmittance in the half-size target.
+        // The full-size draw blended only the already-disabled fog into the lit scene.
+        if (ps->images.size() != 3) {
+            return false;
+        }
+        const auto input = ps->images[2].GetSharp(*ps);
+        if (!input.Address() || input.GetType() != AmdGpu::ImageType::Color2D ||
+            !IsKnownFormat(input.GetDataFmt(), input.GetNumberFmt()) ||
+            LiverpoolToVK::SurfaceFormat(input.GetDataFmt(), input.GetNumberFmt()) !=
+                vk::Format::eR16G16B16A16Sfloat ||
+            (u32(input.width) + 1) * 2 != target.info.size.width ||
+            (u32(input.height) + 1) * 2 != target.info.size.height) {
+            return false;
+        }
+        if (target.info.pixel_format == vk::Format::eB10G11R11UfloatPack32) {
+            return true;
+        }
+    }
     const auto format = clear_fog ? vk::Format::eR16G16B16A16Sfloat
                                   : vk::Format::eB10G11R11UfloatPack32;
-    if (target.info.pixel_format != format || target.info.num_samples != 1 ||
-        target.info.resources != VideoCore::SubresourceExtent{} ||
-        target.view_info.range != VideoCore::SubresourceRange{}) {
+    if (target.info.pixel_format != format) {
         return false;
     }
 
@@ -3891,6 +3913,12 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
         const RingBinding* ring = num_ring_stages ? FindRingBinding(stage, buffer_index) : nullptr;
         if (ring) {
             // Copied by the GPU command thread into the constant ring (read-only).
+            if (!desc.IsSpecial() && FrameCapture::RecordingNow() &&
+                (stage.pgm_hash == 0xe09fa4e6 || stage.pgm_hash == 0xd2375388 ||
+                 stage.pgm_hash == 0xc51e2e1e) && BbSettings::Get().elden_ring) {
+                FrameCapture::Buffer(stage.pgm_hash, binding.buffer, ring->address,
+                                     constant_ring->Data(ring->offset), ring->size);
+            }
             static const bool ring_check = std::getenv("BB_RING_CHECK") != nullptr;
             if (ring_check && !desc.IsSpecial() && memory->IsValidGpuMapping(ring->address, 0)) {
                 const u8* copied = constant_ring->Data(ring->offset);
@@ -4438,6 +4466,14 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 image_id, desc, memo_entry && !BbSettings::Get().elden_ring
                                     ? &memo_entry->view_memo : nullptr, !on_helper);
             const auto binding = image.binding;
+            if (is_storage && BbSettings::Get().elden_ring && stage.pgm_hash == 0x23a45031 &&
+                stage.sw_stage == Shader::SwStage::Compute) {
+                const auto& cs = CsRegs();
+                if (EldenEffects::IsExposureReadbackDispatch(stage.pgm_hash,
+                                                             cs.dim_x, cs.dim_y, cs.dim_z)) {
+                    texture_cache.QueueExposureReadback(image_id);
+                }
+            }
             if (FrameCapture::RecordingNow()) {
                 FrameCapture::Binding(stage.pgm_hash, binding_index, desc.info, image.info, image_view.info);
                 // Bounded GPU readback of intermediate color resources before shader consumption.
@@ -4449,13 +4485,16 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                     ? (actual_format == vk::Format::eD16Unorm || actual_format == vk::Format::eD16UnormS8Uint ? 2u : 4u)
                     : info.num_bits / 8;
                 const u32 mip = image_view.info.range.base.level;
+                const bool exposure_input = BbSettings::Get().elden_ring &&
+                    stage.pgm_hash == 0xd2375388;
                 if (!is_storage && !binding.is_target && !binding.force_general && image.SafeToDownload() &&
                     !info.props.is_block && info.num_samples == 1 && texel_bytes >= 1 &&
                     texel_bytes <= 16 && (!depth || LiverpoolToVK::IsFormatDepthCompatible(image_view.info.format)) &&
                     mip < info.resources.levels && image_view.info.range.base.layer == 0 &&
                     FrameCapture::ClaimReadback(info.guest_address,
-                        (u64(info.pixel_format) << 32) | (u64(info.type) << 16) | mip,
-                        depth || info.props.is_volume || info.size.height == 1)) {
+                        (u64(info.pixel_format) << 32) | (u64(info.type) << 16) | mip |
+                            (exposure_input ? u64{1} << 63 : 0),
+                        depth || info.props.is_volume || info.size.height == 1 || exposure_input)) {
                     const u32 width = std::max(info.size.width >> mip, 1u);
                     const u32 height = std::max(info.size.height >> mip, 1u);
                     const u32 slices = info.props.is_volume ? std::max(info.size.depth >> mip, 1u) : 1u;
