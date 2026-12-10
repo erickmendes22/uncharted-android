@@ -1,6 +1,10 @@
 // bbport: optimizations that can be switched off while the game runs (BB_TOGGLE_FILE,
 // see runtime_memory.c), to find which one changes rendering without restarting.
 #pragma once
+
+#if defined(__linux__)
+#include <time.h>
+#endif
 #include <atomic>
 #include <array>
 #include <csetjmp>
@@ -148,6 +152,10 @@ inline std::atomic<std::uint64_t> desc_decode_hits{0}, desc_decode_misses{0},
     fault_windows_combined{0}, t_fault_drain{0}, t_fault_buffer{0}, t_fault_texture{0},
     fault_samples_dropped{0}, scene_stream_budget_denied{0}, scene_stream_budget_bytes{0};
 inline std::atomic<std::uint64_t> desc_decode_extended_hits{0}, desc_decode_extended_misses{0};
+inline std::atomic<std::uint64_t> descriptor_deferred_calls{0}, descriptor_deferred_writes{0},
+    descriptor_deferred_bytes{0}, descriptor_deferred_payloads{0}, descriptor_direct_calls{0},
+    descriptor_set_calls{0}, descriptor_pack_fallbacks{0};
+inline std::atomic<std::uint64_t> depth_store_none_passes{0}, depth_sampled_readonly_draws{0};
 // Invalidation scopes include time waiting for the buffer region lock. Keep it
 // visible separately; steady_clock timers measure elapsed time, not CPU time.
 inline std::atomic<std::uint64_t> fault_buffer_lock_calls{0}, fault_buffer_lock_waits{0},
@@ -211,6 +219,42 @@ inline std::atomic<std::uint64_t> reduced_draws{0}, scene_draws{0};
 /// for host copies before a submission or fence, and for GPU ticks.
 inline std::atomic<std::uint64_t> sync_recording_ns{0}, host_copies_wait_ns{0}, tick_wait_ns{0},
     copy_threads_wait_ns{0}, host_copy_waits{0};
+struct CompletionWaitMetrics {
+    std::atomic<std::uint64_t> calls{0}, wall_ns{0}, cpu_ns{0}, parks{0};
+};
+inline CompletionWaitMetrics host_completion_wait, signal_completion_wait;
+// One thread CPU clock per side of an actually pending wait, not per copy or
+// descriptor. Signal waits include any helping work done by BbCopy::WaitAsync.
+struct CompletionWaitTimer {
+    CompletionWaitMetrics& metrics;
+    bool enabled = Enabled();
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    std::uint64_t cpu_start = enabled ? ThreadCpuNs() : 0;
+    static std::uint64_t ThreadCpuNs() {
+#if defined(__linux__)
+        timespec time{};
+        if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time) == 0) {
+            return std::uint64_t(time.tv_sec) * 1000000000ULL + time.tv_nsec;
+        }
+#endif
+        return 0;
+    }
+    void Parked(bool parked) {
+        if (enabled && parked) metrics.parks.fetch_add(1, std::memory_order_relaxed);
+    }
+    ~CompletionWaitTimer() {
+        const auto wall = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        host_copies_wait_ns.fetch_add(wall, std::memory_order_relaxed);
+        if (enabled) {
+            const auto cpu_end = ThreadCpuNs();
+            metrics.calls.fetch_add(1, std::memory_order_relaxed);
+            metrics.wall_ns.fetch_add(wall, std::memory_order_relaxed);
+            if (cpu_start && cpu_end >= cpu_start)
+                metrics.cpu_ns.fetch_add(cpu_end - cpu_start, std::memory_order_relaxed);
+        }
+    }
+};
 struct WaitTimer {
     std::atomic<std::uint64_t>& total;
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();

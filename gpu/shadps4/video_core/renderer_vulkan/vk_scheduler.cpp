@@ -151,11 +151,15 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     }
 
     const auto& db = render_state.depth_stencil_attachment;
+    if (db.has_depth && render_state.depth_store_op == vk::AttachmentStoreOp::eNone &&
+        BbStats::Enabled()) {
+        BbStats::depth_store_none_passes.fetch_add(1, std::memory_order_relaxed);
+    }
     const vk::RenderingAttachmentInfo depth_attachment = {
         .imageView = db.image_view,
         .imageLayout = db.image_layout,
         .loadOp = db.depth_clear ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad,
-        .storeOp = vk::AttachmentStoreOp::eStore,
+        .storeOp = render_state.depth_store_op,
         .clearValue =
             vk::ClearValue{.depthStencil = vk::ClearDepthStencilValue{.depth = std::bit_cast<float>(
                                                                           db.clear_value[0])}},
@@ -164,7 +168,7 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         .imageView = db.image_view,
         .imageLayout = db.image_layout,
         .loadOp = db.stencil_clear ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad,
-        .storeOp = vk::AttachmentStoreOp::eStore,
+        .storeOp = render_state.stencil_store_op,
         .clearValue = vk::ClearValue{.depthStencil =
                                          vk::ClearDepthStencilValue{.stencil = db.clear_value[1]}},
     };
@@ -201,27 +205,7 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
 }
 
 bool Scheduler::ContinueClearedRendering(const RenderState& next) {
-    if (!is_rendering || render_state == next ||
-        render_state.num_color_attachments != next.num_color_attachments ||
-        next.depth_stencil_attachment.depth_clear || next.depth_stencil_attachment.stencil_clear) {
-        return false;
-    }
-    RenderState continued = render_state;
-    for (u32 i = 0; i < continued.num_color_attachments; ++i) {
-        if (next.color_attachments[i].is_clear) {
-            return false;
-        }
-        continued.color_attachments[i].is_clear = 0;
-        continued.color_attachments[i].clear_value = next.color_attachments[i].clear_value;
-    }
-    continued.depth_stencil_attachment.depth_clear = false;
-    continued.depth_stencil_attachment.stencil_clear = false;
-    continued.depth_stencil_attachment.clear_value = next.depth_stencil_attachment.clear_value;
-    if (continued != next) {
-        return false;
-    }
-    render_state = next;
-    return true;
+    return is_rendering && ContinueClearedRenderState(render_state, next);
 }
 
 void Scheduler::EndRendering(BbStats::RenderBreak reason) {
@@ -336,7 +320,7 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
     Record([signal = std::move(signal), done = deferred_signals_done](vk::CommandBuffer) mutable {
         BbCopy::AfterCopies([signal = std::move(signal), done = std::move(done)] {
             signal();
-            done->fetch_add(1, std::memory_order_release);
+            done->CompleteOne();
         });
     });
     KickRecording(true);
@@ -344,30 +328,28 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
 
 void Scheduler::WaitDeferredSignals() {
     const u64 issued = deferred_signals_issued.load(std::memory_order_relaxed);
-    if (deferred_signals_done->load(std::memory_order_acquire) >= issued ||
+    if (deferred_signals_done->Load() >= issued ||
         BbToggle::Disabled(BbToggle::OrderedGuestWrites)) {
         return;
     }
-    BbStats::WaitTimer timer{BbStats::host_copies_wait_ns};
+    BbStats::CompletionWaitTimer timer{BbStats::signal_completion_wait};
     const BbOwnerWait::Scope owner_waits; // g2-arm64: the signals may need the owner
     KickRecording(true);
-    while (deferred_signals_done->load(std::memory_order_acquire) < issued) {
-        // Helps the copy threads the signals wait for.
-        BbCopy::WaitAsync();
-        std::this_thread::yield();
-    }
+    // Retain helping: queued copies and this thread's batch must make progress
+    // before parking. Future copies are handled by the pool/recording threads;
+    // the ordered signal completion wakes us, with owner_waits still active.
+    BbCopy::WaitAsync();
+    timer.Parked(deferred_signals_done->Wait(issued));
 }
 
 void Scheduler::WaitHostCopies() {
     // g2-arm64: a fence label on the recording or a copy thread may need the owner meanwhile.
     const BbOwnerWait::Scope owner_waits;
-    if (host_copies_done.load(std::memory_order_acquire) < host_copies_issued) {
-        BbStats::WaitTimer timer{BbStats::host_copies_wait_ns};
+    if (host_copies_done.Load() < host_copies_issued) {
+        BbStats::CompletionWaitTimer timer{BbStats::host_completion_wait};
         BbStats::host_copy_waits.fetch_add(1, std::memory_order_relaxed);
         KickRecording(true);
-        while (host_copies_done.load(std::memory_order_acquire) < host_copies_issued) {
-            std::this_thread::yield();
-        }
+        timer.Parked(host_copies_done.Wait(host_copies_issued));
     }
     BbStats::WaitTimer timer{BbStats::copy_threads_wait_ns};
     BbCopy::WaitAsync();

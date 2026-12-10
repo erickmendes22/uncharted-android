@@ -71,6 +71,10 @@ def parse(path):
         extract(r'Elden buffer invalidation lock: ([\d.]+) requests/frame, ([\d.]+) contended/frame, ([\d.]+) elapsed-ms/frame waiting',block,['fault_lock_requests','fault_lock_contended','fault_lock_wait_ms'],w)
         extract(r'Elden render-target image cache: ([\d.]+) hits/frame, ([\d.]+) misses/frame',block,['rt_hits','rt_misses'],w)
         extract(r'Elden exact-alias image reuse: ([\d.]+) hits/frame, ([\d.]+) render-target hits/frame',block,['image_alias_hits','rt_alias_hits'],w)
+        for label,key in [('host-copy','host_completion'),('ordered-signal','signal_completion')]:
+            extract(r'Elden completion '+label+r': ([\d.]+) waits/frame, ([\d.]+) elapsed-ms/frame, ([\d.]+) on-CPU-ms/frame, ([\d.]+) parks/frame',block,[key+'_calls',key+'_wall_ms',key+'_cpu_ms',key+'_parks'],w)
+        extract(r'Elden descriptor recording: deferred ([\d.]+) calls/frame, ([\d.]+) writes/frame, ([\d.]+) KiB/frame, ([\d.]+) payloads/frame; direct ([\d.]+), sets ([\d.]+), pack fallback ([\d.]+) calls/frame',block,['descriptor_deferred_calls','descriptor_writes','descriptor_kib','descriptor_payloads','descriptor_direct_calls','descriptor_set_calls','descriptor_fallbacks'],w)
+        extract(r'Elden depth read-only: ([\d.]+) STORE_NONE passes/frame, ([\d.]+) sampled read-only draws/frame',block,['depth_store_none_passes','depth_sampled_readonly_draws'],w)
         extract(r'Elden extended T# decode cache: ([\d.]+) hits/frame, ([\d.]+) misses/frame',block,['decode_extended_hits','decode_extended_misses'],w)
         extract(r'Elden image region lookup \(sampled 1/64 misses\): ([\d.]+) samples, ([\d.]+) entries/lookup, ([\d.]+) unique overlaps/lookup, ([\d.]+)% exact, ([\d.]+)% aliased exact',block,['region_samples','region_entries_per_lookup','region_overlaps_per_lookup','region_exact_pct','region_aliased_exact_pct'],w)
         for label,key in [('compute','compute'),('depth-only','depth'),('G-buffer','gbuffer'),('other graphics','other_graphics')]:
@@ -227,6 +231,11 @@ def summarize(pairs):
                 'process_on_cpu_ms','process_single_core_pct',
                 'stage_a_on_cpu_ms','stage_a_single_core_pct',
                 'stage_b_on_cpu_ms','stage_b_single_core_pct']
+    metrics += ['image_alias_hits','rt_alias_hits','descriptor_deferred_calls','descriptor_writes',
+                'descriptor_kib','descriptor_payloads','descriptor_direct_calls','descriptor_set_calls',
+                'descriptor_fallbacks','depth_store_none_passes','depth_sampled_readonly_draws']
+    metrics += [key+'_'+suffix for key in ['host_completion','signal_completion']
+                for suffix in ['calls','wall_ms','cpu_ms','parks']]
     out={}
     for key in metrics:
         valid=[p for p in pairs if key in p['old'] and key in p['new']]

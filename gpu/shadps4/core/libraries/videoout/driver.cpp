@@ -545,6 +545,42 @@ void VideoOutDriver::Flip(const Request& req) {
                 double(alias_hits-prev_alias_hits)/frames,
                 double(target_alias_hits-prev_target_alias_hits)/frames);
             prev_alias_hits=alias_hits;prev_target_alias_hits=target_alias_hits;
+            static u64 prev_completion[2][4]{};
+            const BbStats::CompletionWaitMetrics* completion_metrics[] = {
+                &BbStats::host_completion_wait, &BbStats::signal_completion_wait};
+            const char* completion_names[] = {"host-copy", "ordered-signal"};
+            for (unsigned i=0; i<2; ++i) {
+                const auto& metrics=*completion_metrics[i];
+                const u64 current[]={metrics.calls.load(std::memory_order_relaxed),
+                    metrics.wall_ns.load(std::memory_order_relaxed),
+                    metrics.cpu_ns.load(std::memory_order_relaxed),
+                    metrics.parks.load(std::memory_order_relaxed)};
+                std::printf("Elden completion %s: %.2f waits/frame, %.3f elapsed-ms/frame, %.3f on-CPU-ms/frame, %.2f parks/frame\n",
+                    completion_names[i], double(current[0]-prev_completion[i][0])/frames,
+                    double(current[1]-prev_completion[i][1])/frames/1e6,
+                    double(current[2]-prev_completion[i][2])/frames/1e6,
+                    double(current[3]-prev_completion[i][3])/frames);
+                std::copy(std::begin(current),std::end(current),std::begin(prev_completion[i]));
+            }
+            static u64 prev_descriptor[7]{};
+            const u64 descriptors[]={BbStats::descriptor_deferred_calls.load(),
+                BbStats::descriptor_deferred_writes.load(), BbStats::descriptor_deferred_bytes.load(),
+                BbStats::descriptor_deferred_payloads.load(), BbStats::descriptor_direct_calls.load(),
+                BbStats::descriptor_set_calls.load(), BbStats::descriptor_pack_fallbacks.load()};
+            double descriptor_delta[7]{};
+            for(unsigned i=0;i<7;++i) {
+                descriptor_delta[i]=double(descriptors[i]-prev_descriptor[i])/frames;
+                prev_descriptor[i]=descriptors[i];
+            }
+            std::printf("Elden descriptor recording: deferred %.1f calls/frame, %.1f writes/frame, %.1f KiB/frame, %.1f payloads/frame; direct %.1f, sets %.1f, pack fallback %.1f calls/frame\n",
+                descriptor_delta[0],descriptor_delta[1],descriptor_delta[2]/1024,
+                descriptor_delta[3],descriptor_delta[4],descriptor_delta[5],descriptor_delta[6]);
+            static u64 prev_depth_none=0,prev_depth_sampled=0;
+            const u64 depth_none=BbStats::depth_store_none_passes.load(),
+                depth_sampled=BbStats::depth_sampled_readonly_draws.load();
+            std::printf("Elden depth read-only: %.1f STORE_NONE passes/frame, %.1f sampled read-only draws/frame\n",
+                double(depth_none-prev_depth_none)/frames,double(depth_sampled-prev_depth_sampled)/frames);
+            prev_depth_none=depth_none;prev_depth_sampled=depth_sampled;
             static u64 prev_region[5]{};
             const u64 region[] = {BbStats::find_image_region_samples.load(),
                 BbStats::find_image_region_entries.load(), BbStats::find_image_region_overlaps.load(),

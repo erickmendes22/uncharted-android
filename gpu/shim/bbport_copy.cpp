@@ -60,6 +60,7 @@ public:
             async_tasks.push_back({std::move(task), epoch});
         }
         cv.notify_one();
+        done_cv.notify_one(); // a waiter can help newly queued work
     }
 
     void AfterCopies(std::function<void()> callback) {
@@ -76,23 +77,24 @@ public:
     }
 
     void WaitAll() {
-        // The waiting thread helps instead of only spinning.
+        // Help queued work. When all remaining work is owned by other threads,
+        // wait for progress instead of repeatedly taking mutex and yielding.
+        std::unique_lock lk{mutex};
         while (true) {
-            Task task;
-            {
-                std::scoped_lock lk{mutex};
-                if (pending == 0 && epochs.size() == 1 && !draining) {
-                    return;
-                }
-                if (!async_tasks.empty()) {
-                    task = std::move(async_tasks.front());
-                    async_tasks.pop_front();
-                }
+            if (pending == 0 && epochs.size() == 1 && !draining) {
+                return;
             }
-            if (task.run) {
+            if (!async_tasks.empty()) {
+                Task task = std::move(async_tasks.front());
+                async_tasks.pop_front();
+                lk.unlock();
                 RunAsync(task);
+                lk.lock();
             } else {
-                std::this_thread::yield();
+                done_cv.wait(lk, [&] {
+                    return !async_tasks.empty() ||
+                           (pending == 0 && epochs.size() == 1 && !draining);
+                });
             }
         }
     }
@@ -173,6 +175,9 @@ private:
             lk.lock();
         }
         draining = false;
+        if (pending == 0 && epochs.size() == 1) {
+            done_cv.notify_all();
+        }
     }
 
     static void Work(Job& job) {
@@ -216,6 +221,7 @@ private:
     std::vector<std::thread> threads;
     std::mutex mutex;
     std::condition_variable cv;
+    std::condition_variable done_cv;
     std::shared_ptr<Job> current;
     u64 generation = 0;
     bool stop = false;
