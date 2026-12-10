@@ -926,6 +926,10 @@ public:
         return readback_overlap_enabled && is_rendering;
     }
 
+    [[nodiscard]] bool ReadbackOverlapEnabled() const noexcept {
+        return readback_overlap_enabled;
+    }
+
     void DrawRecorded() noexcept {
         if (readback_overlap_enabled) {
             readback_overlap.DrawRecorded();
@@ -938,7 +942,8 @@ public:
         }
     }
 
-    void TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame);
+    void TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame, bool pass_boundary,
+                                  bool scene_dispatch);
 
     /// CommandBuffer() calls that waited for a recording thread (BB_FRAME_STATS).
     static inline std::atomic<u64> direct_recordings{0};

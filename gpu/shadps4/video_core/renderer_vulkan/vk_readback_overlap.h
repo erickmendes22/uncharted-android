@@ -2,6 +2,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <limits>
 
@@ -13,12 +14,21 @@ namespace Vulkan {
 // All positions count draws recorded by the graphics scheduler, including indirect draws.
 class ReadbackOverlap {
 public:
+    using Clock = std::chrono::steady_clock;
+
+    // This dispatch precedes the slow linear readback in both light and heavy
+    // Spider-Man gameplay. It can follow a compute pass instead of a draw.
+    static bool IsSceneDispatch(u64 shader, u32 x, u32 y, u32 z) noexcept {
+        return shader == 0x8833b881 && x == 20 && y == 12 && z == 1;
+    }
+
     void DrawRecorded() noexcept {
         ++draws;
     }
 
     void Submitted() noexcept {
         last_submit = draws;
+        scene_tail = {};
     }
 
     void ReadbackBoundary(u32 guest_frame) noexcept {
@@ -27,6 +37,15 @@ public:
             lesson = {candidate.shader, draws - candidate.draw};
         }
         candidate = {};
+        if (scene_tail.active && scene_tail.frame == guest_frame) {
+            if (Clock::now() - scene_tail.start >= MinSceneTail) {
+                scene_tail_streak = HasRecentSceneTail(guest_frame) ? 2 : 1;
+            } else {
+                scene_tail_streak = 0;
+            }
+            scene_tail_frame = guest_frame;
+        }
+        scene_tail = {};
     }
 
     bool CanSubmit(u64 compute_shader, u32 guest_frame) noexcept {
@@ -47,9 +66,30 @@ public:
         last_split_frame = guest_frame;
     }
 
+    bool CanSubmitScene(u32 guest_frame) noexcept {
+        if (draws - last_submit < MinSceneDraws || last_split_frame == guest_frame ||
+            (scene_tail.active && scene_tail.frame == guest_frame) ||
+            (scene_tail_streak != 0 && scene_tail_frame == guest_frame)) {
+            return false;
+        }
+        StartSceneTail(guest_frame);
+        return scene_tail_streak >= 2 && HasRecentSceneTail(guest_frame);
+    }
+
+    void StartSceneTail(u32 guest_frame) noexcept {
+        scene_tail = {Clock::now(), guest_frame, true};
+    }
+
 private:
+    bool HasRecentSceneTail(u32 guest_frame) const noexcept {
+        const u32 age = guest_frame - scene_tail_frame;
+        return scene_tail_streak != 0 && age > 0 && age <= 4;
+    }
+
     static constexpr u64 MinPrefixDraws = 576;
     static constexpr u64 MinTailDraws = 384;
+    static constexpr u64 MinSceneDraws = 96;
+    static constexpr auto MinSceneTail = std::chrono::milliseconds(2);
     static constexpr std::size_t HistorySize = 16;
     static std::size_t SlotFor(u64 hash) noexcept {
         return ((hash ^ (hash >> 32)) * 0x9E3779B97F4A7C15ull) >> 60;
@@ -65,6 +105,13 @@ private:
     u64 last_submit = 0;
     u32 candidate_frame = 0;
     u32 last_split_frame = std::numeric_limits<u32>::max();
+    struct {
+        Clock::time_point start{};
+        u32 frame = 0;
+        bool active = false;
+    } scene_tail;
+    u32 scene_tail_frame = 0;
+    u32 scene_tail_streak = 0;
 };
 
 } // namespace Vulkan
