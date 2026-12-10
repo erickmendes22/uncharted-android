@@ -15,7 +15,7 @@ namespace Serialization {
 /* You should increment versions below once corresponding serialization scheme is changed. */
 // g2-arm64: 10 BB_CS_SPLIT; 11 constant windows per shader and sharps read through them (0047,
 // 0048: cached shaders with windowed reads kept the old clamp and a null cookie)
-static constexpr u32 ShaderBinaryVersion = 12u; // Dynamic HS and tessellation factor lowering.
+static constexpr u32 ShaderBinaryVersion = 13u; // Elden Ring: rebuild translated shaders.
 static constexpr u32 ShaderMetaVersion = 9u; // g2-arm64: 8 Info::cs_split_safe, 9 T# tables
 static constexpr u32 PipelineKeyVersion = 6u; // g2-arm64: HwComputeRuntimeInfo::split_factor
 } // namespace Serialization
@@ -303,6 +303,8 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
             module = CompileSPV(spv, instance.GetDevice());
         }
     }
+    // On a cache hit the temporary Program is destroyed at the end of this function.
+    spec.info = &it_pgm.value()->info;
     it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx);
 
     sel.infos[stage] = &it_pgm.value()->info;
