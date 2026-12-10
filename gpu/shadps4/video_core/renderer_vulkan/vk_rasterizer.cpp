@@ -428,7 +428,8 @@ VideoCore::ImageId Rasterizer::FindTargetMemoized(VideoCore::TextureCache::Image
     };
     (append(parts), ...);
     const u64 generation = texture_cache.RegistryGeneration();
-    const bool memo_enabled = !BbToggle::Disabled(BbToggle::TextureBindingMemo);
+    const bool memo_enabled = !BbSettings::Get().elden_ring &&
+                              !BbToggle::Disabled(BbToggle::TextureBindingMemo);
     if (memo_enabled && last.generation == generation && last.key_size == key_size &&
         std::memcmp(last.key.data(), key.data(), key_size) == 0) {
         texture_cache.MarkFound(last.image_id);
@@ -2924,7 +2925,8 @@ bool Rasterizer::BindHelperWanted() {
 }
 
 bool Rasterizer::HelperEligible(const Pipeline* pipeline) const {
-    if (pipeline->IsCompute() || !bind_helper.Available() || FrameCapture::Active() ||
+    if (BbSettings::Get().elden_ring || pipeline->IsCompute() ||
+        !bind_helper.Available() || FrameCapture::Active() ||
         BbToggle::Disabled(BbToggle::TextureBindHelper) ||
         BbToggle::Disabled(BbToggle::TextureBindingMemo) ||
         BbToggle::Disabled(BbToggle::UpdateImageFastPath)) {
@@ -3875,7 +3877,8 @@ Rasterizer::ImageDescCacheEntry& Rasterizer::CachedImageDescEntry(const AmdGpu::
     const auto matches = [&](const ImageDescCacheEntry& e) {
         return e.flags == flags && e.sharp == key;
     };
-    const bool disabled = BbToggle::Disabled(BbToggle::ImageDescCache);
+    const bool disabled = BbSettings::Get().elden_ring ||
+                          BbToggle::Disabled(BbToggle::ImageDescCache);
     ImageDescCacheEntry* slot = nullptr;
     if (!disabled && matches(set[0])) {
         slot = &set[0];
@@ -3894,7 +3897,7 @@ Rasterizer::ImageDescCacheEntry& Rasterizer::CachedImageDescEntry(const AmdGpu::
     slot->last_use = ++desc_use_counter;
     auto& entry = *slot;
     if (entry.flags != flags || entry.sharp != key ||
-        BbToggle::Disabled(BbToggle::ImageDescCache)) {
+        disabled) {
         entry.desc = VideoCore::TextureCache::ImageDesc{sharp, res};
         entry.sharp = key;
         entry.flags = flags;
@@ -4134,6 +4137,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             // while no image was registered or unregistered.
             if (mip_fallback_mode == Shader::MipStorageFallbackMode::None &&
                 desc_entry.found_generation == texture_cache.RegistryGeneration() &&
+                !BbSettings::Get().elden_ring &&
                 !BbToggle::Disabled(BbToggle::TextureBindingMemo)) {
                 desc_entry.pinned = bind_epoch;
                 auto& [image_id, _] =
@@ -4208,10 +4212,18 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         } else {
             if (auto& old_image = texture_cache.GetImage(image_id);
                 old_image.binding.needs_rebind) {
+                const auto previous_binding = old_image.binding;
                 old_image.binding = {};
                 auto& rebind_desc = image_desc_storage.emplace_back(*desc_ptr);
                 desc_ptr = &rebind_desc;
                 image_id = texture_cache.FindImage(rebind_desc);
+                if (auto depth_id = texture_cache.GetAssociatedDepth(
+                        texture_cache.GetImage(image_id), rebind_desc.view_info)) {
+                    image_id = depth_id;
+                }
+                auto& replacement = texture_cache.GetImage(image_id);
+                replacement.binding.is_bound = 1u;
+                replacement.binding.force_general |= previous_binding.force_general;
                 memo_entry = nullptr;
                 set_ok = false;
             }
@@ -4221,7 +4233,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
 
             auto& image = texture_cache.GetImage(image_id);
             auto& image_view = texture_cache.FindTexture(
-                image_id, desc, memo_entry ? &memo_entry->view_memo : nullptr, !on_helper);
+                image_id, desc, memo_entry && !BbSettings::Get().elden_ring
+                                    ? &memo_entry->view_memo : nullptr, !on_helper);
             const auto binding = image.binding;
             if (FrameCapture::RecordingNow()) {
                 FrameCapture::Binding(stage.pgm_hash, binding_index, desc.info, image.info, image_view.info);
@@ -4432,7 +4445,7 @@ Rasterizer::BeginSignature Rasterizer::MakeBeginSignature(const GraphicsPipeline
 bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedStage* prepared,
                                      u32 first_image_idx, bool& barrier, TextureSet*& slot) {
     const u32 count = static_cast<u32>(stage.images.size());
-    if (!prepared || count == 0 || count > TextureSet::MaxImages ||
+    if (BbSettings::Get().elden_ring || !prepared || count == 0 || count > TextureSet::MaxImages ||
         BbToggle::Disabled(BbToggle::TextureSetMemo) || FrameCapture::Active()) {
         return false;
     }
@@ -4667,6 +4680,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
             last_targets[cb].generation = ~0ULL; // FindImage may rewrite the description
             image_id = bound_images.emplace_back(texture_cache.FindImage(desc));
             image = &texture_cache.GetImage(image_id);
+            image->binding.is_target = 1u;
         }
         texture_cache.UpdateImage(image_id);
         runtime.SetBackingSamples(image, key.color_samples[cb]);
@@ -4735,6 +4749,12 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
 
     if (auto image_id = db_desc.first; image_id) {
         auto& desc = db_desc.second;
+        if (texture_cache.GetImage(image_id).binding.needs_rebind) {
+            last_targets[AmdGpu::NUM_COLOR_BUFFERS].generation = ~0ULL;
+            image_id = bound_images.emplace_back(texture_cache.FindImage(desc));
+            db_desc.first = image_id;
+            texture_cache.GetImage(image_id).binding.is_target = 1u;
+        }
         const auto htile_address = regs.depth_htile_data_base.GetAddress();
         const auto& image_view = texture_cache.FindDepthTarget(image_id, desc);
         auto& image = texture_cache.GetImage(image_id);
