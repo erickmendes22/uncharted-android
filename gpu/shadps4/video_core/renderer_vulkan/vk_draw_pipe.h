@@ -184,6 +184,11 @@ public:
         return packets - packets_run.load(std::memory_order_acquire);
     }
 
+    /// Like Reached, using packet serials that are independent of ring wrap and padding.
+    [[nodiscard]] bool PacketCompleted(u64 serial) const noexcept {
+        return packets_run.load(std::memory_order_acquire) >= serial;
+    }
+
     [[nodiscard]] bool Idle() const noexcept {
         return consumed.load(std::memory_order_acquire) == head &&
                !held_work.load(std::memory_order_acquire);
@@ -272,7 +277,7 @@ private:
             busy_cycles.fetch_add(bb_rdtsc() - start, std::memory_order_relaxed);
             at += header->size;
             packets_run.store(packets_run.load(std::memory_order_relaxed) + 1,
-                              std::memory_order_relaxed);
+                              std::memory_order_release);
             consumed.store(at, std::memory_order_seq_cst);
             WakeDrain();
         }

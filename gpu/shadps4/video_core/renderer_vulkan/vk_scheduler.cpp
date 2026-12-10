@@ -200,6 +200,30 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     });
 }
 
+bool Scheduler::ContinueClearedRendering(const RenderState& next) {
+    if (!is_rendering || render_state == next ||
+        render_state.num_color_attachments != next.num_color_attachments ||
+        next.depth_stencil_attachment.depth_clear || next.depth_stencil_attachment.stencil_clear) {
+        return false;
+    }
+    RenderState continued = render_state;
+    for (u32 i = 0; i < continued.num_color_attachments; ++i) {
+        if (next.color_attachments[i].is_clear) {
+            return false;
+        }
+        continued.color_attachments[i].is_clear = 0;
+        continued.color_attachments[i].clear_value = next.color_attachments[i].clear_value;
+    }
+    continued.depth_stencil_attachment.depth_clear = false;
+    continued.depth_stencil_attachment.stencil_clear = false;
+    continued.depth_stencil_attachment.clear_value = next.depth_stencil_attachment.clear_value;
+    if (continued != next) {
+        return false;
+    }
+    render_state = next;
+    return true;
+}
+
 void Scheduler::EndRendering() {
     FrontCheck check{this, "EndRendering"};
     if (!is_rendering) {

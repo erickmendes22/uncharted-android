@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include "core/memory.h"
 #include "shader_recompiler/info.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
@@ -421,18 +422,56 @@ bool PipelineGuestMemoryShaderHLE(const Shader::Info& info,
 }
 
 
+static void RecordEldenScatterCopy(Rasterizer& rasterizer,
+                                  std::span<const EldenCopy::CopyRange> ranges, u32 groups) {
+    auto& cache = rasterizer.GetBufferCache();
+    auto& runtime = rasterizer.GetRuntime();
+    auto& textures = rasterizer.GetTextureCache();
+    u64 written = 0;
+    for (const auto& range : ranges) {
+        const u32 size = static_cast<u32>(range.size);
+        const auto [source, so] = cache.ObtainBuffer(range.src, size, false, true);
+        const auto [target, doff] = cache.ObtainBuffer(range.dst, size, true);
+        const vk::BufferCopy copy{so, doff, size};
+        runtime.CopyBuffer(source, target, std::span{&copy, 1});
+        textures.InvalidateMemoryFromGPU(range.dst, size, true);
+        written += range.size;
+    }
+    if (FrameCapture::Active()) {
+        FrameCapture::Dispatch(EldenCopy::ShaderHash, groups, 1, 1);
+        FrameCapture::Note(fmt::format(" exact scatter copy: {} ranges, {} bytes", ranges.size(),
+                                       written).c_str());
+    }
+}
+
+struct EldenScatterPacket {
+    u32 groups;
+    u32 count;
+    std::array<EldenCopy::CopyRange, 16> ranges;
+};
+
+static void RunEldenScatterCopy(Rasterizer& rasterizer, const u8* data) {
+    EldenScatterPacket packet;
+    constexpr auto header = offsetof(EldenScatterPacket, ranges);
+    std::memcpy(&packet, data, header);
+    std::memcpy(packet.ranges.data(), data + header, packet.count * sizeof(packet.ranges[0]));
+    FrameCapture::Poll();
+    rasterizer.GetRuntime().GetScheduler().PopPendingOperations();
+    RecordEldenScatterCopy(rasterizer, std::span{packet.ranges}.first(packet.count), packet.groups);
+}
+
 /* Elden Ring's scatter copy has the same XYZ control records as COPY_SHADER_HASH.
  * Unlike a bounding descriptor, the actual writes can be separated by gigabytes.
  * Validate every region before issuing any writes. Do not mark intervening pages
  * GPU-owned or allocate them as part of a single writable arena. */
 static bool ExecuteEldenScatterCopy(const Shader::Info& info,
                                     const AmdGpu::ComputeProgram& cs,
-                                    Rasterizer& rasterizer) {
+                                    Rasterizer& rasterizer, bool queue = false) {
     if (!BbSettings::Get().elden_ring) return false;
     const auto code = AmdGpu::GetParams(cs).code;
     const auto reject = [&](const char* why) {
         static unsigned count = 0;
-        if (count++ < 16)
+        if (!queue && count++ < 16)
             std::printf("Elden scatter fallback: %s, groups=%u user=%u tgid=%u code=%zu\n",
                         why, cs.dim_x, u32(cs.settings.num_user_regs),
                         u32(cs.settings.tgid_enable), code.size());
@@ -481,12 +520,14 @@ static bool ExecuteEldenScatterCopy(const Shader::Info& info,
     auto* memory = Core::Memory::Instance();
     auto& cache = rasterizer.GetBufferCache();
     auto& runtime = rasterizer.GetRuntime();
-    auto& textures = rasterizer.GetTextureCache();
     const u64 ctl_offset=u64(first)*12, ctl_size=u64(groups)*12;
     const VAddr ctl_addr=ctl.base_address+ctl_offset;
     if (!memory->IsValidGpuMapping(ctl_addr, ctl_size)) return reject("control mapping");
+    if (queue && !rasterizer.CanSnapshotScatterControl(ctl_addr, ctl_size)) {
+        return false;
+    }
     std::vector<u32> table(groups*3);
-    if (cache.IsRegionGpuModified(ctl_addr, ctl_size)) {
+    if (!queue && cache.IsRegionGpuModified(ctl_addr, ctl_size)) {
         const auto [buf, offset] = cache.ObtainBuffer(ctl_addr, static_cast<u32>(ctl_size), false);
         auto scratch = runtime.GetStagingPool().Request(ctl_size, VideoCore::MemoryType::HostCached, 16);
         const vk::BufferCopy copy{offset, scratch.offset, ctl_size};
@@ -530,24 +571,45 @@ static bool ExecuteEldenScatterCopy(const Shader::Info& info,
             ranges.back().size+=range.size;
         else ranges.push_back(range);
     }
-    for (const auto& range : ranges) {
-        const u32 size=static_cast<u32>(range.size);
-        const auto [source,so]=cache.ObtainBuffer(range.src,size,false,true);
-        const auto [target,doff]=cache.ObtainBuffer(range.dst,size,true);
-        const vk::BufferCopy copy{so,doff,size};
-        runtime.CopyBuffer(source,target,std::span{&copy,1});
-        textures.InvalidateMemoryFromGPU(range.dst,size,true);
+    if (queue) {
+        EldenScatterPacket packet;
+        if (ranges.size() > packet.ranges.size()) {
+            return false;
+        }
+        packet.groups = groups;
+        packet.count = static_cast<u32>(ranges.size());
+        std::ranges::copy(ranges, packet.ranges.begin());
+        const u32 bytes = offsetof(EldenScatterPacket, ranges) + packet.count * sizeof(ranges[0]);
+        if (rasterizer.RunInOrder(&RunEldenScatterCopy, &packet, bytes)) {
+            for (const auto& range : ranges) {
+                rasterizer.NotePendingGpuWrite(range.dst, range.size);
+            }
+        }
+        static unsigned queued_reports = 0;
+        if (queued_reports++ < 8) {
+            std::printf("Elden scatter queued: groups=%u ranges=%zu actual=%llu\n", groups,
+                        ranges.size(), static_cast<unsigned long long>(written));
+        }
+        return true;
     }
+
+    RecordEldenScatterCopy(rasterizer, ranges, groups);
     static unsigned reports=0;
     if (reports++ < 24)
         std::printf("Elden scatter HLE: groups=%u ranges=%zu actual=%llu advertised=%llu\n",
                     groups,ranges.size(),static_cast<unsigned long long>(written),
                     static_cast<unsigned long long>(u64(dst.num_records)*4));
-    if (FrameCapture::Active()) {
-        FrameCapture::Dispatch(info.pgm_hash,cs.dim_x,cs.dim_y,cs.dim_z);
-        FrameCapture::Note(fmt::format(" exact scatter copy: {} ranges, {} bytes",ranges.size(),written).c_str());
-    }
     return true;
+}
+
+bool TryQueueEldenScatterCopy(const Shader::Info& info, const AmdGpu::ComputeProgram& cs,
+                              Rasterizer& rasterizer) {
+    static const bool enabled = [] {
+        const auto* env = std::getenv("BB_ELDEN_SCATTER_QUEUE");
+        return !env || env[0] != '0';
+    }();
+    return enabled && !BbToggle::Disabled(BbToggle::PipelinedTasks) &&
+           ExecuteEldenScatterCopy(info, cs, rasterizer, true);
 }
 
 // Keep the volume resource initialized even when the effect is disabled.

@@ -724,23 +724,28 @@ bool Rasterizer::IsGpuSideThreadId(u32 tid) const {
 }
 
 void Rasterizer::NotePendingGpuWrite(VAddr address, u64 size) {
-    if (!draw_pipe || !size) {
+    if (draw_pipe) {
+        NotePendingGpuWrite(address, size, draw_pipe->packets);
+    }
+}
+
+void Rasterizer::NotePendingGpuWrite(VAddr address, u64 size, u64 packet_serial) {
+    if (!size) {
         return;
     }
     // Draws write the same buffers over and over: an entry for the range only moves on.
-    const u64 position = draw_pipe->Head();
     const VAddr end = address + size;
     for (auto& write : pending_writes) {
         if (address <= write.end && write.begin <= end) {
             write.begin = std::min(write.begin, address);
             write.end = std::max(write.end, end);
-            write.position = position;
+            write.packet_serial = packet_serial;
             pending_min = std::min(pending_min, address);
             pending_max = std::max(pending_max, end);
             return;
         }
     }
-    pending_writes.push_back({address, end, position});
+    pending_writes.push_back({address, end, packet_serial});
     pending_min = std::min(pending_min, address);
     pending_max = std::max(pending_max, end);
 }
@@ -752,7 +757,7 @@ bool Rasterizer::PendingWriteOverlaps(VAddr address, u64 size) {
     // Now and then drop entries whose writes the recording thread has done: the bounds shrink.
     if ((++pending_checks & 63) == 0) {
         std::erase_if(pending_writes, [&](const PendingWrite& write) {
-            return draw_pipe->Reached(write.position);
+            return draw_pipe->PacketCompleted(write.packet_serial);
         });
         pending_min = ~VAddr{0};
         pending_max = 0;
@@ -763,11 +768,17 @@ bool Rasterizer::PendingWriteOverlaps(VAddr address, u64 size) {
     }
     const VAddr end = address + size;
     for (const auto& write : pending_writes) {
-        if (address < write.end && write.begin < end && !draw_pipe->Reached(write.position)) {
+        if (address < write.end && write.begin < end &&
+            !draw_pipe->PacketCompleted(write.packet_serial)) {
             return true;
         }
     }
     return false;
+}
+
+bool Rasterizer::CanSnapshotScatterControl(VAddr address, u64 size) {
+    return !PendingWriteOverlaps(address, size) &&
+           !buffer_cache.IsRegionGpuModified(address, size);
 }
 
 // g2-arm64: bytes stage A copies per packet (BB_FRAME_STATS; stage A only).
@@ -933,8 +944,22 @@ float Rasterizer::DofBlurScale(const Shader::Info& stage) const {
     return float(display_h) / 1080.0f;
 }
 
+static bool IsEldenGbufferDraw(const Pipeline* pipeline) {
+    if (!BbSettings::Get().elden_ring || !pipeline || pipeline->IsCompute()) {
+        return false;
+    }
+    static const bool enabled = [] {
+        const auto* env = std::getenv("BB_ELDEN_GBUFFER");
+        return !env || env[0] != '0';
+    }();
+    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    return enabled && ps && EldenEffects::IsGbufferDraw(
+                                pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash, ps->pgm_hash);
+}
+
 void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
-                           boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out) {
+                           boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out,
+                           bool elden_gbuffer) {
     const PreparedStage* prepared_stage = nullptr;
     if (prepared && !BbToggle::Disabled(BbToggle::PreparedResources)) {
         for (u32 i = 0; i < prepared->num_stages; ++i) {
@@ -1027,13 +1052,42 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
         }
         const u64 size = memory->ClampRangeSize(address, vsharp.GetSize());
         if (desc.is_written) {
-            NotePendingGpuWrite(address, size);
+            NotePendingGpuWrite(address, size, draw_pipe->packets + 1);
             continue;
         }
         // The stream path of BufferCache::ObtainBuffer, taken here: small, read-only, not
         // written by the GPU (now or by work still queued for the recording thread).
-        if (size == 0 || size > VideoCore::BufferCache::STREAM_THRESHOLD ||
-            buffer_cache.IsRegionGpuModified(address, size) || PendingWriteOverlaps(address, size)) {
+        if (size == 0) {
+            continue;
+        }
+        if (size > VideoCore::BufferCache::STREAM_THRESHOLD) {
+            if (!elden_gbuffer || desc.is_formatted || size > 64_KB ||
+                size != vsharp.GetSize() || !memory->IsHostMapped(address, size)) {
+                continue;
+            }
+            const u32 frame = VideoCore::g_guest_frames.load(std::memory_order_relaxed);
+            if (frame != gbuffer_ring_frame) {
+                gbuffer_ring_frame = frame;
+                gbuffer_ring_bytes = 0;
+            }
+            // Larger read-only data in these draws would otherwise stage an arena upload.
+            // Bound the extra CPU copies and only take the path for dirty guest data.
+            if (gbuffer_ring_bytes + size > 512_KB || PendingWriteOverlaps(address, size) ||
+                buffer_cache.IsRegionGpuModified(address, size) ||
+                !buffer_cache.IsRegionCpuModified(address, size)) {
+                continue;
+            }
+            gbuffer_ring_bytes += static_cast<u32>(size);
+            const auto before = out.size();
+            copy(index, nullptr, address, size);
+            static unsigned reported_gbuffer_ring = 0;
+            if (out.size() > before && reported_gbuffer_ring++ < 6) {
+                std::printf("Elden G-buffer: streamed %llu bytes for shader %08x\n",
+                            static_cast<unsigned long long>(size), u32(stage.pgm_hash));
+            }
+            continue;
+        }
+        if (PendingWriteOverlaps(address, size) || buffer_cache.IsRegionGpuModified(address, size)) {
             continue;
         }
         if (dof_scale != 0.0f && index == 0 && size >= 39 * sizeof(u32)) {
@@ -1107,12 +1161,13 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         }
         constant_ring->NextEpochIfFull();
     }
+    const bool elden_gbuffer = IsEldenGbufferDraw(pipeline);
     for (const auto* stage : stages) {
         if (stage) {
             auto& ring = rings[num_stages];
             ring.clear();
             if (constant_ring && !BbToggle::Disabled(BbToggle::ConstantRing)) {
-                CollectRingBindings(*stage, used_prepared, ring);
+                CollectRingBindings(*stage, used_prepared, ring, elden_gbuffer);
             }
             ++num_stages;
             size += sizeof(PacketStage) +
@@ -2293,7 +2348,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         draw_jitter = upscaler->Jitter();
     }
     UpdateDynamicState(pipeline, is_indexed);
-    MarkPass(pipeline, state);
     // g2-arm64 experiment: BB_CLEAR_PS=<hash>: the render pass of that pixel shader's draws
     // clears its first color attachment instead of loading it.
     static const u32 clear_ps = [] {
@@ -2436,6 +2490,15 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             }
         }
     }
+    if (!attachment_feedback_loop && IsEldenGbufferDraw(pipeline) &&
+        scheduler.ContinueClearedRendering(state)) {
+        static bool reported = false;
+        if (!reported) {
+            reported = true;
+            std::printf("Elden G-buffer: kept rendering after attachment clear\n");
+        }
+    }
+    MarkPass(pipeline, state);
     scheduler.BeginRendering(state);
 
     const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
@@ -2694,6 +2757,11 @@ void Rasterizer::DispatchDirect() {
         // is calculated, poisoning later ring eligibility. Resolve it in command
         // order with the real parameter data, not an optimistic queued snapshot.
         if (BbSettings::Get().elden_ring && cs.pgm_hash == EldenCopy::ShaderHash) {
+            if (constant_ring && !BbToggle::Disabled(BbToggle::ConstantRing) &&
+                !upscaler->Enabled() && !g_gpu_checkpoints && !SkipShader(cs.pgm_hash) &&
+                TryQueueEldenScatterCopy(cs, CsRegs(), *this)) {
+                return;
+            }
             DrainDrawPipe();
             DispatchRecord(pipeline);
             return;

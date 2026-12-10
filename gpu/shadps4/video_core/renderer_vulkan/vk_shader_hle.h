@@ -25,6 +25,10 @@ bool IsGuestMemoryShaderHLE(unsigned long long pgm_hash);
 bool PipelineGuestMemoryShaderHLE(const Shader::Info& info,
                                   const AmdGpu::ComputeProgram& cs_program, Rasterizer& rasterizer);
 
+/// Snapshot CPU-owned scatter control records and enqueue only the validated copy ranges.
+bool TryQueueEldenScatterCopy(const Shader::Info& info, const AmdGpu::ComputeProgram& cs_program,
+                              Rasterizer& rasterizer);
+
 /// Attempts to execute a shader using HLE if possible.
 bool ExecuteShaderHLE(const Shader::Info& info, const AmdGpu::Regs& regs,
                       const AmdGpu::ComputeProgram& cs_program, Rasterizer& rasterizer);
