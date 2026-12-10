@@ -18,6 +18,7 @@
 #include "guest_cpu.h"
 
 #include <dlfcn.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -108,6 +109,7 @@ struct Engine {
     const uint64_t* hashes = nullptr;
     const uint8_t* extra = nullptr;   // per unit: a switch case body (belongs to the preceding unit's function)
     uint64_t text_end = 0;
+    uint64_t image_hash = 0;
     uintptr_t base = 0;
     uint64_t size = 0;
     // vaddr -> unit: open addressing, key = vaddr + 1 (0: empty, ~0: removed).
@@ -378,6 +380,29 @@ struct Gran {
     std::atomic<uint64_t> entries {0}, rejected {0};
 } G;
 
+struct AotPart {
+    GranRec function;
+    const UnitEntry* units;
+};
+std::vector<AotPart> parts;
+
+bool PartEntry(GuestState* s,uint64_t target) {
+    const uint64_t offset=target-E.base;
+    for (const auto& part : parts) {
+        if (offset < part.function.start || offset >= part.function.end) continue;
+        const auto* first=part.units+part.function.first;
+        const auto* last=first+part.function.count;
+        for (const auto* unit=first; unit!=last; ++unit) {
+            s->rip=target;
+            s->_pad1=unit->vaddr!=offset;
+            unit->fn(s);
+            if (!s->_pad1) return true;
+        }
+    }
+    s->_pad1=0;
+    return false;
+}
+
 bool GranularEntry(GuestState* s, uint64_t target, Thread* t) {
     if (!G.flags) return false;
     const uint64_t offset = target - E.base;
@@ -620,7 +645,7 @@ bool IsUnitEntry(uint64_t offset) {
     }
     // An instruction boundary inside a function with granular entries (a computed jump the lifter could not resolve, a jump into the middle of a function).
     if (ResumeEntry(s, target, t)) return;
-    if (GranularEntry(s, target, t)) return;
+    if (GranularEntry(s, target, t) || PartEntry(s,target)) return;
     if (tail && target - E.base < E.text_end && !IsUnitEntry(target - E.base)) {
         // A jump (not a call) into the middle of a unit, which no unit starts: the case of a switch the tool did not resolve whose target lies
         // inside another case body.
@@ -763,6 +788,60 @@ bool RunSpiderLibc(GuestState* s, uint64_t vaddr) {
     return true;
 }
 
+bool CheckPart(void* so,AotPart* result) {
+    const auto* abi=static_cast<const uint32_t*>(dlsym(so,"bbr_abi_version"));
+    const auto* flags=static_cast<const uint64_t*>(dlsym(so,"bbr_abi_flags"));
+    const auto* hash=static_cast<const uint64_t*>(dlsym(so,"bbr_image_hash"));
+    auto* base=static_cast<uint64_t*>(dlsym(so,"bbr_image_base"));
+    const auto* count=static_cast<const uint64_t*>(dlsym(so,"bbr_unit_count"));
+    const auto* units=static_cast<const UnitEntry*>(dlsym(so,"bbr_units"));
+    const auto* ends=static_cast<const uint64_t*>(dlsym(so,"bbr_unit_end"));
+    const auto* hashes=static_cast<const uint64_t*>(dlsym(so,"bbr_unit_ehash"));
+    const auto* dirty=static_cast<const uint8_t*>(dlsym(so,"bbr_dirty"));
+    const auto* function=static_cast<const GranRec*>(dlsym(so,"bbr_funcs"));
+    const auto* functions=static_cast<const uint64_t*>(dlsym(so,"bbr_func_count"));
+    const auto* granular=static_cast<const uint8_t*>(dlsym(so,"bbr_func_granular"));
+    if (!abi || *abi!=BbrAbiVersion || !flags || (*flags&19)!=19 ||
+        !hash || *hash!=E.image_hash || !base || !count || !units || !ends || !hashes || !dirty ||
+        !function || !functions || *functions!=1 || !granular || !*granular ||
+        function->start>=function->end || function->end>E.size || !function->count ||
+        function->first!=0 || function->count!=*count) return false;
+    for (uint64_t i=0; i<*count; ++i) {
+        const uint64_t lo=units[i].vaddr, hi=ends[i];
+        if (lo<function->start || hi>function->end || lo>=hi || dirty[i] || !units[i].fn ||
+            Fnv(reinterpret_cast<const unsigned char*>(E.base+lo),hi-lo)!=hashes[i]) return false;
+    }
+    *base=E.base;
+    *result={*function,units};
+    return true;
+}
+
+void LoadParts() {
+    const char* folder=std::getenv("BB_AOT_PARTS");
+    if (!folder || !*folder) return;
+    DIR* dir=opendir(folder);
+    if (!dir) return;
+    std::vector<std::string> libraries;
+    while (const auto* entry=readdir(dir)) {
+        const std::string name=entry->d_name;
+        if (name.starts_with("part-") && name.ends_with(".so")) libraries.push_back(name);
+    }
+    closedir(dir);
+    std::sort(libraries.begin(),libraries.end());
+    for (const auto& name : libraries) {
+        const std::string path=std::string(folder)+"/"+name;
+        void* so=dlopen(path.c_str(),RTLD_NOW|RTLD_LOCAL);
+        AotPart part{};
+        if (!so || !CheckPart(so,&part)) {
+            std::fprintf(stderr,"AOT: ignored incompatible repair %s\n",name.c_str());
+            if (so) dlclose(so);
+            continue;
+        }
+        parts.push_back(part);
+        std::printf("AOT: loaded repair for +0x%x (%u units)\n",part.function.start,part.function.count);
+    }
+}
+
 // Once, before the first guest call (every patch and hook of the start-up is in the image by then): compare each unit's
 // bytes with what the .so was built from.
 void PrepareImage() {
@@ -792,6 +871,7 @@ void PrepareImage() {
     if (std::getenv("BB_AOT_DEBUG"))
         for (uint64_t i : bad_units) std::printf("AOT:   patched unit +%#llx\n", (unsigned long long)E.units[i].vaddr);
     ValidateSpiderLibc();
+    LoadParts();
     E.ready = true;
 }
 
@@ -840,6 +920,7 @@ void Load(const char* path) {
     E.hashes = hashes;
     E.extra = extra;
     E.text_end = *text_end;
+    E.image_hash = *image_hash;
     E.ends = static_cast<const uint64_t*>(dlsym(so, "bbr_unit_end"));
     E.ehashes = E.ends ? static_cast<const uint64_t*>(dlsym(so, "bbr_unit_ehash")) : nullptr;
     if (abi_flags && (*abi_flags & 2)) E.dirty_flags = static_cast<uint8_t*>(dlsym(so, "bbr_dirty"));
@@ -905,7 +986,7 @@ BBR_EXPORT void bbr_unwound(GuestState* s) {
     if (!fn) {
         // (a granular function's instruction boundary: run from here, nested like the unit case)
         ++t->unwound_depth;
-        const bool ran = ResumeEntry(s, s->rip, t) || GranularEntry(s, s->rip, t);
+        const bool ran = ResumeEntry(s, s->rip, t) || GranularEntry(s, s->rip, t) || PartEntry(s,s->rip);
         --t->unwound_depth;
         if (ran) unwound_runs.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -1155,7 +1236,7 @@ uint64_t guest_cpu_call_floats(uintptr_t fn, unsigned count, const uint64_t* arg
         UnitFn unit = offset < E.size ? Lookup(offset) : nullptr;
         if (unit) unit(&s);
         else if (void* host = StubFunction(rip)) HostCall(&s, host, t);
-        else if (ResumeEntry(&s, rip, t) || GranularEntry(&s, rip, t)) {}
+        else if (ResumeEntry(&s, rip, t) || GranularEntry(&s, rip, t) || PartEntry(&s,rip)) {}
         else NoteMiss(&s, rip, t, MissKind::Unwind);
     }
     --t->depth;

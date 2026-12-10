@@ -14,6 +14,7 @@ import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.NavigableSet;
 import java.util.function.Consumer;
@@ -40,6 +41,15 @@ final class SpiderAot {
     }
     private static File profileMissLog(File dir, String profile) {
         return new File(dir, "aot-misses-" + profile + ".log");
+    }
+    static String repairPath(Context context) throws IOException {
+        File dir = root(context);
+        List<String> profile = readProfile(new File(dir, "profile.txt"));
+        return !profile.isEmpty() && profile.get(0).matches("[0-9a-f]{64}")
+                ? repairFolder(dir,profile.get(0)).getAbsolutePath() : "";
+    }
+    private static File repairFolder(File dir, String profile) {
+        return new File(new File(dir, "repairs"), profile);
     }
     private static File compiler(Context context) {
         return new File(context.getApplicationInfo().nativeLibraryDir, "libbbrecomp.so");
@@ -81,34 +91,90 @@ final class SpiderAot {
         String entryKey = PatchRecipe.hex(sha.digest(
                 SpiderAotEntries.compilerEntries(reported).getBytes(StandardCharsets.US_ASCII)));
         List<String> nextProfile = List.of(profile, entryKey);
-        if (active.equals(nextProfile) && isArm64Library(lib)) return;
+        boolean reuse = !active.isEmpty() && profile.equals(active.get(0)) && isArm64Library(lib);
+        if (reuse && active.equals(nextProfile)) return;
 
-        File selectedBoot = new File(work, "boot-linked.bin"), staged = new File(work, "libspideraot.so");
+        File selectedBoot = new File(work, "boot-linked.bin");
         SpiderAotImage.copyForCompiler(boot, patches, selectedBoot);
-        File entries = new File(work, "entries.txt");
         NavigableSet<Long> discovered = SpiderAotEntries.forImage(selectedBoot, reported);
-        Files.writeString(entries.toPath(), SpiderAotEntries.compilerEntries(discovered), StandardCharsets.US_ASCII);
         for (String name : BUNDLE) {
+            File target = new File(bundle, name);
+            if (target.isFile()) continue;
             try (InputStream source = context.getAssets().open("spider-aot/bundle/" + name)) {
-                Files.copy(source, new File(bundle, name).toPath(), StandardCopyOption.REPLACE_EXISTING);
+                File stagedBundle = new File(bundle, name + ".next");
+                Files.copy(source, stagedBundle.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                Files.move(stagedBundle.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE);
             }
         }
 
-        // The compiler reads the game path for ELF/SFO metadata and writes only to its private work folder.
-        ProcessBuilder command = new ProcessBuilder(compiler(context).getAbsolutePath(),
+        File nextKey = new File(dir, "profile.next");
+        try {
+            if (reuse) {
+                // A new miss changes only the repair set. The large base library is left in place.
+                File entries = new File(work,"repair-entries.txt");
+                Files.writeString(entries.toPath(),SpiderAotEntries.compilerEntries(discovered),
+                        StandardCharsets.US_ASCII);
+                reported.retainAll(discovered);
+                File repairs = repairFolder(dir, profile);
+                Files.createDirectories(repairs.toPath());
+                for (long offset : reported) {
+                    String address = "0x" + Long.toHexString(offset);
+                    String name = "part-" + Long.toHexString(offset) + ".so";
+                    File installed = new File(repairs, name);
+                    if (isArm64Library(installed)) continue;
+                    File staged = new File(work, name);
+                    Files.deleteIfExists(staged.toPath());
+                    List<String> options = List.of("--func", address, "--granular", "all",
+                            "--extra-entries", entries.getAbsolutePath(), "--check-entries", address,
+                            "--jobs", "1", "--shards", "1");
+                    runCompiler(context,game,selectedBoot,bundle,staged,options,true,
+                            new File(dir,"repair-" + Long.toHexString(offset) + ".log"), status);
+                    publish(staged, installed);
+                }
+            } else {
+                File staged = new File(work, "libspideraot.so");
+                List<String> options = new ArrayList<>(List.of("--jobs", "2", "--shards", "128", "--resume"));
+                if (!discovered.isEmpty()) {
+                    File entries = new File(work, "entries.txt");
+                    Files.writeString(entries.toPath(), SpiderAotEntries.compilerEntries(discovered),
+                            StandardCharsets.US_ASCII);
+                    options.addAll(List.of("--extra-entries", entries.getAbsolutePath(),
+                            "--granular-funcs", entries.getAbsolutePath()));
+                }
+                runCompiler(context,game,selectedBoot,bundle,staged,options,false,
+                        new File(dir,"compile.log"),status);
+                Files.write(nextKey.toPath(), nextProfile, StandardCharsets.US_ASCII);
+                // A marker can only name the library published for this executable and patch set.
+                Files.deleteIfExists(cacheKey.toPath());
+                publish(staged,lib);
+            }
+            if (reuse) Files.write(nextKey.toPath(), nextProfile, StandardCharsets.US_ASCII);
+            Files.move(nextKey.toPath(), cacheKey.toPath(), StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            Files.deleteIfExists(selectedBoot.toPath());
+        }
+    }
+
+    private static void publish(File staged, File target) throws IOException {
+        if (!staged.setReadOnly()) throw new IOException("Cannot protect the compiled ARM64 library");
+        Files.move(staged.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE,
+                StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    private static void runCompiler(Context context, File game, File selectedBoot, File bundle,
+                                    File staged, List<String> options, boolean repair, File log,
+                                    Consumer<String> status) throws IOException, InterruptedException {
+        File work = staged.getParentFile();
+        List<String> args = new ArrayList<>(List.of(compiler(context).getAbsolutePath(),
                 "--boot", selectedBoot.getAbsolutePath(), "--game-dir", game.getAbsolutePath(),
                 "--bundle-dir", bundle.getAbsolutePath(), "--so", staged.getAbsolutePath(),
-                "--stats", new File(dir, "compile-stats.txt").getAbsolutePath(),
-                "--target", "aarch64", "--host", "armv8.2", "--jobs", "2", "--shards", "128",
-                "--resume-entries", "--no-callee-saved", "-O2", "--no-nice",
-                "--progress", "--resume", "--clean-work").directory(work).redirectErrorStream(true);
-        if (!discovered.isEmpty()) {
-            command.command().addAll(List.of("--extra-entries", entries.getAbsolutePath(),
-                    "--granular-funcs", entries.getAbsolutePath()));
-        }
+                "--target", "aarch64", "--host", "armv8.2", "--resume-entries", "--no-callee-saved",
+                "-O2", "--no-nice", "--progress", "--clean-work"));
+        args.addAll(options);
+        ProcessBuilder command = new ProcessBuilder(args).directory(work).redirectErrorStream(true);
         command.environment().put("TMPDIR", work.getAbsolutePath());
-        File log = new File(dir, "compile.log");
-        boolean done = false;
+        boolean done = false, clean = false;
         String error = "";
         long lastProgress = 0;
         Process proc = command.start();
@@ -118,6 +184,7 @@ final class SpiderAot {
                 logWriter.write(line);
                 logWriter.write('\n');
                 if (line.equals("BBR-DONE 0")) done = true;
+                else if (line.startsWith("units with bbr_trap (unsupported ops): 0 ")) clean = true;
                 else if (line.startsWith("BBR-ERROR ")) error = line.substring(10);
                 else if (line.startsWith("BBR-PROGRESS ") && SystemClock.elapsedRealtime() - lastProgress >= 700) {
                     status.accept(line.substring(13));
@@ -125,21 +192,12 @@ final class SpiderAot {
                 }
             }
             int code = proc.waitFor();
-            if (code != 0 || !done || !isArm64Library(staged)) {
+            if (code != 0 || !done || !isArm64Library(staged))
                 throw new IOException("bb-recomp " + code + (error.isEmpty() ? "" : " · " + error));
-            }
+            if (repair && !clean) throw new IOException("The repaired function contains unsupported instructions");
         } finally {
             if (proc.isAlive()) proc.destroy();
         }
-        if (!staged.setReadOnly()) throw new IOException("Cannot protect the compiled ARM64 library");
-        File nextKey = new File(dir, "profile.next");
-        Files.write(nextKey.toPath(), nextProfile, StandardCharsets.US_ASCII);
-        // If publication is interrupted between the two renames, the next launch rebuilds
-        // instead of accepting a stale marker for a different executable or preset.
-        Files.deleteIfExists(cacheKey.toPath());
-        Files.move(staged.toPath(), lib.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        Files.move(nextKey.toPath(), cacheKey.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        Files.deleteIfExists(selectedBoot.toPath());
     }
 
     private static boolean isArm64Library(File file) throws IOException {
