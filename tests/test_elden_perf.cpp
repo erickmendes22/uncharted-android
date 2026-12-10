@@ -30,6 +30,11 @@ int main() {
     static_assert(!ReuseExact(true,true,7,8));
     static_assert(!ReuseExact(false,true,7,7));
     static_assert(!ReuseExact(true,false,7,7));
+    static_assert(SeparatePages(0x1000,0x2000,0x2000,0x3000));
+    static_assert(!SeparatePages(0x1000,0x1800,0x1800,0x2000));
+    static_assert(!SeparatePages(0,0,4096,8192));
+    std::array<Range,2> long_copies{{{0,0x10000,8192},{8192,0x12000,8196}}};
+    assert(CoalesceSorted(std::span<Range>{long_copies})==2);
     Image x{}, y=x;
     x.mips_layout[0]=y.mips_layout[0]={0,4096,32,32};
     assert(SameLayout(x,y));

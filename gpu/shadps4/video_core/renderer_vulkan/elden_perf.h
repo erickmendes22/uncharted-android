@@ -41,10 +41,11 @@ bool SameLayout(const Image& a, const Image& b) {
 // Only after the existing disjoint-write / read-alias validation has passed.
 // Sort by destination is already done by that validator.
 template<class Range>
-std::size_t CoalesceSorted(std::span<Range> ranges) {
+std::size_t CoalesceSorted(std::span<Range> ranges, std::uint64_t max_size = 16 * 1024) {
     std::size_t n = 0;
     for (const auto& r : ranges) {
-        if (n && ranges[n-1].src + ranges[n-1].size == r.src &&
+        if (n && r.size <= max_size && ranges[n-1].size <= max_size - r.size &&
+                 ranges[n-1].src + ranges[n-1].size == r.src &&
                  ranges[n-1].dst + ranges[n-1].size == r.dst)
             ranges[n-1].size += r.size;
         else
@@ -53,6 +54,13 @@ std::size_t CoalesceSorted(std::span<Range> ranges) {
     return n;
 }
 
+// A copy batch must not acquire source data from a page also being written.
+constexpr bool SeparatePages(std::uint64_t src_begin, std::uint64_t src_end,
+                             std::uint64_t dst_begin, std::uint64_t dst_end) {
+    if (src_begin >= src_end || dst_begin >= dst_end) return false;
+    return ((src_end - 1) >> 12) < (dst_begin >> 12) ||
+           ((dst_end - 1) >> 12) < (src_begin >> 12);
+}
 struct MipWindow { std::uint64_t begin, end; };
 
 // No gaps, no overflow, no partial tile, and no full-size replacement.
