@@ -70,6 +70,7 @@ def parse(path):
         extract(r'Elden fault split .*?: drain ([\d.]+) buffer ([\d.]+) texture ([\d.]+); combined windows ([\d.]+); T# decode hits ([\d.]+) misses ([\d.]+)',block,['fault_drain_ms','fault_buffer_ms','fault_texture_ms','fault_windows','decode_hits','decode_misses'],w)
         extract(r'Elden buffer invalidation lock: ([\d.]+) requests/frame, ([\d.]+) contended/frame, ([\d.]+) elapsed-ms/frame waiting',block,['fault_lock_requests','fault_lock_contended','fault_lock_wait_ms'],w)
         extract(r'Elden render-target image cache: ([\d.]+) hits/frame, ([\d.]+) misses/frame',block,['rt_hits','rt_misses'],w)
+        extract(r'Elden exact-alias image reuse: ([\d.]+) hits/frame, ([\d.]+) render-target hits/frame',block,['image_alias_hits','rt_alias_hits'],w)
         extract(r'Elden extended T# decode cache: ([\d.]+) hits/frame, ([\d.]+) misses/frame',block,['decode_extended_hits','decode_extended_misses'],w)
         extract(r'Elden image region lookup \(sampled 1/64 misses\): ([\d.]+) samples, ([\d.]+) entries/lookup, ([\d.]+) unique overlaps/lookup, ([\d.]+)% exact, ([\d.]+)% aliased exact',block,['region_samples','region_entries_per_lookup','region_overlaps_per_lookup','region_exact_pct','region_aliased_exact_pct'],w)
         for label,key in [('compute','compute'),('depth-only','depth'),('G-buffer','gbuffer'),('other graphics','other_graphics')]:

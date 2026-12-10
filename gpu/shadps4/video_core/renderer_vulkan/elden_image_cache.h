@@ -5,8 +5,9 @@ namespace EldenImageCache {
 
 // Only image identity is memoized. Render-target callers still run FindRenderTarget,
 // UpdateImage and RebindMeta, so dirty contents, barriers and metadata are not cached.
-// The caller must also verify the unique backing, live registration, unchanged
-// overlapping-image epoch and complete tiling/mip layout before reusing it.
+// The caller must also verify that the backing was selected by the exact-match
+// scan, its live registration, unchanged overlapping-image epoch and complete
+// tiling/mip layout before reusing it. Overlap-resolution results are excluded.
 template <class Desc>
 constexpr bool IsExactColorLookup(const Desc& desc) {
     using Binding = decltype(desc.type);

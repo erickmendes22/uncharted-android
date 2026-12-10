@@ -538,6 +538,13 @@ void VideoOutDriver::Flip(const Request& req) {
                 double(target_hits-prev_target_hits)/frames,
                 double(target_misses-prev_target_misses)/frames);
             prev_target_hits=target_hits;prev_target_misses=target_misses;
+            static u64 prev_alias_hits=0, prev_target_alias_hits=0;
+            const u64 alias_hits=BbStats::find_image_alias_hits.load(std::memory_order_relaxed),
+                target_alias_hits=BbStats::find_image_target_alias_hits.load(std::memory_order_relaxed);
+            std::printf("Elden exact-alias image reuse: %.1f hits/frame, %.1f render-target hits/frame (subsets of cache hits)\n",
+                double(alias_hits-prev_alias_hits)/frames,
+                double(target_alias_hits-prev_target_alias_hits)/frames);
+            prev_alias_hits=alias_hits;prev_target_alias_hits=target_alias_hits;
             static u64 prev_region[5]{};
             const u64 region[] = {BbStats::find_image_region_samples.load(),
                 BbStats::find_image_region_entries.load(), BbStats::find_image_region_overlaps.load(),

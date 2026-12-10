@@ -80,6 +80,8 @@ class LogComparisonTests(unittest.TestCase):
                  "8.0 contended/frame, 0.125 elapsed-ms/frame waiting\n")
         text += ("Elden extended T# decode cache: 80.0 hits/frame, "
                  "20.0 misses/frame (subset of total T#)\n")
+        text += ("Elden exact-alias image reuse: 120.0 hits/frame, "
+                 "90.0 render-target hits/frame (subsets of cache hits)\n")
         text += ("Elden CPU execution process: 80.000 on-CPU-ms/frame, 400.0% of one core\n"
                  "Elden CPU execution stage A: 4.000 on-CPU-ms/frame, 20.0% of one core\n"
                  "Elden CPU execution stage B: 6.000 on-CPU-ms/frame, 30.0% of one core\n"
@@ -108,6 +110,9 @@ class LogComparisonTests(unittest.TestCase):
         self.assertEqual(current["region_aliased_exact_pct"], 25)
         self.assertEqual(current["decode_extended_hits"], 80)
         self.assertEqual(current["decode_extended_misses"], 20)
+        self.assertNotIn("rt_alias_hits", legacy)
+        self.assertEqual(current["image_alias_hits"], 120)
+        self.assertEqual(current["rt_alias_hits"], 90)
         self.assertNotIn("decode_extended_hits", legacy)
         # Optional metrics are summarized only when both captures measured them.
         mixed = comparison.summarize([{"old": legacy, "new": current}])

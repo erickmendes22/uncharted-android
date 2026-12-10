@@ -24,6 +24,7 @@
 #include "video_core/multi_level_page_table.h"
 #include "video_core/texture_cache/blit_helper.h"
 #include "video_core/texture_cache/image.h"
+#include "video_core/texture_cache/image_identity_cache.h"
 #include "video_core/renderer_vulkan/elden_workload.h"
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/sampler.h"
@@ -502,24 +503,7 @@ private:
     PageTable page_table;
     std::mutex mutex;
     // bbport: FindImage results for unchanged image registrations (guarded by `mutex`).
-    struct FindImageCacheEntry {
-        VAddr address = 0;
-        u64 size = 0;
-        Extent3D extent{};
-        vk::Format format{};
-        AmdGpu::ImageType type{};
-        AmdGpu::ImageType view_type{};
-        bool exact_fmt = false;
-        BindingType binding{};
-        u32 samples = 0;
-        u32 levels = 0;
-        u32 layers = 0;
-        u64 generation = ~0ULL;
-        ImageId image_id{};
-        int view_mip = -1;
-        int view_slice = -1;
-        bool unique_exact = false;
-    };
+    using FindImageCacheEntry = ImageIdentity::Entry<BindingType>;
     std::array<FindImageCacheEntry, 4096> find_image_cache{};
     u64 image_lookup_sample_sequence = 0; // guarded by mutex; diagnostics only
     EldenWorkload::ImageEpochs image_epochs;
