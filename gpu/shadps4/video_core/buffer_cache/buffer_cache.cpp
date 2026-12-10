@@ -375,7 +375,7 @@ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_lock
         // BB_DEAD_GPU_FRAMES=N (diagnosis): GPU data written and not bound for N guest frames is
         // dropped as dead. Wrong for state a solver keeps between runs and idles over a few
         // frames (U3's cloth at ~80 FPS: the GPU hung in its solver, device lost).
-        const u32 dead_frames = DeadGpuFrames();
+        static const u32 dead_frames = DeadGpuFrames();
         static const bool merge = [] {
             const char* env = std::getenv("BB_GPU_MERGE");
             return !(env && env[0] == '0');
