@@ -6,6 +6,7 @@
 #include "bbport_settings.h"
 #include "bbport_touchpad.h"
 #include "bbport_overlay_android.h"
+#include "video_core/renderer_vulkan/vk_frame_capture.h"
 
 static int last_sticks[4];
 static uint32_t last_buttons;
@@ -67,5 +68,10 @@ int main(){
     frame();
     // Draw the actual Android panel with each HUD mode, including its child/footer.
     for(int mode=0;mode<3;++mode){settings.hud_mode=mode;bool open=true;ImGui::NewFrame();BbOverlay::AndroidMenu(1,16.6f,open);ImGui::Render();}
+    // The capture request is shared with the menu and must reject a duplicate
+    // before the video/GPU thread consumes it.
+    assert(!Vulkan::FrameCapture::Active());
+    assert(Vulkan::FrameCapture::Request());
+    assert(!Vulkan::FrameCapture::Request());
     ImGui::DestroyContext();std::puts("Android touch/menu: PASS (menu hidden-pad access, held analog, independent sticks, panel layout)");
 }

@@ -36,7 +36,12 @@ public:
     }
     /// GPU thread, at every draw/dispatch: starts or ends a recording at frame boundaries.
     static void Poll();
-    static bool Request();
+    // Keep the menu's request operation independent of the Vulkan renderer so the
+    // host touch/menu test links without pulling in GPU objects.
+    static bool Request() {
+        if (state.load(std::memory_order_acquire) != Idle) return false;
+        return !requested.exchange(true, std::memory_order_acq_rel);
+    }
     static bool RecordingNow() { return state.load(std::memory_order_relaxed) == Recording; }
     static void Binding(u64 shader, u32 slot, const VideoCore::ImageInfo& requested,
                         const VideoCore::ImageInfo& resolved, const VideoCore::ImageViewInfo& view);

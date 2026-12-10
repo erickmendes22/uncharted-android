@@ -175,11 +175,6 @@ void FrameCapture::OnFlip(VAddr presented_address) {
     }
 }
 
-bool FrameCapture::Request() {
-    if (state.load(std::memory_order_acquire) != Idle) return false;
-    return !requested.exchange(true, std::memory_order_acq_rel);
-}
-
 void FrameCapture::Poll() {
     if (!CaptureByFlip()) return;
     const auto current = state.load(std::memory_order_acquire);
