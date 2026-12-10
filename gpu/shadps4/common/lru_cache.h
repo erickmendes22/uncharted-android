@@ -53,10 +53,6 @@ public:
         free_items.push_back(id);
     }
 
-    [[nodiscard]] bool HasItemBelow(TickType tick) const {
-        return first_item && static_cast<s64>(tick) >= static_cast<s64>(first_item->tick);
-    }
-
     template <typename Func>
     void ForEachItemBelow(TickType tick, Func&& func) {
         static constexpr bool RETURNS_BOOL =

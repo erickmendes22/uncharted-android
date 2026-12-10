@@ -85,6 +85,13 @@ public:
         }
     }
 
+    void PublishAll() {
+        __atomic_add_fetch(&sequence, 1, __ATOMIC_SEQ_CST);
+        if (waiting.load(std::memory_order_seq_cst) != 0) {
+            Wake(&sequence);
+        }
+    }
+
 private:
     alignas(4) std::uint32_t sequence{};
     std::atomic<std::uintptr_t> waiting{0};

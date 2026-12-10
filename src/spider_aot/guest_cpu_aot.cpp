@@ -21,7 +21,6 @@
 #if defined(__ANDROID__) && defined(__aarch64__)
 #include "spider_cpu_samples.h"
 #include "spider_cpu_wait.h"
-#include "spider_stream_scan.h"
 #include <condition_variable>
 #include <link.h>
 #endif
@@ -998,6 +997,8 @@ void LoadParts() {
     closedir(dir);
     std::sort(libraries.begin(),libraries.end());
     for (const auto& name : libraries) {
+        // An upgrade from 0.2.58 can keep this retired scanner in the AOT cache.
+        if (name == "part-stream-progress-v2.so") continue;
         const std::string path=std::string(folder)+"/"+name;
         void* so=dlopen(path.c_str(),RTLD_NOW|RTLD_LOCAL);
         AotPart part{};
@@ -1231,13 +1232,14 @@ BBR_EXPORT void spider_aot_query_published() {
     SpiderWait::QueryPublished();
 }
 
-BBR_EXPORT void spider_aot_set_stream_mapping(int (*mapped)(uintptr_t, uint64_t)) {
-    SpiderWait::stream_mapping = mapped;
+BBR_EXPORT void spider_aot_readback_published() {
+    SpiderWait::ReadbackPublished();
 }
 #endif
 
 BBR_EXPORT void bbr_dirty_entry(GuestState* s, uint64_t vaddr) {
 #if defined(__ANDROID__) && defined(__aarch64__)
+    if (vaddr == SpiderWait::StreamScanEntry && SpiderWait::RunStreamScanAtEntry(s)) return;
     if (SpiderWait::PauseIfKnown(s, vaddr)) return;
     if (SpiderWait::QueryPauseIfKnown(s, vaddr)) return;
 #endif
