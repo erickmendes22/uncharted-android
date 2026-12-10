@@ -304,10 +304,14 @@ u32 DeadGpuFrames() {
     }();
     return frames;
 }
-std::unique_ptr<u32[]> gpu_use_frame = DeadGpuFrames()
-    ? std::make_unique<u32[]>((GpuUseHigh - GpuUseLow) >> 12) : nullptr;
+std::unique_ptr<u32[]> gpu_use_frame;
 
 void NoteGpuUse(VAddr address, u64 size) {
+    // Android sets runtime environment after loading the shared library.
+    // Read the opt-in setting on first actual use, not during static init.
+    static const bool dead_tracking = DeadGpuFrames() != 0;
+    if (dead_tracking && !gpu_use_frame)
+        gpu_use_frame = std::make_unique<u32[]>((GpuUseHigh - GpuUseLow) >> 12);
     if (!gpu_use_frame || !size) return;
     const VAddr begin = std::max(address, GpuUseLow);
     const VAddr end = std::min(address + size, GpuUseHigh);

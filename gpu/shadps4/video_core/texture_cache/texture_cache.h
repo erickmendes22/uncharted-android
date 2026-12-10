@@ -331,6 +331,22 @@ public:
         return true;
     }
 
+    // Guard scatter coalescing against image materialization and metadata fills.
+    bool HasImageOrMetadataInRange(VAddr address, size_t size) {
+        if (!size) return false;
+        std::scoped_lock lock{mutex, metadata_mutex};
+        bool found = false;
+        ForEachImageInRegion(address, size, [&](ImageId, Image&) {
+            found = true;
+            return true;
+        });
+        if (found) return true;
+        for (const auto& entry : surface_metas) {
+            if (entry.first >= address && entry.first - address < size) return true;
+        }
+        return false;
+    }
+
     /// Runs the garbage collector.
     void RunGarbageCollector();
 

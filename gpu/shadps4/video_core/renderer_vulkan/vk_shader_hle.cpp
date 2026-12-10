@@ -427,6 +427,36 @@ static void RecordEldenScatterCopy(Rasterizer& rasterizer,
     auto& cache = rasterizer.GetBufferCache();
     auto& runtime = rasterizer.GetRuntime();
     auto& textures = rasterizer.GetTextureCache();
+    // This runs on the ordered recording thread, not on the producer.
+    // Preserve all original ranges when their source can alias an image/meta
+    // or GPU-written bytes. Only reorder disjoint, CPU-backed stream copies.
+    std::vector<EldenCopy::CopyRange> merged;
+    const auto original_count = ranges.size();
+    if (ranges.size() >= 8) {
+        u64 src_begin = ~0ull, src_end = 0, dst_begin = ~0ull, dst_end = 0;
+        for (const auto& range : ranges) {
+            src_begin = std::min(src_begin, range.src);
+            src_end = std::max(src_end, range.src + range.size);
+            dst_begin = std::min(dst_begin, range.dst);
+            dst_end = std::max(dst_end, range.dst + range.size);
+        }
+        if (src_end - src_begin <= 1024 * 1024 &&
+            EldenPerf::SeparatePages(src_begin, src_end, dst_begin, dst_end) &&
+            !cache.IsRegionGpuModified(src_begin, src_end - src_begin) &&
+            !textures.HasImageOrMetadataInRange(src_begin, src_end - src_begin)) {
+            merged.assign(ranges.begin(), ranges.end());
+            std::ranges::sort(merged, {}, &EldenCopy::CopyRange::dst);
+            merged.resize(EldenPerf::CoalesceSorted(std::span{merged},
+                VideoCore::BufferCache::STREAM_THRESHOLD));
+            if (merged.size() < ranges.size()) ranges = merged;
+        }
+    }
+    if (ranges.size() < original_count) {
+        static unsigned reports = 0;
+        if (reports++ < 8)
+            std::printf("Elden scatter coalesced: %zu -> %zu ranges\n",
+                        original_count, ranges.size());
+    }
     u64 written = 0;
     for (const auto& range : ranges) {
         const u32 size = static_cast<u32>(range.size);
@@ -563,9 +593,7 @@ static bool ExecuteEldenScatterCopy(const Shader::Info& info,
             ranges.back().size+=range.size;
         else ranges.push_back(range);
     }
-    // Reuse the validator's destination sort to merge adjacent copies even when
-    // the game supplied their groups out of order. No gap or alias is introduced.
-    if (!EldenCopy::ValidateDisjointWrites(ranges, &ranges)) {
+    if (!EldenCopy::ValidateDisjointWrites(ranges)) {
         return reject("scatter range alias");
     }
     if (queue) {
