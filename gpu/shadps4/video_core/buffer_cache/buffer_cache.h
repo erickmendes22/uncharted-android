@@ -6,9 +6,9 @@
 #include "bbport_copy.h"
 
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
-#include <unordered_map>
 #include <vector>
 #include <boost/container/small_vector.hpp>
 
@@ -204,7 +204,8 @@ private:
         std::vector<u8> bytes;
     };
     std::mutex shadow_mutex;
-    std::unordered_map<VAddr, std::vector<ShadowRange>> shadows;
+    // Uploads search whole dirty ranges for the few pages with saved GPU data.
+    std::map<VAddr, std::vector<ShadowRange>> shadows;
     std::atomic<u32> shadow_pages{0};
     void ShadowGpuData(VAddr page, u64 length);
 
