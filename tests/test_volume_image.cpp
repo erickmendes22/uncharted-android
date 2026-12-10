@@ -54,6 +54,25 @@ int main() {
     static_assert(FindSlot(sgpr_order, params, false) == 1);
     static_assert(FindSlot(sgpr_order, dst, true) == 3);
     static_assert(FindSlot(usage_order, params, true) == InvalidSlot);
+    static_assert(SkipVolumetricComposition(true, 0x8af5628d, 0x44d8355d));
+    static_assert(!SkipVolumetricComposition(false, 0x8af5628d, 0x44d8355d));
+    static_assert(!SkipVolumetricComposition(true, 0x8af5628d, 0xedf1fda0));
+    static_assert(IsLinearU32XYZWord(0x6c1ac));
+    static_assert(!IsLinearU32XYZWord(0x24004));
+    static_assert(FitsParameterWindow(0, 199, 199, 3));
+    static_assert(!FitsParameterWindow(1, 199, 199, 3));
+    static_assert(DestinationRecords(std::array{0u, 0u, 63u, 64u, 64u, 47u},
+                                     64, 0x1f1ee740, 3) == 112);
+    constexpr auto xyz199 = [] {
+        std::array<u32, 597> table{};
+        for (u32 i = 0; i < 199; ++i) {
+            table[i*3] = i*64;
+            table[i*3+1] = i*64;
+            table[i*3+2] = 63;
+        }
+        return table;
+    }();
+    static_assert(DestinationRecords(xyz199, 64, 473497667, 3) == 199u * 64u);
     static_assert(FitsParameterWindow(0, 199, 201));
     static_assert(!FitsParameterWindow(1, 199, 201));
     static_assert(!FitsParameterWindow(0xffffffffu, 199, 201));

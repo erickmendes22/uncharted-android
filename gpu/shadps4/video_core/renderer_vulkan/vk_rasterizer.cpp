@@ -1806,6 +1806,16 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         scheduler.PopPendingOperations();
     }
     if (const auto* skip_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        skip_ps && EldenCopy::SkipVolumetricComposition(BbSettings::Get().elden_ring,
+            pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash, skip_ps->pgm_hash)) {
+        static bool reported = false;
+        if (!reported) {
+            reported = true;
+            std::printf("Elden Ring: disabled volumetric fog composition VS 8af5628d PS 44d8355d\n");
+        }
+        return;
+    }
+    if (const auto* skip_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         skip_ps && SkipShader(skip_ps->pgm_hash)) {
         return;
     }
@@ -2408,6 +2418,11 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     if (DrawPipe::OnStageB()) {
         FrameCapture::Poll();
         scheduler.PopPendingOperations();
+    }
+    if (const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        ps && EldenCopy::SkipVolumetricComposition(BbSettings::Get().elden_ring,
+            pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash, ps->pgm_hash)) {
+        return;
     }
     const VAddr count_address = indirect.count;
     const u32 stride = indirect.stride;
@@ -3616,9 +3631,20 @@ u32 Rasterizer::BoundEldenCopyDestination(const Shader::Info& stage,
                !buffer.cache_swizzle && buffer.base_address && !(buffer.base_address & 3) &&
                EldenCopy::IsLinearU32Word(std::bit_cast<std::array<u32, 4>>(buffer)[3]);
     };
-    if (!is_linear_u32(input) || !is_linear_u32(output) || output.num_records < 0x04000000) {
+    const u32 parameter_stride = input.GetStride();
+    const bool xyz = parameter_stride == 12 && !input.swizzle_enable && !input.cache_swizzle &&
+                     input.base_address && !(input.base_address & 3) &&
+                     EldenCopy::IsLinearU32XYZWord(std::bit_cast<std::array<u32, 4>>(input)[3]);
+    if ((!xyz && !is_linear_u32(input)) || !is_linear_u32(output) ||
+        output.num_records < 0x04000000) {
+        static unsigned reports = 0;
+        if (output.num_records >= 0x04000000 && reports++ < 12)
+            std::printf("Elden copy descriptor rejected: parameter stride=%u word=%#x output stride=%u word=%#x\n",
+                        parameter_stride, std::bit_cast<std::array<u32, 4>>(input)[3],
+                        output.GetStride(), std::bit_cast<std::array<u32, 4>>(output)[3]);
         return 0;
     }
+    const u32 stride_words = parameter_stride / sizeof(u32);
 
     // s12 is a user SGPR or the first enabled workgroup axis after the twelve user SGPRs.
     u32 first = 0;
@@ -3633,32 +3659,34 @@ u32 Rasterizer::BoundEldenCopyDestination(const Shader::Info& stage,
     } else {
         return 0;
     }
-    if (!EldenCopy::FitsParameterWindow(first, groups, input.num_records)) {
+    if (!EldenCopy::FitsParameterWindow(first, groups, input.num_records, stride_words)) {
         return 0;
     }
 
-    const VAddr address = input.base_address + u64(first) * sizeof(u32);
-    const u64 bytes = u64(groups + 2) * sizeof(u32);
+    const u64 parameter_offset = u64(first) * parameter_stride;
+    const u32 words = (groups - 1) * stride_words + 3;
+    const VAddr address = input.base_address + parameter_offset;
+    const u64 bytes = u64(words) * sizeof(u32);
     if (!memory->IsValidGpuMapping(address, bytes)) {
         return 0;
     }
-    std::array<u32, EldenCopy::MaxGroups + 2> table;
+    std::array<u32, EldenCopy::MaxGroups * 3> table;
     const char* source = "guest";
     // Exactly the ring bytes that BindBuffers will consume take precedence over
     // the guest page's later GPU ownership. A page-wide flag alone is not proof
     // that these parameter bytes were written by a preceding GPU command.
     if (const auto* ring = num_ring_stages
                                ? FindRingBinding(stage, parameter_slot) : nullptr) {
-        if (ring->address != input.base_address || u64(first) * sizeof(u32) + bytes > ring->size) {
+        if (ring->address != input.base_address || parameter_offset + bytes > ring->size) {
             return 0;
         }
-        std::memcpy(table.data(), constant_ring->Data(ring->offset) + u64(first) * sizeof(u32), bytes);
+        std::memcpy(table.data(), constant_ring->Data(ring->offset) + parameter_offset, bytes);
         source = "ring";
     } else if (buffer_cache.IsRegionGpuModified(address, bytes)) {
         // Read the actual GPU buffer, not its stale CPU backing. Keep the
         // parameter allocation bounded; only this exact validated copy shader
         // with an oversized destination takes the synchronous small readback.
-        const u64 input_bytes = u64(input.num_records) * sizeof(u32);
+        const u64 input_bytes = u64(input.num_records) * parameter_stride;
         if (input_bytes > (4u * 1024u * 1024u) || input_bytes != input.GetSize() ||
             memory->ClampRangeSize(input.base_address, input_bytes) != input_bytes) {
             return 0;
@@ -3666,7 +3694,7 @@ u32 Rasterizer::BoundEldenCopyDestination(const Shader::Info& stage,
         const auto [buffer, offset] =
             buffer_cache.ObtainBuffer(input.base_address, static_cast<u32>(input_bytes), false, true);
         const auto scratch = runtime.GetStagingPool().Request(bytes, VideoCore::MemoryType::HostCached, 16);
-        const vk::BufferCopy copy{offset + u64(first) * sizeof(u32), scratch.offset, bytes};
+        const vk::BufferCopy copy{offset + parameter_offset, scratch.offset, bytes};
         runtime.CopyBuffer(buffer, scratch.buffer, std::span{&copy, 1});
         scheduler.Finish();
         scratch.Invalidate();
@@ -3676,8 +3704,9 @@ u32 Rasterizer::BoundEldenCopyDestination(const Shader::Info& stage,
         if (!memory->IsHostMapped(address, bytes)) return 0;
         std::memcpy(table.data(), reinterpret_cast<const void*>(address), bytes);
     }
-    const u32 records = EldenCopy::DestinationRecords(std::span{table}.first(groups + 2),
-                                                     cs.num_thread_x.full, output.num_records);
+    const u32 records = EldenCopy::DestinationRecords(std::span{table}.first(words),
+                                                     cs.num_thread_x.full, output.num_records,
+                                                     stride_words);
     if (records == output.num_records ||
         (output.base_address < address + bytes &&
          address < output.base_address + u64(records) * sizeof(u32))) {
