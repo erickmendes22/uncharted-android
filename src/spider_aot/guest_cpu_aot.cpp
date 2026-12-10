@@ -19,7 +19,9 @@
 #include "guest_cpu.h"
 
 #if defined(__ANDROID__) && defined(__aarch64__)
+#include "spider_cpu_samples.h"
 #include "spider_cpu_wait.h"
+#include <condition_variable>
 #include <link.h>
 #endif
 
@@ -126,12 +128,14 @@ struct Engine {
     };
     Slot* table = nullptr;
     uint32_t mask = 0, shift = 0;
+    UnitFn* aligned_targets = nullptr;
+    size_t aligned_count = 0;
     // units sorted by host address, for guest_cpu_signal_regs.
     struct Where { uintptr_t fn; uint32_t vaddr; };
     std::vector<Where> by_address;
     uintptr_t so_lo = ~uintptr_t(0), so_hi = 0;
     std::vector<uint8_t> dirty;     // per unit
-    std::vector<uint32_t> unit_slots; // index-to-slot for resume entries and variant updates
+    std::vector<UnitFn*> unit_slots; // dispatch target slots for resume entries and variant updates
     std::atomic<uint64_t> dirty_count {0}, dirty_unchecked {0};
     uint8_t* dirty_flags = nullptr;       // the .so's bbr_dirty[] (units check it at entry), or null
     const uint64_t* ends = nullptr;       // bbr_unit_end[] or null
@@ -238,41 +242,80 @@ void StatsThread() {
 }
 
 // ---------------------------------------------------------------------------------------------- table ----
-inline UnitFn Lookup(uint64_t offset) {
+constexpr unsigned UnitAlignment = 16;
+
+inline UnitFn* AlignedTarget(uint64_t offset) {
+    const uint64_t slot = offset / UnitAlignment;
+    return offset % UnitAlignment == 0 && slot < E.aligned_count
+               ? &E.aligned_targets[slot] : nullptr;
+}
+
+inline Engine::Slot* LookupSlot(uint64_t offset) {
     const uint32_t key = uint32_t(offset) + 1;
     uint32_t h = (key * 0x9E3779B1u) >> E.shift;
     for (;;) {
         const uint32_t k = E.table[h].key.load(std::memory_order_relaxed);
-        if (k == key) return __atomic_load_n(&E.table[h].fn, __ATOMIC_ACQUIRE);
+        if (k == key) return &E.table[h];
         if (k == 0) return nullptr;
         h = (h + 1) & E.mask;
     }
 }
 
+inline UnitFn Lookup(uint64_t offset) {
+    if (const auto* target = AlignedTarget(offset)) {
+        return __atomic_load_n(target, __ATOMIC_ACQUIRE);
+    }
+    const auto* slot = LookupSlot(offset);
+    return slot ? __atomic_load_n(&slot->fn, __ATOMIC_ACQUIRE) : nullptr;
+}
+
 inline UnitFn CurrentUnitFn(uint32_t unit) {
-    return __atomic_load_n(&E.table[E.unit_slots[unit]].fn, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(E.unit_slots[unit], __ATOMIC_ACQUIRE);
 }
 
 inline void SetUnitFn(uint32_t unit, UnitFn fn) {
-    __atomic_store_n(&E.table[E.unit_slots[unit]].fn, fn, __ATOMIC_RELEASE);
+    __atomic_store_n(E.unit_slots[unit], fn, __ATOMIC_RELEASE);
 }
 
 bool BuildTable() {
+    size_t aligned = 0, direct_count = 0;
+    for (uint64_t i = 0; i < E.count; ++i) {
+        const uint64_t addr = E.units[i].vaddr;
+        if (addr >= 0xFFFFFFFEull) return false;
+        if (addr % UnitAlignment == 0) {
+            ++aligned;
+            direct_count = std::max(direct_count, size_t(addr / UnitAlignment + 1));
+        }
+    }
+    // Existing units already implement dirty-entry redirection. Older caches
+    // without it keep the hash table's deleted-key handling.
+    constexpr size_t MaxAlignedSlots = (64u << 20) / sizeof(UnitFn);
+    if (E.dirty_flags && aligned >= 65'536 && direct_count <= MaxAlignedSlots) {
+        E.aligned_targets = static_cast<UnitFn*>(std::calloc(direct_count, sizeof(UnitFn)));
+        if (E.aligned_targets) {
+            E.aligned_count = direct_count;
+        }
+    }
+    const size_t hashed = E.count - (E.aligned_targets ? aligned : 0);
     uint32_t bits = 4;
-    while ((1ull << bits) < E.count * 2) ++bits;
+    while ((1ull << bits) < hashed * 2) ++bits;
     E.mask = (1u << bits) - 1;
     E.shift = 32 - bits;
     E.table = static_cast<Engine::Slot*>(std::calloc(size_t(1) << bits, sizeof(Engine::Slot)));
     if (!E.table) return false;
     E.unit_slots.resize(E.count);
     for (uint64_t i = 0; i < E.count; ++i) {
-        if (E.units[i].vaddr >= 0xFFFFFFFEull) return false;
+        if (auto* target = AlignedTarget(E.units[i].vaddr)) {
+            *target = E.units[i].fn;
+            E.unit_slots[i] = target;
+            continue;
+        }
         const uint32_t key = uint32_t(E.units[i].vaddr) + 1;
         uint32_t h = (key * 0x9E3779B1u) >> E.shift;
         while (E.table[h].key.load(std::memory_order_relaxed)) h = (h + 1) & E.mask;
         E.table[h].index = uint32_t(i);
         E.table[h].fn = E.units[i].fn;
-        E.unit_slots[i] = h;
+        E.unit_slots[i] = &E.table[h].fn;
         E.table[h].key.store(key, std::memory_order_relaxed);
     }
     E.by_address.reserve(E.count);
@@ -743,11 +786,8 @@ void DirtyOne(uint64_t i) {
         __atomic_store_n(&E.dirty_flags[i], uint8_t(1), __ATOMIC_RELEASE);
         return;
     }
-    const uint32_t key = uint32_t(E.units[i].vaddr) + 1;
-    for (uint32_t h = (key * 0x9E3779B1u) >> E.shift;; h = (h + 1) & E.mask) {
-        const uint32_t k = E.table[h].key.load(std::memory_order_relaxed);
-        if (k == key) { E.table[h].key.store(0xFFFFFFFFu, std::memory_order_release); break; }
-        if (k == 0) break;
+    if (auto* slot = LookupSlot(E.units[i].vaddr)) {
+        slot->key.store(0xFFFFFFFFu, std::memory_order_release);
     }
     E.dirty_unchecked.fetch_add(1);
 }
@@ -1084,6 +1124,9 @@ void Load(const char* path) {
     E.stats = std::getenv("BB_AOT_STATS") != nullptr;
     E.trace = std::getenv("BB_AOT_TRACE") != nullptr;
     if (!BuildTable()) { std::fprintf(stderr, "AOT: cannot build the dispatch table\n"); return; }
+    if (E.aligned_targets) {
+        std::printf("AOT: direct dispatch enabled for 16-byte aligned entries\n");
+    }
     if (E.dirty_flags)  // units the tool could not lower completely start dirty
         for (uint64_t i = 0; i < E.count; ++i)
             if (E.dirty_flags[i]) { E.dirty[i] = 1; ++E.trap_units; }
@@ -1430,6 +1473,9 @@ void guest_cpu_abandon(void) {
 void guest_cpu_thread_end(void) {
     Thread* t = self;
     if (E.on && t) {
+#if defined(__ANDROID__) && defined(__aarch64__)
+        SpiderCpuSamples::Stop(t->tid);
+#endif
         self = nullptr;
         std::free(t->s);
         if (t->own_stack) munmap(reinterpret_cast<void*>(t->own_stack - t->own_stack_size), t->own_stack_size);

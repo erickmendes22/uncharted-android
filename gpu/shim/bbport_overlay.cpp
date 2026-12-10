@@ -1065,15 +1065,22 @@ void NotePresentedFrame(bool original, bool generated) {
                                 previous.draw_phase_cpu_ns[phase]) / (1000. * draw_samples);
                     };
                     using Phase = BbStats::DrawCpuPhase;
+                    const double range = us_per_draw(Phase::BufferRange);
+                    const double resolve = us_per_draw(Phase::BufferResolve);
+                    const double hazards = us_per_draw(Phase::BufferHazards);
                     std::printf("Spider-Man direct draw CPU (%llu samples, us/draw): targets %.2f, "
                                 "resource setup %.2f, buffers %.2f, textures %.2f, attachments "
                                 "%.2f, vertex/index %.2f, commands %.2f, reset %.2f, other %.2f\n",
                                 static_cast<unsigned long long>(draw_samples),
                                 us_per_draw(Phase::Targets), us_per_draw(Phase::ResourceSetup),
-                                us_per_draw(Phase::Buffers), us_per_draw(Phase::Textures),
+                                us_per_draw(Phase::Buffers) + range + resolve + hazards,
+                                us_per_draw(Phase::Textures),
                                 us_per_draw(Phase::Attachments), us_per_draw(Phase::VertexIndex),
                                 us_per_draw(Phase::Commands), us_per_draw(Phase::Reset),
                                 us_per_draw(Phase::Other));
+                    std::printf("Spider-Man buffer binding CPU (us/draw): range %.2f, "
+                                "resolve %.2f, hazards %.2f, other %.2f\n",
+                                range, resolve, hazards, us_per_draw(Phase::Buffers));
                 }
             }
             previous = current;

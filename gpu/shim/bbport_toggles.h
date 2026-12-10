@@ -101,6 +101,7 @@ inline std::array<std::atomic<std::uint64_t>, 2> spider_texture_bind_cpu_ns{};
 inline std::array<std::atomic<std::uint64_t>, 2> spider_texture_bind_samples{};
 enum class DrawCpuPhase : std::size_t {
     Other, Targets, ResourceSetup, Buffers, Textures, Attachments, VertexIndex, Commands, Reset,
+    BufferRange, BufferResolve, BufferHazards,
     Count,
 };
 inline constexpr auto DrawCpuPhaseCount = static_cast<std::size_t>(DrawCpuPhase::Count);
