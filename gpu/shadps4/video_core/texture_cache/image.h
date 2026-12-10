@@ -37,6 +37,12 @@ enum ImageFlagBits : u32 {
 };
 DECLARE_ENUM_FLAG_OPERATORS(ImageFlagBits)
 
+// A CPU page hash cannot disprove an independent GPU buffer write.
+constexpr bool CanCheckMaybeCpuDirty(ImageFlagBits flags) {
+    constexpr u32 mask = MaybeCpuDirty | CpuDirty | GpuDirty;
+    return (static_cast<u32>(flags) & mask) == MaybeCpuDirty;
+}
+
 struct UniqueImage {
     explicit UniqueImage() = default;
     explicit UniqueImage(vk::Device device, VmaAllocator allocator)
