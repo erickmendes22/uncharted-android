@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Linux CPU mechanism benchmark, NOT a renderer or an Android/FPS benchmark.
+// Historical disjoint-range experiment only. It cannot select the streaming
+// budget: stream bindings retain CPU-dirty state, while arena synchronization
+// clears it, so repeated bindings change the work itself across budgets. See
+// the stateful regression test for that counterexample. This test also cannot
+// validate producer/consumer scheduling or frame-time tails on a device.
 // The log contains per-window averages, not a resource trace. Reconstruct bounded,
 // disjoint 16--64 KiB CPU-owned ranges; the fallback optionally performs real
 // mprotect + SIGSEGV recovery. Vulkan transfers, aliases, locks, window sharing,

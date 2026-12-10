@@ -20,6 +20,7 @@
 #include "video_core/renderer_vulkan/elden_copy.h"
 #include "video_core/renderer_vulkan/elden_effects.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include "video_core/renderer_vulkan/texture_binding_memo.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "bbport_settings.h"
@@ -4246,6 +4247,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                               Shader::Backend::Bindings& binding, u32& write_index,
                               bool& barrier, bool on_helper) {
     BbStats::Timer binding_timer{BbStats::t_bind_textures};
+    // Elden deliberately resolves every T# binding. Its decoded descriptor
+    // cache remains active; the separate image-identity memo has no consumers.
+    const bool identity_memo_enabled = !BbSettings::Get().elden_ring;
     const u32 first_image_idx = image_infos.size();
     // bbport diagnosis: BB_TRACE_SHADER=<hash> prints the T# of every texture binding of that
     // shader (first 8 draws).
@@ -4471,9 +4475,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         for (auto i = 0; i < num_bindings; i++) {
             // bbport: a plain binding (no mip override) of the same T# resolves to the same image
             // while no image was registered or unregistered.
-            if (mip_fallback_mode == Shader::MipStorageFallbackMode::None &&
+            if (identity_memo_enabled &&
+                mip_fallback_mode == Shader::MipStorageFallbackMode::None &&
                 desc_entry.found_generation == texture_cache.RegistryGeneration() &&
-                !BbSettings::Get().elden_ring &&
                 !BbToggle::Disabled(BbToggle::TextureBindingMemo)) {
                 desc_entry.pinned = bind_epoch;
                 auto& [image_id, _] =
@@ -4508,16 +4512,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 desc.view_info.range.extent.levels = 1;
             }
 
-            const u64 generation = texture_cache.RegistryGeneration();
-            image_id = texture_cache.FindImage(desc);
-            if (mip_fallback_mode == Shader::MipStorageFallbackMode::None &&
-                generation == texture_cache.RegistryGeneration() &&
-                desc_entry.pinned != bind_epoch) {
-                desc_entry.found_generation = generation;
-                desc_entry.found_id = image_id;
-                desc_entry.found_desc = desc;
-                desc_entry.view_memo = {};
-            }
+            image_id = TextureBindingMemo::FindImage(
+                texture_cache, desc_entry, desc, bind_epoch, identity_memo_enabled,
+                mip_fallback_mode == Shader::MipStorageFallbackMode::None);
             auto* image = &texture_cache.GetImage(image_id);
             if (auto depth_image_id =
                     texture_cache.GetAssociatedDepth(*image, desc.view_info)) {

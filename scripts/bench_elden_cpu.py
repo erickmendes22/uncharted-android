@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 """Run log-shaped CPU streaming mechanism experiments (not Android/FPS estimates).
 
+This historical disjoint-range fixture is NOT a budget-selection benchmark.
+It does not reproduce dirty-state feedback, repeated bindings or the draw
+pipeline's scheduling. A lower number here cannot establish a renderer gain
+or exclude a p99 regression. Use matched device logs for those conclusions.
+
 Each benchmark is a fresh child process. "copy" copies equal source bytes for all
 budgets; "fault" adds real Linux mprotect/SIGSEGV recovery to fallback ranges.
 The fixture assumes every rejected candidate passes subsequent GPU/alias guards,
-so fallback reductions are an upper bound. Those guards are checked separately.
+but those candidates are not a fixed demand after the policy changes. The
+eligibility guards are checked separately.
 No game data, original log, or user paths are embedded in the fixtures/results.
 """
 from __future__ import annotations

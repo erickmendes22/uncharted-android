@@ -6,12 +6,12 @@
 #include <optional>
 
 namespace EldenPerf {
-// The 2026-12-10 capture fills the former 1 MiB limit and rejects up to
-// 2.87 MiB of additional dirty G-buffer bindings per frame. Keep the existing
-// 16--64 KiB, CPU-owned/read-only checks, but cover that workload with 4 MiB.
-// This is a per-frame copy limit; the existing 128 MiB ring still owns reuse
-// and GPU completion. A bounded override supports A/B measurements on device.
-constexpr std::uint64_t SceneStreamBudget = 4 * 1024 * 1024;
+// Streaming does not clear CPU-dirty state: another binding of the same range
+// can copy it again. The arena fallback synchronizes that state and permits
+// reuse, so rejected candidate bytes are not a fixed demand that can safely
+// size a larger budget. Keep the bounded baseline; explicit overrides are
+// for device comparisons, not an automatically selected performance policy.
+constexpr std::uint64_t SceneStreamBudget = 1024 * 1024;
 constexpr std::uint64_t MaxSceneStreamBudget = 8 * 1024 * 1024;
 constexpr std::uint64_t SceneStreamBudgetFromKiB(std::uint64_t kib) {
     return std::min(kib, MaxSceneStreamBudget / 1024) * 1024;

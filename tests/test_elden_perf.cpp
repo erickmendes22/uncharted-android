@@ -22,6 +22,7 @@ struct Image {
     std::array<Mip,16> mips_layout{};
 };
 int main() {
+    static_assert(SceneStreamBudget == 1024 * 1024);
     static_assert(FitsSceneStream(0,26624));
     static_assert(FitsSceneStream(SceneStreamBudget-26624,26624));
     static_assert(!FitsSceneStream(SceneStreamBudget-26623,26624));
@@ -31,7 +32,8 @@ int main() {
     static_assert(!FitsSceneStream(0,26624,0));
     static_assert(SceneStreamBudgetFromKiB(0)==0);
     static_assert(SceneStreamBudgetFromKiB(1024)==1024*1024);
-    static_assert(SceneStreamBudgetFromKiB(4096)==SceneStreamBudget);
+    static_assert(SceneStreamBudgetFromKiB(1024)==SceneStreamBudget);
+    static_assert(SceneStreamBudgetFromKiB(4096)==4*1024*1024);
     static_assert(SceneStreamBudgetFromKiB(UINT64_MAX)==MaxSceneStreamBudget);
     static_assert(ReuseExact(true,true,7,7));
     static_assert(!ReuseExact(true,true,7,8));
@@ -83,5 +85,5 @@ int main() {
     assert(!DenseMipWindow(std::span<const Mip>{mips},2,3,5632,256));
     std::printf("PASS: 2000 shuffled-copy equivalence cases; copy regions %llu -> %llu\n",
         (unsigned long long)before,(unsigned long long)after);
-    std::printf("PASS: exact-cache generation/layout guards; mip window 5632 -> 512 bytes; stream budget 39 -> 157 x 26624 bytes/frame; bounded A/B override\n");
+    std::printf("PASS: exact-cache generation/layout guards; mip window; bounded 1 MiB default stream budget and explicit override\n");
 }

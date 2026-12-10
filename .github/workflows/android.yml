@@ -44,12 +44,10 @@ jobs:
           "$RUNNER_TEMP/pm4-stream-test"
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_elden_perf.cpp -o "$RUNNER_TEMP/elden-perf-test"
           "$RUNNER_TEMP/elden-perf-test"
+          python3 tests/test_elden_log_comparison.py
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_elden_image_cache.cpp -o "$RUNNER_TEMP/elden-image-cache-test"
           "$RUNNER_TEMP/elden-image-cache-test" > "$RUNNER_TEMP/elden-image-cache-test.log"
           head -1 "$RUNNER_TEMP/elden-image-cache-test.log"
-          # Correctness smoke only: CI timings are not a performance gate.
-          python3 scripts/bench_elden_cpu.py --frames 32 --warmup 4 --repeats 1 --output "$RUNNER_TEMP/elden-cpu-stream-smoke" > "$RUNNER_TEMP/elden-cpu-stream-smoke.log"
-          tail -2 "$RUNNER_TEMP/elden-cpu-stream-smoke.log"
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_elden_sparse.cpp -o "$RUNNER_TEMP/elden-sparse-test"
           "$RUNNER_TEMP/elden-sparse-test"
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_elden_submit.cpp -o "$RUNNER_TEMP/elden-submit-test"
@@ -91,6 +89,20 @@ jobs:
             "$sirit"/src/{sirit,stream}.cpp "$sirit"/src/instructions/*.cpp -o "$RUNNER_TEMP/distance-outputs-test"
           "$RUNNER_TEMP/distance-outputs-test" "$RUNNER_TEMP/distance-outputs.spv"
           spirv-val --target-env vulkan1.2 "$RUNNER_TEMP/distance-outputs.spv"
+      - name: Validate CPU resource state and texture binding equivalence
+        shell: bash
+        run: |
+          # Exercise production tracker state and descriptor types. Timing reports
+          # remain private; these are correctness gates, not device FPS claims.
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-error=sign-compare -DFMT_HEADER_ONLY \
+            -Igpu/shim -Igpu/shadps4 -I"$WORK/deps/prefix/include" \
+            tests/test_elden_stream_state.cpp -o "$RUNNER_TEMP/elden-stream-state-test"
+          "$RUNNER_TEMP/elden-stream-state-test"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unknown-pragmas -Wno-strict-aliasing \
+            -Igpu/shim -Igpu/shadps4 -isystem "$WORK/deps/prefix/include" \
+            -Igpu/third_party/magic_enum/include -Igpu/third_party/half/include \
+            tests/test_texture_binding_memo.cpp -o "$RUNNER_TEMP/texture-binding-memo-test"
+          "$RUNNER_TEMP/texture-binding-memo-test"
       - name: Verify texture aliasing and CMask values
         shell: bash
         run: |
