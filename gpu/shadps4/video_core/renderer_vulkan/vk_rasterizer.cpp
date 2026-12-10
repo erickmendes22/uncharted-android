@@ -2490,7 +2490,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             }
         }
     }
-    if (!attachment_feedback_loop && IsEldenGbufferDraw(pipeline) &&
+    if (!attachment_feedback_loop && (pipeline->IsEldenGbuffer() || IsEldenGbufferDraw(pipeline)) &&
         scheduler.ContinueClearedRendering(state)) {
         static bool reported = false;
         if (!reported) {

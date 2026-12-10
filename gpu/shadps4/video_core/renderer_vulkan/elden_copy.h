@@ -6,6 +6,7 @@
 #include <array>
 #include <limits>
 #include <span>
+#include <vector>
 #include "common/types.h"
 
 namespace Vulkan::EldenCopy {
@@ -35,6 +36,34 @@ constexpr bool Overlaps(u64 a, u64 as, u64 b, u64 bs) {
 constexpr bool Contiguous(const CopyRange& a, const CopyRange& b) {
     return a.src + a.size == b.src && a.dst + a.size == b.dst;
 }
+// Replacement copies require disjoint writes and no reads that alias a write.
+inline bool ValidateDisjointWrites(std::span<const CopyRange> ranges) {
+    if (ranges.size() <= 1) {
+        return ranges.empty() ||
+               !Overlaps(ranges[0].src, ranges[0].size, ranges[0].dst, ranges[0].size);
+    }
+
+    std::vector<CopyRange> reads(ranges.begin(), ranges.end());
+    std::ranges::sort(reads, {}, &CopyRange::src);
+    std::vector<CopyRange> writes(ranges.begin(), ranges.end());
+    std::ranges::sort(writes, {}, &CopyRange::dst);
+    size_t read = 0;
+    u64 last_write_end = 0;
+    u64 last_read_end = 0;
+    for (const auto& write : writes) {
+        const u64 write_end = write.dst + write.size;
+        while (read < reads.size() && reads[read].src < write_end) {
+            last_read_end = std::max(last_read_end, reads[read].src + reads[read].size);
+            ++read;
+        }
+        if (last_write_end > write.dst || last_read_end > write.dst) {
+            return false;
+        }
+        last_write_end = write_end;
+    }
+    return true;
+}
+
 constexpr u32 InvalidSlot = ~0u;
 constexpr u32 ParameterSgpr = 4; // BUFFER_LOAD_FORMAT_XYZ: s[4:7]
 constexpr u32 DestinationSgpr = 8; // BUFFER_STORE_FORMAT_X: s[8:11]

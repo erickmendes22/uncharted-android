@@ -102,6 +102,10 @@ public:
         return key;
     }
 
+    bool IsEldenGbuffer() const {
+        return elden_gbuffer;
+    }
+
     /// Gets the attributes and bindings for vertex inputs.
     template <typename Attribute, typename Binding>
     void GetVertexInputs(VertexInputs<Attribute>& attributes, VertexInputs<Binding>& bindings,
@@ -114,6 +118,7 @@ private:
 
 private:
     GraphicsPipelineKey key;
+    bool elden_gbuffer{};
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader{};
 };
 
