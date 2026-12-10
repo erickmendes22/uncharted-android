@@ -207,6 +207,12 @@ public class GameActivity extends SDLActivity {
             // The selected locale must reach Orbis, not just Android/ImGui. Set after
             // old per-game environment files so their stale defaults cannot force English.
             Os.setenv("BB_LANGUAGE",Integer.toString(GameLanguage.id(AppLanguage.code(),android.content.res.Resources.getSystem().getConfiguration().getLocales().get(0))),true);
+            if (game.equals("elden-ring")) {
+                File captures = new File(d, "captures");
+                captures.mkdirs();
+                Os.setenv("BB_CAPTURE_DIR", captures.getAbsolutePath(), true);
+                Os.setenv("BB_CAPTURE_BY_FLIP", "1", true);
+            }
         } catch (Exception e) {
             throw new RuntimeException(e);
         }

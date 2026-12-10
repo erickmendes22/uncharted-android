@@ -15,6 +15,7 @@
 
 namespace VideoCore {
 struct ImageInfo;
+struct ImageViewInfo;
 }
 
 namespace Vulkan {
@@ -35,6 +36,11 @@ public:
     }
     /// GPU thread, at every draw/dispatch: starts or ends a recording at frame boundaries.
     static void Poll();
+    static bool Request();
+    static bool RecordingNow() { return state.load(std::memory_order_relaxed) == Recording; }
+    static void Binding(u64 shader, u32 slot, const VideoCore::ImageInfo& requested,
+                        const VideoCore::ImageInfo& resolved, const VideoCore::ImageViewInfo& view);
+    static bool ClaimReadback(VAddr address, u64 shader);
 
     static void BeginPass(const VideoCore::ImageInfo* const* colors, u32 num_colors,
                           const VideoCore::ImageInfo* depth);
@@ -48,6 +54,7 @@ public:
 private:
     enum : u32 { Idle, Armed, Recording };
     static inline std::atomic<u32> state{Idle};
+    static inline std::atomic<bool> requested{false};
     static inline std::atomic<u64> flips{0};
     static inline std::atomic<VAddr> last_presented{0};
 };
