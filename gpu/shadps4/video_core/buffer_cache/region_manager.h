@@ -97,6 +97,7 @@ public:
         RegionBits& bits = GetRegionBits<type>();
         if constexpr (type == Type::CPU && enable) {
             CountWriteFaults(start_page, end_page);
+            cpu_dirty.store(true, std::memory_order_relaxed);
         }
         if constexpr (enable) {
             bits.SetRange(start_page, end_page);
@@ -175,6 +176,7 @@ public:
         if (add.None()) {
             return;
         }
+        cpu_dirty.store(true, std::memory_order_relaxed);
         cpu |= add;
         UpdateProtection<false, false>();
     }
@@ -212,6 +214,7 @@ public:
             bits.UnsetRange(start_page, end_page);
             if constexpr (type == Type::CPU) {
                 KeepHotPagesModified(start_page, end_page);
+                cpu_dirty.store(cpu.Any(), std::memory_order_relaxed);
                 UpdateProtection<true, false>();
             } else if (EmulatorSettings.GetReadbacksMode() != GpuReadbacksMode::Disabled) {
                 UpdateProtection<false, true>();
@@ -232,6 +235,11 @@ public:
     template <Type type>
     [[nodiscard]] bool IsRegionModified(u64 offset, u64 size) noexcept {
         RENDERER_TRACE;
+        if constexpr (type == Type::CPU) {
+            if (!cpu_dirty.load(std::memory_order_relaxed)) {
+                return false;
+            }
+        }
         const size_t start_page = SanitizeAddress(offset) / TRACKER_BYTES_PER_PAGE;
         const size_t end_page =
             Common::DivCeil(SanitizeAddress(offset + size), TRACKER_BYTES_PER_PAGE);
@@ -395,6 +403,9 @@ private:
     PageManager* tracker;
     VAddr cpu_addr = 0;
     RegionBits cpu;
+    // Set before enabling write access and cleared only after an upload finds the
+    // entire region clean, including its persistent hot pages.
+    std::atomic<bool> cpu_dirty{true};
     RegionBits gpu;
     RegionBits writeable;
     std::array<u32, NUM_PAGES_PER_REGION> gpu_frame{}; ///< bbport: g_guest_frames at the last GPU write

@@ -1170,11 +1170,11 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
 
 bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size,
                                     bool is_written, bool is_texel_buffer) {
-    // A clean read-only buffer has no upload callbacks. Texel aliases and GPU writes
-    // still need the full synchronization path even when all CPU pages are clean.
-    if (!is_written && !is_texel_buffer && !BbToggle::Disabled(BbToggle::LockFreeUploadCheck) &&
+    // A clean read-only buffer has no upload callbacks. Formatted reads still resolve
+    // image aliases, and GPU writes retain the existing page-tracking path.
+    if (!is_written && !BbToggle::Disabled(BbToggle::LockFreeUploadCheck) &&
         !memory_tracker->IsRegionCpuModified(device_addr, size)) {
-        return false;
+        return is_texel_buffer && SynchronizeMemoryFromImage(arena, device_addr, size);
     }
     boost::container::small_vector<vk::BufferCopy, 4> copies;
     size_t total_size_bytes{};

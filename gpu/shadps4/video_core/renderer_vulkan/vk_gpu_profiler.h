@@ -41,6 +41,9 @@ public:
     static void Init(const Instance& instance, Scheduler& scheduler);
     static GpuProfiler* ForReadback(const Scheduler& scheduler) noexcept;
     void BeforeReadbackCopy();
+    bool ReadbackSamplePending() const noexcept {
+        return readback_remaining != 0;
+    }
     void AfterReadbackWait(u64 host_wait_ns, u64 total_draws);
 
     /// Starts a segment labelled `key`; `describe` names it the first time the key is seen.

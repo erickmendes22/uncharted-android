@@ -5115,7 +5115,10 @@ bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {
 
 void Rasterizer::OnGuestFlip() {
     // The age of GPU data in the buffer cache's pages (BufferCache::InvalidateMemory).
-    VideoCore::g_guest_frames.fetch_add(1, std::memory_order_relaxed);
+    const u32 frame = VideoCore::g_guest_frames.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (BbSettings::Get().spider_man) {
+        texture_cache.NoteGuestFlip(frame, BbStats::draws.load(std::memory_order_relaxed));
+    }
     if (StaleCheckEnabled()) {
         CheckComputeOutputs();
         auto& t = Stale();
@@ -5177,9 +5180,9 @@ void Rasterizer::CheckComputeOutputs() {
     }
 }
 
-void Rasterizer::ProcessDownloadImages() {
+void Rasterizer::ProcessDownloadImages(bool before_deferred_fence) {
     DrainDrawPipe();
-    texture_cache.ProcessDownloadImages();
+    texture_cache.ProcessDownloadImages(before_deferred_fence);
 }
 
 bool Rasterizer::IsMapped(VAddr addr, u64 size) {

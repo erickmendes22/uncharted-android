@@ -114,7 +114,11 @@ struct Engine {
     uintptr_t base = 0;
     uint64_t size = 0;
     // vaddr -> unit: open addressing, key = vaddr + 1 (0: empty, ~0: removed).
-    struct Slot { std::atomic<uint32_t> key; uint32_t index; };
+    struct Slot {
+        std::atomic<uint32_t> key;
+        uint32_t index;
+        UnitFn fn;
+    };
     Slot* table = nullptr;
     uint32_t mask = 0, shift = 0;
     // units sorted by host address, for guest_cpu_signal_regs.
@@ -122,7 +126,7 @@ struct Engine {
     std::vector<Where> by_address;
     uintptr_t so_lo = ~uintptr_t(0), so_hi = 0;
     std::vector<uint8_t> dirty;     // per unit
-    std::vector<UnitFn> fns;        // per unit: what the dispatch table runs (patch variants replace entries; guest_cpu_aot_hooks.inc)
+    std::vector<uint32_t> unit_slots; // index-to-slot for resume entries and variant updates
     std::atomic<uint64_t> dirty_count {0}, dirty_unchecked {0};
     uint8_t* dirty_flags = nullptr;       // the .so's bbr_dirty[] (units check it at entry), or null
     const uint64_t* ends = nullptr;       // bbr_unit_end[] or null
@@ -235,10 +239,18 @@ inline UnitFn Lookup(uint64_t offset) {
     uint32_t h = (key * 0x9E3779B1u) >> E.shift;
     for (;;) {
         const uint32_t k = E.table[h].key.load(std::memory_order_relaxed);
-        if (k == key) return E.fns[E.table[h].index];
+        if (k == key) return __atomic_load_n(&E.table[h].fn, __ATOMIC_ACQUIRE);
         if (k == 0) return nullptr;
         h = (h + 1) & E.mask;
     }
+}
+
+inline UnitFn CurrentUnitFn(uint32_t unit) {
+    return __atomic_load_n(&E.table[E.unit_slots[unit]].fn, __ATOMIC_ACQUIRE);
+}
+
+inline void SetUnitFn(uint32_t unit, UnitFn fn) {
+    __atomic_store_n(&E.table[E.unit_slots[unit]].fn, fn, __ATOMIC_RELEASE);
 }
 
 bool BuildTable() {
@@ -248,13 +260,16 @@ bool BuildTable() {
     E.shift = 32 - bits;
     E.table = static_cast<Engine::Slot*>(std::calloc(size_t(1) << bits, sizeof(Engine::Slot)));
     if (!E.table) return false;
+    E.unit_slots.resize(E.count);
     for (uint64_t i = 0; i < E.count; ++i) {
         if (E.units[i].vaddr >= 0xFFFFFFFEull) return false;
         const uint32_t key = uint32_t(E.units[i].vaddr) + 1;
         uint32_t h = (key * 0x9E3779B1u) >> E.shift;
         while (E.table[h].key.load(std::memory_order_relaxed)) h = (h + 1) & E.mask;
-        E.table[h].key.store(key, std::memory_order_relaxed);
         E.table[h].index = uint32_t(i);
+        E.table[h].fn = E.units[i].fn;
+        E.unit_slots[i] = h;
+        E.table[h].key.store(key, std::memory_order_relaxed);
     }
     E.by_address.reserve(E.count);
     for (uint64_t i = 0; i < E.count; ++i) {
@@ -266,8 +281,6 @@ bool BuildTable() {
     std::sort(E.by_address.begin(), E.by_address.end(), [](const Engine::Where& a, const Engine::Where& b) { return a.fn < b.fn; });
     E.so_hi += 1 << 20; // the last function's body (no unit is anywhere near a megabyte past the previous entry)
     E.dirty.assign(E.count, 0);
-    E.fns.resize(E.count);
-    for (uint64_t i = 0; i < E.count; ++i) E.fns[i] = E.units[i].fn;
     return true;
 }
 
@@ -437,7 +450,7 @@ bool GranularEntry(GuestState* s, uint64_t target, Thread* t) {
     --f;
     if (offset >= f->end || !G.flags[f - G.funcs]) return false;
     for (uint32_t u = f->first; u < f->first + f->count; ++u) {
-        UnitFn fn = __atomic_load_n(&E.fns[u], __ATOMIC_ACQUIRE);
+        UnitFn fn = CurrentUnitFn(u);
         s->rip = target;
         s->_pad1 = 1;
         fn(s);
@@ -469,7 +482,7 @@ bool ResumeEntry(GuestState* s, uint64_t target, Thread* t) {
     if (offset >= f->end) return false;
     // Probe only this function's units, never all ~68k units globally.
     for (uint32_t u = f->first; u < f->first + f->count; ++u) {
-        UnitFn fn = __atomic_load_n(&E.fns[u], __ATOMIC_ACQUIRE);
+        UnitFn fn = CurrentUnitFn(u);
         s->rip = target;
         s->_pad1 = 1;
         fn(s);
@@ -654,7 +667,7 @@ bool IsUnitEntry(uint64_t offset) {
                 std::memcpy(&disp, code + 2, 4);
                 target = *reinterpret_cast<const uint64_t*>(target + 6 + disp);
                 s->rip = target;
-                plt_hops.fetch_add(1, std::memory_order_relaxed);
+                if (E.stats) plt_hops.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
         } else if (hops < 8) {

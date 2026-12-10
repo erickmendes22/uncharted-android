@@ -109,14 +109,21 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
     profiler_scope = reinterpret_cast<tracy::VkCtxScope*>(std::malloc(sizeof(tracy::VkCtxScope)));
 #endif
     AllocateWorkerCommandBuffers();
-    priority_pending_ops_thread =
-        std::jthread(std::bind_front(&Scheduler::PriorityPendingOpsThread, this));
+    priority_ops.thread = std::jthread([this](std::stop_token stop) {
+        PriorityPendingOpsThread(stop, priority_ops, "shadPS4:GpuSchedPriorityPendingOpsRunner");
+    });
 }
 
 Scheduler::~Scheduler() {
     {
         std::scoped_lock lk{g_recent_mutex};
         std::erase_if(g_schedulers, [this](const auto& entry) { return entry.first == this; });
+    }
+    if (guest_fence_ops.thread.joinable()) {
+        WaitDeferredSignals();
+        guest_fence_ops.thread.request_stop();
+        guest_fence_ops.cv.notify_all();
+        guest_fence_ops.thread.join();
     }
     if (recorder_thread.joinable()) {
         SyncRecording();
@@ -300,6 +307,47 @@ std::unique_ptr<RecordChunk> Scheduler::AcquireChunk() {
 }
 
 void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
+    if (guest_readback_tick != 0 &&
+        guest_readback_published.load(std::memory_order_acquire) >= guest_readback_tick &&
+        deferred_signals_done->load(std::memory_order_acquire) ==
+            deferred_signals_issued.load(std::memory_order_relaxed)) {
+        guest_readback_tick = 0;
+    }
+    if (guest_readback_tick != 0) {
+        const u64 tick = guest_readback_tick;
+        deferred_signals_issued.fetch_add(1, std::memory_order_relaxed);
+        if (!IsRecordingDeferred()) {
+            WaitHostCopies();
+            QueuePriorityOperation(guest_fence_ops, tick,
+                                   [signal = std::move(signal), done = deferred_signals_done] {
+                signal();
+                done->fetch_add(1, std::memory_order_release);
+                done->notify_all();
+            });
+            return;
+        }
+        BbCopy::FlushBatch();
+        Record([this, signal = std::move(signal), done = deferred_signals_done,
+                tick](vk::CommandBuffer) mutable {
+            auto ready = std::make_shared<std::atomic<bool>>(false);
+            // Only the completion thread waits. Blocking a copy or recorder thread here
+            // could prevent a submission that the GPU still needs to finish.
+            BbCopy::AfterCopies([ready] {
+                ready->store(true, std::memory_order_release);
+                ready->notify_one();
+            });
+            QueuePriorityOperation(guest_fence_ops, tick,
+                                   [ready = std::move(ready), signal = std::move(signal),
+                                    done = std::move(done)] {
+                ready->wait(false, std::memory_order_acquire);
+                signal();
+                done->fetch_add(1, std::memory_order_release);
+                done->notify_all();
+            });
+        });
+        KickRecording(true);
+        return;
+    }
     if (!IsRecordingDeferred()) {
         WaitHostCopies();
         signal();
@@ -316,6 +364,23 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
     KickRecording(true);
 }
 
+void Scheduler::SubmitGuestReadback(Common::UniqueFunction<void>&& publish) {
+    if (!guest_fence_ops.thread.joinable()) {
+        guest_fence_ops.thread = std::jthread([this](std::stop_token stop) {
+            PriorityPendingOpsThread(stop, guest_fence_ops, "bb:Readback");
+        });
+    }
+    const u64 tick = CurrentTick();
+    // Flush reaches the recorder and prior host copies before enqueuing this publication.
+    Flush();
+    QueuePriorityOperation(guest_fence_ops, tick,
+                           [this, tick, publish = std::move(publish)]() mutable {
+        publish();
+        guest_readback_published.store(tick, std::memory_order_release);
+    });
+    guest_readback_tick = tick;
+}
+
 void Scheduler::WaitDeferredSignals() {
     const u64 issued = deferred_signals_issued.load(std::memory_order_relaxed);
     if (deferred_signals_done->load(std::memory_order_acquire) >= issued ||
@@ -323,12 +388,26 @@ void Scheduler::WaitDeferredSignals() {
         return;
     }
     BbStats::WaitTimer timer{BbStats::host_copies_wait_ns};
+    const bool measure_guest_fence = guest_readback_tick != 0;
     const BbOwnerWait::Scope owner_waits; // g2-arm64: the signals may need the owner
     KickRecording(true);
     while (deferred_signals_done->load(std::memory_order_acquire) < issued) {
         // Helps the copy threads the signals wait for.
         BbCopy::WaitAsync();
-        std::this_thread::yield();
+        if (measure_guest_fence) {
+            const u64 done = deferred_signals_done->load(std::memory_order_acquire);
+            if (done < issued) {
+                deferred_signals_done->wait(done, std::memory_order_acquire);
+            }
+        } else {
+            std::this_thread::yield();
+        }
+    }
+    if (measure_guest_fence) {
+        BbStats::spider_guest_fence_wait_ns.fetch_add(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - timer.start).count(),
+            std::memory_order_relaxed);
     }
 }
 
@@ -821,21 +900,31 @@ void Scheduler::QueueSubmit(vk::CommandBuffer cmdbuf, SubmitInfo& info, u64 sign
     }
 }
 
-void Scheduler::PriorityPendingOpsThread(std::stop_token stoken) {
-    Common::SetCurrentThreadName("shadPS4:GpuSchedPriorityPendingOpsRunner");
+void Scheduler::QueuePriorityOperation(PriorityOps& lane, u64 tick,
+                                       Common::UniqueFunction<void>&& func) {
+    {
+        std::unique_lock lk(lane.mutex);
+        lane.queue.emplace(std::move(func), tick);
+    }
+    lane.cv.notify_one();
+}
+
+void Scheduler::PriorityPendingOpsThread(std::stop_token stoken, PriorityOps& lane,
+                                         const char* name) {
+    Common::SetCurrentThreadName(name);
+    BbOwnerWait::helper_thread = &lane == &guest_fence_ops;
 
     while (!stoken.stop_requested()) {
         PendingOp op;
         {
-            std::unique_lock lk(priority_pending_ops_mutex);
-            priority_pending_ops_cv.wait(lk, stoken,
-                                         [this] { return !priority_pending_ops.empty(); });
+            std::unique_lock lk(lane.mutex);
+            lane.cv.wait(lk, stoken, [&lane] { return !lane.queue.empty(); });
             if (stoken.stop_requested()) {
                 break;
             }
 
-            op = std::move(priority_pending_ops.front());
-            priority_pending_ops.pop();
+            op = std::move(lane.queue.front());
+            lane.queue.pop();
         }
 
         work_semaphore.Wait(op.gpu_tick);
