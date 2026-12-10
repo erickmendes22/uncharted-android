@@ -78,10 +78,6 @@ constexpr bool IsLinearU32XYZWord(u32 word) {
     return (word & 0xc087f1ffu) == (0x0006c000u | 4u | (5u << 3) | (6u << 6));
 }
 
-constexpr bool SkipVolumetricComposition(bool elden, u64 vs, u64 ps) {
-    return elden && vs == 0x8af5628d && ps == 0x44d8355d;
-}
-
 // The three components are destination index, source index and inclusive
 // local-thread limit. A stride-12 V# reads non-overlapping XYZ records.
 constexpr u32 DestinationRecords(std::span<const u32> table, u32 threads, u32 original,

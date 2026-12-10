@@ -18,6 +18,7 @@
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/renderer_vulkan/elden_copy.h"
+#include "video_core/renderer_vulkan/elden_effects.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
@@ -1799,6 +1800,122 @@ static bool SkipShader(u64 hash) {
     return hash && std::find(skipped.begin(), skipped.end(), hash) != skipped.end();
 }
 
+bool Rasterizer::HandleEldenEffects(const GraphicsPipeline* pipeline) {
+    if (!BbSettings::Get().elden_ring) {
+        return false;
+    }
+    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    if (!ps) {
+        return false;
+    }
+    const u64 vs = pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash;
+    using enum EldenEffects::DrawAction;
+    const auto action = EldenEffects::Action(vs, ps->pgm_hash);
+    if (action == None) {
+        return false;
+    }
+    if (action == SkipVolumeComposite || action == SkipNoiseFog) {
+        static bool reported_volume = false;
+        static bool reported_noise = false;
+        bool& reported = action == SkipVolumeComposite ? reported_volume : reported_noise;
+        if (!reported) {
+            reported = true;
+            std::printf("Elden Ring: suppressed %s draw VS %08x PS %08x\n",
+                        action == SkipVolumeComposite ? "volumetric composite" : "noise fog",
+                        u32(vs), u32(ps->pgm_hash));
+        }
+        return true;
+    }
+
+    const auto& regs = Regs();
+    if ((pipeline->GetGraphicsKey().mrt_mask & 0xff) != 1 ||
+        !regs.color_buffers[0].Address() || upscaler->Enabled()) {
+        return false;
+    }
+    VideoCore::TextureCache::ImageDesc target{regs.color_buffers[0], CbExtent(0)};
+    const bool clear_fog = action == ClearFogIntermediate;
+    const auto format = clear_fog ? vk::Format::eR16G16B16A16Sfloat
+                                  : vk::Format::eB10G11R11UfloatPack32;
+    if (target.info.pixel_format != format || target.info.num_samples != 1 ||
+        target.info.resources != VideoCore::SubresourceExtent{} ||
+        target.view_info.range != VideoCore::SubresourceRange{}) {
+        return false;
+    }
+
+    VideoCore::ImageId source_id{};
+    if (!clear_fog) {
+        if (ps->images.size() <= EldenEffects::CurrentHdrSlot) {
+            return false;
+        }
+        const auto& scene = ps->images[EldenEffects::CurrentHdrSlot];
+        const auto sharp = scene.GetSharp(*ps);
+        if (scene.is_written || scene.is_depth || scene.table_count || !sharp.Address() ||
+            sharp.Address() == target.info.guest_address ||
+            sharp.GetType() != AmdGpu::ImageType::Color2D) {
+            return false;
+        }
+        VideoCore::TextureCache::ImageDesc source{sharp, scene};
+        if (source.info.pixel_format != format || source.info.size != target.info.size ||
+            source.info.num_samples != 1 ||
+            source.info.resources != VideoCore::SubresourceExtent{} ||
+            source.view_info.range != VideoCore::SubresourceRange{}) {
+            return false;
+        }
+        source_id = texture_cache.FindImage(source, true);
+        texture_cache.UpdateImage(source_id);
+    }
+
+    const auto target_id = texture_cache.FindImage(target, true);
+    if (source_id == target_id) {
+        return false;
+    }
+    auto& dst = texture_cache.GetImage(target_id);
+    const auto is_full_surface = [&](const VideoCore::Image& image) {
+        return image.info.pixel_format == format && image.info.size == target.info.size &&
+               image.info.num_samples == 1 &&
+               image.info.resources == VideoCore::SubresourceExtent{} &&
+               image.info.type == AmdGpu::ImageType::Color2D;
+    };
+    if (!is_full_surface(dst) || dst.info.guest_address != target.info.guest_address) {
+        return false;
+    }
+    auto* src = source_id ? &texture_cache.GetImage(source_id) : nullptr;
+    if (src && (!is_full_surface(*src) || !src->SafeToDownload())) {
+        return false;
+    }
+    texture_cache.UpdateImage(target_id);
+    // The original draw is a full-target write. Keep the target and ordering that the next
+    // render passes expect. Fog alpha is transmittance (one lets scene color through).
+    if (clear_fog) {
+        vk::ClearValue neutral{};
+        neutral.color = vk::ClearColorValue(std::array{0.f, 0.f, 0.f, 1.f});
+        runtime.ClearImage(&dst, target.view_info.range, neutral);
+    } else {
+        runtime.CopyImage(src, &dst);
+    }
+    dst.usage.render_target = 1u;
+    texture_cache.TouchMeta(regs.color_buffers[0].CmaskAddress(), 0, false);
+    if (FrameCapture::Active()) {
+        const VideoCore::ImageInfo* color = &dst.info;
+        FrameCapture::BeginPass(&color, 1, nullptr);
+        if (src) {
+            FrameCapture::Sampled(src->info, false);
+        }
+        FrameCapture::Draw(vs, ps->pgm_hash, 3, 1);
+        FrameCapture::Note(clear_fog ? "neutral noise fog intermediate" : "current HDR without history");
+    }
+    static bool reported_fog_clear = false;
+    static bool reported_hdr_copy = false;
+    bool& reported = clear_fog ? reported_fog_clear : reported_hdr_copy;
+    if (!reported) {
+        reported = true;
+        std::printf("Elden Ring: %s PS %08x (%ux%u)\n",
+                    clear_fog ? "cleared noise fog intermediate for" : "copied current HDR for",
+                    u32(ps->pgm_hash), dst.info.size.width, dst.info.size.height);
+    }
+    return true;
+}
+
 void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                             bool is_indexed, u32 index_offset) {
     if (DrawPipe::OnStageB()) {
@@ -1806,21 +1923,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         scheduler.PopPendingOperations();
     }
     if (const auto* skip_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-        skip_ps && EldenCopy::SkipVolumetricComposition(BbSettings::Get().elden_ring,
-            pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash, skip_ps->pgm_hash)) {
-        static bool reported = false;
-        if (!reported) {
-            reported = true;
-            std::printf("Elden Ring: disabled volumetric fog composition VS 8af5628d PS 44d8355d\n");
-        }
-        return;
-    }
-    if (const auto* skip_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         skip_ps && SkipShader(skip_ps->pgm_hash)) {
         return;
     }
     if (SkipShader(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash)) {
         return; // bbport: BB_SKIP_SHADERS also matches vertex shaders
+    }
+    if (HandleEldenEffects(pipeline)) {
+        return;
     }
     const auto& regs = Regs();
     // bbport: the pass copying a finished frame to a display buffer; the previous draw's
@@ -2419,9 +2529,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         FrameCapture::Poll();
         scheduler.PopPendingOperations();
     }
-    if (const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-        ps && EldenCopy::SkipVolumetricComposition(BbSettings::Get().elden_ring,
-            pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash, ps->pgm_hash)) {
+    if (HandleEldenEffects(pipeline)) {
         return;
     }
     const VAddr count_address = indirect.count;
