@@ -480,7 +480,21 @@ public class Launcher extends Activity {
         if (spiderMan) buildSpiderManPatchOptions(patches);
         else if (eldenRingApp()) {
             LinearLayout options = card(patches, "RESOLUTION PATCHES");
-            text(options, "720p · 1280×720", 16, false);
+            RadioGroup choices = new RadioGroup(this);
+            String selectedSize = eldenRingResolution();
+            for (String size : new String[] {"1280x720", "1152x648", "1024x576", "1920x1080"}) {
+                RadioButton choice = new RadioButton(this);
+                choice.setText(size.replace('x', '×'));
+                choice.setId(View.generateViewId());
+                choice.setTag(size);
+                choices.addView(choice);
+                if (size.equals(selectedSize)) choices.check(choice.getId());
+            }
+            choices.setOnCheckedChangeListener((group, id) -> {
+                RadioButton choice = group.findViewById(id);
+                if (choice != null) prefs.edit().putString("elden_resolution", (String) choice.getTag()).apply();
+            });
+            options.addView(choices);
             LinearLayout optional = card(patches, "Optional patches");
             check(optional, "60 FPS", "elden_patch_60fps", true);
             check(optional, "VRS 2×2 (Vulkan)", "elden_vrs", false);
@@ -659,6 +673,7 @@ public class Launcher extends Activity {
         if (eldenRingApp()) {
             button(helpCard, "Export GPU capture", v -> LogExport.pickCapture(this));
             check(helpCard, "GPU timings (diagnostics)", "elden_gpu_timings", false);
+            check(helpCard, "CPU and submission timings (diagnostics)", "elden_submit_timings", false);
         }
         LinearLayout aboutCard=card(about,appTitle());
         String version="0.2.5";try{version=getPackageManager().getPackageInfo(getPackageName(),0).versionName;}catch(Exception ignored){}
@@ -1025,6 +1040,18 @@ public class Launcher extends Activity {
         return prefs.getString("resolution", prefs.getBoolean("native", false) ? "1920x1080" : "1280x720");
     }
 
+    private String eldenRingResolution() {
+        String selected = prefs.getString("elden_resolution", "1280x720");
+        switch (selected) {
+            case "1024x576":
+            case "1152x648":
+            case "1920x1080":
+                return selected;
+            default:
+                return "1280x720";
+        }
+    }
+
     private String spiderManResolution() {
         return prefs.getInt("spider_man_resolution", 720) == 900 ? "1600x900" : "1280x720";
     }
@@ -1334,7 +1361,7 @@ public class Launcher extends Activity {
         int upscale = standalone ? 0 : prefs.getInt("mobile_upscale", 0);
         final boolean elden = games == ELDEN_RING;
         final boolean elden60 = elden && prefs.getBoolean("elden_patch_60fps", true);
-        String resolution = spiderman ? spiderManResolution() : elden ? "1280x720" : "1920x1080";
+        String resolution = spiderman ? spiderManResolution() : elden ? eldenRingResolution() : "1920x1080";
         if (!standalone) resolution = UpscalePreset.input(upscale, chosenResolution());
         String[] size = resolution.split("x");
         int width = Integer.parseInt(size[0]), height = Integer.parseInt(size[1]);
@@ -1371,7 +1398,7 @@ public class Launcher extends Activity {
                     return;
                 }
             } else if (elden) {
-                made = PatchRecipe.eldenRing(new File(dir, g[1]), boot, elden60, includedPatches);
+                made = PatchRecipe.eldenRing(new File(dir, g[1]), boot, width, height, elden60, includedPatches);
                 if (made == null) {
                     LogExport.start(this);
                     LogExport.note(this, "Elden Ring patch verification failed: " + PatchRecipe.eldenFailure + "\n");
@@ -1419,6 +1446,8 @@ public class Launcher extends Activity {
             if (elden) {
                 env[i] += prefs.getBoolean("elden_gpu_timings", false)
                         ? "BB_GPU_PROFILE=1\n" : "-BB_GPU_PROFILE\n";
+                env[i] += prefs.getBoolean("elden_submit_timings", false)
+                        ? "BB_IDLE_STATS=1\n" : "-BB_IDLE_STATS\n";
             }
             // U2's aiming autofocus reads a 1x1 render result on the CPU: copied back for U2
             // only, as upstream does (issue #7; it costs elsewhere). More environment overrides.

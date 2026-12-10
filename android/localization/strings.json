@@ -2992,6 +2992,9 @@
   "GPU timings (diagnostics)": {
     "pt": "Tempos da GPU (diagnóstico)"
   },
+  "CPU and submission timings (diagnostics)": {
+    "pt": "Tempos da CPU e dos envios (diagnóstico)"
+  },
   "Optional patches": {
     "pt": "Patches opcionais"
   },
