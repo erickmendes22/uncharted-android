@@ -779,6 +779,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         cached.exact_fmt == exact_fmt && cached.binding == desc.type &&
         cached.levels == info.resources.levels && cached.layers == info.resources.layers &&
         (!info.props.is_volume || SameVolumeTiling(slot_images[cached.image_id].info, info)) &&
+        !BbSettings::Get().elden_ring &&
         !BbToggle::Disabled(BbToggle::FindImageCache)) {
         Image& image = slot_images[cached.image_id];
         image.tick_accessed_last = scheduler.CurrentTick();
@@ -834,16 +835,17 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     int view_slice{-1};
     if (!image_id) {
         for (const auto& cache_id : image_ids) {
-            view_mip = -1;
-            view_slice = -1;
-
             const auto& merged_info = image_id ? slot_images[image_id].info : info;
             auto [overlap_image_id, overlap_view_mip, overlap_view_slice] =
                 ResolveOverlap(merged_info, desc.type, cache_id, image_id);
             if (overlap_image_id) {
+                // An unrelated overlapping pool allocation can return the already
+                // selected parent without a subresource. Keep the original mip/layer.
+                if (overlap_image_id != image_id || overlap_view_mip >= 0) {
+                    view_mip = overlap_view_mip;
+                    view_slice = overlap_view_slice;
+                }
                 image_id = overlap_image_id;
-                view_mip = overlap_view_mip;
-                view_slice = overlap_view_slice;
             }
         }
     }
@@ -924,12 +926,17 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
     if (image_ids.size() == 1) {
         // Sometimes image size might not exactly match with requested buffer size
         // If we only found 1 candidate image use it without too many questions.
+        auto& image = slot_images[image_ids.back()];
+        image.tick_accessed_last = scheduler.CurrentTick();
+        TouchImage(image);
         return image_ids.back();
     }
     if (!image_ids.empty()) {
         for (s32 i = 0; i < image_ids.size(); ++i) {
             Image& image = slot_images[image_ids[i]];
             if (image.info.guest_size == size) {
+                image.tick_accessed_last = scheduler.CurrentTick();
+                TouchImage(image);
                 return image_ids[i];
             }
         }
@@ -948,6 +955,9 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
                 covering = id;
             }
             if (covering) {
+                auto& image = slot_images[covering];
+                image.tick_accessed_last = scheduler.CurrentTick();
+                TouchImage(image);
                 return covering;
             }
         }
