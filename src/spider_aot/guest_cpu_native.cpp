@@ -23,10 +23,9 @@
 #include <unistd.h>
 
 namespace {
-constexpr size_t StubSize = 16;
 constexpr size_t StubBytes = 1 << 20;
 unsigned char* stubs;
-void* stub_functions[StubBytes / StubSize];
+void* stub_functions[StubBytes / bbnative::StubSize];
 std::atomic<size_t> stub_count;
 std::mutex stub_lock;
 std::unordered_map<void*, uintptr_t> stub_of;

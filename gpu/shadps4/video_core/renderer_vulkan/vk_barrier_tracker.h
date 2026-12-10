@@ -100,6 +100,10 @@ public:
     /// Checks whether there is a pending access of a given type
     bool FindRange(const AddressRange& range, Access access_type) const;
 
+    bool HasWrites() const noexcept {
+        return (root_mask_valid >> HashTableSize) != 0;
+    }
+
     /// Inserts address range for a given access type
     void InsertRange(const AddressRange& range, Access access_type);
 
@@ -130,6 +134,9 @@ private:
 private:
     u64 root_mask_valid{};
     u64 root_mask_subtree{};
+    // Each write root keeps a conservative mask of its occupied 64 KiB blocks,
+    // folded modulo 64. The exact tree still resolves possible overlaps.
+    std::array<u64, HashTableSize> write_blocks{};
     std::vector<BarrierTreeNode> nodes;
     std::vector<u32> free;
 };

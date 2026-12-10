@@ -98,6 +98,12 @@ public:
     bool IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
                           bool check_read_access = false);
 
+    bool NeedsBufferBarrier(const VideoCore::Buffer* handle, u64 offset, u64 size,
+                            bool check_read_access = false) {
+        return (check_read_access || barrier_tracker.HasWrites()) &&
+               IsBufferAccessed(handle, offset, size, check_read_access);
+    }
+
     void FlushBarriers();
     /// g2-arm64: image barriers are waiting for the next FlushBarriers.
     [[nodiscard]] bool HasImageBarriers() const noexcept {

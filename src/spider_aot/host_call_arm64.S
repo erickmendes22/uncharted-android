@@ -41,4 +41,56 @@ bbcpu_host_call:
     ldp x29, x30, [sp], #32
     ret
     .size bbcpu_host_call, .-bbcpu_host_call
+
+// Internal AOT entry. Read GuestState directly and pass the same ten guest stack
+// slots as the generic bridge above. guest_cpu_aot.cpp checks the state layout.
+    .globl bbcpu_host_call_state
+    .hidden bbcpu_host_call_state
+    .type bbcpu_host_call_state, %function
+    .p2align 4
+bbcpu_host_call_state:
+    .cfi_startproc
+    stp x29, x30, [sp, #-32]!
+    .cfi_def_cfa_offset 32
+    .cfi_offset x29, -32
+    .cfi_offset x30, -24
+    mov x29, sp
+    .cfi_def_cfa_register x29
+    str x19, [sp, #16]
+    .cfi_offset x19, -16
+    mov x19, x2
+    mov x16, x0
+    mov x17, x1
+    ldr x9, [x17, #64]
+    sub sp, sp, #64
+    ldp x6, x7, [x9, #8]
+    ldp x10, x11, [x9, #24]
+    stp x10, x11, [sp]
+    ldp x10, x11, [x9, #40]
+    stp x10, x11, [sp, #16]
+    ldp x10, x11, [x9, #56]
+    stp x10, x11, [sp, #32]
+    ldp x10, x11, [x9, #72]
+    stp x10, x11, [sp, #48]
+    ldp q0, q1, [x17, #448]
+    ldp q2, q3, [x17, #480]
+    ldp q4, q5, [x17, #512]
+    ldp q6, q7, [x17, #544]
+    ldp x1, x0, [x17, #80]
+    ldp x3, x2, [x17, #40]
+    ldp x4, x5, [x17, #96]
+    mov x8, x0
+    blr x16
+    stp x0, x1, [x19]
+    stp q0, q1, [x19, #16]
+    mov sp, x29
+    ldr x19, [sp, #16]
+    .cfi_restore x19
+    ldp x29, x30, [sp], #32
+    .cfi_def_cfa sp, 0
+    .cfi_restore x29
+    .cfi_restore x30
+    ret
+    .cfi_endproc
+    .size bbcpu_host_call_state, .-bbcpu_host_call_state
     .section .note.GNU-stack,"",%progbits

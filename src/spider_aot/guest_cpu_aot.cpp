@@ -68,7 +68,6 @@ constexpr uint64_t TrapUnsupported = 1ull << 63;
 constexpr uint64_t TrapUnliftable = 1ull << 62;
 constexpr size_t DefaultStack = 4u << 20;        // guest stack of a thread nobody gave one to
 constexpr size_t StackHeadroom = 256;
-constexpr unsigned HostStackSlots = 10;          // guest stack slots copied for a host function: stack arguments
 
 [[noreturn]] void Fatal(const char* message, uint64_t a = 0, uint64_t b = 0) {
     std::fprintf(stderr, "STOP: AOT: %s (%#llx, %#llx)\n", message, (unsigned long long)a, (unsigned long long)b);
@@ -92,6 +91,7 @@ struct Thread {
     uint64_t unit_dispatch = 0, host_calls = 0;
     uint64_t host_ticks = 0;        // time in host functions called from units (Ticks(): CNTVCT)
     uint64_t prev_host = 0, prev_units = 0;  // the previous report's values
+    bool spider_wait_stats = false; // count imports on the two identified game threads
     unsigned host_depth = 0;
     unsigned unwound_depth = 0;     // bbr_unwound runs nested on this thread
     pid_t tid = 0;
@@ -141,7 +141,6 @@ struct Engine {
     // Host-function stubs (cpu/guest_cpu_native.cpp): addresses the guest calls to reach a host function; nothing ever executes them.
     uintptr_t stub_base = 0;
     size_t stub_bytes = 0;
-    size_t stub_stride = 16;
     void* const* stub_fns = nullptr;
     // Code the guest may run besides the image (guest_cpu_code ranges).
     std::vector<std::pair<uintptr_t, size_t>> ranges;
@@ -293,32 +292,20 @@ bool BuildTable() {
 // A guest call of a host function (an address of the stub region) runs the host function with the guest's argument registers and stack slots, on
 // the host stack (cpu/host_call_arm64.S). AArch64 only: the x86-64 build of this file is for the unit tests, which call no host functions.
 #if defined(__aarch64__)
-struct HostArgs {
-    uint64_t x[8];
-    uint64_t stack_count;
-    const uint64_t* stack;
-    __uint128_t v[8];
-};
 struct HostResult {
     uint64_t x[2];
     __uint128_t v[2];
 };
-extern "C" void bbcpu_host_call(void* fn, const HostArgs* args, HostResult* result);
-static_assert(offsetof(HostArgs, stack_count) == 64 && offsetof(HostArgs, stack) == 72 && offsetof(HostArgs, v) == 80);
+extern "C" void bbcpu_host_call_state(void* fn, const GuestState* state, HostResult* result);
+static_assert(offsetof(GuestState, gregs) == 32 && offsetof(GuestState, xmm) == 448);
+static_assert(offsetof(GuestState, xmm.sse.data) == 448 &&
+              sizeof(GuestState::xmm.sse.data[0]) == 16);
+static_assert(RDI == 7 && RSI == 6 && RDX == 2 && RCX == 1 && RSP == 4 && R8 == 8 && R9 == 9);
 static_assert(offsetof(HostResult, v) == 16);
 
 void CallHostFn(GuestState* s, void* fn) {
-    HostArgs a;
-    a.x[0] = s->gregs[RDI]; a.x[1] = s->gregs[RSI]; a.x[2] = s->gregs[RDX];
-    a.x[3] = s->gregs[RCX]; a.x[4] = s->gregs[R8]; a.x[5] = s->gregs[R9];
-    const auto* stack = reinterpret_cast<const uint64_t*>(s->gregs[RSP] + 8);
-    a.x[6] = stack[0];
-    a.x[7] = stack[1];
-    a.stack_count = HostStackSlots - 2;
-    a.stack = stack + 2;
-    for (unsigned i = 0; i < 8; ++i) std::memcpy(&a.v[i], s->xmm.sse.data[i], 16);
     HostResult r;
-    bbcpu_host_call(fn, &a, &r);
+    bbcpu_host_call_state(fn, s, &r);
     if (fiber_host_replaced) return;
     s->gregs[RAX] = r.x[0];
     s->gregs[RDX] = r.x[1];
@@ -349,7 +336,7 @@ Thread* Current() {
 
 // ------------------------------------------------------------------------------------------ dispatching ----
 inline void HostCall(GuestState* s, void* fn, Thread* t) {
-    if (E.stats) ++t->host_calls;
+    if (E.stats || t->spider_wait_stats) ++t->host_calls;
     const uint64_t sp = s->gregs[RSP];
     const uint64_t ret = *reinterpret_cast<const uint64_t*>(sp);
     Trace(t, EvHost, reinterpret_cast<uint64_t>(fn), sp, ret);
@@ -381,7 +368,10 @@ inline void HostCall(GuestState* s, void* fn, Thread* t) {
 
 void* StubFunction(uint64_t target) {
     const uint64_t offset = target - E.stub_base;
-    if (offset < E.stub_bytes && offset % E.stub_stride == 0 && E.stub_fns) return E.stub_fns[offset / E.stub_stride];
+    constexpr auto stride = bbnative::StubSize;
+    if (offset < E.stub_bytes && offset % stride == 0 && E.stub_fns) {
+        return E.stub_fns[offset / stride];
+    }
     return nullptr;
 }
 
@@ -648,6 +638,19 @@ bool IsUnitEntry(uint64_t offset) {
     return at != end && at->vaddr == offset;
 }
 
+// An import thunk begins with jmp *[rip + disp32]. Read the current GOT
+// binding on every call so a rebinding needs no invalidation.
+bool PltTarget(uint64_t target, uint64_t& binding) {
+    const auto* code = reinterpret_cast<const unsigned char*>(target);
+    if (code[0] != 0xff || code[1] != 0x25) {
+        return false;
+    }
+    int32_t disp;
+    std::memcpy(&disp, code + 2, sizeof(disp));
+    std::memcpy(&binding, reinterpret_cast<const void*>(target + 6 + disp), sizeof(binding));
+    return true;
+}
+
 [[gnu::noinline]] void Slow(GuestState* s, uint64_t target, bool tail) {
     Thread* t = Current();
     for (unsigned hops = 0;; ++hops) {
@@ -666,12 +669,10 @@ bool IsUnitEntry(uint64_t offset) {
             }
             // The import thunks of the game's PLT (`jmp *[rip + disp]`, outside every function): the slot holds the host
             // function's stub or an unresolved-import trap.
-            const unsigned char* code = reinterpret_cast<const unsigned char*>(target);
-            if (hops < 4 && code[0] == 0xff && code[1] == 0x25) {
-                int32_t disp;
-                std::memcpy(&disp, code + 2, 4);
-                target = *reinterpret_cast<const uint64_t*>(target + 6 + disp);
-                s->rip = target;
+            uint64_t binding;
+            if (hops < 4 && PltTarget(target, binding)) {
+                target = binding;
+                s->rip = binding;
                 if (E.stats) plt_hops.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
@@ -694,6 +695,27 @@ bool IsUnitEntry(uint64_t offset) {
         NoteMiss(s, target, t, MissKind::Jump);
     }
     Miss(s, target, t, false);
+}
+
+[[gnu::noinline]] void DispatchFallback(GuestState* s, uint64_t target, bool tail) {
+    if (void* fn = StubFunction(target)) {
+        HostCall(s, fn, Current());
+        return;
+    }
+    if (target - E.base < E.size) {
+        uint64_t binding;
+        if (PltTarget(target, binding)) {
+            if (void* fn = StubFunction(binding)) {
+                s->rip = binding;
+                if (E.stats) {
+                    plt_hops.fetch_add(1, std::memory_order_relaxed);
+                }
+                HostCall(s, fn, Current());
+                return;
+            }
+        }
+    }
+    Slow(s, target, tail);
 }
 
 // ---------------------------------------------------------------------------------------- dirty units ----
@@ -1090,7 +1112,7 @@ BBR_EXPORT void bbr_dispatch(GuestState* s, uint64_t target) {
             return;
         }
     }
-    Slow(s, target, false);
+    DispatchFallback(s, target, false);
 }
 // A unit's callee came back with rip other than its return address (longjmp, an exception's landing pad, a context switch).
 // The unit's state is all stored. When rip starts a unit, it runs from this host frame: the code stays on units, and when it
@@ -1125,7 +1147,7 @@ BBR_EXPORT void bbr_dispatch_tail(GuestState* s) {
             return;
         }
     }
-    Slow(s, target, true);
+    DispatchFallback(s, target, true);
 }
 // A dirty unit's entry check (bbr_dirty[i] set): the patch variant of the function when the library has one, else the game stops.
 BBR_EXPORT void spider_aot_register_libc(uint64_t offset, uint64_t size) {
@@ -1306,7 +1328,6 @@ void guest_cpu_init(void* (*map)(size_t size, int prot)) {
         std::printf("AOT xgetbv(0): %#llx\n", (unsigned long long)bbnative::Xgetbv(0));
     }
     E.stub_fns = bbnative::Stubs(&E.stub_base, &E.stub_bytes);
-    E.stub_stride = 16;
     if (E.stats) {
         std::atexit([] { Report("exit"); });
         std::thread(StatsThread).detach();
