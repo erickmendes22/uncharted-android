@@ -45,7 +45,7 @@ public:
     static bool RecordingNow() { return state.load(std::memory_order_relaxed) == Recording; }
     static void Binding(u64 shader, u32 slot, const VideoCore::ImageInfo& requested,
                         const VideoCore::ImageInfo& resolved, const VideoCore::ImageViewInfo& view);
-    static bool ClaimReadback(VAddr address, u64 shader);
+    static bool ClaimReadback(VAddr address, u64 resource_key, bool priority);
 
     static void BeginPass(const VideoCore::ImageInfo* const* colors, u32 num_colors,
                           const VideoCore::ImageInfo* depth);

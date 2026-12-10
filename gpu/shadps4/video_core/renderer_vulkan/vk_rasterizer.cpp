@@ -4228,24 +4228,35 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 // Bounded GPU readback of intermediate color resources before shader consumption.
                 // No guest memory writes, no full-frame downloads, no normal-play overhead.
                 const auto& info = image.info;
+                const bool depth = info.props.is_depth;
+                const auto actual_format = image.backing->image.image_ci.format;
+                const u32 texel_bytes = depth
+                    ? (actual_format == vk::Format::eD16Unorm || actual_format == vk::Format::eD16UnormS8Uint ? 2u : 4u)
+                    : info.num_bits / 8;
+                const u32 mip = image_view.info.range.base.level;
                 if (!is_storage && !binding.is_target && !binding.force_general && image.SafeToDownload() &&
-                    !info.props.is_depth && !info.props.has_stencil && !info.props.is_block &&
-                    !info.props.is_volume && info.num_samples == 1 && info.num_bits >= 8 &&
-                    info.num_bits <= 128 && info.num_bits % 8 == 0 &&
-                    image_view.info.range.base.level == 0 && image_view.info.range.base.layer == 0 &&
-                    FrameCapture::ClaimReadback(info.guest_address, stage.pgm_hash)) {
-                    const u32 w = info.size.height == 1 ? std::min(info.size.width, 1024u) : std::min(info.size.width, 4u);
-                    const u32 h = std::min(info.size.height, 4u);
-                    const u32 bytes = w * h * (info.num_bits / 8);
+                    !info.props.is_block && info.num_samples == 1 && texel_bytes >= 1 &&
+                    texel_bytes <= 16 && (!depth || LiverpoolToVK::IsFormatDepthCompatible(image_view.info.format)) &&
+                    mip < info.resources.levels && image_view.info.range.base.layer == 0 &&
+                    FrameCapture::ClaimReadback(info.guest_address,
+                        (u64(info.pixel_format) << 32) | (u64(info.type) << 16) | mip,
+                        depth || info.props.is_volume || info.size.height == 1)) {
+                    const u32 width = std::max(info.size.width >> mip, 1u);
+                    const u32 height = std::max(info.size.height >> mip, 1u);
+                    const u32 slices = info.props.is_volume ? std::max(info.size.depth >> mip, 1u) : 1u;
+                    const u32 w = height == 1 ? std::min(width, 1024u) : std::min(width, 4u);
+                    const u32 h = std::min(height, 4u);
+                    const u32 d = std::min(slices, 4u);
+                    const u32 bytes = w * h * d * texel_bytes;
                     const auto scratch = runtime.GetStagingPool().Request(bytes, VideoCore::MemoryType::HostCached, 16, true);
                     const vk::BufferImageCopy copy{
                         .bufferOffset = scratch.offset,
-                        .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-                        .imageOffset = {s32((info.size.width - w) / 2), s32((info.size.height - h) / 2), 0},
-                        .imageExtent = {w, h, 1},
+                        .imageSubresource = {depth ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor, mip, 0, 1},
+                        .imageOffset = {s32((width - w) / 2), s32((height - h) / 2), s32((slices - d) / 2)},
+                        .imageExtent = {w, h, d},
                     };
                     runtime.DownloadImage(&image, scratch.buffer, std::span{&copy, 1});
-                    scheduler.DeferPriorityOperation([this, scratch, bytes, w, h, address = info.guest_address,
+                    scheduler.DeferPriorityOperation([this, scratch, bytes, w, h, d, mip, actual_format, address = info.guest_address,
                                                        shader = stage.pgm_hash, slot = binding_index] {
                         scratch.Invalidate();
                         const auto* data = reinterpret_cast<const u8*>(scratch.mapped);
@@ -4254,8 +4265,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                         for (u32 i = 0; i < std::min(bytes, 64u); ++i) {
                             hex[2*i] = digits[data[i] >> 4]; hex[2*i+1] = digits[data[i] & 15];
                         }
-                        std::printf("Frame GPU sample: shader=%016llx slot=%u addr=%#llx %ux%u bytes=%u hash=%016llx raw=%s\n",
-                                    (unsigned long long)shader, slot, (unsigned long long)address, w, h, bytes,
+                        std::printf("Frame GPU sample: shader=%016llx slot=%u addr=%#llx %s mip=%u %ux%ux%u bytes=%u hash=%016llx raw=%s\n",
+                                    (unsigned long long)shader, slot, (unsigned long long)address,
+                                    vk::to_string(actual_format).c_str(), mip, w, h, d, bytes,
                                     (unsigned long long)XXH3_64bits(data, bytes), hex);
                         runtime.GetStagingPool().FreeDeferred(scratch);
                     });
@@ -4298,12 +4310,23 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                         vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
                         desc.view_info.range);
                 } else {
-                    const auto new_layout = image.info.props.is_depth
-                                                ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
-                                                : vk::ImageLayout::eShaderReadOnlyOptimal;
+                    auto new_layout = image.info.props.is_depth
+                                          ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                                          : vk::ImageLayout::eShaderReadOnlyOptimal;
+                    // A depth image can be sampled while it is a read-only depth attachment.
+                    // The descriptor must agree with the attachment's actual layout, including
+                    // the mixed depth-read/stencil-write case, before BeginRendering.
+                    if (image.info.props.is_depth && binding.is_target &&
+                        db_desc.first == image_id && !db_desc.second.view_info.is_storage) {
+                        new_layout = !image.info.props.has_stencil
+                                         ? vk::ImageLayout::eDepthReadOnlyOptimal
+                                     : Regs().depth_control.stencil_enable
+                                         ? vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal
+                                         : vk::ImageLayout::eDepthStencilReadOnlyOptimal;
+                    }
                     barrier |= runtime.Transit(
                         &image, new_layout, vk::PipelineStageFlagBits2::eAllCommands,
-                        vk::AccessFlagBits2::eShaderRead, desc.view_info.range);
+                        vk::AccessFlagBits2::eShaderRead, image_view.info.range);
                 }
             }
             image.usage.storage |= is_storage;
@@ -4610,6 +4633,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         }
     }
     if (db_desc.first && (!scene_targets->Eligible(texture_cache.GetImage(db_desc.first)) ||
+                          texture_cache.GetImage(db_desc.first).binding.is_bound ||
                           !same_size(texture_cache.GetImage(db_desc.first), 0))) {
         reduced = false;
     }
@@ -4735,12 +4759,21 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
                                     ? vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal
                                 : has_stencil ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
                                               : vk::ImageLayout::eDepthReadOnlyOptimal;
-        if (!reduced) needs_barrier |= runtime.Transit(&image, new_layout,
-                                         vk::PipelineStageFlagBits2::eEarlyFragmentTests |
-                                             vk::PipelineStageFlagBits2::eLateFragmentTests,
-                                         vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
-                                             vk::AccessFlagBits2::eDepthStencilAttachmentRead,
-                                         desc.view_info.range);
+        auto stages = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                      vk::PipelineStageFlagBits2::eLateFragmentTests;
+        auto access = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                      vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+        if (image.binding.is_bound) {
+            stages |= vk::PipelineStageFlagBits2::eAllGraphics;
+            access |= vk::AccessFlagBits2::eShaderRead;
+        }
+        if (!reduced) needs_barrier |= runtime.Transit(&image, new_layout, stages, access,
+                                                        image_view.info.range);
+        if (FrameCapture::RecordingNow() && image.binding.is_bound) {
+            FrameCapture::Note(fmt::format("\n  depth feedback addr {:#x} layout {} depthwrite {} stencil {}",
+                image.info.guest_address, vk::to_string(new_layout), desc.view_info.is_storage,
+                bool(regs.depth_control.stencil_enable)).c_str());
+        }
 
         state.width = std::min<u32>(state.width, image.info.size.width);
         state.height = std::min<u32>(state.height, image.info.size.height);
