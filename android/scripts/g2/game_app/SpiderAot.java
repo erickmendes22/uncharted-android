@@ -22,7 +22,7 @@ import java.util.function.Consumer;
 /** Build and cache ARM64 code locally from the exact prepared game and selected patches. */
 final class SpiderAot {
     private static final String FORMAT = "bb-recomp-1.3.0/armv8.2/O2/resume/no-callee-saved/no-tso";
-    private static final String ENTRY_FORMAT = "bounded-switch-entries-v1";
+    private static final String ENTRY_FORMAT = "bounded-switch-entries-v2";
     private static final String[] BUNDLE = {
         "helpers-aarch64.o", "libbbcpu-stub.so", "libm.so", "libclang_rt.builtins-aarch64-android.a"
     };
@@ -96,7 +96,8 @@ final class SpiderAot {
 
         File selectedBoot = new File(work, "boot-linked.bin");
         SpiderAotImage.copyForCompiler(boot, patches, selectedBoot);
-        NavigableSet<Long> discovered = SpiderAotEntries.forImage(selectedBoot, reported);
+        var scan = SpiderAotEntries.scan(selectedBoot, reported);
+        NavigableSet<Long> discovered = scan.entries;
         for (String name : BUNDLE) {
             File target = new File(bundle, name);
             if (target.isFile()) continue;
@@ -117,19 +118,15 @@ final class SpiderAot {
                 reported.retainAll(discovered);
                 File repairs = repairFolder(dir, profile);
                 Files.createDirectories(repairs.toPath());
+                for (var targets : scan.repairs) {
+                    long first = targets.first();
+                    compileRepair(context, game, selectedBoot, bundle, work, repairs, entries, first,
+                            targets, "switch-" + Long.toHexString(first), status);
+                    reported.removeAll(targets);
+                }
                 for (long offset : reported) {
-                    String address = "0x" + Long.toHexString(offset);
-                    String name = "part-" + Long.toHexString(offset) + ".so";
-                    File installed = new File(repairs, name);
-                    if (isArm64Library(installed)) continue;
-                    File staged = new File(work, name);
-                    Files.deleteIfExists(staged.toPath());
-                    List<String> options = List.of("--func", address, "--granular", "all",
-                            "--extra-entries", entries.getAbsolutePath(), "--check-entries", address,
-                            "--jobs", "1", "--shards", "1");
-                    runCompiler(context,game,selectedBoot,bundle,staged,options,true,
-                            new File(dir,"repair-" + Long.toHexString(offset) + ".log"), status);
-                    publish(staged, installed);
+                    compileRepair(context, game, selectedBoot, bundle, work, repairs, entries, offset,
+                            List.of(offset), Long.toHexString(offset), status);
                 }
             } else {
                 File staged = new File(work, "libspideraot.so");
@@ -154,6 +151,24 @@ final class SpiderAot {
         } finally {
             Files.deleteIfExists(selectedBoot.toPath());
         }
+    }
+
+    private static void compileRepair(Context context, File game, File boot, File bundle, File work,
+                                      File repairs, File entries, long start, Iterable<Long> targets,
+                                      String id, Consumer<String> status) throws IOException, InterruptedException {
+        String name = "part-" + id + ".so";
+        File installed = new File(repairs, name);
+        if (isArm64Library(installed)) return;
+        File staged = new File(work, name);
+        Files.deleteIfExists(staged.toPath());
+        List<String> checks = new ArrayList<>();
+        for (long target : targets) checks.add("0x" + Long.toHexString(target));
+        List<String> options = List.of("--func", "0x" + Long.toHexString(start), "--granular", "all",
+                "--extra-entries", entries.getAbsolutePath(), "--check-entries", String.join(",", checks),
+                "--jobs", "1", "--shards", "1");
+        runCompiler(context, game, boot, bundle, staged, options, true,
+                new File(work.getParentFile(), "repair-" + id + ".log"), status);
+        publish(staged, installed);
     }
 
     private static void publish(File staged, File target) throws IOException {

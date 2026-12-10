@@ -32,12 +32,29 @@ public final class TestSpiderAotEntries {
             image.put(test);
             image.putInt(216 + 512, 0x62 - 512).putInt(216 + 516, 0x76 - 512);
             Files.write(boot, image.array());
-            var entries = SpiderAotEntries.forImage(boot.toFile(), reported);
+            var entries = SpiderAotEntries.scan(boot.toFile(), reported).entries;
             if (!entries.equals(Set.of(0x62L, 0x76L, 0x81L))) throw new AssertionError(entries);
             image.putInt(216 + 516, 0x201 - 512);
             Files.write(boot, image.array());
-            entries = SpiderAotEntries.forImage(boot.toFile(), reported);
+            entries = SpiderAotEntries.scan(boot.toFile(), reported).entries;
             if (!entries.equals(Set.of(0x81L))) throw new AssertionError(entries);
+
+            var guarded = "83fa01498b06488945e80f875000000089d0488d0d67010000486304814801c8ffe0";
+            byte[] guardedCode = new byte[guarded.length() / 2];
+            for (int i = 0; i < guardedCode.length; ++i)
+                guardedCode[i] = (byte) Integer.parseInt(guarded, i * 2, i * 2 + 2, 16);
+            image.position(216 + 0x80);
+            image.put(guardedCode);
+            image.putInt(216 + 512, 0xa2 - 512).putInt(216 + 516, 0xba - 512);
+            Files.write(boot, image.array());
+            var scan = SpiderAotEntries.scan(boot.toFile(), List.of(0xa2L));
+            if (!scan.entries.equals(Set.of(0xa2L, 0xbaL))
+                    || !scan.repairs.equals(List.of(Set.of(0xa2L, 0xbaL))))
+                throw new AssertionError(scan.entries + " " + scan.repairs);
+            image.putInt(216 + 516, 0xe1 - 512);
+            Files.write(boot, image.array());
+            scan = SpiderAotEntries.scan(boot.toFile(), List.of());
+            if (!scan.entries.isEmpty() || !scan.repairs.isEmpty()) throw new AssertionError(scan.entries);
         } finally {
             Files.deleteIfExists(boot);
             Files.deleteIfExists(log);
