@@ -10,8 +10,10 @@
 
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <unordered_set>
+#include <vector>
 #include <boost/container/small_vector.hpp>
 #include <queue>
 #include <tsl/robin_map.h>
@@ -449,7 +451,14 @@ private:
     Common::SlotVector<ImageView> slot_image_views;
     tsl::robin_map<u64, Sampler> samplers;
     std::unordered_set<ImageId> download_images;
-    std::unordered_set<ImageId> exposure_downloads;
+    std::vector<ImageId> exposure_downloads;
+    struct ExposureSample {
+        std::array<float, 2> value;
+        u32 frame;
+        u64 sequence;
+    };
+    std::optional<ExposureSample> completed_exposure;
+    u64 exposure_sequence = 0;
     u64 total_used_memory = 0;
     u64 registered_image_bytes = 0; ///< bbport: guest bytes of registered images (diagnostics)
     std::array<u64,64> gc_tick_at_second{};

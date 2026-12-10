@@ -62,7 +62,7 @@ int main() {
     static_assert(Action(0x94ccd458, 0x00b5045b) == DrawAction::SkipNoiseFog);
     static_assert(Action(0x3f341b50, 0x00b5045b) == DrawAction::None);
     static_assert(Action(0xbb6763bc, 0x44236b15) == DrawAction::ClearFogIntermediate);
-    static_assert(Action(0x37e9fb2c, 0xb86a58ce) == DrawAction::CopyCurrentHdr);
+    static_assert(Action(0x37e9fb2c, 0xb86a58ce) == DrawAction::ResolveTemporal);
     static_assert(Action(0xbb6763bc, 0xc0d21719) == DrawAction::ResolveNoiseFog);
     static_assert(Action(0xe8b088cf, 0x65b63fb0) == DrawAction::None);
     static_assert(Action(0xbb6763bc, 0x9b8bdc02) == DrawAction::None);
