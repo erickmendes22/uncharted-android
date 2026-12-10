@@ -359,6 +359,7 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
         BbCopy::AfterCopies([signal = std::move(signal), done = std::move(done)] {
             signal();
             done->fetch_add(1, std::memory_order_release);
+            done->notify_all();
         });
     });
     KickRecording(true);
@@ -377,7 +378,7 @@ void Scheduler::SubmitGuestReadback(Common::UniqueFunction<void>&& publish) {
                            [this, tick, publish = std::move(publish)]() mutable {
         publish();
         guest_readback_published.store(tick, std::memory_order_release);
-    });
+    }, true);
     guest_readback_tick = tick;
 }
 
@@ -391,23 +392,24 @@ void Scheduler::WaitDeferredSignals() {
     const bool measure_guest_fence = guest_readback_tick != 0;
     const BbOwnerWait::Scope owner_waits; // g2-arm64: the signals may need the owner
     KickRecording(true);
-    while (deferred_signals_done->load(std::memory_order_acquire) < issued) {
-        // Helps the copy threads the signals wait for.
-        BbCopy::WaitAsync();
-        if (measure_guest_fence) {
-            const u64 done = deferred_signals_done->load(std::memory_order_acquire);
-            if (done < issued) {
-                deferred_signals_done->wait(done, std::memory_order_acquire);
-            }
-        } else {
-            std::this_thread::yield();
-        }
-    }
     if (measure_guest_fence) {
+        // Each signal already has an AfterCopies boundary in the recorder.
+        // Waiting for the entire copy pool also drains newer streaming work
+        // that cannot affect the captured guest fence.
+        BbCopy::FlushBatch();
+        for (auto done = deferred_signals_done->load(std::memory_order_acquire);
+             done < issued; done = deferred_signals_done->load(std::memory_order_acquire)) {
+            deferred_signals_done->wait(done, std::memory_order_acquire);
+        }
         BbStats::spider_guest_fence_wait_ns.fetch_add(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - timer.start).count(),
             std::memory_order_relaxed);
+        return;
+    }
+    while (deferred_signals_done->load(std::memory_order_acquire) < issued) {
+        BbCopy::WaitAsync();
+        std::this_thread::yield();
     }
 }
 
@@ -910,10 +912,11 @@ void Scheduler::QueueSubmit(vk::CommandBuffer cmdbuf, SubmitInfo& info, u64 sign
 }
 
 void Scheduler::QueuePriorityOperation(PriorityOps& lane, u64 tick,
-                                       Common::UniqueFunction<void>&& func) {
+                                       Common::UniqueFunction<void>&& func,
+                                       bool readback_publication) {
     {
         std::unique_lock lk(lane.mutex);
-        lane.queue.emplace(std::move(func), tick);
+        lane.queue.emplace(std::move(func), tick, readback_publication);
     }
     lane.cv.notify_one();
 }
@@ -936,12 +939,22 @@ void Scheduler::PriorityPendingOpsThread(std::stop_token stoken, PriorityOps& la
             lane.queue.pop();
         }
 
-        work_semaphore.Wait(op.gpu_tick);
+        if (op.readback_publication) {
+            BbStats::WaitTimer timer{BbStats::spider_readback_tick_wait_ns};
+            work_semaphore.Wait(op.gpu_tick);
+        } else {
+            work_semaphore.Wait(op.gpu_tick);
+        }
         if (stoken.stop_requested()) {
             break;
         }
 
-        op.callback();
+        if (op.readback_publication) {
+            BbStats::WaitTimer timer{BbStats::spider_readback_publish_ns};
+            op.callback();
+        } else {
+            op.callback();
+        }
     }
 }
 

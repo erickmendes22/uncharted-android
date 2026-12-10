@@ -148,6 +148,17 @@ void TextureCache::NoteGuestFlip(u32 frame, u64 draws) {
     spider_previous_flip_draws = draws;
 }
 
+static constexpr u64 SpiderFenceImageBytes = 256 * 128 * sizeof(u16);
+
+static bool IsSpiderFenceImage(const Image& image) {
+    const auto& info = image.info;
+    return info.guest_address != 0 && info.pixel_format == vk::Format::eR16Unorm &&
+           info.size.width == 256 && info.size.height == 128 && info.size.depth == 1 &&
+           info.pitch == 256 && info.resources.levels == 1 && info.resources.layers == 1 &&
+           info.num_samples == 1 && !info.props.is_tiled &&
+           info.guest_size >= SpiderFenceImageBytes;
+}
+
 bool TextureCache::TryDeferSpiderReadback(Image& image) {
     static const bool enabled = [] {
         const char* env = std::getenv("BB_SPIDERMAN_LINEAR_FENCE");
@@ -155,13 +166,9 @@ bool TextureCache::TryDeferSpiderReadback(Image& image) {
         return (!env || env[0] != '0') && (!async_fences || async_fences[0] != '1');
     }();
     const auto& info = image.info;
-    constexpr u64 Bytes = 256 * 128 * sizeof(u16);
+    constexpr u64 Bytes = SpiderFenceImageBytes;
     if (!enabled || BbToggle::Disabled(BbToggle::OrderedGuestWrites) ||
-        spider_gameplay_frames < 4 || info.guest_address == 0 ||
-        info.pixel_format != vk::Format::eR16Unorm || info.size.width != 256 ||
-        info.size.height != 128 || info.size.depth != 1 || info.pitch != 256 ||
-        info.resources.levels != 1 || info.resources.layers != 1 || info.num_samples != 1 ||
-        info.props.is_tiled || info.guest_size < Bytes ||
+        spider_gameplay_frames < 4 || !IsSpiderFenceImage(image) ||
         False(image.flags & ImageFlagBits::GpuModified)) {
         return false;
     }
@@ -187,7 +194,8 @@ bool TextureCache::TryDeferSpiderReadback(Image& image) {
         .mapped = buffer->mapped_data.data(),
         .type = MemoryType::HostCached,
     };
-    scheduler.ReadbackOverlapBoundary(VideoCore::g_guest_frames.load(std::memory_order_relaxed));
+    scheduler.ReadbackOverlapBoundary(VideoCore::g_guest_frames.load(std::memory_order_relaxed),
+                                      true);
     RecordImageDownload(runtime, image, download, 0, true);
     scheduler.SubmitGuestReadback([buffer, download, address = info.guest_address] {
         download.Invalidate();
@@ -221,9 +229,12 @@ void TextureCache::ProcessDownloadImages(bool before_deferred_fence) {
             if (pending.empty()) {
                 return;
             }
-            scheduler.WaitGuestReadbackSignals();
+            const bool scene_image = std::ranges::any_of(pending, [&](const Copy& copy) {
+                return IsSpiderFenceImage(slot_images[copy.id]);
+            });
             scheduler.ReadbackOverlapBoundary(
-                VideoCore::g_guest_frames.load(std::memory_order_relaxed));
+                VideoCore::g_guest_frames.load(std::memory_order_relaxed), scene_image);
+            scheduler.WaitGuestReadbackSignals();
             const auto download =
                 runtime.GetStagingPool().Request(size_bytes, MemoryType::HostCached, alignment);
             auto* profiler = Vulkan::GpuProfiler::ForReadback(scheduler);
