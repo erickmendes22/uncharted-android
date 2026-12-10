@@ -506,6 +506,13 @@ void VideoOutDriver::Flip(const Request& req) {
             std::printf("Elden work per presented frame: residency %.2f requests -> %.2f allocs, %.2f KiB bound; image cache %.1f hits / %.1f misses; scatter %.1f ranges, %.1f saved, %.1f candidates / %.1f eligible; scene stream %.1f KiB; midframe flush %.2f\n",
                 delta[10],delta[11],delta[12]/1024,delta[13],delta[14],delta[15],delta[16],
                 delta[17],delta[18],delta[19]/1024,delta[20]);
+            static u64 prev_target_hits=0, prev_target_misses=0;
+            const u64 target_hits=BbStats::find_image_target_hits.load(std::memory_order_relaxed),
+                target_misses=BbStats::find_image_target_misses.load(std::memory_order_relaxed);
+            std::printf("Elden render-target image cache: %.1f hits/frame, %.1f misses/frame\n",
+                double(target_hits-prev_target_hits)/frames,
+                double(target_misses-prev_target_misses)/frames);
+            prev_target_hits=target_hits;prev_target_misses=target_misses;
             static u64 prev_detail[6]{};
             const u64 detail[]={BbStats::t_fault_drain.load(),BbStats::t_fault_buffer.load(),
                 BbStats::t_fault_texture.load(),BbStats::fault_windows_combined.load(),

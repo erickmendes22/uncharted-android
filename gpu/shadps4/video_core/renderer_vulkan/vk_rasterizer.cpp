@@ -421,6 +421,13 @@ VideoCore::ImageId Rasterizer::FindTargetMemoized(VideoCore::TextureCache::Image
                                                   LastTarget& last, auto&& make_desc,
                                                   const Parts&... parts) {
     static_assert((sizeof(Parts) + ...) <= 256, "target memo key too large");
+    // Elden deliberately bypasses this unqualified target memo. Do not build,
+    // hash or populate entries that it cannot use. FindImage still applies its
+    // unique-image, complete-layout and registry-epoch checks on every lookup.
+    if (BbSettings::Get().elden_ring) {
+        make_desc();
+        return texture_cache.FindImage(desc);
+    }
     std::array<u8, 256> key{};
     u32 key_size = 0;
     const auto append = [&](const auto& part) {
@@ -429,8 +436,7 @@ VideoCore::ImageId Rasterizer::FindTargetMemoized(VideoCore::TextureCache::Image
     };
     (append(parts), ...);
     const u64 generation = texture_cache.RegistryGeneration();
-    const bool memo_enabled = !BbSettings::Get().elden_ring &&
-                              !BbToggle::Disabled(BbToggle::TextureBindingMemo);
+    const bool memo_enabled = !BbToggle::Disabled(BbToggle::TextureBindingMemo);
     if (memo_enabled && last.generation == generation && last.key_size == key_size &&
         std::memcmp(last.key.data(), key.data(), key_size) == 0) {
         texture_cache.MarkFound(last.image_id);

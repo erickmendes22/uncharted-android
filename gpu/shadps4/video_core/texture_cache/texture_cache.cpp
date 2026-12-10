@@ -20,6 +20,7 @@
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/elden_image_cache.h"
 #include "video_core/renderer_vulkan/elden_perf.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -849,6 +850,15 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     key_hash = (key_hash ^ key_hash >> 33) * 0xC4CEB9FE1A85EC53ull;
     key_hash ^= key_hash >> 33;
     auto& cached = find_image_cache[key_hash % find_image_cache.size()];
+    // Reject hash collisions before visiting the backing image and its mip layout.
+    const bool key_matches =
+        cached.address == info.guest_address && cached.size == info.guest_size &&
+        cached.extent == info.size && cached.format == info.pixel_format &&
+        cached.type == info.type && cached.view_type == view_type &&
+        cached.samples == info.num_samples && cached.exact_fmt == exact_fmt &&
+        cached.binding == desc.type && cached.levels == info.resources.levels &&
+        cached.layers == info.resources.layers &&
+        !BbToggle::Disabled(BbToggle::FindImageCache);
     // An exact match stays valid while that image is registered with the same description;
     // resolved overlaps (views into other images) only until any image registration changes.
     const auto still_exact = [&] {
@@ -865,25 +875,23 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     };
     const u64 generation = registry_generation.load(std::memory_order_relaxed);
     const bool elden = BbSettings::Get().elden_ring;
-    const u64 local_epoch = elden ? image_epochs.Get(info.guest_address, info.guest_size, generation)
-                                  : generation;
-    // Elden only memoizes unique, non-aliased sampled 2D images. Never accept
-    // a stale registry generation, or reuse an overlap/depth/volume result.
-    const bool elden_exact = elden && desc.type == BindingType::Texture &&
-        info.type == AmdGpu::ImageType::Color2D && !info.props.is_depth &&
-        !info.props.has_stencil && !info.props.is_volume && info.size.height > 1 &&
-        EldenPerf::ReuseExact(cached.unique_exact, still_exact(), cached.generation, local_epoch) &&
+    const u64 local_epoch = elden && key_matches
+        ? image_epochs.Get(info.guest_address, info.guest_size, generation) : generation;
+    // Elden only memoizes unique, non-aliased color 2D image identities. Color
+    // targets have the same identity guards as sampled textures; FindRenderTarget
+    // still refreshes contents and rebinds metadata on every call. Never cache
+    // overlap/depth/volume results, or accept a stale registry generation.
+    const bool elden_exact = elden && key_matches && cached.unique_exact &&
+        cached.generation == local_epoch && EldenImageCache::IsExactColorLookup(desc) &&
+        still_exact() &&
         EldenPerf::SameLayout(slot_images[cached.image_id].info, info);
-    if ((elden ? elden_exact : (cached.generation == generation || still_exact())) &&
-        cached.address == info.guest_address &&
-        cached.size == info.guest_size && cached.extent == info.size &&
-        cached.format == info.pixel_format && cached.type == info.type &&
-        cached.view_type == view_type && cached.samples == info.num_samples &&
-        cached.exact_fmt == exact_fmt && cached.binding == desc.type &&
-        cached.levels == info.resources.levels && cached.layers == info.resources.layers &&
-        (!info.props.is_volume || SameVolumeTiling(slot_images[cached.image_id].info, info)) &&
-        !BbToggle::Disabled(BbToggle::FindImageCache)) {
+    if (key_matches && (elden ? elden_exact :
+            (cached.generation == generation || still_exact())) &&
+        (!info.props.is_volume || SameVolumeTiling(slot_images[cached.image_id].info, info))) {
         BbStats::find_image_hits.fetch_add(1, std::memory_order_relaxed);
+        if (elden && desc.type == BindingType::RenderTarget && BbStats::Enabled()) {
+            BbStats::find_image_target_hits.fetch_add(1, std::memory_order_relaxed);
+        }
         Image& image = slot_images[cached.image_id];
         image.tick_accessed_last = scheduler.CurrentTick();
         TouchImage(image);
@@ -901,6 +909,9 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     }
 
     BbStats::find_image_misses.fetch_add(1, std::memory_order_relaxed);
+    if (elden && desc.type == BindingType::RenderTarget && BbStats::Enabled()) {
+        BbStats::find_image_target_misses.fetch_add(1, std::memory_order_relaxed);
+    }
     ImageIds image_ids;
     ForEachImageInRegion(info.guest_address, info.guest_size,
                          [&](ImageId image_id, Image& image) { image_ids.push_back(image_id); });

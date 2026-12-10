@@ -44,6 +44,12 @@ jobs:
           "$RUNNER_TEMP/pm4-stream-test"
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_elden_perf.cpp -o "$RUNNER_TEMP/elden-perf-test"
           "$RUNNER_TEMP/elden-perf-test"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_elden_image_cache.cpp -o "$RUNNER_TEMP/elden-image-cache-test"
+          "$RUNNER_TEMP/elden-image-cache-test" > "$RUNNER_TEMP/elden-image-cache-test.log"
+          head -1 "$RUNNER_TEMP/elden-image-cache-test.log"
+          # Correctness smoke only: CI timings are not a performance gate.
+          python3 scripts/bench_elden_cpu.py --frames 32 --warmup 4 --repeats 1 --output "$RUNNER_TEMP/elden-cpu-stream-smoke" > "$RUNNER_TEMP/elden-cpu-stream-smoke.log"
+          tail -2 "$RUNNER_TEMP/elden-cpu-stream-smoke.log"
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_elden_sparse.cpp -o "$RUNNER_TEMP/elden-sparse-test"
           "$RUNNER_TEMP/elden-sparse-test"
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_elden_submit.cpp -o "$RUNNER_TEMP/elden-submit-test"
