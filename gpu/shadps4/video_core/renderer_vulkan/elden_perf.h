@@ -6,9 +6,19 @@
 #include <optional>
 
 namespace EldenPerf {
-constexpr std::uint64_t SceneStreamBudget = 1024 * 1024;
-constexpr bool FitsSceneStream(std::uint64_t used, std::uint64_t bytes) {
-    return used <= SceneStreamBudget && bytes <= SceneStreamBudget - used;
+// The 2026-12-10 capture fills the former 1 MiB limit and rejects up to
+// 2.87 MiB of additional dirty G-buffer bindings per frame. Keep the existing
+// 16--64 KiB, CPU-owned/read-only checks, but cover that workload with 4 MiB.
+// This is a per-frame copy limit; the existing 128 MiB ring still owns reuse
+// and GPU completion. A bounded override supports A/B measurements on device.
+constexpr std::uint64_t SceneStreamBudget = 4 * 1024 * 1024;
+constexpr std::uint64_t MaxSceneStreamBudget = 8 * 1024 * 1024;
+constexpr std::uint64_t SceneStreamBudgetFromKiB(std::uint64_t kib) {
+    return std::min(kib, MaxSceneStreamBudget / 1024) * 1024;
+}
+constexpr bool FitsSceneStream(std::uint64_t used, std::uint64_t bytes,
+                               std::uint64_t budget = SceneStreamBudget) {
+    return used <= budget && bytes <= budget - used;
 }
 
 // A cache result cannot survive a change in the registered image set.

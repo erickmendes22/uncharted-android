@@ -882,7 +882,24 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     }
     const bool scene_candidate = stream_scene_data && !is_written &&
         size > STREAM_THRESHOLD && size <= 64_KB;
-    const bool budget_ok = EldenPerf::FitsSceneStream(scene_stream_bytes, size);
+    static const u64 scene_stream_budget = [] {
+        u64 budget = EldenPerf::SceneStreamBudget;
+        if (const char* env = std::getenv("BB_ELDEN_STREAM_BUDGET_KB");
+            env && env[0] >= '0' && env[0] <= '9') {
+            char* end = nullptr;
+            const auto kib = std::strtoull(env, &end, 10);
+            if (end != env && *end == '\0') {
+                budget = EldenPerf::SceneStreamBudgetFromKiB(kib);
+            }
+        }
+        if (BbSettings::Get().elden_ring) {
+            std::printf("Elden G-buffer: CPU stream budget %llu KiB/frame\n",
+                        static_cast<unsigned long long>(budget / 1024));
+        }
+        return budget;
+    }();
+    const bool budget_ok = EldenPerf::FitsSceneStream(scene_stream_bytes, size,
+                                                    scene_stream_budget);
     const bool large_scene_stream = scene_candidate && budget_ok &&
         IsRegionCpuModified(device_addr, size);
     if (scene_candidate && !budget_ok && IsRegionCpuModified(device_addr,size)) {

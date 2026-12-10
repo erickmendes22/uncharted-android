@@ -488,14 +488,23 @@ GraphicsPipeline::GraphicsPipeline(
             hash == 0x7910cdc9 || hash == 0x8fb80459) {
             static std::atomic<unsigned> shader_reports{};
             if (shader_reports.fetch_add(1, std::memory_order_relaxed) < 48) {
-                std::printf("Elden shader workload ps %08x: VRS=%d discard=%d sampleIndex=%d sampleMaskIn=%d depthOut=%d stencilOut=%d sampleMaskOut=%d buffers=%zu images=%zu samplers=%zu storageImages=%d gather=%d query=%d blend=%d\n",
+                std::printf("Elden shader workload ps %08x: VRS=%d discard=%d sampleIndex=%d sampleMaskIn=%d depthOut=%d stencilOut=%d sampleMaskOut=%d buffers=%zu images=%zu samplers=%zu storageImages=%d gather=%d query=%d blend=%d samples=%u sampleShading=%d alphaCoverage=%d logic=%d bufferWrites=%d guestBufferWrites=%d imageWrites=%d dma=%d\n",
                     hash,int(use_vrs),int(fragment->has_discard),int(fragment->loads.GetAny(Attribute::SampleIndex)),
                     int(fragment->loads.GetAny(Attribute::SampleMask)),int(fragment->stores.GetAny(Attribute::Depth)),
                     int(fragment->stores.GetAny(Attribute::StencilRef)),int(fragment->stores.GetAny(Attribute::SampleMask)),
                     fragment->buffers.size(),fragment->images.size(),fragment->samplers.size(),
                     int(fragment->has_storage_images),int(fragment->has_image_gather),int(fragment->has_image_query),
                     int(std::ranges::any_of(std::span{attachments}.first(key.num_color_attachments),
-                        &vk::PipelineColorBlendAttachmentState::blendEnable)));
+                        &vk::PipelineColorBlendAttachmentState::blendEnable)),
+                    u32(sdata.multisampling.rasterizationSamples),
+                    int(sdata.multisampling.sampleShadingEnable),
+                    int(sdata.multisampling.alphaToCoverageEnable), int(color_blending.logicOpEnable),
+                    int(std::ranges::count_if(fragment->buffers, &Shader::BufferResource::is_written)),
+                    int(std::ranges::count_if(fragment->buffers, [](const auto& buffer) {
+                        return buffer.is_written && buffer.buffer_type == Shader::BufferType::Guest;
+                    })),
+                    int(std::ranges::count_if(fragment->images, &Shader::ImageResource::is_written)),
+                    int(fragment->uses_dma));
             }
         }
     }
