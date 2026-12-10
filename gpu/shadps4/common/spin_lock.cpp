@@ -35,7 +35,11 @@ namespace Common {
 
 void SpinLock::lock() {
     while (lck.test_and_set(std::memory_order_acquire)) {
-        ThreadPause();
+        // Poll without taking exclusive ownership of the cache line while
+        // another thread holds the lock, especially across page protection.
+        while (lck.test(std::memory_order_relaxed)) {
+            ThreadPause();
+        }
     }
 }
 

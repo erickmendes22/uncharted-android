@@ -96,7 +96,7 @@ struct WorkWaitPart {
     WorkWaitSite sites[2];
     AotPart part{};
     ExecutableRange text{};
-    std::optional<size_t> installed_index;
+    std::optional<ExactWaitRoute> route;
 };
 WorkWaitPart work_wait_parts[]{
     {"part-stream-retry-v1.so", 0x13a79d0, 1, {{0x13a7a10, 3, StreamRetryHook}}},
@@ -105,6 +105,22 @@ WorkWaitPart work_wait_parts[]{
     {"part-stream-publish-v1.so", 0x13a7f30, 2,
      {{0x13a8077, 3, StreamPublishHook}, {0x13a80c8, 7, StreamPublishHook}}},
 };
+
+template <size_t Index>
+void DispatchWorkWait(GuestState* state) {
+    const auto& wait = work_wait_parts[Index];
+    const auto route = *wait.route;
+    // The table is also used to probe granular resume addresses. Only the
+    // normal entry may bypass the original unit's dirty check.
+    if (state->_pad1 || !EnterExactWait(state, wait.entry, route.part_index)) {
+        E.units[route.unit_index].fn(state);
+    }
+}
+
+constexpr UnitFn WorkWaitDispatch[]{
+    DispatchWorkWait<0>, DispatchWorkWait<1>, DispatchWorkWait<2>
+};
+static_assert(std::size(WorkWaitDispatch) == std::size(work_wait_parts));
 
 WorkWaitPart* FindWorkWaitPart(const std::string& name) {
     const auto part = std::ranges::find_if(work_wait_parts, [&](const auto& item) {
@@ -171,9 +187,10 @@ void InstallWorkWaits() {
             for (size_t i = 0; i < units.size(); ++i) {
                 auto& part = work_wait_parts[i].part;
                 part.replaces_dirty = true;
-                work_wait_parts[i].installed_index = parts.size();
+                work_wait_parts[i].route = ExactWaitRoute{parts.size(), uint32_t(*units[i])};
                 parts.push_back(part);
                 DirtyOne(*units[i]);
+                SetUnitFn(*units[i], WorkWaitDispatch[i]);
             }
             stream_parts_installed.store(true, std::memory_order_release);
             stream_wait_enabled.store(true, std::memory_order_release);

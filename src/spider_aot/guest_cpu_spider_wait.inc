@@ -125,6 +125,31 @@ bool PrepareRenderWake(void* so, AotPart& part) {
     return true;
 }
 
+struct ExactWaitRoute {
+    size_t part_index;
+    uint32_t unit_index;
+};
+
+bool EnterExactWait(GuestState* state, uint64_t entry, size_t part_index) {
+    const AotPart& part = parts[part_index];
+    if (__atomic_load_n(&part.invalidated, __ATOMIC_ACQUIRE)) {
+        return false;
+    }
+    state->rip = E.base + entry;
+    state->_pad1 = 0;
+    part.units[0].fn(state);
+    return true;
+}
+
+std::optional<ExactWaitRoute> render_wake_route;
+
+void DispatchRenderWake(GuestState* state) {
+    const auto route = *render_wake_route;
+    if (state->_pad1 || !EnterExactWait(state, RenderEntry, route.part_index)) {
+        E.units[route.unit_index].fn(state);
+    }
+}
+
 bool EnableRenderWake() {
     if (!render_wake_part.units) {
         return false;
@@ -150,8 +175,10 @@ bool EnableRenderWake() {
     wake_text_begin.store(range.begin, std::memory_order_relaxed);
     wake_text_end.store(range.end, std::memory_order_release);
     render_wake_part.replaces_dirty = true;
+    render_wake_route = ExactWaitRoute{parts.size(), uint32_t(index)};
     parts.push_back(render_wake_part);
     DirtyOne(index);
+    SetUnitFn(index, DispatchRenderWake);
     return true;
 }
 
@@ -172,31 +199,17 @@ bool Enabled(const char* name) {
 
 #include "guest_cpu_spider_work_wait.inc"
 
-std::optional<size_t> render_wake_index;
-
 bool RunExactWaitPart(GuestState* state, uint64_t entry) {
-    auto index = entry == RenderEntry ? render_wake_index : std::nullopt;
     if (entry != RenderEntry) {
         for (const auto& wait : work_wait_parts) {
             if (entry == wait.entry) {
-                index = wait.installed_index;
-                break;
+                return wait.route && EnterExactWait(state, entry, wait.route->part_index);
             }
         }
-    }
-    if (!index) {
         return false;
     }
-    const AotPart& part = parts[*index];
-    if (__atomic_load_n(&part.invalidated, __ATOMIC_ACQUIRE)) {
-        return false;
-    }
-    // Installation checked that the part is an exact, single native unit with
-    // no alternate entry. Keep the generic search for every other address.
-    state->rip = E.base + entry;
-    state->_pad1 = 0;
-    part.units[0].fn(state);
-    return true;
+    return render_wake_route &&
+           EnterExactWait(state, entry, render_wake_route->part_index);
 }
 
 void Install() {
@@ -228,11 +241,9 @@ void Install() {
         ReadImage(0x503e4cc, &marker, sizeof(marker))) {
         enabled |= Render;
     }
-    const auto next_part_index = parts.size();
     if (Enabled("BB_SPIDER_MAIN_WAIT") && Matches(MainLoop) && Matches(MainCaller) &&
         EnableRenderWake()) {
         enabled |= Main;
-        render_wake_index = next_part_index;
     }
     if (enabled == 0) {
         return;

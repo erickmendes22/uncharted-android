@@ -16,8 +16,8 @@ struct Core {
     std::uint64_t max_khz;
 };
 
-// The main game and its workers keep the launch mask. Give the two pipelined rendering
-// stages a shared fast set only when two or more cores can be left for the rest of the game.
+// Give the GPU command thread room to migrate, while leaving other cores available
+// to the CPU-intensive guest and draw recorder.
 inline cpu_set_t RenderMask(std::span<const Core> cores) {
     cpu_set_t result{};
     if (cores.size() < 6) {
@@ -49,13 +49,13 @@ inline cpu_set_t RenderMask(std::span<const Core> cores) {
     const auto fastest_count = std::ranges::count_if(cores, [&](Core core) {
         return metric(core) == highest;
     });
-    const auto floor = fastest_count >= 2 ? highest : next;
+    const auto floor = fastest_count >= 3 ? highest : next;
     for (const auto core : cores) {
         if (metric(core) >= floor) {
             CPU_SET(core.id, &result);
         }
     }
-    if (cores.size() - CPU_COUNT(&result) < 2) {
+    if (CPU_COUNT(&result) < 3 || cores.size() - CPU_COUNT(&result) < 2) {
         CPU_ZERO(&result);
     }
     return result;
@@ -64,6 +64,14 @@ inline cpu_set_t RenderMask(std::span<const Core> cores) {
 inline bool RenderCoresContended(std::uint64_t run_ns, std::uint64_t wait_ns,
                                  std::uint64_t frames) {
     return frames >= 30 && wait_ns / frames >= 2'000'000 && wait_ns > run_ns / 4;
+}
+
+inline bool PlacementImproved(std::uint64_t baseline_run, std::uint64_t baseline_wait,
+                              std::uint64_t run, std::uint64_t wait) {
+    // Count the extra CPU time from running on a slower core as well as the queue
+    // time. Require comparable work before keeping a narrower mask.
+    return run >= baseline_run - baseline_run / 4 && run <= baseline_run + baseline_run / 4 &&
+           wait + 500'000 <= baseline_wait && run + wait <= baseline_run + baseline_wait;
 }
 
 } // namespace BbAndroidCpu
