@@ -97,12 +97,14 @@ final class SpiderAot {
                 SpiderAotEntries.compilerEntries(reported).getBytes(StandardCharsets.US_ASCII)));
         List<String> nextProfile = List.of(profile, entryKey);
         boolean reuse = !active.isEmpty() && profile.equals(active.get(0)) && isArm64Library(lib);
-        if (reuse && active.equals(nextProfile)) return;
+        File repairs = repairFolder(dir, profile);
+        File renderWake = new File(repairs, "part-render-wake-v1.so");
+        boolean needsRenderWake = !isArm64Library(renderWake) && hasRenderPublication(boot);
+        boolean current = reuse && active.equals(nextProfile);
+        if (current && !needsRenderWake) return;
 
         File selectedBoot = new File(work, "boot-linked.bin");
         SpiderAotImage.copyForCompiler(boot, baselinePatches, selectedBoot);
-        var scan = SpiderAotEntries.scan(selectedBoot, reported);
-        NavigableSet<Long> discovered = scan.entries;
         for (String name : BUNDLE) {
             File target = new File(bundle, name);
             if (target.isFile()) continue;
@@ -114,9 +116,14 @@ final class SpiderAot {
         }
 
         File nextKey = new File(dir, "profile.next");
-        File repairs = repairFolder(dir, profile);
         try {
             Files.createDirectories(repairs.toPath());
+            if (current) {
+                compileRenderWake(context, game, selectedBoot, bundle, work, renderWake, status);
+                return;
+            }
+            var scan = SpiderAotEntries.scan(selectedBoot, reported);
+            NavigableSet<Long> discovered = scan.entries;
             if (reuse) {
                 // A new miss changes only the repair set. The large base library is left in place.
                 File entries = new File(work,"repair-entries.txt");
@@ -172,11 +179,50 @@ final class SpiderAot {
                     Files.deleteIfExists(patchedBoot.toPath());
                 }
             }
+            if (needsRenderWake)
+                compileRenderWake(context, game, selectedBoot, bundle, work, renderWake, status);
             Files.write(nextKey.toPath(), nextProfile, StandardCharsets.US_ASCII);
             Files.move(nextKey.toPath(), cacheKey.toPath(), StandardCopyOption.ATOMIC_MOVE,
                     StandardCopyOption.REPLACE_EXISTING);
         } finally {
             Files.deleteIfExists(selectedBoot.toPath());
+        }
+    }
+
+    private static boolean hasRenderPublication(File boot) throws IOException {
+        try (RandomAccessFile image = new RandomAccessFile(boot, "r")) {
+            if (image.length() < 112 || image.readLong() != 0x424250524f424535L) return false;
+            long size = Long.reverseBytes(image.readLong());
+            long address = 0x128dcca;
+            int length = 0x12;
+            if (size <= 0 || size > image.length() - 112 || address + length > size) return false;
+            image.seek(image.length() - size + address);
+            long hash = 1469598103934665603L;
+            for (int i = 0; i < length; ++i)
+                hash = (hash ^ image.readUnsignedByte()) * 1099511628211L;
+            return hash == 0x3687bc3efce4b69dL;
+        }
+    }
+
+    private static void compileRenderWake(Context context, File game, File boot, File bundle,
+                                          File work, File installed, Consumer<String> status)
+            throws InterruptedException {
+        File staged = new File(work, installed.getName());
+        File catalog = new File(work, "render-wake.txt");
+        File log = new File(work.getParentFile(), "repair-render-wake.log");
+        try {
+            Files.deleteIfExists(staged.toPath());
+            // Observe the state after its store through a continuation hook. The
+            // original guest instruction at the hook still runs in native code.
+            Files.writeString(catalog.toPath(), "hook 0x128dcd5 7 regs\n", StandardCharsets.US_ASCII);
+            runCompiler(context, game, boot, bundle, staged,
+                    List.of("--func", "0x128d610", "--variants", catalog.getAbsolutePath(),
+                            "--jobs", "1", "--shards", "1"), true, log, status);
+            publish(staged, installed);
+        } catch (IOException error) {
+            android.util.Log.w("SpiderAot", "Render wake repair unavailable", error);
+        } finally {
+            staged.delete();
         }
     }
 

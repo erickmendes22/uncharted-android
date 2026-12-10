@@ -7,7 +7,10 @@ constexpr uint32_t RenderReturn = 0x128d872;
 constexpr uint32_t MainReturn = 0x128e28c;
 constexpr uint32_t RenderState = 0x4f35da8;
 constexpr uint32_t RenderCondition = RenderState + 0x10;
-constexpr uint32_t MainCondition = RenderState + 0x28;
+constexpr uint32_t RenderEntry = 0x128d610;
+constexpr uint32_t RenderPublished = 0x128dcd5;
+constexpr uint32_t RenderPublishedLength = 7;
+constexpr uint32_t ReadyForMain = 4;
 
 enum Role : unsigned { Render = 1, Main = 2 };
 
@@ -21,7 +24,17 @@ constexpr Signature PollRenderJobs{0x13a7ad0, 0x49, 0x812f8d46242c96f6ull};
 constexpr Signature MainLoop{0x128e260, 0x3a, 0x116a94f88480ab34ull};
 constexpr Signature MainCaller{0x135d059, 0x05, 0x208740da0b71e2ebull};
 constexpr Signature PublishRenderJob{0x128e354, 0x30, 0x19748ba7dcbebe01ull};
-constexpr Signature PublishRenderDone{0x128d7b0, 0x28, 0xbb25a93a1358307cull};
+constexpr Signature PublishRenderDone{0x128dcca, 0x12, 0x3687bc3efce4b69dull};
+AotPart render_wake_part{};
+struct ExecutableRange {
+    uintptr_t begin = 0, end = 0;
+};
+std::atomic<uintptr_t> wake_text_begin{0}, wake_text_end{0};
+
+bool InRenderWakeText(uintptr_t pc) {
+    const auto end = wake_text_end.load(std::memory_order_acquire);
+    return pc < end && pc >= wake_text_begin.load(std::memory_order_relaxed);
+}
 constexpr Signature NotifyCondition{0x15ab660, 0x15, 0x4c49f98ea598b044ull};
 
 // The loader registers these after protecting the ELF segments. Gaps in the
@@ -67,6 +80,76 @@ const uint32_t* StateWord() {
     return reinterpret_cast<const uint32_t*>(E.base + RenderState);
 }
 
+uint64_t RenderPublishedHook(GuestState*, uint64_t) {
+    if ((roles.load(std::memory_order_acquire) & Main) &&
+        Load<uint32_t>(RenderState) == ReadyForMain) {
+        SpiderCpuWait::Wake(StateWord());
+    }
+    return GUEST_HOOK_CONTINUE;
+}
+
+bool PrepareRenderWake(void* so, AotPart& part) {
+    const auto* count = static_cast<const uint64_t*>(dlsym(so, "bbr_hook_count"));
+    const auto* site = static_cast<const HookSiteRec*>(dlsym(so, "bbr_hook_sites"));
+    auto** slot = static_cast<void**>(dlsym(so, "bbr_hook_slot"));
+    if (!count || *count != 1 || !site || !slot ||
+        site->vaddr != RenderPublished || site->len != RenderPublishedLength ||
+        (site->flags & (HookCompiled | HookSkip | HookRegs)) != (HookCompiled | HookRegs) ||
+        part.function.start != RenderEntry || part.function.count != 1 ||
+        part.units[0].vaddr != RenderEntry || !Matches(PublishRenderDone)) {
+        return false;
+    }
+    *slot = reinterpret_cast<void*>(static_cast<SlotFn>(RenderPublishedHook));
+    render_wake_part = std::move(part);
+    return true;
+}
+
+bool EnableRenderWake() {
+    if (!render_wake_part.units) {
+        return false;
+    }
+    const auto end = E.units + E.count;
+    const auto* unit = std::lower_bound(E.units, end, RenderEntry,
+        [](const UnitEntry& item, uint32_t offset) { return item.vaddr < offset; });
+    if (unit == end || unit->vaddr != RenderEntry) {
+        return false;
+    }
+    const uint64_t index = unit - E.units;
+    const auto end_offset = render_wake_part.function.end;
+    if (E.dirty[index] || E.extra[index] || (index + 1 < E.count && E.extra[index + 1]) ||
+        UnitEnd(index) != end_offset || std::ranges::any_of(parts, [end_offset](const AotPart& part) {
+            return part.function.start < end_offset && part.function.end > RenderEntry;
+        })) {
+        return false;
+    }
+    struct TextLookup {
+        uintptr_t entry;
+        ExecutableRange range;
+    } lookup{reinterpret_cast<uintptr_t>(render_wake_part.units[0].fn), {}};
+    dl_iterate_phdr([](dl_phdr_info* info, size_t, void* arg) {
+        auto& text = *static_cast<TextLookup*>(arg);
+        for (size_t i = 0; i < info->dlpi_phnum; ++i) {
+            const auto& phdr = info->dlpi_phdr[i];
+            const auto start = info->dlpi_addr + phdr.p_vaddr;
+            if (phdr.p_type == PT_LOAD && (phdr.p_flags & PF_X) &&
+                text.entry >= start && text.entry - start < phdr.p_memsz) {
+                text.range = {start, start + phdr.p_memsz};
+                return 1;
+            }
+        }
+        return 0;
+    }, &lookup);
+    if (!lookup.range.end) {
+        return false;
+    }
+    wake_text_begin.store(lookup.range.begin, std::memory_order_relaxed);
+    wake_text_end.store(lookup.range.end, std::memory_order_release);
+    render_wake_part.replaces_dirty = true;
+    parts.push_back(render_wake_part);
+    DirtyOne(index);
+    return true;
+}
+
 bool RenderJobsPending() {
     // These are the early-out comparisons in the job helper called before
     // each Render Thread pause. Keep servicing it while its queue has work.
@@ -110,7 +193,7 @@ void Install() {
         enabled |= Render;
     }
     if (Enabled("BB_SPIDER_MAIN_WAIT") && Matches(MainLoop) && Matches(MainCaller) &&
-        Matches(PublishRenderDone)) {
+        EnableRenderWake()) {
         enabled |= Main;
     }
     if (enabled == 0) {
@@ -149,7 +232,7 @@ void CodeChanged(uint64_t lo, uint64_t hi) {
         roles.fetch_and(~Render, std::memory_order_release);
     }
     if (Touches(lo, hi, MainLoop) || Touches(lo, hi, MainCaller) ||
-        Touches(lo, hi, PublishRenderDone)) {
+        (render_wake_part.units && lo < render_wake_part.function.end && hi > RenderEntry)) {
         roles.fetch_and(~Main, std::memory_order_release);
     }
 }
@@ -200,7 +283,8 @@ void MaybePark(WaitState& wait, Role role) {
         return;
     }
     const auto begin = wait_stats ? SpiderCpuWait::MonotonicNs() : 0;
-    const int error = SpiderCpuWait::Park(StateWord(), state);
+    const int error = SpiderCpuWait::Park(StateWord(), state,
+                                        role == Render ? SpiderCpuWait::PollNs : 250'000);
     if (error == ENOSYS || error == EPERM || error == EINVAL || error == EFAULT) {
         wait.unavailable = true;
         return;
@@ -236,8 +320,7 @@ void CondSignaled(uintptr_t cond) {
         return;
     }
     const uint64_t offset = cond - E.base;
-    if (((enabled & Render) && offset == RenderCondition) ||
-        ((enabled & Main) && offset == MainCondition)) {
+    if ((enabled & Render) && offset == RenderCondition) {
         SpiderCpuWait::Wake(StateWord());
     }
 }
