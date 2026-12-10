@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Synthetic tests only. No user capture or game data is included."""
+import importlib.util
+import itertools
+import random
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location("compare_elden_logs", ROOT / "scripts/compare_elden_logs.py")
+comparison = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(comparison)
+
+
+def window(draws, fps=50, before_idle=False):
+    idle = (f"Idle stats over 5.0 s: {fps:.1f} frames/s; guest SubmitDone -> GPU idle 10.0 ms "
+            "(decode 4.0, OnSubmit+Flush 6.0 [draw pipe 5.5: 200 packets, 8 us each; "
+            "OnSubmit 0.1, Flush 0.4], draw pipe drain 0.0, deferred signals 0.0); "
+            "guest waited 2 times, 0.1 ms/frame\n")
+    result = (
+        f"Frame stats: {fps:.1f} FPS, worst frame 32.0 ms (vblank 480 Hz); "
+        "0 shader/pipeline compiles, 0.0 ms; 250 recorder syncs; 200 write faults/s; "
+        f"GPU thread 4.0 us/draw, {draws} draws/frame, idle 20.0%; blocked: recorder 0.1%, "
+        "host copies 0.2% (1/frame), copy threads 0.0%, GPU ticks 0.3%\n"
+        "Elden costs per presented frame (thread-ms, nested): protect 0.500 (40.0 calls), "
+        "write fault 0.600, read fault 0.000, resident 0.001 (allocate 0.000), refresh 0.010, "
+        "bind 5.000 (buffers 1.000, textures 3.000)\n"
+        "Elden work per presented frame: residency 1.00 requests -> 0.00 allocs, 1.00 KiB bound; "
+        "image cache 1000.0 hits / 1000.0 misses; scatter 10.0 ranges, 0.0 saved, "
+        "0.0 candidates / 0.0 eligible; scene stream 900.0 KiB; midframe flush 0.00\n"
+        "Elden fault split (thread-ms/frame, includes non-fault invalidations): drain 0.001 "
+        "buffer 0.500 texture 0.010; combined windows 20.0; T# decode hits 1000.0 misses 100.0\n"
+        f"CPU load compute: 0.400 thread-ms/frame, {draws/12:.1f} binds/frame\n"
+        f"CPU load depth-only: 0.600 thread-ms/frame, {draws/4:.1f} binds/frame\n"
+        f"CPU load G-buffer: 3.000 thread-ms/frame, {draws/2:.1f} binds/frame\n"
+        f"CPU load other graphics: 1.000 thread-ms/frame, {draws/4:.1f} binds/frame\n"
+        "Elden G-buffer stream budget: 2.0 dirty candidates/frame rejected, 80.0 KiB/frame "
+        "(before GPU/alias checks)\n"
+        "Frame pacing: median 20.00 ms, stddev 2.00 ms, p99 30.00 ms, 1 frames over 1.5x median\n"
+    )
+    return idle + result if before_idle else result + idle
+
+
+class LogComparisonTests(unittest.TestCase):
+    def parse(self, contents):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "synthetic.log"
+            path.write_text(contents)
+            return comparison.parse(path)
+
+    def test_interleaved_idle_keeps_its_window(self):
+        parsed = self.parse(window(1200, 50, before_idle=True) + window(1240, 48))
+        self.assertEqual(len(parsed["windows"]), 2)
+        first, second = parsed["windows"]
+        self.assertEqual((first["idle_fps"], second["idle_fps"]), (50, 48))
+        self.assertLess(first["idle_distance"], 0)
+        self.assertGreater(second["idle_distance"], 0)
+        self.assertEqual(first["gbuffer_binds"], 600)
+        self.assertEqual(first["p99_ms"], 30)
+        self.assertEqual(first["fault_buffer_ms"], .5)
+        self.assertEqual(first["stream_kib"], 900)
+
+    def test_epochs_follow_load_not_fixed_lines(self):
+        loads = [10, 1200, 989, 1400, 400, 1300]
+        text = "unrelated diagnostic\n" * 100 + "".join(window(n) for n in loads)
+        parsed = self.parse(text)
+        self.assertEqual([w["scene_epoch"] for w in parsed["windows"]], [0, 1, 1, 1, 0, 2])
+        self.assertEqual([w["scene_position"] for w in parsed["windows"]], [0, 1, 2, 3, 0, 1])
+
+    def test_missing_gpu_profile_stays_missing(self):
+        parsed = self.parse(window(1200))
+        self.assertEqual(parsed["profiles"], [])
+        self.assertNotIn("gpu_active_ms", parsed["windows"][0])
+
+    @staticmethod
+    def record(line, draws, epoch=1, fps=50):
+        return {"line": line, "index": line, "run": 1, "scene_epoch": epoch, "fps": fps,
+                "draws": draws, "gbuffer_binds": draws / 2, "depth_binds": draws / 4,
+                "compute_binds": draws / 12, "other_graphics_binds": draws / 4}
+
+    def test_matching_uses_workload_not_fps(self):
+        old = [self.record(1, 1200, fps=30), self.record(2, 1600, fps=60)]
+        new = [self.record(3, 1600, fps=30), self.record(4, 1200, fps=60)]
+        pairs = comparison.match(old, new)
+        self.assertEqual([(p["old_line"], p["new_line"]) for p in pairs], [(2, 3), (1, 4)])
+
+    def test_bounds_epochs_and_one_to_one_assignment(self):
+        old = [self.record(1, 1200)]
+        self.assertEqual(comparison.match(old, [self.record(2, 1200, epoch=2)]), [])
+        self.assertEqual(len(comparison.match(old, [self.record(2, 1200, epoch=2)], same_run=False)), 1)
+        self.assertEqual(comparison.match(old, [self.record(2, 1700)]), [])
+        pairs = comparison.match(old, [self.record(2, 1200), self.record(3, 1210)])
+        self.assertEqual(len(pairs), 1)
+        self.assertEqual(pairs[0]["new_line"], 2)
+
+    def test_assignment_cost_matches_exhaustive_reference(self):
+        random_source = random.Random(47)
+        for _ in range(50):
+            n = 1 + random_source.randrange(4)
+            m = n + random_source.randrange(3)
+            costs = [[random_source.randrange(20) / 3 for _ in range(m)] for _ in range(n)]
+            rows, cols = comparison.linear_assignment(costs)
+            actual = sum(costs[i][j] for i, j in zip(rows, cols))
+            expected = min(sum(costs[i][j] for i, j in enumerate(order))
+                           for order in itertools.permutations(range(m), n))
+            self.assertAlmostEqual(actual, expected, places=9)
+
+
+if __name__ == "__main__":
+    unittest.main()
