@@ -563,7 +563,9 @@ static bool ExecuteEldenScatterCopy(const Shader::Info& info,
             ranges.back().size+=range.size;
         else ranges.push_back(range);
     }
-    if (!EldenCopy::ValidateDisjointWrites(ranges)) {
+    // Reuse the validator's destination sort to merge adjacent copies even when
+    // the game supplied their groups out of order. No gap or alias is introduced.
+    if (!EldenCopy::ValidateDisjointWrites(ranges, &ranges)) {
         return reject("scatter range alias");
     }
     if (queue) {
