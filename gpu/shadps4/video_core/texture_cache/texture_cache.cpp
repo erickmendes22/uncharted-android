@@ -844,54 +844,35 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
 
     std::scoped_lock lock{mutex};
 
-    u64 key_hash = info.guest_address ^ info.guest_size << 17 ^ u64(info.pixel_format) << 40 ^
-                   u64(info.size.width) << 24 ^ info.size.height ^ u64(desc.type) << 58 ^
-                   u64(exact_fmt) << 63 ^ u64(view_type) << 36 ^ u64(info.num_samples) << 53;
-    key_hash = (key_hash ^ key_hash >> 33) * 0xFF51AFD7ED558CCDull;
-    key_hash = (key_hash ^ key_hash >> 33) * 0xC4CEB9FE1A85EC53ull;
-    key_hash ^= key_hash >> 33;
+    const u64 key_hash = ImageIdentity::Hash(desc, exact_fmt);
     auto& cached = find_image_cache[key_hash % find_image_cache.size()];
     // Reject hash collisions before visiting the backing image and its mip layout.
-    const bool key_matches =
-        cached.address == info.guest_address && cached.size == info.guest_size &&
-        cached.extent == info.size && cached.format == info.pixel_format &&
-        cached.type == info.type && cached.view_type == view_type &&
-        cached.samples == info.num_samples && cached.exact_fmt == exact_fmt &&
-        cached.binding == desc.type && cached.levels == info.resources.levels &&
-        cached.layers == info.resources.layers &&
+    const bool key_matches = ImageIdentity::KeyMatches(cached, desc, exact_fmt) &&
         !BbToggle::Disabled(BbToggle::FindImageCache);
     // An exact match stays valid while that image is registered with the same description;
     // resolved overlaps (views into other images) only until any image registration changes.
-    const auto still_exact = [&] {
-        if (cached.view_mip >= 0 || cached.view_slice >= 0 || !cached.image_id ||
-            !slot_images.is_allocated(cached.image_id)) {
-            return false;
-        }
-        const Image& image = slot_images[cached.image_id];
-        return True(image.flags & ImageFlagBits::Registered) &&
-               image.info.guest_address == info.guest_address &&
-               image.info.guest_size == info.guest_size && image.info.size == info.size &&
-               image.info.pixel_format == info.pixel_format && image.info.type == info.type &&
-               image.info.num_samples == info.num_samples;
-    };
+    const auto still_exact = [&] { return ImageIdentity::StillExact(cached, desc, slot_images); };
     const u64 generation = registry_generation.load(std::memory_order_relaxed);
     const bool elden = BbSettings::Get().elden_ring;
     const u64 local_epoch = elden && key_matches
         ? image_epochs.Get(info.guest_address, info.guest_size, generation) : generation;
-    // Elden only memoizes unique, non-aliased color 2D image identities. Color
-    // targets have the same identity guards as sampled textures; FindRenderTarget
-    // still refreshes contents and rebinds metadata on every call. Never cache
-    // overlap/depth/volume results, or accept a stale registry generation.
-    const bool elden_exact = elden && key_matches && cached.unique_exact &&
-        cached.generation == local_epoch && EldenImageCache::IsExactColorLookup(desc) &&
-        still_exact() &&
-        EldenPerf::SameLayout(slot_images[cached.image_id].info, info);
+    // The exact scan already selects one image without resolving its aliases.
+    // Reuse that choice while the regional registry and complete layout match.
+    // FindRenderTarget still refreshes contents and rebinds metadata each time.
+    const bool elden_exact = elden && key_matches &&
+        ImageIdentity::CanReuseExact(cached, desc, slot_images, local_epoch);
     if (key_matches && (elden ? elden_exact :
             (cached.generation == generation || still_exact())) &&
         (!info.props.is_volume || SameVolumeTiling(slot_images[cached.image_id].info, info))) {
         BbStats::find_image_hits.fetch_add(1, std::memory_order_relaxed);
         if (elden && desc.type == BindingType::RenderTarget && BbStats::Enabled()) {
             BbStats::find_image_target_hits.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (elden && cached.aliased_exact && BbStats::Enabled()) {
+            BbStats::find_image_alias_hits.fetch_add(1, std::memory_order_relaxed);
+            if (desc.type == BindingType::RenderTarget) {
+                BbStats::find_image_target_alias_hits.fetch_add(1, std::memory_order_relaxed);
+            }
         }
         Image& image = slot_images[cached.image_id];
         image.tick_accessed_last = scheduler.CurrentTick();
@@ -931,7 +912,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         }
     }
 
-    const bool unique_exact = image_id && image_ids.size() == 1;
+    const bool exact_candidate = bool(image_id);
+    const bool aliased_exact = exact_candidate && image_ids.size() > 1;
     // Try to resolve overlaps (if any)
     int view_mip{-1};
     int view_slice{-1};
@@ -988,26 +970,11 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         desc.view_info.range.base.layer = view_slice;
     }
 
-    cached = FindImageCacheEntry{
-        .address = info.guest_address,
-        .size = info.guest_size,
-        .extent = info.size,
-        .format = info.pixel_format,
-        .type = info.type,
-        .view_type = view_type,
-        .exact_fmt = exact_fmt,
-        .binding = desc.type,
-        .samples = info.num_samples,
-        .levels = info.resources.levels,
-        .layers = info.resources.layers,
-        .generation = elden ? image_epochs.Get(info.guest_address, info.guest_size,
+    cached = ImageIdentity::Remember(desc, exact_fmt, image_id,
+        elden ? image_epochs.Get(info.guest_address, info.guest_size,
                                       registry_generation.load(std::memory_order_relaxed))
                             : registry_generation.load(std::memory_order_relaxed),
-        .image_id = image_id,
-        .view_mip = view_mip,
-        .view_slice = view_slice,
-        .unique_exact = unique_exact && !created,
-    };
+        view_mip, view_slice, exact_candidate && !created, aliased_exact);
     return image_id;
 }
 
