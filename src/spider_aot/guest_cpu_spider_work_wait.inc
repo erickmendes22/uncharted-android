@@ -4,9 +4,14 @@
 constexpr Signature QueryPause{0x15a7360, 0x65, 0x0477db6004e24c88ull};
 constexpr Signature QueryLoop{0x12884a0, 0x46, 0xddd3eae4f9f75e5cull};
 constexpr Signature StreamLoop{0x13a7a10, 0x12, 0x30e6cc9b42ed0465ull};
+constexpr Signature StreamPollLoop{0x1304190, 0x16, 0x9ff299bc811354a1ull};
+constexpr Signature StreamPollThunk{0x13a7630, 0x07, 0xeac09b4f894a8156ull};
+constexpr uint32_t StreamScanEntry = 0x13a73a0;
+constexpr uint32_t StreamPollReturn = StreamPollLoop.offset + 5;
 
-SpiderCpuWait::Event stream_event, query_event;
+SpiderCpuWait::Event stream_event, query_event, stream_poll_event;
 std::atomic<bool> stream_wait_enabled{false}, query_wait_enabled{false};
+std::atomic<bool> stream_poll_enabled{false};
 std::atomic<bool> stream_parts_installed{false};
 std::atomic<bool> query_pause_installed{false};
 std::atomic<pid_t> query_tid{0};
@@ -20,10 +25,9 @@ struct WorkRetry {
     bool parked = false;
     bool unavailable = false;
 };
-thread_local WorkRetry stream_retry, query_retry;
+thread_local WorkRetry stream_retry, query_retry, stream_poll_retry;
 thread_local bool stream_progress;
-int (*stream_mapping)(uintptr_t, uint64_t) = nullptr;
-bool stream_scan_active = false;
+thread_local bool stream_poll_progress;
 
 void WaitAfterWorkRetry(WorkRetry& retry, SpiderCpuWait::Event& event, std::uintptr_t key,
                         bool progressed, const char* name) {
@@ -75,32 +79,7 @@ uint64_t StreamRetryHook(GuestState* s, uint64_t) {
 
 uint64_t StreamProgressHook(GuestState*, uint64_t) {
     stream_progress = true;
-    return GUEST_HOOK_CONTINUE;
-}
-
-template <bool LowQueue>
-uint64_t StreamScanHook(GuestState* state, uint64_t) {
-    if (!stream_wait_enabled.load(std::memory_order_relaxed) || !stream_scan_active ||
-        Current()->tid != main_tid || state->gregs[R12] != 0 ||
-        state->gregs[R13] != E.base + 0x503e360) {
-        return GUEST_HOOK_CONTINUE;
-    }
-    const auto skip = SpiderStreamScan::PassivePrefix(
-        state->gregs[R13], LowQueue ? SpiderStreamScan::LowQueue : SpiderStreamScan::HighQueue,
-        state->gregs[R15], stream_mapping);
-    state->gregs[R12] = skip;
-    static thread_local uint64_t scans = 0, bypassed = 0, last_report = 0;
-    bypassed += skip;
-    if ((++scans & 4095u) == 0) {
-        const auto now = SpiderCpuWait::MonotonicNs();
-        if (now - last_report >= 5'000'000'000ull) {
-            std::printf("Spider-Man streaming scan: %llu entries advanced in %llu scan passes\n",
-                        static_cast<unsigned long long>(bypassed),
-                        static_cast<unsigned long long>(scans));
-            last_report = now;
-            scans = bypassed = 0;
-        }
-    }
+    stream_poll_progress = true;
     return GUEST_HOOK_CONTINUE;
 }
 
@@ -121,23 +100,43 @@ struct WorkWaitPart {
     const char* name;
     uint32_t entry;
     unsigned count;
-    WorkWaitSite sites[4];
+    WorkWaitSite sites[2];
     AotPart part{};
     ExecutableRange text{};
     std::optional<ExactWaitRoute> route;
 };
 WorkWaitPart work_wait_parts[]{
     {"part-stream-retry-v1.so", 0x13a79d0, 1, {{0x13a7a10, 3, StreamRetryHook}}},
-    {"part-stream-progress-v1.so", 0x13a73a0, 2,
+    {"part-stream-progress-v1.so", StreamScanEntry, 2,
      {{0x13a746b, 4, StreamProgressHook}, {0x13a758b, 4, StreamProgressHook}}},
     {"part-stream-publish-v1.so", 0x13a7f30, 2,
      {{0x13a8077, 3, StreamPublishHook}, {0x13a80c8, 7, StreamPublishHook}}},
 };
-WorkWaitPart stream_scan_part{
-    "part-stream-progress-v2.so", 0x13a73a0, 4,
-    {{0x13a73e7, 5, StreamScanHook<false>}, {0x13a746b, 4, StreamProgressHook},
-     {0x13a74fc, 5, StreamScanHook<true>}, {0x13a758b, 4, StreamProgressHook}},
-};
+
+bool EnterStreamScan(GuestState* state, size_t part_index) {
+    const AotPart& part = parts[part_index];
+    if (__atomic_load_n(&part.invalidated, __ATOMIC_ACQUIRE)) {
+        return false;
+    }
+    // The caller pumps the streaming queues until the original result changes.
+    // Every retry still scans. Only suspend repeated retries with no guest work.
+    if (stream_poll_enabled.load(std::memory_order_relaxed) &&
+        *reinterpret_cast<const uint64_t*>(state->gregs[RSP]) == E.base + StreamPollReturn &&
+        Current()->tid == main_tid) {
+        const auto key = state->gregs[R14] + 4 * state->gregs[RBX] - 4;
+        WaitAfterWorkRetry(stream_poll_retry, stream_poll_event, key,
+                           std::exchange(stream_poll_progress, false), "Main result polling");
+    }
+    state->rip = E.base + StreamScanEntry;
+    state->_pad1 = 0;
+    part.units[0].fn(state);
+    return true;
+}
+
+bool RunStreamScanAtEntry(GuestState* state) {
+    const auto& route = work_wait_parts[1].route;
+    return !state->_pad1 && route && EnterStreamScan(state, route->part_index);
+}
 
 template <size_t Index>
 void DispatchWorkWait(GuestState* state) {
@@ -145,7 +144,10 @@ void DispatchWorkWait(GuestState* state) {
     const auto route = *wait.route;
     // The table is also used to probe granular resume addresses. Only the
     // normal entry may bypass the original unit's dirty check.
-    if (state->_pad1 || !EnterExactWait(state, wait.entry, route.part_index)) {
+    const bool entered = !state->_pad1 &&
+                         (Index == 1 ? EnterStreamScan(state, route.part_index)
+                                     : EnterExactWait(state, wait.entry, route.part_index));
+    if (!entered) {
         E.units[route.unit_index].fn(state);
     }
 }
@@ -156,9 +158,6 @@ constexpr UnitFn WorkWaitDispatch[]{
 static_assert(std::size(WorkWaitDispatch) == std::size(work_wait_parts));
 
 WorkWaitPart* FindWorkWaitPart(const std::string& name) {
-    if (name == stream_scan_part.name) {
-        return &stream_scan_part;
-    }
     const auto part = std::ranges::find_if(work_wait_parts, [&](const auto& item) {
         return name == item.name;
     });
@@ -212,10 +211,6 @@ void InstallWorkWaits() {
         return;
     }
     if (Enabled("BB_SPIDER_STREAM_WAIT") && Matches(StreamLoop)) {
-        if (stream_scan_part.part.units) {
-            stream_scan_active = Enabled("BB_SPIDER_STREAM_SCAN") && stream_mapping;
-            work_wait_parts[1] = std::move(stream_scan_part);
-        }
         std::array<std::optional<uint64_t>, std::size(work_wait_parts)> units;
         for (size_t i = 0; i < units.size(); ++i) {
             const auto& item = work_wait_parts[i];
@@ -224,6 +219,8 @@ void InstallWorkWaits() {
             }
         }
         if (std::ranges::all_of(units, [](const auto& unit) { return unit.has_value(); })) {
+            const bool poll = Enabled("BB_SPIDER_STREAM_POLL_WAIT") &&
+                              Matches(StreamPollLoop) && Matches(StreamPollThunk);
             for (size_t i = 0; i < units.size(); ++i) {
                 auto& part = work_wait_parts[i].part;
                 part.replaces_dirty = true;
@@ -234,9 +231,8 @@ void InstallWorkWaits() {
             }
             stream_parts_installed.store(true, std::memory_order_release);
             stream_wait_enabled.store(true, std::memory_order_release);
-            std::puts(stream_scan_active
-                          ? "Spider-Man CPU waits: Main streaming event and scan enabled"
-                          : "Spider-Man CPU waits: Main streaming event enabled");
+            stream_poll_enabled.store(poll, std::memory_order_release);
+            std::puts("Spider-Man CPU waits: Main streaming event enabled");
         }
     }
     if (Enabled("BB_SPIDER_QUERY_WAIT") && Matches(QueryPause) && Matches(QueryLoop)) {
@@ -268,10 +264,14 @@ void InvalidateWorkWaits(uint64_t lo, uint64_t hi) {
     } else if (touches(QueryLoop)) {
         query_wait_enabled.store(false, std::memory_order_release);
     }
+    if (touches(StreamPollLoop) || touches(StreamPollThunk)) {
+        stream_poll_enabled.store(false, std::memory_order_release);
+    }
     if (std::ranges::any_of(work_wait_parts, [=](const auto& item) {
             return item.part.units && lo < item.part.function.end && hi > item.entry;
         })) {
         stream_wait_enabled.store(false, std::memory_order_release);
+        stream_poll_enabled.store(false, std::memory_order_release);
     }
 }
 
@@ -302,5 +302,11 @@ bool QueryPauseIfKnown(GuestState* s, uint64_t vaddr) {
 void QueryPublished() {
     if (query_wait_enabled.load(std::memory_order_relaxed)) {
         query_event.Publish(1);
+    }
+}
+
+void ReadbackPublished() {
+    if (stream_poll_enabled.load(std::memory_order_relaxed)) {
+        stream_poll_event.PublishAll();
     }
 }

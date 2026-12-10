@@ -37,6 +37,9 @@
 #include <sys/syscall.h>
 #endif
 #include "common/spin_lock.h" // g2-arm64: bionic has no PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP
+#ifdef __ANDROID__
+#include "common/page_tracking_lock.h"
+#endif
 
 namespace VideoCore {
 
@@ -265,7 +268,9 @@ struct PageManager::Impl {
     }
 
     std::array<PageState, NUM_ADDRESS_PAGES> cached_pages{};
-#ifdef PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP
+#if defined(__ANDROID__)
+    using LockType = Common::PageTrackingLock;
+#elif defined(PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP)
     using LockType = Common::AdaptiveMutex;
 #else
     using LockType = Common::SpinLock;

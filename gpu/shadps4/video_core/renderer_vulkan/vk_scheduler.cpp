@@ -30,6 +30,14 @@
 
 namespace Vulkan {
 
+namespace {
+std::atomic<void (*)()> spider_readback_notify{nullptr};
+}
+
+extern "C" void bbgpu_set_spider_readback_notify(void (*notify)()) {
+    spider_readback_notify.store(notify, std::memory_order_release);
+}
+
 std::mutex Scheduler::submit_mutex;
 
 extern void (*g_gpu_stall_report)();
@@ -378,6 +386,9 @@ void Scheduler::SubmitGuestReadback(Common::UniqueFunction<void>&& publish) {
                            [this, tick, publish = std::move(publish)]() mutable {
         publish();
         guest_readback_published.store(tick, std::memory_order_release);
+        if (const auto notify = spider_readback_notify.load(std::memory_order_acquire)) {
+            notify();
+        }
     }, true);
     guest_readback_tick = tick;
 }

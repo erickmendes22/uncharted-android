@@ -10,9 +10,9 @@ void* runtime_low_map(size_t size, int prot);
 void spider_aot_init(void* (*map)(size_t, int));
 #if defined(__ANDROID__) && defined(__aarch64__)
 void spider_aot_query_published();
-void spider_aot_set_stream_mapping(int (*mapped)(uintptr_t, uint64_t));
-int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
 void bbgpu_set_spider_query_notify(void (*notify)());
+void spider_aot_readback_published();
+void bbgpu_set_spider_readback_notify(void (*notify)());
 #endif
 int spider_aot_context_get(GuestContext*);
 int spider_aot_context_set(const GuestContext*);
@@ -29,8 +29,8 @@ uintptr_t guest_cpu_stack_pointer();
 int guest_cpu_init() {
     spider_aot_init(runtime_low_map);
 #if defined(__ANDROID__) && defined(__aarch64__)
-    spider_aot_set_stream_mapping(runtime_memory_is_mapped);
     bbgpu_set_spider_query_notify(spider_aot_query_published);
+    bbgpu_set_spider_readback_notify(spider_aot_readback_published);
 #endif
     return 0;
 }

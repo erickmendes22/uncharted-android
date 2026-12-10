@@ -23,10 +23,15 @@
 #include "common/types.h"
 #include "video_core/buffer_cache/region_definitions.h"
 #include "video_core/page_manager.h"
+#ifdef __ANDROID__
+#include "common/page_tracking_lock.h"
+#endif
 
 namespace VideoCore {
 
-#ifdef PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP
+#if defined(__ANDROID__)
+using LockType = Common::PageTrackingLock;
+#elif defined(PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP)
 using LockType = Common::AdaptiveMutex;
 #else
 using LockType = Common::SpinLock;
