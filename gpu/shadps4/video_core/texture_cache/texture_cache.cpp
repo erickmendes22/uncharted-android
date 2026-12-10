@@ -293,16 +293,34 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
 
 void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size, bool whole_range) {
     std::scoped_lock lock{mutex};
-    ForEachImageInRegion(address, max_size, [&](ImageId image_id, Image& image) {
-        // Only consider images that match base address, or with whole_range every image
-        // overlapping the written range.
-        // TODO: Maybe also consider subresources
-        if (whole_range ? !image.Overlaps(address, max_size) : image.info.guest_address != address) {
-            return;
+    if (!max_size) {
+        return;
+    }
+    if (whole_range) {
+        ForEachImageInRegion(address, max_size, [&](ImageId, Image& image) {
+            image.flags |= ImageFlagBits::GpuDirty;
+        });
+        return;
+    }
+
+    // shadPS4: follow consecutive images written through a single buffer descriptor
+    // (for example luma/chroma planes). Do not mark unrelated images in an oversized V#.
+    const VAddr end = address + max_size;
+    VAddr next = address;
+    while (next < end) {
+        VAddr next_end = next;
+        ForEachImageInRegion(next, 1, [&](ImageId, Image& image) {
+            if (image.info.guest_address != next) {
+                return;
+            }
+            image.flags |= ImageFlagBits::GpuDirty;
+            next_end = std::max<VAddr>(next_end, next + image.info.guest_size);
+        });
+        if (next_end == next) {
+            break;
         }
-        // Ensure image is reuploaded when accessed again.
-        image.flags |= ImageFlagBits::GpuDirty;
-    });
+        next = next_end;
+    }
 }
 
 void TextureCache::UnmapMemory(VAddr cpu_addr, size_t size) {
@@ -403,7 +421,10 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
                             new_info.resources.levels, new_info.resources.layers);
             }
         }
-        // Free the cache image.
+        // A descriptor prepared earlier in the same draw must follow the new backing.
+        if (old_image.binding.is_bound || old_image.binding.is_target) {
+            old_image.binding.needs_rebind = 1u;
+        }
         FreeImage(cache_image_id);
         TrackImage(new_image_id);
         return new_image_id;
@@ -1147,8 +1168,7 @@ void TextureCache::RefreshImage(Image& image) {
     RENDERER_TRACE;
     TRACE_HINT(fmt::format("{:x}:{:x}", image.info.guest_address, image.info.guest_size));
 
-    if (True(image.flags & ImageFlagBits::MaybeCpuDirty) &&
-        False(image.flags & ImageFlagBits::CpuDirty)) {
+    if (CanCheckMaybeCpuDirty(image.flags)) {
         const u64 hash = MaybeDirtyHash(image);
         if (image.hash == hash) {
             image.flags &= ~ImageFlagBits::MaybeCpuDirty;

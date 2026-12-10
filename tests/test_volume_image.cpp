@@ -4,6 +4,7 @@
 #include "video_core/amdgpu/resource.h"
 #include "video_core/renderer_vulkan/elden_copy.h"
 #include "video_core/texture_cache/cmask.h"
+#include "video_core/texture_cache/image.h"
 #include "video_core/texture_cache/tile.h"
 #include "video_core/texture_cache/volume_image.h"
 
@@ -28,6 +29,12 @@ static ImageInfo Bc7Volume(u32 width, u32 height, u32 depth) {
 }
 
 int main() {
+    static_assert(CanCheckMaybeCpuDirty(ImageFlagBits::MaybeCpuDirty));
+    static_assert(!CanCheckMaybeCpuDirty(static_cast<ImageFlagBits>(
+        u32(ImageFlagBits::MaybeCpuDirty) | u32(ImageFlagBits::GpuDirty))));
+    static_assert(!CanCheckMaybeCpuDirty(static_cast<ImageFlagBits>(
+        u32(ImageFlagBits::MaybeCpuDirty) | u32(ImageFlagBits::CpuDirty))));
+    static_assert(!CanCheckMaybeCpuDirty(ImageFlagBits::GpuDirty));
     using Vulkan::EldenCopy::DestinationRecords;
     constexpr u32 advertised = 0x1f1ee740;
     static_assert(DestinationRecords(std::array{0u, 599u, 99u}, 64, advertised) == 64);
