@@ -456,8 +456,8 @@ GraphicsPipeline::GraphicsPipeline(
     const vk::PipelineFragmentShadingRateStateCreateInfoKHR vrs_state = {
         .pNext = &pipeline_rendering_ci,
         .fragmentSize = {2, 2},
-        .combinerOps = {vk::FragmentShadingRateCombinerOpKHR::eKeep,
-                        vk::FragmentShadingRateCombinerOpKHR::eKeep},
+        .combinerOps = std::array{vk::FragmentShadingRateCombinerOpKHR::eKeep,
+                                  vk::FragmentShadingRateCombinerOpKHR::eKeep},
     };
 
     const vk::GraphicsPipelineCreateInfo pipeline_info = {
