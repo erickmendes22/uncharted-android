@@ -13,6 +13,7 @@
 #define _GNU_SOURCE
 #endif
 #include "guest_state.h"
+#include "guest_maskmov.h"
 #include "guest_cpu_atomics.h"
 #include "guest_cpu_native.h"
 #include "guest_cpu.h"
@@ -383,20 +384,42 @@ struct Gran {
 struct AotPart {
     GranRec function;
     const UnitEntry* units;
+    std::vector<std::pair<uint64_t,MaskMov>> maskmov;
+    bool invalidated = false;
 };
 std::vector<AotPart> parts;
+struct MaskMovResume {
+    const AotPart& part;
+    GuestState* state;
+    bool pending = false;
+};
+thread_local MaskMovResume* maskmov_resume;
 
-bool PartEntry(GuestState* s,uint64_t target) {
-    const uint64_t offset=target-E.base;
+bool PartEntry(GuestState* s,uint64_t target,bool maskmov_only=false) {
     for (const auto& part : parts) {
+        uint64_t offset=target-E.base;
         if (offset < part.function.start || offset >= part.function.end) continue;
+        if ((maskmov_only && part.maskmov.empty()) || __atomic_load_n(&part.invalidated, __ATOMIC_ACQUIRE)) continue;
         const auto* first=part.units+part.function.first;
         const auto* last=first+part.function.count;
-        for (const auto* unit=first; unit!=last; ++unit) {
-            s->rip=target;
-            s->_pad1=unit->vaddr!=offset;
-            unit->fn(s);
-            if (!s->_pad1) return true;
+        MaskMovResume resume{part,s};
+        auto* previous=maskmov_resume;
+        if (!part.maskmov.empty()) maskmov_resume=&resume;
+        for (;;) {
+            bool entered=false;
+            for (const auto* unit=first; unit!=last; ++unit) {
+                s->rip=E.base+offset;
+                s->_pad1=unit->vaddr!=offset;
+                unit->fn(s);
+                if (!s->_pad1) { entered=true; break; }
+            }
+            if (!resume.pending) {
+                maskmov_resume=previous;
+                if (entered) return true;
+                break;
+            }
+            offset=s->rip-E.base;
+            resume.pending=false;
         }
     }
     s->_pad1=0;
@@ -700,6 +723,9 @@ void MarkDirty(uintptr_t address, size_t size) {
     const uint64_t lo = std::max<uintptr_t>(address, E.base) - E.base;
     const uint64_t hi = std::min<uintptr_t>(address + size, E.base + E.size) - E.base;
     std::lock_guard<std::mutex> guard(E.lock);
+    for (auto& part : parts)
+        if (lo < part.function.end && hi > part.function.start)
+            __atomic_store_n(&part.invalidated, true, __ATOMIC_RELEASE);
     uint64_t first = std::upper_bound(E.units, E.units + E.count, lo, [](uint64_t v, const UnitEntry& u) { return v < u.vaddr; }) - E.units;
     if (first) --first;
     // Units overlap (secondary entries repeat the code after them up to their function's end): units that start before lo
@@ -788,7 +814,53 @@ bool RunSpiderLibc(GuestState* s, uint64_t vaddr) {
     return true;
 }
 
-bool CheckPart(void* so,AotPart* result) {
+bool RunMaskMov(GuestState* s, uint64_t kind) {
+    // FEX reports the post-INT3 RIP for the breakpoint in the compiler image.
+    if (kind != 0x800305 || !maskmov_resume || maskmov_resume->state != s) return false;
+    const uint64_t offset = s->rip - E.base - 1;
+    for (const auto& [site, op] : maskmov_resume->part.maskmov) {
+        if (site != offset) continue;
+        s->rip = E.base + site;
+        ExecuteMaskMov(*s, op);
+        maskmov_resume->pending = true;
+        return true;
+    }
+    return false;
+}
+
+bool ReadMaskMovSites(void* so, AotPart& part) {
+    const auto* hooks = static_cast<const HookSiteRec*>(dlsym(so,"bbr_hook_sites"));
+    const auto* count = static_cast<const uint64_t*>(dlsym(so,"bbr_hook_count"));
+    const auto* resumes = static_cast<const uint64_t*>(dlsym(so,"bbr_hook_resume"));
+    if (!hooks || !count || !*count || *count > 256 || !resumes) return false;
+    for (uint64_t i = 0; i < *count; ++i) {
+        const auto& hook = hooks[i];
+        MaskMov op;
+        if (hook.vaddr < part.function.start || hook.vaddr >= part.function.end ||
+            (hook.flags & (HookCompiled | HookSkip | HookRegs)) != (HookCompiled | HookSkip | HookRegs) ||
+            hook.resumeFirst != i || hook.resumeCount != 1 ||
+            !DecodeMaskMov(reinterpret_cast<const uint8_t*>(E.base + hook.vaddr), part.function.end - hook.vaddr, op) ||
+            op.length != hook.len || resumes[i] != hook.vaddr + op.length) return false;
+        const auto* end=part.units+part.function.count;
+        const auto* unit=std::lower_bound(part.units,end,resumes[i],
+                [](const UnitEntry& u,uint64_t address) { return u.vaddr<address; });
+        if (unit==end || unit->vaddr!=resumes[i]) return false;
+        part.maskmov.emplace_back(hook.vaddr,op);
+    }
+    return true;
+}
+
+uint64_t MaskMovUnitHash(uint64_t lo, uint64_t hi, const AotPart& part) {
+    const auto* begin=reinterpret_cast<const uint8_t*>(E.base+lo);
+    std::vector<uint8_t> code(begin,begin+(hi-lo));
+    for (const auto& [site,op] : part.maskmov) {
+        for (uint64_t i=std::max(site,lo); i<std::min(site+op.length,hi); ++i)
+            code[i-lo]=i==site ? 0xcc : 0x90;
+    }
+    return Fnv(code.data(),code.size());
+}
+
+bool CheckPart(void* so,AotPart* result,bool maskmov) {
     const auto* abi=static_cast<const uint32_t*>(dlsym(so,"bbr_abi_version"));
     const auto* flags=static_cast<const uint64_t*>(dlsym(so,"bbr_abi_flags"));
     const auto* hash=static_cast<const uint64_t*>(dlsym(so,"bbr_image_hash"));
@@ -797,22 +869,26 @@ bool CheckPart(void* so,AotPart* result) {
     const auto* units=static_cast<const UnitEntry*>(dlsym(so,"bbr_units"));
     const auto* ends=static_cast<const uint64_t*>(dlsym(so,"bbr_unit_end"));
     const auto* hashes=static_cast<const uint64_t*>(dlsym(so,"bbr_unit_ehash"));
-    const auto* dirty=static_cast<const uint8_t*>(dlsym(so,"bbr_dirty"));
+    auto* dirty=static_cast<uint8_t*>(dlsym(so,"bbr_dirty"));
     const auto* function=static_cast<const GranRec*>(dlsym(so,"bbr_funcs"));
     const auto* functions=static_cast<const uint64_t*>(dlsym(so,"bbr_func_count"));
     const auto* granular=static_cast<const uint8_t*>(dlsym(so,"bbr_func_granular"));
     if (!abi || *abi!=BbrAbiVersion || !flags || (*flags&19)!=19 ||
-        !hash || *hash!=E.image_hash || !base || !count || !units || !ends || !hashes || !dirty ||
+        !hash || (!maskmov && *hash!=E.image_hash) || !base || !count || !units || !ends || !hashes || !dirty ||
         !function || !functions || *functions!=1 || !granular || !*granular ||
         function->start>=function->end || function->end>E.size || !function->count ||
         function->first!=0 || function->count!=*count) return false;
+    AotPart part{*function,units,{},false};
+    if (maskmov && !ReadMaskMovSites(so,part)) return false;
     for (uint64_t i=0; i<*count; ++i) {
         const uint64_t lo=units[i].vaddr, hi=ends[i];
-        if (lo<function->start || hi>function->end || lo>=hi || dirty[i] || !units[i].fn ||
-            Fnv(reinterpret_cast<const unsigned char*>(E.base+lo),hi-lo)!=hashes[i]) return false;
+        if (lo<function->start || hi>function->end || lo>=hi || dirty[i] || !units[i].fn) return false;
+        const uint64_t expected = maskmov ? MaskMovUnitHash(lo,hi,part)
+                                          : Fnv(reinterpret_cast<const unsigned char*>(E.base+lo),hi-lo);
+        if (expected!=hashes[i]) return false;
     }
     *base=E.base;
-    *result={*function,units};
+    *result=std::move(part);
     return true;
 }
 
@@ -832,7 +908,8 @@ void LoadParts() {
         const std::string path=std::string(folder)+"/"+name;
         void* so=dlopen(path.c_str(),RTLD_NOW|RTLD_LOCAL);
         AotPart part{};
-        if (!so || !CheckPart(so,&part)) {
+        const bool maskmov = name.starts_with("part-maskmov-");
+        if (!so || !CheckPart(so,&part,maskmov)) {
             std::fprintf(stderr,"AOT: ignored incompatible repair %s\n",name.c_str());
             if (so) dlclose(so);
             continue;
@@ -1019,10 +1096,12 @@ BBR_EXPORT void spider_aot_register_libc(uint64_t offset, uint64_t size) {
 BBR_EXPORT void bbr_dirty_entry(GuestState* s, uint64_t vaddr) {
     if (RunSpiderLibc(s, vaddr)) return;
     if (UnitFn variant = VariantRedirect(vaddr)) { variant(s); return; }  // a patch variant of this unit is active (guest_cpu_aot_hooks.inc)
+    if (PartEntry(s, E.base + vaddr, true)) return;
     s->rip = E.base + vaddr;
     NoteMiss(s, E.base + vaddr, Current(), MissKind::Patched);
 }
 BBR_EXPORT void bbr_trap(GuestState* s, uint64_t kind) {
+    if (RunMaskMov(s,kind)) return;
     if (kind & TrapUnliftable)  // a function the tool could not lift
         NoteMiss(s, E.base + (kind & 0xFFFFFFFFull), Current(), MissKind::Patched);
     if (kind & TrapUnsupported)  // the tool starts such units dirty (bbr_dirty[i] = 1): only an old tool's .so gets here
