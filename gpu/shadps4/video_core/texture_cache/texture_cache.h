@@ -521,6 +521,7 @@ private:
         bool unique_exact = false;
     };
     std::array<FindImageCacheEntry, 4096> find_image_cache{};
+    u64 image_lookup_sample_sequence = 0; // guarded by mutex; diagnostics only
     EldenWorkload::ImageEpochs image_epochs;
     std::atomic<u64> registry_generation{0};
     std::mutex samplers_mutex;

@@ -19,6 +19,7 @@
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/renderer_vulkan/elden_copy.h"
 #include "video_core/renderer_vulkan/elden_effects.h"
+#include "video_core/renderer_vulkan/image_desc_cache.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/texture_binding_memo.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -4195,52 +4196,14 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
 }
 
 Rasterizer::ImageDescCacheEntry& Rasterizer::CachedImageDescEntry(const AmdGpu::Image& sharp,
-                                                                   const Shader::ImageResource& res,
-                                                                   u64 hash) {
-    std::array<u64, 4> key;
-    std::memcpy(key.data(), &sharp, sizeof(key));
-    const u32 flags = u32(res.is_written) | u32(res.is_depth) << 1 | u32(res.is_array) << 2;
-    // Two-way set associative: a frame binds a few thousand distinct T#s.
-    auto* set = &image_desc_cache[(hash % (image_desc_cache.size() / 2)) * 2];
-    const auto matches = [&](const ImageDescCacheEntry& e) {
-        return e.flags == flags && e.sharp == key;
-    };
+                                                               const Shader::ImageResource& res,
+                                                               u64 hash) {
     // Only the immutable decoded T# is memoized. Elden still resolves image
     // identity, subresources, aliases and barriers on every binding.
-    const bool elden_plain = !res.is_written && !res.is_depth && !res.is_array &&
-                             !res.table_count && sharp.GetBaseType() == AmdGpu::ImageType::Color2D;
-    const bool disabled = (BbSettings::Get().elden_ring && !elden_plain) ||
-                          BbToggle::Disabled(BbToggle::ImageDescCache);
-    ImageDescCacheEntry* slot = nullptr;
-    if (!disabled && matches(set[0])) {
-        slot = &set[0];
-    } else if (!disabled && matches(set[1])) {
-        slot = &set[1];
-    } else {
-        // Replace the least recently used way that no binding of this call points at.
-        slot = set[0].last_use <= set[1].last_use ? &set[0] : &set[1];
-        if (slot->pinned == bind_epoch) {
-            slot = slot == &set[0] ? &set[1] : &set[0];
-        }
-        if (slot->pinned == bind_epoch) {
-            slot = &image_desc_overflow.emplace_back();
-        }
-    }
-    slot->last_use = ++desc_use_counter;
-    auto& entry = *slot;
-    if (BbSettings::Get().elden_ring) {
-        (disabled || !matches(entry) ? BbStats::desc_decode_misses : BbStats::desc_decode_hits)
-            .fetch_add(1, std::memory_order_relaxed);
-    }
-    if (entry.flags != flags || entry.sharp != key ||
-        disabled) {
-        entry.desc = VideoCore::TextureCache::ImageDesc{sharp, res};
-        entry.sharp = key;
-        entry.flags = flags;
-        entry.found_generation = ~0ULL;
-        entry.view_memo = {};
-    }
-    return entry;
+    return ImageDescCache::FindOrDecode(sharp, res, hash, image_desc_cache,
+                                        image_desc_overflow, bind_epoch, desc_use_counter,
+                                        BbSettings::Get().elden_ring,
+                                        BbToggle::Disabled(BbToggle::ImageDescCache));
 }
 
 void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* prepared,

@@ -99,6 +99,7 @@ inline std::atomic<std::uint64_t> image_upload_bytes_saved{0}, linear_readback_w
     image_expand_copy_bytes_saved{0}, image_barriers_merged{0}, pressure_staging_bytes_freed{0};
 inline std::atomic<std::uint64_t> buffer_upload_bytes{0};
 inline std::atomic<int> gpu_thread_clock{-1}; ///< clockid_t of the GPU command thread
+inline std::atomic<int> draw_thread_clock{-1}; ///< clockid_t of the draw recording thread
 inline std::atomic<std::uint64_t> draws{0}, dispatches{0}, submissions{0};
 /// g2-arm64: device memory bound into the buffer arenas (guest memory mirrored for the GPU; never
 /// unbound), and the allocations that hold it.
@@ -119,6 +120,16 @@ inline bool Enabled() {
     }();
     return enabled;
 }
+// Extra per-acquisition clocks/counters can perturb a contended tracker. Keep
+// this diagnostic opt-in and initialize it when MemoryTracker is constructed,
+// before a guest protection fault can enter the observed path.
+inline bool TrackerLockStatsEnabled() {
+    static const bool requested = [] {
+        const char* env = std::getenv("BB_TRACKER_LOCK_STATS");
+        return env && env[0] == '1';
+    }();
+    return requested && Enabled();
+}
 // Legacy call sites must retain boolean semantics without evaluating the
 // environment at shared-library load time.
 struct LazyEnabledFlag {
@@ -130,9 +141,16 @@ inline std::atomic<std::uint64_t> arena_requests{0}, arena_bound_bytes{0}, t_spa
     find_image_hits{0}, find_image_misses{0}, scatter_ranges{0}, scatter_saved{0},
     scatter_candidates{0}, scatter_eligible{0}, scene_stream_count{0}, scene_stream_size{0}, midframe_flushes{0};
 inline std::atomic<std::uint64_t> find_image_target_hits{0}, find_image_target_misses{0};
+inline std::atomic<std::uint64_t> find_image_region_samples{0}, find_image_region_entries{0},
+    find_image_region_overlaps{0}, find_image_region_exact{0}, find_image_region_aliased_exact{0};
 inline std::atomic<std::uint64_t> desc_decode_hits{0}, desc_decode_misses{0},
     fault_windows_combined{0}, t_fault_drain{0}, t_fault_buffer{0}, t_fault_texture{0},
     fault_samples_dropped{0}, scene_stream_budget_denied{0}, scene_stream_budget_bytes{0};
+inline std::atomic<std::uint64_t> desc_decode_extended_hits{0}, desc_decode_extended_misses{0};
+// Invalidation scopes include time waiting for the buffer region lock. Keep it
+// visible separately; steady_clock timers measure elapsed time, not CPU time.
+inline std::atomic<std::uint64_t> fault_buffer_lock_calls{0}, fault_buffer_lock_waits{0},
+    t_fault_buffer_lock_wait{0};
 enum class CpuLoad : unsigned { Compute, DepthOnly, Gbuffer, OtherGraphics, Count };
 inline std::array<std::atomic<std::uint64_t>, static_cast<unsigned>(CpuLoad::Count)> load_bind_ns{}, load_bind_count{};
 struct WorkloadTimer {

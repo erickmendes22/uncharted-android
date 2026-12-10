@@ -481,7 +481,32 @@ void VideoOutDriver::Flip(const Request& req) {
                         BbStats::tick_wait_ns.exchange(0) / (window * 1e7),
                         frames ? double(BbStats::reduced_draws.exchange(0)) / frames : 0.0,
                         frames ? double(BbStats::scene_draws.exchange(0)) / frames : 0.0);
-            // These are window totals divided by presented frames, not per-thread critical-path sums.
+#ifndef _WIN32
+            // Only three clock queries per reporting window, not per draw or
+            // fault. Process CPU contains both stages; these rows are not additive.
+            static int prev_cpu_clock[3] = {-1, -1, -1};
+            static u64 prev_cpu_ns[3]{};
+            const int cpu_clocks[] = {static_cast<int>(CLOCK_PROCESS_CPUTIME_ID),
+                BbStats::gpu_thread_clock.load(), BbStats::draw_thread_clock.load()};
+            const char* cpu_names[] = {"process", "stage A", "stage B"};
+            for (unsigned i = 0; i < std::size(cpu_clocks); ++i) {
+                timespec ts{};
+                if (cpu_clocks[i] == -1 || clock_gettime(static_cast<clockid_t>(cpu_clocks[i]), &ts)) {
+                    prev_cpu_clock[i] = -1;
+                    continue;
+                }
+                const u64 ns = u64(ts.tv_sec)*1000000000ull + u64(ts.tv_nsec);
+                if (prev_cpu_clock[i] == cpu_clocks[i] && ns >= prev_cpu_ns[i]) {
+                    const double delta_ns = double(ns-prev_cpu_ns[i]);
+                    std::printf("Elden CPU execution %s: %.3f on-CPU-ms/frame, %.1f%% of one core\n",
+                        cpu_names[i], delta_ns/frames/1e6, delta_ns/(window*1e7));
+                }
+                prev_cpu_clock[i] = cpu_clocks[i];
+                prev_cpu_ns[i] = ns;
+            }
+#endif
+            // Elapsed call durations divided by presented frames, including lock
+            // waits and preemption. These are not on-CPU or critical-path sums.
             // Nested timers overlap. Cumulative counters remain available to other reporters.
             static u64 previous[21]{};
             const u64 values[21] = {
@@ -500,7 +525,7 @@ void VideoOutDriver::Flip(const Request& req) {
                 delta[i] = double(values[i] - previous[i]) / frames;
                 previous[i] = values[i];
             }
-            std::printf("Elden costs per presented frame (thread-ms, nested): protect %.3f (%0.1f calls), write fault %.3f, read fault %.3f, resident %.3f (allocate %.3f), refresh %.3f, bind %.3f (buffers %.3f, textures %.3f)\n",
+            std::printf("Elden costs per presented frame (elapsed-ms, nested): protect %.3f (%0.1f calls), write fault %.3f, read fault %.3f, resident %.3f (allocate %.3f), refresh %.3f, bind %.3f (buffers %.3f, textures %.3f)\n",
                 delta[0]/1e6,delta[9],delta[1]/1e6,delta[2]/1e6,delta[3]/1e6,delta[4]/1e6,
                 delta[5]/1e6,delta[6]/1e6,delta[7]/1e6,delta[8]/1e6);
             std::printf("Elden work per presented frame: residency %.2f requests -> %.2f allocs, %.2f KiB bound; image cache %.1f hits / %.1f misses; scatter %.1f ranges, %.1f saved, %.1f candidates / %.1f eligible; scene stream %.1f KiB; midframe flush %.2f\n",
@@ -513,14 +538,45 @@ void VideoOutDriver::Flip(const Request& req) {
                 double(target_hits-prev_target_hits)/frames,
                 double(target_misses-prev_target_misses)/frames);
             prev_target_hits=target_hits;prev_target_misses=target_misses;
+            static u64 prev_region[5]{};
+            const u64 region[] = {BbStats::find_image_region_samples.load(),
+                BbStats::find_image_region_entries.load(), BbStats::find_image_region_overlaps.load(),
+                BbStats::find_image_region_exact.load(), BbStats::find_image_region_aliased_exact.load()};
+            const u64 region_samples = region[0]-prev_region[0];
+            const double region_divisor = region_samples ? double(region_samples) : 1.0;
+            std::printf("Elden image region lookup (sampled 1/64 misses): %llu samples, %.2f entries/lookup, %.2f unique overlaps/lookup, %.1f%% exact, %.1f%% aliased exact\n",
+                static_cast<unsigned long long>(region_samples),
+                double(region[1]-prev_region[1])/region_divisor,
+                double(region[2]-prev_region[2])/region_divisor,
+                100.0*double(region[3]-prev_region[3])/region_divisor,
+                100.0*double(region[4]-prev_region[4])/region_divisor);
+            std::copy(std::begin(region), std::end(region), std::begin(prev_region));
             static u64 prev_detail[6]{};
             const u64 detail[]={BbStats::t_fault_drain.load(),BbStats::t_fault_buffer.load(),
                 BbStats::t_fault_texture.load(),BbStats::fault_windows_combined.load(),
                 BbStats::desc_decode_hits.load(),BbStats::desc_decode_misses.load()};
             double diff[6]{};
             for(unsigned i=0;i<6;++i){diff[i]=double(detail[i]-prev_detail[i])/frames;prev_detail[i]=detail[i];}
-            std::printf("Elden fault split (thread-ms/frame, includes non-fault invalidations): drain %.3f buffer %.3f texture %.3f; combined windows %.1f; T# decode hits %.1f misses %.1f\n",
+            std::printf("Elden fault split (elapsed-ms/frame, includes non-fault invalidations): drain %.3f buffer %.3f texture %.3f; combined windows %.1f; T# decode hits %.1f misses %.1f\n",
                 diff[0]/1e6,diff[1]/1e6,diff[2]/1e6,diff[3],diff[4],diff[5]);
+            static u64 prev_extended_hits = 0, prev_extended_misses = 0;
+            const u64 extended_hits = BbStats::desc_decode_extended_hits.load();
+            const u64 extended_misses = BbStats::desc_decode_extended_misses.load();
+            std::printf("Elden extended T# decode cache: %.1f hits/frame, %.1f misses/frame (subset of total T#)\n",
+                double(extended_hits-prev_extended_hits)/frames,
+                double(extended_misses-prev_extended_misses)/frames);
+            prev_extended_hits = extended_hits;
+            prev_extended_misses = extended_misses;
+            if (BbStats::TrackerLockStatsEnabled()) {
+                static u64 prev_fault_lock[3]{};
+                const u64 fault_lock[] = {BbStats::fault_buffer_lock_calls.load(),
+                    BbStats::fault_buffer_lock_waits.load(), BbStats::t_fault_buffer_lock_wait.load()};
+                std::printf("Elden buffer invalidation lock: %.1f requests/frame, %.1f contended/frame, %.3f elapsed-ms/frame waiting\n",
+                    double(fault_lock[0]-prev_fault_lock[0])/frames,
+                    double(fault_lock[1]-prev_fault_lock[1])/frames,
+                    double(fault_lock[2]-prev_fault_lock[2])/frames/1e6);
+                std::copy(std::begin(fault_lock), std::end(fault_lock), std::begin(prev_fault_lock));
+            }
             static u64 prev_break[static_cast<unsigned>(BbStats::RenderBreak::Count)]{};
             const char* break_names[]={"state","submit","profile","transfer","barrier","other"};
             std::printf("Render breaks/frame:");
@@ -542,7 +598,7 @@ void VideoOutDriver::Flip(const Request& req) {
             const char* load_names[]={"compute","depth-only","G-buffer","other graphics"};
             for(unsigned i=0;i<std::size(prev_load_ns);++i){
                 const u64 ns=BbStats::load_bind_ns[i].load(), n=BbStats::load_bind_count[i].load();
-                std::printf("CPU load %s: %.3f thread-ms/frame, %.1f binds/frame\n",load_names[i],
+                std::printf("CPU load %s: %.3f elapsed-ms/frame, %.1f binds/frame\n",load_names[i],
                     double(ns-prev_load_ns[i])/frames/1e6,double(n-prev_load_n[i])/frames);
                 prev_load_ns[i]=ns;prev_load_n[i]=n;
             }

@@ -24,7 +24,8 @@ public:
     static constexpr size_t MANAGER_POOL_SIZE = 32;
 
 public:
-    explicit MemoryTracker(PageManager& tracker_) : tracker{&tracker_} {}
+    explicit MemoryTracker(PageManager& tracker_)
+        : tracker{&tracker_}, measure_invalidation_locks{BbStats::TrackerLockStatsEnabled()} {}
     ~MemoryTracker() = default;
 
     /// Returns true if a region has been modified from the CPU
@@ -95,13 +96,14 @@ public:
     /// Removes all protection from a page and ensures GPU data has been flushed if requested
     void InvalidateRegion(VAddr cpu_addr, u64 size, auto&& on_flush, u64 fault_window = 0) noexcept {
         IteratePages<false>(
-            cpu_addr, size, [&on_flush, fault_window](RegionManager* manager, u64 offset, size_t size) {
+            cpu_addr, size, [this, &on_flush, fault_window](RegionManager* manager, u64 offset, size_t size) {
                 const bool should_flush = [&] {
                     // Perform both the GPU modification check and CPU state change with the lock
                     // in case we are racing with GPU thread trying to mark the page as GPU
                     // modified. If we need to flush the flush function is going to perform CPU
                     // state change.
-                    std::scoped_lock lk{manager->lock};
+                    std::unique_lock lk{manager->lock, std::defer_lock};
+                    LockForInvalidation(lk);
                     if (EmulatorSettings.GetReadbacksMode() != GpuReadbacksMode::Disabled &&
                         manager->template IsRegionModified<Type::GPU>(offset, size)) {
                         return true;
@@ -119,7 +121,8 @@ public:
                 }
                 // GPU-owned fault path retains the original post-flush expansion.
                 if (fault_window && should_flush) {
-                    std::scoped_lock lk{manager->lock};
+                    std::unique_lock lk{manager->lock, std::defer_lock};
+                    LockForInvalidation(lk);
                     const auto addr = manager->GetCpuAddr() + offset;
                     manager->ExtendWriteFault(addr & ~(fault_window - 1), fault_window);
                 }
@@ -171,6 +174,23 @@ public:
     }
 
 private:
+    void LockForInvalidation(std::unique_lock<LockType>& lock) const {
+        if (!measure_invalidation_locks) {
+            lock.lock();
+            return;
+        }
+        BbStats::fault_buffer_lock_calls.fetch_add(1, std::memory_order_relaxed);
+        if (lock.try_lock()) {
+            return;
+        }
+        const auto start = std::chrono::steady_clock::now();
+        lock.lock();
+        const auto waited = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        BbStats::t_fault_buffer_lock_wait.fetch_add(waited, std::memory_order_relaxed);
+        BbStats::fault_buffer_lock_waits.fetch_add(1, std::memory_order_relaxed);
+    }
+
     /**
      * @brief IteratePages Iterates L2 word manager page table.
      * @param cpu_address Start byte cpu address
@@ -234,6 +254,7 @@ private:
     }
 
     PageManager* tracker;
+    const bool measure_invalidation_locks;
     std::deque<std::array<RegionManager, MANAGER_POOL_SIZE>> manager_pool;
     std::vector<RegionManager*> free_managers;
     std::array<RegionManager*, NUM_HIGH_PAGES> top_tier{};

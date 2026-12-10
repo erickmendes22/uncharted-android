@@ -63,12 +63,19 @@ def parse(path):
         w={'index':i,'line':start+1}
         extract(r'Frame stats: ([\d.]+) FPS, worst frame ([\d.]+) ms.*?; (\d+) shader/pipeline compiles, ([\d.]+) ms; (\d+) recorder syncs; (\d+) write faults/s',block,['fps','worst_ms','compiles','compile_ms','syncs','write_faults_per_s'],w)
         extract(r'GPU thread ([\d.]+) us/draw, (\d+) draws/frame, idle ([\d.]+)%; blocked: recorder ([\d.]+)%, host copies ([\d.]+)% \(([\d.]+)/frame\), copy threads ([\d.]+)%, GPU ticks ([\d.]+)%',block,['gpu_thread_us_per_draw','draws','gpu_thread_idle_pct','blocked_recorder_pct','blocked_host_copies_pct','host_copies_per_frame','blocked_copy_threads_pct','blocked_gpu_ticks_pct'],w)
-        extract(r'Elden costs per presented frame \(thread-ms, nested\): protect ([\d.]+) \(([\d.]+) calls\), write fault ([\d.]+), read fault ([\d.]+), resident ([\d.]+) \(allocate ([\d.]+)\), refresh ([\d.]+), bind ([\d.]+) \(buffers ([\d.]+), textures ([\d.]+)\)',block,['protect_ms','protect_calls','write_fault_ms','read_fault_ms','resident_ms','allocate_ms','refresh_ms','bind_ms','bind_buffers_ms','bind_textures_ms'],w)
+        # Both labels use steady_clock elapsed durations. Legacy 'thread-ms'
+        # does not mean CLOCK_THREAD_CPUTIME_ID and includes waiting/preemption.
+        extract(r'Elden costs per presented frame \((?:thread|elapsed)-ms, nested\): protect ([\d.]+) \(([\d.]+) calls\), write fault ([\d.]+), read fault ([\d.]+), resident ([\d.]+) \(allocate ([\d.]+)\), refresh ([\d.]+), bind ([\d.]+) \(buffers ([\d.]+), textures ([\d.]+)\)',block,['protect_ms','protect_calls','write_fault_ms','read_fault_ms','resident_ms','allocate_ms','refresh_ms','bind_ms','bind_buffers_ms','bind_textures_ms'],w)
         extract(r'Elden work per presented frame: residency ([\d.]+) requests -> ([\d.]+) allocs, ([\d.]+) KiB bound; image cache ([\d.]+) hits / ([\d.]+) misses; scatter ([\d.]+) ranges, ([\d.]+) saved, ([\d.]+) candidates / ([\d.]+) eligible; scene stream ([\d.]+) KiB; midframe flush ([\d.]+)',block,['residency_requests','residency_allocs','resident_bound_kib','image_hits','image_misses','scatter_ranges','scatter_saved','scatter_candidates','scatter_eligible','stream_kib','midframe_flush'],w)
         extract(r'Elden fault split .*?: drain ([\d.]+) buffer ([\d.]+) texture ([\d.]+); combined windows ([\d.]+); T# decode hits ([\d.]+) misses ([\d.]+)',block,['fault_drain_ms','fault_buffer_ms','fault_texture_ms','fault_windows','decode_hits','decode_misses'],w)
+        extract(r'Elden buffer invalidation lock: ([\d.]+) requests/frame, ([\d.]+) contended/frame, ([\d.]+) elapsed-ms/frame waiting',block,['fault_lock_requests','fault_lock_contended','fault_lock_wait_ms'],w)
         extract(r'Elden render-target image cache: ([\d.]+) hits/frame, ([\d.]+) misses/frame',block,['rt_hits','rt_misses'],w)
+        extract(r'Elden extended T# decode cache: ([\d.]+) hits/frame, ([\d.]+) misses/frame',block,['decode_extended_hits','decode_extended_misses'],w)
+        extract(r'Elden image region lookup \(sampled 1/64 misses\): ([\d.]+) samples, ([\d.]+) entries/lookup, ([\d.]+) unique overlaps/lookup, ([\d.]+)% exact, ([\d.]+)% aliased exact',block,['region_samples','region_entries_per_lookup','region_overlaps_per_lookup','region_exact_pct','region_aliased_exact_pct'],w)
         for label,key in [('compute','compute'),('depth-only','depth'),('G-buffer','gbuffer'),('other graphics','other_graphics')]:
-            extract(r'CPU load '+label+r': ([\d.]+) thread-ms/frame, ([\d.]+) binds/frame',block,[key+'_bind_ms',key+'_binds'],w)
+            extract(r'CPU load '+label+r': ([\d.]+) (?:thread|elapsed)-ms/frame, ([\d.]+) binds/frame',block,[key+'_bind_ms',key+'_binds'],w)
+        for label,key in [('process','process'),('stage A','stage_a'),('stage B','stage_b')]:
+            extract(r'Elden CPU execution '+label+r': ([\d.]+) on-CPU-ms/frame, ([\d.]+)% of one core',block,[key+'_on_cpu_ms',key+'_single_core_pct'],w)
         extract(r'Frame pacing: median ([\d.]+) ms, stddev ([\d.]+) ms, p99 ([\d.]+) ms, (\d+) frames over 1.5x median',block,['median_ms','stddev_ms','p99_ms','slow_frames'],w)
         extract(r'Elden G-buffer stream budget: ([\d.]+) dirty candidates/frame rejected, ([\d.]+) KiB/frame',block,['rejected_count','rejected_kib'],w)
         for name in ['state','submit','profile','transfer','barrier','other']:
@@ -178,6 +185,8 @@ def parse(path):
         if near:w['printed_stall_max_ms']=max(s['frame_ms'] for s in near)
     startup={}
     for n,line in enumerate(lines[:90],1):
+        if line.startswith('Installed build: '):
+            startup['installed_build']={'line':n,'value':line.removeprefix('Installed build: ')}
         for key,pattern in [('api',r'startup \(Android API (\d+)\)'),('launcher_patch',r'Launcher patch arguments: (.*)'),('guest_cpu',r'^Guest CPU: (FEXCore.*)'),('driver',r'^Vulkan: (.*)'),('swapchain',r'^Swapchain: (.*)'),('workers',r'^GPU: draw preparation workers: (.*)'),('object_motion',r'^Object motion: (.*)'),('gpu_profiling',r'^GPU profile: on (.*)'),('constant_ring',r'^Constant ring: (.*)'),('vblank_display',r'^GPU: vblank (.*)'),('videoout',r'^VideoOut: (.*)'),('patches_applied',r'^Patches applied: (.*)')]:
             m=re.search(pattern,line)
             if m:startup[key]={'line':n,'value':m[1]}
@@ -210,6 +219,13 @@ def match(old,new,limit=1.25,draw_limit=1.15,same_run=True):
 
 def summarize(pairs):
     metrics=FEATURES+['fps','frame_ms_from_fps','median_ms','p99_ms','stddev_ms','worst_ms','bind_ms','bind_textures_ms','bind_buffers_ms','fault_buffer_ms','protect_ms','protect_calls','stream_kib','rejected_count','rejected_kib','blocked_host_copies_pct','blocked_gpu_ticks_pct','blocked_recorder_pct','stage_a_wait_pct','stage_b_busy_pct','guest_wait_ms','submit_to_idle_ms','draw_pipe_ms','gpu_active_ms','gpu_inter_submit_gap_ms','gpu_g_buffer_ms','gpu_thread_est_work_ms','gpu_thread_idle_pct','swap_mib','rss_mib','available_mib','pipe_packet_mb_s','pipe_stream_mb_s','pipe_reused_mb_s','submissions_per_s','vk_submit_us','recorder_asleep_pct']
+    metrics += ['fault_lock_requests','fault_lock_contended','fault_lock_wait_ms',
+                'decode_extended_hits','decode_extended_misses',
+                'region_samples','region_entries_per_lookup','region_overlaps_per_lookup',
+                'region_exact_pct','region_aliased_exact_pct',
+                'process_on_cpu_ms','process_single_core_pct',
+                'stage_a_on_cpu_ms','stage_a_single_core_pct',
+                'stage_b_on_cpu_ms','stage_b_single_core_pct']
     out={}
     for key in metrics:
         valid=[p for p in pairs if key in p['old'] and key in p['new']]

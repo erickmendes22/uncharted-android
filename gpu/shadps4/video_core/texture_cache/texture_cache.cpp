@@ -25,6 +25,7 @@
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/host_compatibility.h"
+#include "video_core/texture_cache/image_lookup.h"
 #include "video_core/texture_cache/texture_cache.h"
 #include "video_core/texture_cache/tile_manager.h"
 #include "video_core/texture_cache/volume_image.h"
@@ -913,36 +914,21 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         BbStats::find_image_target_misses.fetch_add(1, std::memory_order_relaxed);
     }
     ImageIds image_ids;
-    ForEachImageInRegion(info.guest_address, info.guest_size,
-                         [&](ImageId image_id, Image& image) { image_ids.push_back(image_id); });
-
     ImageId image_id{};
 
-    // Check for a perfect match first
-    for (const auto& cache_id : image_ids) {
-        auto& cache_image = slot_images[cache_id];
-        if (cache_image.info.guest_address != info.guest_address) {
-            continue;
+    if (elden) {
+        const auto result = ImageLookup::CollectWithDiagnostics<Traits::PageBits>(
+            info, view_type, exact_fmt, page_table, slot_images, image_ids,
+            image_lookup_sample_sequence);
+        image_id = result.exact;
+    } else {
+        ForEachImageInRegion(info.guest_address, info.guest_size,
+                             [&](ImageId id, Image&) { image_ids.push_back(id); });
+        for (const auto& id : image_ids) {
+            if (ImageLookup::IsPerfectMatch(slot_images[id].info, info, view_type, exact_fmt)) {
+                image_id = id;
+            }
         }
-        if (cache_image.info.guest_size != info.guest_size) {
-            continue;
-        }
-        if (cache_image.info.size != info.size) {
-            continue;
-        }
-        if (!cache_image.info.resources.Contains(info.resources) ||
-            (info.props.is_volume && !SameVolumeTiling(cache_image.info, info))) {
-            continue;
-        }
-        if (!IsVulkanFormatCompatible(cache_image.info.pixel_format, info.pixel_format) ||
-            cache_image.info.type != info.type || cache_image.info.num_samples != info.num_samples ||
-            !IsViewTypeCompatible(view_type, cache_image.info.type)) {
-            continue;
-        }
-        if (exact_fmt && info.pixel_format != cache_image.info.pixel_format) {
-            continue;
-        }
-        image_id = cache_id;
     }
 
     const bool unique_exact = image_id && image_ids.size() == 1;

@@ -21,8 +21,17 @@ final class LogExport {
  }
  static File source(Activity a){File root=logDirectory(a);File f=new File(root,gameLogName(a));if(f.isFile())return f;f=new File(root,"uncharted-daedalus.log");if(f.isFile())return f;f=new File(root,"uncharted.log");return f.isFile()?f:new File(root,"bb-probe.log");}
  static void start(Activity activity) {
+  String installed = "";
+  try {
+   android.content.pm.PackageInfo info = activity.getPackageManager()
+       .getPackageInfo(activity.getPackageName(), 0);
+   installed = "Installed build: " + info.versionName + " (" + info.getLongVersionCode()
+       + "), package " + activity.getPackageName() + "\n";
+  } catch (android.content.pm.PackageManager.NameNotFoundException unavailable) {
+   installed = "Installed build: unavailable\n";
+  }
   writeStartup(activity, appName(activity) + " startup (Android API " +
-      android.os.Build.VERSION.SDK_INT + ")\n", false);
+      android.os.Build.VERSION.SDK_INT + ")\n" + installed, false);
  }
  static void startupFailure(Activity activity, String stage, Throwable error) {
   android.util.Log.e("DaedalusStartup", stage, error);
