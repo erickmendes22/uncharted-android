@@ -59,6 +59,12 @@ int main() {
     static_assert(!SkipVolumetricComposition(true, 0x8af5628d, 0xedf1fda0));
     static_assert(IsLinearU32XYZWord(0x6c1ac));
     static_assert(!IsLinearU32XYZWord(0x24004));
+    static_assert(RecordRange(0,0,63,64,13176,563587740).size == 256);
+    static_assert(RecordRange(0x1f8de6d5,0,63,64,32728,563587740).dst ==
+                  u64(0x1f8de6d5)*4);
+    static_assert(RecordRange(0x1f8de6d5,0,63,64,32728,563587740).size == 256);
+    static_assert(!Contiguous(RecordRange(0,128,63,64,32728,563587740),
+                             RecordRange(0x1f8de6d5,0,63,64,32728,563587740)));
     static_assert(FitsParameterWindow(0, 199, 199, 3));
     static_assert(!FitsParameterWindow(1, 199, 199, 3));
     static_assert(DestinationRecords(std::array{0u, 0u, 63u, 64u, 64u, 47u},

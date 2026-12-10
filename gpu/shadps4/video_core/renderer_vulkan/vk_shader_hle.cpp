@@ -14,6 +14,10 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/host_shaders/buffer_multi_copy_comp.h"
 #include "bbport_toggles.h"
+#include "bbport_settings.h"
+#include "video_core/amdgpu/liverpool.h"
+#include "video_core/renderer_vulkan/elden_copy.h"
+#include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 
 extern std::unique_ptr<AmdGpu::Liverpool> liverpool;
@@ -416,9 +420,188 @@ bool PipelineGuestMemoryShaderHLE(const Shader::Info& info,
     return pipe;
 }
 
+
+/* Elden Ring's scatter copy has the same XYZ control records as COPY_SHADER_HASH.
+ * Unlike a bounding descriptor, the actual writes can be separated by gigabytes.
+ * Validate every region before issuing any writes. Do not mark intervening pages
+ * GPU-owned or allocate them as part of a single writable arena. */
+static bool ExecuteEldenScatterCopy(const Shader::Info& info,
+                                    const AmdGpu::ComputeProgram& cs,
+                                    Rasterizer& rasterizer) {
+    if (!BbSettings::Get().elden_ring) return false;
+    const auto code = AmdGpu::GetParams(cs).code;
+    const auto reject = [&](const char* why) {
+        static unsigned count = 0;
+        if (count++ < 16)
+            std::printf("Elden scatter fallback: %s, groups=%u user=%u tgid=%u code=%zu\n",
+                        why, cs.dim_x, u32(cs.settings.num_user_regs),
+                        u32(cs.settings.tgid_enable), code.size());
+        return false;
+    };
+    if (code.size() < EldenCopy::ShaderCode.size() ||
+        !std::equal(EldenCopy::ShaderCode.begin(), EldenCopy::ShaderCode.end(), code.begin()))
+        return reject("instruction signature");
+    if (cs.start_x || cs.start_y || cs.start_z || cs.dim_y != 1 || cs.dim_z != 1 ||
+        cs.num_thread_y.full != 1 || cs.num_thread_z.full != 1 ||
+        !cs.num_thread_x.full || cs.num_thread_x.full > 1024 || !cs.dim_x ||
+        cs.dim_x > EldenCopy::MaxGroups)
+        return reject("dispatch shape");
+    AmdGpu::Buffer ctl{}, src{}, dst{};
+    u32 control_count=0, source_count=0, destination_count=0;
+    for (const auto& res : info.buffers) {
+        if (res.IsSpecial()) continue;
+        const auto b = res.GetSharp(info);
+        if (!res.is_formatted || !b.Valid() || b.swizzle_enable || b.cache_swizzle ||
+            !b.base_address || (b.base_address & 3))
+            return reject("buffer descriptor");
+        if (res.is_written && b.GetStride() == 4) { dst=b; ++destination_count; }
+        else if (!res.is_written && b.GetStride() == 12) { ctl=b; ++control_count; }
+        else if (!res.is_written && b.GetStride() == 4) { src=b; ++source_count; }
+        else return reject("buffer role");
+    }
+    if (control_count != 1 || source_count != 1 || destination_count != 1 ||
+        ctl.GetNumberFmt() != AmdGpu::NumberFormat::Uint ||
+        ctl.GetDataFmt() != AmdGpu::DataFormat::Format32_32_32 ||
+        src.GetNumberFmt() != AmdGpu::NumberFormat::Uint ||
+        dst.GetNumberFmt() != AmdGpu::NumberFormat::Uint ||
+        src.GetDataFmt() != AmdGpu::DataFormat::Format32 ||
+        dst.GetDataFmt() != AmdGpu::DataFormat::Format32 ||
+        !EldenCopy::IsLinearU32Word(std::bit_cast<std::array<u32,4>>(src)[3]) ||
+        !EldenCopy::IsLinearU32Word(std::bit_cast<std::array<u32,4>>(dst)[3]) ||
+        !EldenCopy::IsLinearU32XYZWord(std::bit_cast<std::array<u32,4>>(ctl)[3]))
+        return reject("formatted XYZ/R32 roles");
+    u32 first=0, groups=cs.dim_x;
+    if (cs.settings.num_user_regs == 12 && (u32(cs.settings.tgid_enable) & 1)) {
+        // s12 is workgroup X.
+    } else if (cs.settings.num_user_regs >= 13 && groups == 1 && info.UserData().size() > 12) {
+        first=info.UserData()[12];
+    } else return reject("workgroup parameter register");
+    if (!EldenCopy::FitsParameterWindow(first, groups, ctl.num_records, 3))
+        return reject("control window");
+    auto* memory = Core::Memory::Instance();
+    auto& cache = rasterizer.GetBufferCache();
+    auto& runtime = rasterizer.GetRuntime();
+    auto& textures = rasterizer.GetTextureCache();
+    const u64 ctl_offset=u64(first)*12, ctl_size=u64(groups)*12;
+    const VAddr ctl_addr=ctl.base_address+ctl_offset;
+    if (!memory->IsValidGpuMapping(ctl_addr, ctl_size)) return reject("control mapping");
+    std::vector<u32> table(groups*3);
+    if (cache.IsRegionGpuModified(ctl_addr, ctl_size)) {
+        const auto [buf, offset] = cache.ObtainBuffer(ctl_addr, static_cast<u32>(ctl_size), false);
+        auto scratch = runtime.GetStagingPool().Request(ctl_size, VideoCore::MemoryType::HostCached, 16);
+        const vk::BufferCopy copy{offset, scratch.offset, ctl_size};
+        runtime.CopyBuffer(buf, scratch.buffer, std::span{&copy,1});
+        runtime.GetScheduler().Finish();
+        scratch.Invalidate();
+        std::memcpy(table.data(), scratch.mapped, ctl_size);
+    } else {
+        if (!memory->IsHostMapped(ctl_addr, ctl_size)) return reject("control host mapping");
+        std::memcpy(table.data(), reinterpret_cast<const void*>(ctl_addr), ctl_size);
+    }
+    std::vector<EldenCopy::CopyRange> ranges;
+    ranges.reserve(groups);
+    u64 written=0;
+    for (u32 i=0;i<groups;++i) {
+        const auto* xyz=table.data()+i*3;
+        // Do not replace an out-of-range access: the guest shader's robust
+        // buffer semantics must be kept in that case.
+        const u64 count=std::min(u64(xyz[2])+1,u64(cs.num_thread_x.full));
+        if (u64(xyz[0])+count > dst.num_records || u64(xyz[1])+count > src.num_records)
+            return reject("record out of bounds");
+        auto range=EldenCopy::RecordRange(xyz[0],xyz[1],xyz[2],cs.num_thread_x.full,
+                                          src.num_records,dst.num_records);
+        if (!range.size) continue;
+        range.src += src.base_address;
+        range.dst += dst.base_address;
+        if (!memory->IsValidGpuMapping(range.src,range.size) ||
+            !memory->IsValidGpuMapping(range.dst,range.size) ||
+            EldenCopy::Overlaps(range.dst,range.size,ctl_addr,ctl_size))
+            return reject("copy mapping");
+        for (const auto& old : ranges) {
+            if (EldenCopy::Overlaps(range.dst,range.size,old.dst,old.size) ||
+                EldenCopy::Overlaps(range.dst,range.size,old.src,old.size) ||
+                EldenCopy::Overlaps(range.src,range.size,old.dst,old.size))
+                return reject("cross-record alias");
+        }
+        if (EldenCopy::Overlaps(range.src,range.size,range.dst,range.size))
+            return reject("in-place alias");
+        written+=range.size;
+        if (!ranges.empty() && EldenCopy::Contiguous(ranges.back(),range))
+            ranges.back().size+=range.size;
+        else ranges.push_back(range);
+    }
+    for (const auto& range : ranges) {
+        const u32 size=static_cast<u32>(range.size);
+        const auto [source,so]=cache.ObtainBuffer(range.src,size,false,true);
+        const auto [target,doff]=cache.ObtainBuffer(range.dst,size,true);
+        const vk::BufferCopy copy{so,doff,size};
+        runtime.CopyBuffer(source,target,std::span{&copy,1});
+        textures.InvalidateMemoryFromGPU(range.dst,size,true);
+    }
+    static unsigned reports=0;
+    if (reports++ < 24)
+        std::printf("Elden scatter HLE: groups=%u ranges=%zu actual=%llu advertised=%llu\n",
+                    groups,ranges.size(),static_cast<unsigned long long>(written),
+                    static_cast<unsigned long long>(u64(dst.num_records)*4));
+    if (FrameCapture::Active()) {
+        FrameCapture::Dispatch(info.pgm_hash,cs.dim_x,cs.dim_y,cs.dim_z);
+        FrameCapture::Note(fmt::format(" exact scatter copy: {} ranges, {} bytes",ranges.size(),written).c_str());
+    }
+    return true;
+}
+
+// Keep the volume resource initialized even when the effect is disabled.
+// RGB is in-scattered light; alpha is transmittance. Neutral is (0,0,0,1).
+static bool ExecuteEldenNeutralVolume(const Shader::Info& info,
+                                     const AmdGpu::ComputeProgram& cs,
+                                     Rasterizer& rasterizer) {
+    if (!BbSettings::Get().elden_ring || cs.dim_z != 1) return false;
+    auto& cache=rasterizer.GetTextureCache();
+    const Shader::ImageResource* output=nullptr;
+    for (const auto& res:info.images) {
+        if (!res.is_written) continue;
+        if (output || res.table_count || res.is_atomic) return false;
+        output=&res;
+    }
+    if (!output) return false;
+    const auto sharp=output->GetSharp(info);
+    VideoCore::TextureCache::ImageDesc desc{sharp,*output};
+    const auto& image=desc.info;
+    if (!image.guest_address || !image.props.is_volume ||
+        image.pixel_format!=vk::Format::eR16G16B16A16Sfloat ||
+        image.size.width!=96 || image.size.height!=56 || image.size.depth!=26 ||
+        image.resources.levels!=1 || image.resources.layers!=1 || image.num_samples!=1)
+        return false;
+    const auto id=cache.FindImage(desc,true);
+    auto& resolved=cache.GetImage(id);
+    if (resolved.info.guest_address!=image.guest_address ||
+        resolved.info.pixel_format!=image.pixel_format ||
+        resolved.info.size.width!=96 || resolved.info.size.height!=56 ||
+        resolved.info.size.depth!=26) return false;
+    cache.UpdateImage(id);
+    vk::ClearValue clear{};
+    clear.color=vk::ClearColorValue(std::array<float,4>{0.f,0.f,0.f,1.f});
+    rasterizer.GetRuntime().ClearImage(&resolved,desc.view_info.range,clear);
+    if (FrameCapture::Active()) {
+        FrameCapture::Sampled(resolved.info,true);
+        FrameCapture::Dispatch(info.pgm_hash,cs.dim_x,cs.dim_y,cs.dim_z);
+        FrameCapture::Note(" neutral fog volume RGB=0 alpha=1");
+    }
+    static bool reported=false;
+    if (!reported) {
+        reported=true;
+        std::printf("Elden Ring: neutralized fog volume producer 41db471c (96x56x26 RGBA16F)\n");
+    }
+    return true;
+}
+
 bool ExecuteShaderHLE(const Shader::Info& info, const AmdGpu::Regs& regs,
                       const AmdGpu::ComputeProgram& cs_program, Rasterizer& rasterizer) {
     switch (info.pgm_hash) {
+    case EldenCopy::ShaderHash:
+        return ExecuteEldenScatterCopy(info, cs_program, rasterizer);
+    case 0x41db471c:
+        return ExecuteEldenNeutralVolume(info, cs_program, rasterizer);
     case COPY_SHADER_HASH:
         return ExecuteCopyShaderHLE(info, cs_program, rasterizer);
     case SCALAR_COPY_SHADER_HASH:

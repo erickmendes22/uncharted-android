@@ -18,6 +18,23 @@ constexpr std::array<u32, 20> ShaderCode{
     0x0002000a, 0xbf8c0f70, 0xe0102000, 0x80020200, 0xbf810000,
 };
 constexpr u32 MaxGroups = 4096;
+
+struct CopyRange {
+    u64 src{}, dst{}, size{};
+};
+constexpr CopyRange RecordRange(u32 dst, u32 src, u32 last, u32 threads,
+                                u32 src_records, u32 dst_records) {
+    if (src >= src_records || dst >= dst_records || !threads) return {};
+    const u64 count = std::min({u64(last) + 1, u64(threads),
+                               u64(src_records) - src, u64(dst_records) - dst});
+    return {u64(src)*4, u64(dst)*4, count*4};
+}
+constexpr bool Overlaps(u64 a, u64 as, u64 b, u64 bs) {
+    return a < b + bs && b < a + as;
+}
+constexpr bool Contiguous(const CopyRange& a, const CopyRange& b) {
+    return a.src + a.size == b.src && a.dst + a.size == b.dst;
+}
 constexpr u32 InvalidSlot = ~0u;
 constexpr u32 ParameterSgpr = 4; // BUFFER_LOAD_FORMAT_XYZ: s[4:7]
 constexpr u32 DestinationSgpr = 8; // BUFFER_STORE_FORMAT_X: s[8:11]
