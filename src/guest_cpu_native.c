@@ -35,6 +35,7 @@ void guest_set_stack(void *stack_top) { (void)stack_top; }
 int guest_cpu_signal(int sig, void *info, void *context) { (void)sig; (void)info; (void)context; return 0; }
 int guest_context_get(GuestContext *out) { (void)out; return 0; }
 int guest_context_set(const GuestContext *in) { (void)in; return 0; }
+uint64_t guest_cpu_fault_rip(uintptr_t host_pc) { (void)host_pc; return 0; }
 int guest_cpu_describe_thread(char *out, size_t size) { (void)out; (void)size; return 0; }
 int guest_cpu_describe_stack(char *out, size_t size) { (void)out; (void)size; return 0; }
 int guest_cpu_describe_registers(char *out, size_t size) { (void)out; (void)size; return 0; }

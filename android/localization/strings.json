@@ -2977,6 +2977,21 @@
     "pl": "Eksportuj ostatni dziennik",
     "pt": "Exportar último log"
   },
+  "Export GPU capture": {
+    "pt": "Exportar captura da GPU"
+  },
+  "No GPU capture yet.": {
+    "pt": "Nenhuma captura da GPU disponível."
+  },
+  "GPU capture exported.": {
+    "pt": "Captura da GPU exportada."
+  },
+  "GPU capture export failed": {
+    "pt": "Falha ao exportar a captura da GPU"
+  },
+  "GPU timings (diagnostics)": {
+    "pt": "Tempos da GPU (diagnóstico)"
+  },
   "Optional patches": {
     "pt": "Patches opcionais"
   },

@@ -104,7 +104,8 @@ public:
     /// Finds a buffer for the specified region.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBuffer(VAddr device_addr, u32 size,
                                                              bool is_written,
-                                                             bool is_texel_buffer = false);
+                                                             bool is_texel_buffer = false,
+                                                             bool stream_scene_data = false);
 
     /// bbport diagnosis (BB_STABLE_CHECK=1): at an end-of-pipe fence, reports read-only
     /// bindings since the last one whose guest data changed meanwhile.
@@ -205,6 +206,8 @@ private:
     std::unordered_map<VAddr, std::vector<ShadowRange>> shadows;
     std::atomic<u32> shadow_pages{0};
     void ShadowGpuData(VAddr page, u64 length);
+    u32 scene_stream_frame = ~u32{0};
+    u32 scene_stream_bytes = 0;
 
     /// bbport: GPU data a guest write lands on, written by GPU work that has completed: read
     /// back on a second queue of the graphics family, which waits for nothing queued since

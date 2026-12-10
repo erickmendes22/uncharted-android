@@ -47,6 +47,8 @@ int guest_context_set(const GuestContext *in);
 /* Diagnostics (thread dumps): the current thread's guest state as text, e.g. the host function
  * it is in and the guest return address. Returns the length, 0 when there is nothing to say. */
 int guest_cpu_describe_thread(char *out, size_t size);
+/* Best guest instruction available for a fault in translated code, or zero. */
+uint64_t guest_cpu_fault_rip(uintptr_t host_pc);
 /* g2-arm64: values on the current thread's guest stack that point into the low guest image (the
  * return addresses of the calls that led here, among others): a thread that waits in a guest loop
  * shows whose wait it is. */

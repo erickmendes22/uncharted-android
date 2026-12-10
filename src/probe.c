@@ -429,8 +429,16 @@ static void fault(int sig, siginfo_t *info, void *context) {
         m=runtime_fiber_describe(more,sizeof(more),guest_cpu_guest_rsp());
         if (m>0) { ssize_t w_=write(2,more,(size_t)m); (void)w_; } }
       /* The guest code bytes at that rip (an x86 dump identifies generated code). */
-      unsigned long long grip=0; const char *r=strstr(guest,"rip=");
-      if (n>0 && r && sscanf(r+4,"%llx",&grip)==1 && grip) {
+      unsigned long long grip=guest_cpu_fault_rip(rip);
+      if (grip) {
+          int len=snprintf(line,sizeof(line),"  FEX fault guest RIP: 0x%llx (offset 0x%llx in image if mapped)\n",
+                           grip, grip >= (uintptr_t)image ? grip - (uintptr_t)image : 0);
+          if (len>0) { ssize_t w_=write(2,line,(size_t)len); (void)w_; }
+      } else if (n>0) {
+          const char *r=strstr(guest,"rip=");
+          if (r) (void)sscanf(r+4,"%llx",&grip);
+      }
+      if (grip) {
           unsigned char code[24];
           struct iovec local={code,sizeof(code)}, remote={(void *)(uintptr_t)grip,sizeof(code)};
           if (process_vm_readv(getpid(),&local,1,&remote,1,0)==(ssize_t)sizeof(code)) {
