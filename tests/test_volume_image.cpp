@@ -4,7 +4,7 @@
 #include "video_core/amdgpu/resource.h"
 #include "video_core/renderer_vulkan/elden_copy.h"
 #include "video_core/texture_cache/cmask.h"
-#include "video_core/texture_cache/image.h"
+#include "video_core/texture_cache/image_flags.h"
 #include "video_core/texture_cache/tile.h"
 #include "video_core/texture_cache/volume_image.h"
 
