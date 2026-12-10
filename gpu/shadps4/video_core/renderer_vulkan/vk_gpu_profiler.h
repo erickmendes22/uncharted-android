@@ -7,6 +7,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <mutex>
 #include <chrono>
 #include <cstdio>
@@ -31,8 +32,10 @@ public:
 
     /// The profiler when BB_GPU_PROFILE=1, else null.
     static GpuProfiler* Get() noexcept {
-        return instance_ptr;
+        return instance_ptr && instance_ptr->sample_active.load(std::memory_order_relaxed)
+            ? instance_ptr : nullptr;
     }
+    static GpuProfiler* GetForFrameBoundary() noexcept { return instance_ptr; }
     static void Init(const Instance& instance, Scheduler& scheduler);
 
     /// Starts a segment labelled `key`; `describe` names it the first time the key is seen.
@@ -63,12 +66,12 @@ public:
     void BeginFrame();
 
 private:
-    GpuProfiler(const Instance& instance, Scheduler& scheduler);
+    GpuProfiler(const Instance& instance, Scheduler& scheduler, u32 stride);
     void WriteTimestamp(u64 key);
     /// g2-arm64: on the thread recording the command buffer, in stream order.
     void Stamp(vk::CommandBuffer cmdbuf, u64 key);
     void NextSlice(vk::CommandBuffer cmdbuf, u64 label);
-    void Collect(u32 slice);
+    bool Collect(u32 slice);
     void Print();
 
     static constexpr u32 NumSlices = 8; // g2-arm64: two profiler frames a guest frame (U1)
@@ -80,6 +83,9 @@ private:
     vk::UniqueQueryPool pool;
     double period_ns = 1.0;
     u32 slice = 0;
+    const u32 sample_stride;
+    std::atomic<bool> sample_active{false};
+    u64 frame_index = 0;
     std::array<std::vector<u64>, NumSlices> keys; ///< label of each timestamp but the last
     std::array<u32, NumSlices> used{};
     std::array<bool, NumSlices> pending{};

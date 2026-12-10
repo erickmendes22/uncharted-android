@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <string_view>
 
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -11,14 +12,15 @@ namespace Vulkan {
 
 void GpuProfiler::Init(const Instance& instance, Scheduler& scheduler) {
     const char* env = std::getenv("BB_GPU_PROFILE");
-    if (!env || env[0] != '1' || instance_ptr) {
+    if (!env || (env[0] != '1' && std::string_view(env) != "sample") || instance_ptr) {
         return;
     }
-    instance_ptr = new GpuProfiler(instance, scheduler);
+    instance_ptr = new GpuProfiler(instance, scheduler, env[0] == '1' ? 1u : 16u);
 }
 
-GpuProfiler::GpuProfiler(const Instance& instance, Scheduler& scheduler_)
-    : device{instance.GetDevice()}, scheduler{scheduler_} {
+GpuProfiler::GpuProfiler(const Instance& instance, Scheduler& scheduler_, u32 stride)
+    : device{instance.GetDevice()}, scheduler{scheduler_}, sample_stride{stride},
+      sample_active{stride == 1} {
     const vk::QueryPoolCreateInfo info = {
         .queryType = vk::QueryType::eTimestamp,
         .queryCount = NumSlices * SliceQueries,
@@ -29,7 +31,8 @@ GpuProfiler::GpuProfiler(const Instance& instance, Scheduler& scheduler_)
     for (auto& k : keys) {
         k.reserve(SliceQueries);
     }
-    std::printf("GPU profile: on (timestamp period %.2f ns)\n", period_ns);
+    std::printf("GPU profile: on (timestamp period %.2f ns, 1/%u display intervals)\n",
+                period_ns, sample_stride);
 }
 
 void GpuProfiler::WriteTimestamp(u64 key) {
@@ -47,7 +50,7 @@ void GpuProfiler::WriteTimestamp(u64 key) {
 
 void GpuProfiler::Stamp(vk::CommandBuffer cmdbuf, u64 key) {
     std::scoped_lock lock{mutex};
-    if (used[slice] + 1 >= SliceQueries) {
+    if (pending[slice] || used[slice] + 1 >= SliceQueries) {
         return; // the frame's slice is full: the rest of the frame goes to the last label
     }
     const u32 query = slice * SliceQueries + used[slice]++;
@@ -57,23 +60,34 @@ void GpuProfiler::Stamp(vk::CommandBuffer cmdbuf, u64 key) {
 
 void GpuProfiler::BeginFrame() {
     std::scoped_lock lock{mutex};
-    scheduler.EndRendering();
-    // g2-arm64: in stream order too; the open segment goes on in the next frame's slice.
-    scheduler.Record([this, label = current](vk::CommandBuffer cmdbuf) { NextSlice(cmdbuf, label); });
+    const bool was_active = sample_active.load(std::memory_order_relaxed);
+    const bool next_active = (frame_index++ % sample_stride) == 0;
+    if (was_active) {
+        scheduler.EndRendering();
+        // Sampled intervals must not charge unsampled gaps to the final label.
+        scheduler.Record([this, label = sample_stride == 1 ? current : 0](vk::CommandBuffer cmdbuf) {
+            NextSlice(cmdbuf, label);
+        });
+    }
+    if (sample_stride != 1) current = 0;
+    sample_active.store(next_active, std::memory_order_relaxed);
 }
 
 void GpuProfiler::NextSlice(vk::CommandBuffer cmdbuf, u64 label) {
     std::scoped_lock lock{mutex};
     // Close the frame: one more timestamp without a label.
-    if (used[slice] > 0 && used[slice] < SliceQueries) {
+    if (!pending[slice] && used[slice] > 0 && used[slice] < SliceQueries) {
         const u32 query = slice * SliceQueries + used[slice]++;
         cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *pool, query);
         pending[slice] = true;
     }
     slice = (slice + 1) % NumSlices;
     // The oldest slice: its frame was submitted eight profiler frames ago.
-    if (pending[slice]) {
-        Collect(slice);
+    if (pending[slice] && !Collect(slice)) {
+        // Never host-reset a query still in flight. This slice is unavailable
+        // until a subsequent rotation; timestamps for this interval are skipped.
+        Print();
+        return;
     }
     if (used[slice]) {
         device.resetQueryPool(*pool, slice * SliceQueries, used[slice]);
@@ -87,7 +101,7 @@ void GpuProfiler::NextSlice(vk::CommandBuffer cmdbuf, u64 label) {
     Print();
 }
 
-void GpuProfiler::Collect(u32 which) {
+bool GpuProfiler::Collect(u32 which) {
     const u32 count = used[which];
     std::vector<u64> stamps(count);
     // Four frames on this is complete unless the GPU lags that far. g2-arm64: no wait (a
@@ -97,7 +111,7 @@ void GpuProfiler::Collect(u32 which) {
         vk::QueryResultFlagBits::e64);
     if (result != vk::Result::eSuccess) {
         ++skipped;
-        return;
+        return false;
     }
     std::vector<Gap> gaps;
     for (u32 i = 0; i + 1 < count; ++i) {
@@ -122,6 +136,7 @@ void GpuProfiler::Collect(u32 which) {
     gaps.resize(std::min<size_t>(gaps.size(), 6));
     last_gaps = std::move(gaps);
     ++frames;
+    return true;
 }
 
 void GpuProfiler::Print() {
@@ -140,7 +155,7 @@ void GpuProfiler::Print() {
     // per guest frame); ms per second divided by the frame rate is ms per guest frame.
     const double secs = std::chrono::duration<double>(now - window_start).count();
     window_start = now;
-    std::printf("GPU profile: %.2f ms/frame over %llu frames (%.0f ms/s), %zu labels; frames not "
+    std::printf("GPU profile: %.2f ms/sampled display interval over %llu samples (%.0f sampled ms/s), %zu labels; frames not "
                 "ready %llu, intervals out of order %llu\n",
                 sum / frames, static_cast<unsigned long long>(frames), sum / secs, sorted.size(),
                 static_cast<unsigned long long>(skipped),

@@ -1445,9 +1445,9 @@ public class Launcher extends Activity {
             if(upscale>0 && made==null)env[i]+="BB_UPSCALER=none\n";
             if (elden) {
                 env[i] += prefs.getBoolean("elden_gpu_timings", false)
-                        ? "BB_GPU_PROFILE=1\n" : "-BB_GPU_PROFILE\n";
-                env[i] += prefs.getBoolean("elden_submit_timings", false)
-                        ? "BB_IDLE_STATS=1\n" : "-BB_IDLE_STATS\n";
+                        ? "BB_GPU_PROFILE=1\n" : "BB_GPU_PROFILE=sample\n";
+                env[i] += "BB_IDLE_STATS=1\n";
+                env[i] += "BB_FRAME_STATS=1\nBB_SYNC_STATS=1\nBB_BUFFER_STATS=1\n";
             }
             // U2's aiming autofocus reads a 1x1 render result on the CPU: copied back for U2
             // only, as upstream does (issue #7; it costs elsewhere). More environment overrides.
