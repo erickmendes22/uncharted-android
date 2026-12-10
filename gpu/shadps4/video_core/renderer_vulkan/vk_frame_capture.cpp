@@ -199,9 +199,9 @@ void FrameCapture::Poll() {
     }
 }
 
-bool FrameCapture::ClaimReadback(VAddr address, u64 shader) {
-    if (!RecordingNow() || readbacks.size() >= 96) return false;
-    const std::pair key{address, shader};
+bool FrameCapture::ClaimReadback(VAddr address, u64 resource_key, bool priority) {
+    if (!RecordingNow() || readbacks.size() >= 192 || (!priority && readbacks.size() >= 112)) return false;
+    const std::pair key{address, resource_key};
     if (std::ranges::find(readbacks, key) != readbacks.end()) return false;
     readbacks.push_back(key);
     return true;
