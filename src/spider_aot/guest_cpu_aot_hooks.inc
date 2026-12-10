@@ -70,14 +70,14 @@ bool BytesHash(uint64_t vaddr, uint64_t end, uint64_t hash) {
 }
 
 int64_t TableIndex(uint64_t offset) {  // the unit with this entry address, or -1 (as Lookup)
-    const uint32_t key = uint32_t(offset) + 1;
-    uint32_t h = (key * 0x9E3779B1u) >> E.shift;
-    for (;;) {
-        const uint32_t k = E.table[h].key.load(std::memory_order_relaxed);
-        if (k == key) return E.table[h].index;
-        if (k == 0) return -1;
-        h = (h + 1) & E.mask;
+    if (AlignedTarget(offset)) {
+        const auto* end = E.units + E.count;
+        const auto* unit = std::lower_bound(E.units, end, offset,
+            [](const UnitEntry& entry, uint64_t addr) { return entry.vaddr < addr; });
+        return unit != end && unit->vaddr == offset ? unit - E.units : -1;
     }
+    const auto* slot = LookupSlot(offset);
+    return slot ? int64_t(slot->index) : -1;
 }
 
 // The function (index in bbr_funcs) that holds unit i, or -1.

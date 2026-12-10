@@ -3169,7 +3169,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, SpiderDrawCpuSample* sa
             if (sample) {
                 sample->Mark(BbStats::DrawCpuPhase::Buffers);
             }
-            BindBuffers(*stage, prepared, binding, push_data, set_write_index);
+            BindBuffers(*stage, prepared, binding, push_data, set_write_index, sample);
             if (sample) {
                 sample->Mark(BbStats::DrawCpuPhase::Textures);
             }
@@ -3224,7 +3224,8 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, SpiderDrawCpuSample* sa
         }
         for (u32 i = 0; i < task.count; ++i) {
             auto& stage = buffer_stages[i];
-            BindBuffers(*stage.info, stage.prepared, stage.binding, push_data, stage.write_index);
+            BindBuffers(*stage.info, stage.prepared, stage.binding, push_data, stage.write_index,
+                        sample);
         }
         if (sample) {
             sample->Mark(BbStats::DrawCpuPhase::ResourceSetup);
@@ -3687,7 +3688,9 @@ VAddr WatchedGpuWrite() {
 
 void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* prepared,
                              Shader::Backend::Bindings& binding,
-                             Shader::PushData& push_data, u32& write_index) {
+                             Shader::PushData& push_data, u32& write_index,
+                             SpiderDrawCpuSample* sample) {
+    using Phase = BbStats::DrawCpuPhase;
     const u64 alignment = instance.StorageMinAlignment();
     // bbport diagnosis: BB_TRACE_BUFFERS=<hash> prints the V# of every buffer binding of that
     // shader and the first bytes of guest memory behind it (first 6 draws).
@@ -3855,7 +3858,13 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             if (vsharp.base_address == 0 || vsharp.GetSize() == 0) {
                 buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
             } else {
+                if (sample) {
+                    sample->Mark(Phase::BufferRange);
+                }
                 const u64 size = memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
+                if (sample) {
+                    sample->Mark(Phase::BufferResolve);
+                }
                 if (size != vsharp.GetSize()) {
                     LOG_ERROR(Render, "Clamped size from {} to {} for stage {:#x}",
                               vsharp.GetSize(), size, stage.pgm_hash);
@@ -3868,6 +3877,9 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 }
                 const auto [buffer, offset] = buffer_cache.ObtainBuffer(
                     vsharp.base_address, size, desc.is_written, desc.is_formatted);
+                if (sample) {
+                    sample->Mark(Phase::Buffers);
+                }
                 const u64 offset_aligned = Common::AlignDown(offset, alignment);
                 const u64 adjust = offset - offset_aligned;
                 if (adjust % 4 != 0) {
@@ -3881,12 +3893,18 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                     checkpoint_buffers[num_checkpoint_buffers++] = {
                         vsharp.base_address, static_cast<u32>(size), desc.is_written};
                 }
+                if (sample) {
+                    sample->Mark(Phase::BufferHazards);
+                }
                 if (desc.is_written) {
                     // Raw storage-buffer writes can also make an aliased cached image stale.
                     texture_cache.InvalidateMemoryFromGPU(vsharp.base_address, size);
                 }
                 needs_barrier =
                     needs_barrier || runtime.NeedsBufferBarrier(buffer, offset, size, desc.is_written);
+                if (sample) {
+                    sample->Mark(Phase::Buffers);
+                }
                 if (const VAddr watch = WatchedGpuWrite();
                     watch && desc.is_written && vsharp.base_address < watch + 0x1000 &&
                     watch < vsharp.base_address + size) {

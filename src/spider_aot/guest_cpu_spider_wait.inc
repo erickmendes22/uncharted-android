@@ -44,6 +44,7 @@ std::atomic<unsigned> roles{0};
 std::atomic<bool> native_pause{false};
 pid_t main_tid;
 bool wait_stats;
+bool cpu_samples;
 
 bool ReadImage(uint32_t offset, void* data, size_t size) {
     if (offset >= E.size || size > E.size - offset) {
@@ -201,6 +202,7 @@ void Install() {
     }
     main_tid = pid_t(syscall(SYS_gettid));
     wait_stats = Enabled("BB_SPIDER_WAIT_STATS");
+    cpu_samples = Enabled("BB_SPIDER_CPU_SAMPLES");
     // Direct calls in the existing cache also pass through its dirty-entry check.
     // The PAUSE-only unit has no alternate entry or live register effects.
     DirtyOne(index);
@@ -247,9 +249,101 @@ struct WaitState {
     WaitStats stats;
     uint64_t imports_at_report = 0;
     bool unavailable = false;
+    bool profile_tried = false;
 };
 
 thread_local WaitState render_wait, main_wait;
+
+std::string SampleLocation(uintptr_t pc) {
+    char label[144];
+    if (InRenderWakeText(pc)) {
+        std::snprintf(label, sizeof(label), "render-wake:+0x%x", RenderEntry);
+        return label;
+    }
+    if (pc >= E.so_lo && pc < E.so_hi) {
+        const auto at = std::upper_bound(E.by_address.begin(), E.by_address.end(), pc,
+            [](uintptr_t address, const Engine::Where& unit) { return address < unit.fn; });
+        if (at != E.by_address.begin()) {
+            std::snprintf(label, sizeof(label), "guest:+0x%x", (at - 1)->vaddr);
+            return label;
+        }
+    }
+    Dl_info info{};
+    if (!dladdr(reinterpret_cast<void*>(pc), &info) || !info.dli_fbase) {
+        return "unknown";
+    }
+    const char* name = info.dli_fname ? info.dli_fname : "native";
+    if (const char* slash = std::strrchr(name, '/')) {
+        name = slash + 1;
+    }
+    if (info.dli_sname && info.dli_saddr && pc - reinterpret_cast<uintptr_t>(info.dli_saddr) < 4096) {
+        std::snprintf(label, sizeof(label), "%s:%s", name, info.dli_sname);
+    } else {
+        // Group nearby PCs without logging absolute process addresses.
+        const auto offset = (pc - reinterpret_cast<uintptr_t>(info.dli_fbase)) & ~uintptr_t{0xff};
+        std::snprintf(label, sizeof(label), "%s:+0x%llx", name,
+                      static_cast<unsigned long long>(offset));
+    }
+    return label;
+}
+
+void ReportCpuSamples(SpiderCpuSamples::Role role, const char* name) {
+    std::array<uintptr_t, SpiderCpuSamples::Capacity> pcs;
+    const size_t count = SpiderCpuSamples::Drain(role, pcs);
+    if (count == 0) {
+        return;
+    }
+    std::unordered_map<std::string, unsigned> hits;
+    for (size_t i = 0; i < count; ++i) {
+        ++hits[SampleLocation(pcs[i])];
+    }
+    std::vector<std::pair<unsigned, std::string>> ranked;
+    ranked.reserve(hits.size());
+    for (const auto& [location, samples] : hits) {
+        ranked.emplace_back(samples, location);
+    }
+    std::ranges::sort(ranked, std::greater{});
+    std::string top;
+    for (size_t i = 0; i < std::min(size_t{8}, ranked.size()); ++i) {
+        const auto& [samples, location] = ranked[i];
+        top += " | ";
+        top += std::to_string(samples);
+        top += ' ';
+        top += location;
+    }
+    std::printf("Spider-Man CPU samples %s: %zu samples%s\n", name, count, top.c_str());
+}
+
+std::mutex sample_mutex;
+std::condition_variable_any sample_wake;
+std::once_flag sample_report_once;
+std::jthread sample_report;
+
+void StartCpuSamples(WaitState& wait, Role role) {
+    wait.profile_tried = true;
+    const auto sample_role = role == Render ? SpiderCpuSamples::Role::Render
+                                            : SpiderCpuSamples::Role::Main;
+    const char* name = role == Render ? "Render Thread" : "Main Thread";
+    const int error = SpiderCpuSamples::Start(sample_role, Current()->tid);
+    if (error) {
+        std::printf("Spider-Man CPU samples %s unavailable (errno %d)\n", name, error);
+        return;
+    }
+    std::printf("Spider-Man CPU samples %s active\n", name);
+    std::call_once(sample_report_once, [] {
+        sample_report = std::jthread([](std::stop_token stop) {
+            pthread_setname_np(pthread_self(), "bb:CpuSamples");
+            std::unique_lock lock{sample_mutex};
+            while (!stop.stop_requested()) {
+                sample_wake.wait_for(lock, stop, std::chrono::seconds(8), [] { return false; });
+                if (!stop.stop_requested()) {
+                    ReportCpuSamples(SpiderCpuSamples::Role::Render, "Render Thread");
+                    ReportCpuSamples(SpiderCpuSamples::Role::Main, "Main Thread");
+                }
+            }
+        });
+    });
+}
 
 void NotePark(WaitState& wait, Role role, uint64_t begin, int error) {
     auto& stats = wait.stats;
@@ -278,6 +372,9 @@ void NotePark(WaitState& wait, Role role, uint64_t begin, int error) {
 }
 
 void MaybePark(WaitState& wait, Role role) {
+    if (cpu_samples && !wait.profile_tried) {
+        StartCpuSamples(wait, role);
+    }
     if (wait.unavailable) {
         return;
     }
