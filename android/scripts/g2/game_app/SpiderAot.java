@@ -15,6 +15,8 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.NavigableSet;
 import java.util.function.Consumer;
@@ -22,7 +24,7 @@ import java.util.function.Consumer;
 /** Build and cache ARM64 code locally from the exact prepared game and selected patches. */
 final class SpiderAot {
     private static final String FORMAT = "bb-recomp-1.3.0/armv8.2/O2/resume/no-callee-saved/no-tso";
-    private static final String ENTRY_FORMAT = "bounded-switch-entries-v2";
+    private static final String ENTRY_FORMAT = "bounded-switch-entries-v2/maskmov-v2";
     private static final String[] BUNDLE = {
         "helpers-aarch64.o", "libbbcpu-stub.so", "libm.so", "libclang_rt.builtins-aarch64-android.a"
     };
@@ -109,15 +111,15 @@ final class SpiderAot {
         }
 
         File nextKey = new File(dir, "profile.next");
+        File repairs = repairFolder(dir, profile);
         try {
+            Files.createDirectories(repairs.toPath());
             if (reuse) {
                 // A new miss changes only the repair set. The large base library is left in place.
                 File entries = new File(work,"repair-entries.txt");
                 Files.writeString(entries.toPath(),SpiderAotEntries.compilerEntries(discovered),
                         StandardCharsets.US_ASCII);
                 reported.retainAll(discovered);
-                File repairs = repairFolder(dir, profile);
-                Files.createDirectories(repairs.toPath());
                 for (var targets : scan.repairs) {
                     long first = targets.first();
                     compileRepair(context, game, selectedBoot, bundle, work, repairs, entries, first,
@@ -140,16 +142,76 @@ final class SpiderAot {
                 }
                 runCompiler(context,game,selectedBoot,bundle,staged,options,false,
                         new File(dir,"compile.log"),status);
-                Files.write(nextKey.toPath(), nextProfile, StandardCharsets.US_ASCII);
                 // A marker can only name the library published for this executable and patch set.
                 Files.deleteIfExists(cacheKey.toPath());
                 publish(staged,lib);
+                // Keep the completed base reusable if a repair build is interrupted.
+                Files.write(nextKey.toPath(), List.of(profile), StandardCharsets.US_ASCII);
+                Files.move(nextKey.toPath(), cacheKey.toPath(), StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING);
             }
-            if (reuse) Files.write(nextKey.toPath(), nextProfile, StandardCharsets.US_ASCII);
+            compileMaskMovRepairs(context, game, selectedBoot, bundle, work, repairs, lib, status);
+            Files.write(nextKey.toPath(), nextProfile, StandardCharsets.US_ASCII);
             Files.move(nextKey.toPath(), cacheKey.toPath(), StandardCopyOption.ATOMIC_MOVE,
                     StandardCopyOption.REPLACE_EXISTING);
         } finally {
             Files.deleteIfExists(selectedBoot.toPath());
+        }
+    }
+
+    private static void compileMaskMovRepairs(Context context, File game, File boot, File bundle,
+                                               File work, File repairs, File library, Consumer<String> status)
+            throws IOException, InterruptedException {
+        for (var entry : SpiderAotMaskMov.catalogs(library, boot).entrySet()) {
+            String address = Long.toHexString(entry.getKey());
+            File installed = new File(repairs, "part-maskmov-v2-" + address + ".so");
+            if (isArm64Library(installed)) continue;
+            File staged = new File(work, installed.getName());
+            File catalog = new File(work, "maskmov-" + address + ".txt");
+            File extra = new File(work, "maskmov-entries-" + address + ".txt");
+            File log = new File(work.getParentFile(), "repair-maskmov-" + address + ".log");
+            Files.deleteIfExists(staged.toPath());
+            Files.writeString(catalog.toPath(), entry.getValue(), StandardCharsets.US_ASCII);
+            List<String> resumes = new ArrayList<>();
+            try (RandomAccessFile image = new RandomAccessFile(boot, "rw")) {
+                image.seek(8);
+                long base = image.length() - Long.reverseBytes(image.readLong());
+                var originals = new LinkedHashMap<Long, byte[]>();
+                try {
+                    for (String hook : entry.getValue().split("\n")) {
+                        String[] fields = hook.split(" ");
+                        long at = base + Long.decode(fields[1]);
+                        int len = Integer.parseInt(fields[2]);
+                        image.seek(at);
+                        byte[] original = new byte[len];
+                        image.readFully(original);
+                        originals.put(at, original);
+                        // Split the compiler's instruction stream here so it spills both AVX
+                        // halves before the runtime implements the original instruction.
+                        // Only the private compiler copy contains these breakpoints.
+                        byte[] breakpoint = new byte[len];
+                        Arrays.fill(breakpoint, (byte) 0x90);
+                        breakpoint[0] = (byte) 0xcc;
+                        image.seek(at);
+                        image.write(breakpoint);
+                        resumes.add(fields[5].substring("resume=".length()));
+                    }
+                    Files.write(extra.toPath(), resumes, StandardCharsets.US_ASCII);
+                    runCompiler(context, game, boot, bundle, staged,
+                            List.of("--func", "0x" + address, "--granular", "all",
+                                    "--extra-entries", extra.getAbsolutePath(),
+                                    "--check-entries", String.join(",", resumes),
+                                    "--variants", catalog.getAbsolutePath(), "--jobs", "1", "--shards", "1"),
+                            true, log, status);
+                    publish(staged, installed);
+                } finally {
+                    for (var original : originals.entrySet()) {
+                        image.seek(original.getKey());
+                        image.write(original.getValue());
+                    }
+                    Files.deleteIfExists(staged.toPath());
+                }
+            }
         }
     }
 
