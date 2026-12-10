@@ -515,8 +515,10 @@ void Scheduler::Flush() {
     Flush(info);
 }
 
-void Scheduler::TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame) {
-    if (!readback_overlap.CanSubmit(compute_shader, guest_frame)) {
+void Scheduler::TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame, bool pass_boundary,
+                                         bool scene_dispatch) {
+    const bool learned_scene = scene_dispatch && readback_overlap.CanSubmitScene(guest_frame);
+    if (!learned_scene && !(pass_boundary && readback_overlap.CanSubmit(compute_shader, guest_frame))) {
         return;
     }
     const u64 current_tick = CurrentTick();
@@ -528,6 +530,10 @@ void Scheduler::TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame) {
     readback_overlap.Split(guest_frame);
     BbStats::WaitTimer timer{BbStats::spider_overlap_submit_ns};
     Flush();
+    if (scene_dispatch) {
+        // Measure the work after this submit, excluding its CPU cost from the next decision.
+        readback_overlap.StartSceneTail(guest_frame);
+    }
     BbStats::spider_overlap_submits.fetch_add(1, std::memory_order_relaxed);
 }
 

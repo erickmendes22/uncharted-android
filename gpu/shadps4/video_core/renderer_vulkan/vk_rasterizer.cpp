@@ -2612,12 +2612,12 @@ void Rasterizer::DispatchDirect() {
 }
 
 void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
-    const bool overlap_boundary =
-        scheduler.CanOverlapAfterCurrentPass() && DrawPipe::OnStageB();
+    const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
+    const bool overlap_boundary = scheduler.CanOverlapAfterCurrentPass();
     // g2-arm64: the skinning batch: other dispatches record it first, its own join it.
-    const bool skin_job = IsSkinBatchShader(pipeline->GetStage(Shader::SwStage::Compute).pgm_hash);
+    const bool skin_job = IsSkinBatchShader(cs.pgm_hash);
     if (!skin_job) {
-        FlushSkinBatch(0, pipeline->GetStage(Shader::SwStage::Compute).pgm_hash);
+        FlushSkinBatch(0, cs.pgm_hash);
     }
     FrameCapture::Poll();
     gbuffer_draw = false;
@@ -2625,8 +2625,6 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     scheduler.PopPendingOperations();
 
     const auto& cs_program = CsRegs();
-
-    const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
     if (SkipShader(cs.pgm_hash)) {
         return;
     }
@@ -2898,9 +2896,12 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     DebugState.IncDispatch();
 
     ResetBindings(true);
-    if (overlap_boundary && dim_x != 0 && dim_y != 0 && dim_z != 0) {
+    const bool scene_dispatch = scheduler.ReadbackOverlapEnabled() &&
+        ReadbackOverlap::IsSceneDispatch(cs.pgm_hash, dim_x, dim_y, dim_z);
+    if ((overlap_boundary || scene_dispatch) && DrawPipe::OnStageB() &&
+        dim_x != 0 && dim_y != 0 && dim_z != 0) {
         const u32 guest_frame = VideoCore::g_guest_frames.load(std::memory_order_relaxed);
-        scheduler.TryOverlapBeforeReadback(cs.pgm_hash, guest_frame);
+        scheduler.TryOverlapBeforeReadback(cs.pgm_hash, guest_frame, overlap_boundary, scene_dispatch);
     }
     scheduler.KickRecording();
     SyncCheckpoint(scheduler);
