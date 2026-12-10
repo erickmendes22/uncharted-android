@@ -134,7 +134,7 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     if (is_rendering && render_state == new_state) {
         return;
     }
-    EndRendering();
+    EndRendering(BbStats::RenderBreak::State);
     is_rendering = true;
     render_state = new_state;
 
@@ -224,12 +224,14 @@ bool Scheduler::ContinueClearedRendering(const RenderState& next) {
     return true;
 }
 
-void Scheduler::EndRendering() {
+void Scheduler::EndRendering(BbStats::RenderBreak reason) {
     FrontCheck check{this, "EndRendering"};
     if (!is_rendering) {
         return;
     }
     is_rendering = false;
+    if (BbStats::Enabled())
+        BbStats::render_breaks[static_cast<unsigned>(reason)].fetch_add(1, std::memory_order_relaxed);
     Record([](vk::CommandBuffer cmdbuf) { cmdbuf.endRendering(); });
 }
 
@@ -696,7 +698,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         on_submit(info);
     }
 
-    EndRendering();
+    EndRendering(BbStats::RenderBreak::Submit);
     if (auto* profiler = GpuProfiler::Get(); profiler && profiler->Records(this)) {
         // Until the next submission's first timestamp: mostly the GPU waiting for it.
         profiler->Mark(GpuProfiler::IdleKey,

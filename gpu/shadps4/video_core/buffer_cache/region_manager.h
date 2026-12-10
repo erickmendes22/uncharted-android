@@ -22,6 +22,7 @@
 #include "common/types.h"
 #include "video_core/buffer_cache/region_definitions.h"
 #include "video_core/page_manager.h"
+#include "video_core/renderer_vulkan/elden_workload.h"
 
 namespace VideoCore {
 
@@ -83,7 +84,7 @@ public:
      * @param size          Size in bytes to mark or unmark as modified
      */
     template <Type type, bool enable>
-    void ChangeRegionState(u64 dirty_addr, u64 size) noexcept(type == Type::GPU) {
+    void ChangeRegionState(u64 dirty_addr, u64 size, u64 fault_window = 0) noexcept(type == Type::GPU) {
         RENDERER_TRACE;
         const size_t offset = dirty_addr - cpu_addr;
         const size_t start_page = SanitizeAddress(offset) / TRACKER_BYTES_PER_PAGE;
@@ -112,6 +113,21 @@ public:
             bits.UnsetRange(start_page, end_page);
         }
         if constexpr (type == Type::CPU) {
+            if constexpr (enable) {
+                // The window is power-of-two aligned and <= the region size.
+                // Merge the original fault and nearby CPU-only unprotects
+                // before issuing protection changes.
+                if (fault_window > TRACKER_BYTES_PER_PAGE && size <= TRACKER_BYTES_PER_PAGE &&
+                    fault_window <= TRACKER_HIGHER_PAGE_SIZE &&
+                    end_page == start_page + 1) {
+                    const size_t begin = (start_page * TRACKER_BYTES_PER_PAGE & ~(fault_window - 1))
+                                         / TRACKER_BYTES_PER_PAGE;
+                    const size_t end = std::min<size_t>(NUM_PAGES_PER_REGION,
+                        begin + fault_window / TRACKER_BYTES_PER_PAGE);
+                    EldenWorkload::ExpandCpuFault(cpu, gpu, writeable, begin, end);
+                    BbStats::fault_windows_combined.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
             UpdateProtection<!enable, false>();
         } else if (EmulatorSettings.GetReadbacksMode() == GpuReadbacksMode::Precise) {
             UpdateProtection<enable, true>();

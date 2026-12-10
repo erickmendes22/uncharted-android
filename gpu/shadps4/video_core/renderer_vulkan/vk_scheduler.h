@@ -715,7 +715,7 @@ public:
     bool ContinueClearedRendering(const RenderState& next);
 
     /// Ends current rendering scope.
-    void EndRendering();
+    void EndRendering(BbStats::RenderBreak reason = BbStats::RenderBreak::Other);
 
     /// Sets a function to be called on every scheduler submission.
     void SetSubmitCallback(SubmitFunc&& on_submit) {

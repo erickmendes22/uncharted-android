@@ -505,6 +505,36 @@ void VideoOutDriver::Flip(const Request& req) {
             std::printf("Elden work per presented frame: residency %.2f requests -> %.2f allocs, %.2f KiB bound; image cache %.1f hits / %.1f misses; scatter %.1f ranges, %.1f saved, %.1f candidates / %.1f eligible; scene stream %.1f KiB; midframe flush %.2f\n",
                 delta[10],delta[11],delta[12]/1024,delta[13],delta[14],delta[15],delta[16],
                 delta[17],delta[18],delta[19]/1024,delta[20]);
+            static u64 prev_detail[6]{};
+            const u64 detail[]={BbStats::t_fault_drain.load(),BbStats::t_fault_buffer.load(),
+                BbStats::t_fault_texture.load(),BbStats::fault_windows_combined.load(),
+                BbStats::desc_decode_hits.load(),BbStats::desc_decode_misses.load()};
+            double diff[6]{};
+            for(unsigned i=0;i<6;++i){diff[i]=double(detail[i]-prev_detail[i])/frames;prev_detail[i]=detail[i];}
+            std::printf("Elden fault split (thread-ms/frame, includes non-fault invalidations): drain %.3f buffer %.3f texture %.3f; combined windows %.1f; T# decode hits %.1f misses %.1f\n",
+                diff[0]/1e6,diff[1]/1e6,diff[2]/1e6,diff[3],diff[4],diff[5]);
+            static u64 prev_break[static_cast<unsigned>(BbStats::RenderBreak::Count)]{};
+            const char* break_names[]={"state","submit","profile","transfer","barrier","other"};
+            std::printf("Render breaks/frame:");
+            for(unsigned i=0;i<std::size(prev_break);++i){
+                const u64 n=BbStats::render_breaks[i].load();
+                std::printf(" %s=%.1f",break_names[i],double(n-prev_break[i])/frames);prev_break[i]=n;
+            }
+            std::printf("\n");
+            std::array<std::pair<u64,u64>,8> top_faults{};
+            for(auto& slot:BbStats::fault_samples){
+                auto n=slot.count.exchange(0,std::memory_order_relaxed);
+                if(n>top_faults.back().first){
+                    top_faults.back()={n,slot.page.load(std::memory_order_relaxed)};
+                    std::sort(top_faults.begin(),top_faults.end(),std::greater<>{});
+                }
+            }
+            std::printf("Elden sampled fault pages (1/8; collisions %llu):",
+                static_cast<unsigned long long>(BbStats::fault_samples_dropped.exchange(0)));
+            for(auto [n,page]:top_faults) if(n)
+                std::printf(" %#llx:%llu",static_cast<unsigned long long>((page-1)<<12),
+                    static_cast<unsigned long long>(n));
+            std::printf("\n");
             // Frame pacing: spread of the guest flip intervals (judder that the mean hides).
             if (intervals.size() > 2) {
                 std::vector<double> sorted = intervals;

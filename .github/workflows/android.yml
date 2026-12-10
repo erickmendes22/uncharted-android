@@ -48,6 +48,8 @@ jobs:
           "$RUNNER_TEMP/elden-sparse-test"
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_elden_submit.cpp -o "$RUNNER_TEMP/elden-submit-test"
           "$RUNNER_TEMP/elden-submit-test"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_elden_workload.cpp -o "$RUNNER_TEMP/elden-workload-test"
+          "$RUNNER_TEMP/elden-workload-test"
       - name: Install native build tools and SDK
         shell: bash
         run: |

@@ -4188,7 +4188,11 @@ Rasterizer::ImageDescCacheEntry& Rasterizer::CachedImageDescEntry(const AmdGpu::
     const auto matches = [&](const ImageDescCacheEntry& e) {
         return e.flags == flags && e.sharp == key;
     };
-    const bool disabled = BbSettings::Get().elden_ring ||
+    // Only the immutable decoded T# is memoized. Elden still resolves image
+    // identity, subresources, aliases and barriers on every binding.
+    const bool elden_plain = !res.is_written && !res.is_depth && !res.is_array &&
+                             !res.table_count && sharp.GetBaseType() == AmdGpu::ImageType::Color2D;
+    const bool disabled = (BbSettings::Get().elden_ring && !elden_plain) ||
                           BbToggle::Disabled(BbToggle::ImageDescCache);
     ImageDescCacheEntry* slot = nullptr;
     if (!disabled && matches(set[0])) {
@@ -4207,6 +4211,10 @@ Rasterizer::ImageDescCacheEntry& Rasterizer::CachedImageDescEntry(const AmdGpu::
     }
     slot->last_use = ++desc_use_counter;
     auto& entry = *slot;
+    if (BbSettings::Get().elden_ring) {
+        (disabled || !matches(entry) ? BbStats::desc_decode_misses : BbStats::desc_decode_hits)
+            .fetch_add(1, std::memory_order_relaxed);
+    }
     if (entry.flags != flags || entry.sharp != key ||
         disabled) {
         entry.desc = VideoCore::TextureCache::ImageDesc{sharp, res};
@@ -5365,23 +5373,33 @@ u32 Rasterizer::ReadDataFromGds(u32 gds_offset) {
     return value;
 }
 
-bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks) {
-    DrainDrawPipe();
+bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks, bool write_fault) {
+    {
+        BbStats::Timer timer{BbStats::t_fault_drain};
+        DrainDrawPipe();
+    }
     if (!IsMapped(addr, size)) {
         // Not GPU mapped memory, can skip invalidation logic entirely.
         return false;
     }
-    buffer_cache.InvalidateMemory(addr, size, assume_locks);
-    texture_cache.InvalidateMemory(addr, size);
+    {
+        BbStats::Timer timer{BbStats::t_fault_buffer};
+        buffer_cache.InvalidateMemory(addr, size, assume_locks, write_fault);
+    }
+    {
+        BbStats::Timer timer{BbStats::t_fault_texture};
+        texture_cache.InvalidateMemory(addr, size);
+    }
     return true;
 }
 
 bool Rasterizer::OnWriteFault(VAddr addr, bool assume_locks) {
-    DrainDrawPipe();
-    if (!InvalidateMemory(addr, 8, assume_locks)) {
+    const bool elden = BbSettings::Get().elden_ring;
+    if (elden) BbStats::SampleFault(addr);
+    if (!InvalidateMemory(addr, 8, assume_locks, elden)) {
         return false;
     }
-    buffer_cache.ExtendWriteFault(addr);
+    if (!elden) buffer_cache.ExtendWriteFault(addr);
     return true;
 }
 

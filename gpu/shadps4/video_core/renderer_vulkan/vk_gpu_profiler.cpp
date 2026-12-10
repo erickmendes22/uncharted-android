@@ -5,6 +5,7 @@
 #include <string_view>
 
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+#include "video_core/renderer_vulkan/elden_workload.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
@@ -39,7 +40,7 @@ void GpuProfiler::WriteTimestamp(u64 key) {
     std::scoped_lock lock{mutex};
     // Outside render passes: radv_CmdWriteTimestamp2 crashed inside some. Marks sit where a
     // pass, dispatch or submission ends anyway.
-    scheduler.EndRendering();
+    scheduler.EndRendering(BbStats::RenderBreak::Profile);
     current = key;
     // g2-arm64: the query and its label are taken when the command reaches the command buffer
     // (the Vulkan recording thread, in stream order). The GPU command thread and the draw
@@ -63,7 +64,7 @@ void GpuProfiler::BeginFrame() {
     const bool was_active = sample_active.load(std::memory_order_relaxed);
     const bool next_active = (frame_index++ % sample_stride) == 0;
     if (was_active) {
-        scheduler.EndRendering();
+        scheduler.EndRendering(BbStats::RenderBreak::Profile);
         // Sampled intervals must not charge unsampled gaps to the final label.
         scheduler.Record([this, label = sample_stride == 1 ? current : 0](vk::CommandBuffer cmdbuf) {
             NextSlice(cmdbuf, label);
@@ -161,6 +162,15 @@ void GpuProfiler::Print() {
                 static_cast<unsigned long long>(skipped),
                 static_cast<unsigned long long>(out_of_order));
     skipped = out_of_order = 0;
+    std::array<Total, static_cast<unsigned>(EldenWorkload::GpuLoad::Count)> workload{};
+    for (const auto& [key,total] : sorted) {
+        auto& group=workload[static_cast<unsigned>(EldenWorkload::Classify(described[key]))];
+        group.ms+=total.ms;group.segments+=total.segments;
+    }
+    const char* names[]={"inter-submit gap","depth only","G-buffer","other color","compute","transfer","other"};
+    for (unsigned i=0;i<workload.size();++i)
+        std::printf("GPU load %s: %.3f ms/sample, %.1f segments/sample\n",names[i],
+                    workload[i].ms/frames,double(workload[i].segments)/frames);
     for (size_t i = 0; i < std::min<size_t>(sorted.size(), 30); ++i) {
         const auto& [key, total] = sorted[i];
         std::printf("  %6.3f ms/frame %5.1f/frame  %s\n", total.ms / frames,

@@ -93,9 +93,9 @@ public:
     }
 
     /// Removes all protection from a page and ensures GPU data has been flushed if requested
-    void InvalidateRegion(VAddr cpu_addr, u64 size, auto&& on_flush) noexcept {
+    void InvalidateRegion(VAddr cpu_addr, u64 size, auto&& on_flush, u64 fault_window = 0) noexcept {
         IteratePages<false>(
-            cpu_addr, size, [&on_flush](RegionManager* manager, u64 offset, size_t size) {
+            cpu_addr, size, [&on_flush, fault_window](RegionManager* manager, u64 offset, size_t size) {
                 const bool should_flush = [&] {
                     // Perform both the GPU modification check and CPU state change with the lock
                     // in case we are racing with GPU thread trying to mark the page as GPU
@@ -106,12 +106,20 @@ public:
                         manager->template IsRegionModified<Type::GPU>(offset, size)) {
                         return true;
                     }
+                    const u64 window = !manager->template IsRegionModified<Type::GPU>(offset, size)
+                        ? fault_window : 0;
                     manager->template ChangeRegionState<Type::CPU, true>(
-                        manager->GetCpuAddr() + offset, size);
+                        manager->GetCpuAddr() + offset, size, window);
                     return false;
                 }();
                 if (should_flush) {
                     on_flush();
+                }
+                // GPU-owned fault path retains the original post-flush expansion.
+                if (fault_window && should_flush) {
+                    std::scoped_lock lk{manager->lock};
+                    const auto addr = manager->GetCpuAddr() + offset;
+                    manager->ExtendWriteFault(addr & ~(fault_window - 1), fault_window);
                 }
             });
     }
