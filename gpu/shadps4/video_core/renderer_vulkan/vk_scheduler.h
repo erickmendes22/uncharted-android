@@ -711,6 +711,9 @@ public:
     /// Starts a new rendering scope with provided state.
     void BeginRendering(const RenderState& new_state);
 
+    /// Continue a pass after its load-op clear, provided every attachment and layout matches.
+    bool ContinueClearedRendering(const RenderState& next);
+
     /// Ends current rendering scope.
     void EndRendering();
 

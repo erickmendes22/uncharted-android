@@ -67,6 +67,9 @@ int main() {
     static_assert(Action(0xe8b088cf, 0x65b63fb0) == DrawAction::None);
     static_assert(Action(0xbb6763bc, 0x9b8bdc02) == DrawAction::None);
     static_assert(Action(0x8af5628d, 0xedf1fda0) == DrawAction::None);
+    static_assert(Vulkan::EldenEffects::IsGbufferDraw(0x3e561c71, 0x9c0e8998));
+    static_assert(Vulkan::EldenEffects::IsGbufferDraw(0xd3286979, 0x455f6cb8));
+    static_assert(!Vulkan::EldenEffects::IsGbufferDraw(0x3e561c71, 0xb86a58ce));
     using Vulkan::EldenEffects::IsExposureReadbackDispatch;
     static_assert(IsExposureReadbackDispatch(0x23a45031, 1, 1, 1));
     static_assert(!IsExposureReadbackDispatch(0x23a45031, 112, 63, 1));

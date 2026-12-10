@@ -38,6 +38,14 @@ constexpr DrawAction Action(u64 vertex, u64 pixel) {
 constexpr u32 CurrentHdrSlot = 4;
 constexpr u32 HistoryHdrSlot = 5;
 
+// G-buffer variants that dominated the 720p capture. The larger CPU-fed bindings
+// here can use the constant ring instead of splitting a pass for an arena upload.
+constexpr bool IsGbufferDraw(u64 vertex, u64 pixel) {
+    return (vertex == 0x3e561c71 && pixel == 0x9c0e8998) ||
+           (vertex == 0x607ff1d8 && pixel == 0x7910cdc9) ||
+           (vertex == 0xd3286979 && pixel == 0x455f6cb8);
+}
+
 // The same PS4 copy program is also dispatched over full-size surfaces.
 // Its 1x1 RG32F output is the exposure result copied to the game's readback allocation.
 constexpr bool IsExposureReadbackDispatch(u64 shader, u32 x, u32 y, u32 z) {
