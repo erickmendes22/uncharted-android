@@ -601,8 +601,14 @@ void Scheduler::TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame, bo
         return;
     }
     const u64 current_tick = CurrentTick();
-    if (current_tick > 1 && !IsFree(current_tick - 1)) {
-        return;
+    u64 completed_tick = work_semaphore.KnownGpuTick();
+    if (!ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, learned_scene)) {
+        work_semaphore.Refresh();
+        completed_tick = work_semaphore.KnownGpuTick();
+        if (!ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, learned_scene)) {
+            BbStats::spider_overlap_backlog_skips.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
     }
     // The dispatch already closed the render pass. Keep the readback copy and guest publication
     // at their usual synchronous boundary while the GPU starts this recorded prefix.
@@ -612,6 +618,9 @@ void Scheduler::TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame, bo
     if (scene_dispatch) {
         // Measure the work after this submit, excluding its CPU cost from the next decision.
         readback_overlap.StartSceneTail(guest_frame);
+    }
+    if (!ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, false)) {
+        BbStats::spider_overlap_queued_behind.fetch_add(1, std::memory_order_relaxed);
     }
     BbStats::spider_overlap_submits.fetch_add(1, std::memory_order_relaxed);
 }

@@ -29,6 +29,26 @@ AotPart render_wake_part{};
 struct ExecutableRange {
     uintptr_t begin = 0, end = 0;
 };
+ExecutableRange FindExecutableRange(uintptr_t entry) {
+    struct Lookup {
+        uintptr_t entry;
+        ExecutableRange range;
+    } lookup{entry, {}};
+    dl_iterate_phdr([](dl_phdr_info* info, size_t, void* arg) {
+        auto& text = *static_cast<Lookup*>(arg);
+        for (size_t i = 0; i < info->dlpi_phnum; ++i) {
+            const auto& phdr = info->dlpi_phdr[i];
+            const auto start = info->dlpi_addr + phdr.p_vaddr;
+            if (phdr.p_type == PT_LOAD && (phdr.p_flags & PF_X) &&
+                text.entry >= start && text.entry - start < phdr.p_memsz) {
+                text.range = {start, start + phdr.p_memsz};
+                return 1;
+            }
+        }
+        return 0;
+    }, &lookup);
+    return lookup.range;
+}
 std::atomic<uintptr_t> wake_text_begin{0}, wake_text_end{0};
 
 bool InRenderWakeText(uintptr_t pc) {
@@ -61,7 +81,7 @@ bool ReadImage(uint32_t offset, void* data, size_t size) {
 }
 
 bool Matches(Signature sig) {
-    unsigned char bytes[0x50];
+    unsigned char bytes[0x70];
     if (sig.size > sizeof(bytes) || !ReadImage(sig.offset, bytes, sig.size)) {
         return false;
     }
@@ -123,28 +143,12 @@ bool EnableRenderWake() {
         })) {
         return false;
     }
-    struct TextLookup {
-        uintptr_t entry;
-        ExecutableRange range;
-    } lookup{reinterpret_cast<uintptr_t>(render_wake_part.units[0].fn), {}};
-    dl_iterate_phdr([](dl_phdr_info* info, size_t, void* arg) {
-        auto& text = *static_cast<TextLookup*>(arg);
-        for (size_t i = 0; i < info->dlpi_phnum; ++i) {
-            const auto& phdr = info->dlpi_phdr[i];
-            const auto start = info->dlpi_addr + phdr.p_vaddr;
-            if (phdr.p_type == PT_LOAD && (phdr.p_flags & PF_X) &&
-                text.entry >= start && text.entry - start < phdr.p_memsz) {
-                text.range = {start, start + phdr.p_memsz};
-                return 1;
-            }
-        }
-        return 0;
-    }, &lookup);
-    if (!lookup.range.end) {
+    const auto range = FindExecutableRange(reinterpret_cast<uintptr_t>(render_wake_part.units[0].fn));
+    if (!range.end) {
         return false;
     }
-    wake_text_begin.store(lookup.range.begin, std::memory_order_relaxed);
-    wake_text_end.store(lookup.range.end, std::memory_order_release);
+    wake_text_begin.store(range.begin, std::memory_order_relaxed);
+    wake_text_end.store(range.end, std::memory_order_release);
     render_wake_part.replaces_dirty = true;
     parts.push_back(render_wake_part);
     DirtyOne(index);
@@ -166,7 +170,11 @@ bool Enabled(const char* name) {
     return !setting || setting[0] != '0';
 }
 
+#include "guest_cpu_spider_work_wait.inc"
+
 void Install() {
+    main_tid = pid_t(syscall(SYS_gettid));
+    InstallWorkWaits();
     if (!E.dirty_flags || !E.ehashes || E.text_end <= PauseEntry || !Matches(Pause) ||
         !Matches(NotifyCondition)) {
         return;
@@ -200,7 +208,6 @@ void Install() {
     if (enabled == 0) {
         return;
     }
-    main_tid = pid_t(syscall(SYS_gettid));
     wait_stats = Enabled("BB_SPIDER_WAIT_STATS");
     cpu_samples = Enabled("BB_SPIDER_CPU_SAMPLES");
     // Direct calls in the existing cache also pass through its dirty-entry check.
@@ -217,6 +224,7 @@ bool Touches(uint64_t lo, uint64_t hi, Signature sig) {
 }
 
 void CodeChanged(uint64_t lo, uint64_t hi) {
+    InvalidateWorkWaits(lo, hi);
     if (!native_pause.load(std::memory_order_relaxed)) {
         return;
     }
@@ -258,6 +266,10 @@ std::string SampleLocation(uintptr_t pc) {
     char label[144];
     if (InRenderWakeText(pc)) {
         std::snprintf(label, sizeof(label), "render-wake:+0x%x", RenderEntry);
+        return label;
+    }
+    if (const auto entry = WorkWaitEntryAt(pc)) {
+        std::snprintf(label, sizeof(label), "stream-wait:+0x%x", entry);
         return label;
     }
     if (pc >= E.so_lo && pc < E.so_hi) {

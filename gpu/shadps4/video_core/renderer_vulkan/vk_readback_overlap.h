@@ -22,6 +22,13 @@ public:
         return shader == 0x8833b881 && x == 20 && y == 12 && z == 1;
     }
 
+    // One already queued submission can run while stage B finishes a measured long tail.
+    static constexpr bool CanQueuePrefix(u64 next_tick, u64 completed_tick,
+                                         bool long_tail) noexcept {
+        const u64 unconfirmed = next_tick > completed_tick ? next_tick - completed_tick - 1 : 0;
+        return unconfirmed <= (long_tail ? 1 : 0);
+    }
+
     void DrawRecorded() noexcept {
         ++draws;
     }

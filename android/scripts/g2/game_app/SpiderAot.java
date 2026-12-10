@@ -98,10 +98,15 @@ final class SpiderAot {
         List<String> nextProfile = List.of(profile, entryKey);
         boolean reuse = !active.isEmpty() && profile.equals(active.get(0)) && isArm64Library(lib);
         File repairs = repairFolder(dir, profile);
-        File renderWake = new File(repairs, "part-render-wake-v1.so");
-        boolean needsRenderWake = !isArm64Library(renderWake) && hasRenderPublication(boot);
+        List<HookPart> hookParts = new ArrayList<>();
+        if (matchesBoot(boot, 0x128dcca, 0x12, 0x3687bc3efce4b69dL)) {
+            addMissingHookParts(hookParts, repairs, RENDER_WAKE);
+        }
+        if (matchesBoot(boot, 0x13a7a10, 0x12, 0x30e6cc9b42ed0465L)) {
+            addMissingHookParts(hookParts, repairs, STREAM_WAIT);
+        }
         boolean current = reuse && active.equals(nextProfile);
-        if (current && !needsRenderWake) return;
+        if (current && hookParts.isEmpty()) return;
 
         File selectedBoot = new File(work, "boot-linked.bin");
         SpiderAotImage.copyForCompiler(boot, baselinePatches, selectedBoot);
@@ -119,7 +124,7 @@ final class SpiderAot {
         try {
             Files.createDirectories(repairs.toPath());
             if (current) {
-                compileRenderWake(context, game, selectedBoot, bundle, work, renderWake, status);
+                compileHookParts(context, game, selectedBoot, bundle, work, repairs, hookParts, status);
                 return;
             }
             var scan = SpiderAotEntries.scan(selectedBoot, reported);
@@ -179,8 +184,7 @@ final class SpiderAot {
                     Files.deleteIfExists(patchedBoot.toPath());
                 }
             }
-            if (needsRenderWake)
-                compileRenderWake(context, game, selectedBoot, bundle, work, renderWake, status);
+            compileHookParts(context, game, selectedBoot, bundle, work, repairs, hookParts, status);
             Files.write(nextKey.toPath(), nextProfile, StandardCharsets.US_ASCII);
             Files.move(nextKey.toPath(), cacheKey.toPath(), StandardCopyOption.ATOMIC_MOVE,
                     StandardCopyOption.REPLACE_EXISTING);
@@ -189,40 +193,69 @@ final class SpiderAot {
         }
     }
 
-    private static boolean hasRenderPublication(File boot) throws IOException {
+    private static boolean matchesBoot(File boot, long address, int length, long expected)
+            throws IOException {
         try (RandomAccessFile image = new RandomAccessFile(boot, "r")) {
             if (image.length() < 112 || image.readLong() != 0x424250524f424535L) return false;
             long size = Long.reverseBytes(image.readLong());
-            long address = 0x128dcca;
-            int length = 0x12;
             if (size <= 0 || size > image.length() - 112 || address + length > size) return false;
             image.seek(image.length() - size + address);
             long hash = 1469598103934665603L;
             for (int i = 0; i < length; ++i)
                 hash = (hash ^ image.readUnsignedByte()) * 1099511628211L;
-            return hash == 0x3687bc3efce4b69dL;
+            return hash == expected;
         }
     }
 
-    private static void compileRenderWake(Context context, File game, File boot, File bundle,
-                                          File work, File installed, Consumer<String> status)
+    private static final class HookPart {
+        final String name, function, hooks;
+
+        HookPart(String name, String function, String hooks) {
+            this.name = name;
+            this.function = function;
+            this.hooks = hooks;
+        }
+
+        File library(File folder) { return new File(folder, "part-" + name + ".so"); }
+    }
+
+    private static final HookPart RENDER_WAKE =
+            new HookPart("render-wake-v1", "0x128d610", "hook 0x128dcd5 7 regs\n");
+    private static final HookPart[] STREAM_WAIT = {
+        new HookPart("stream-retry-v1", "0x13a79d0", "hook 0x13a7a10 3 regs\n"),
+        new HookPart("stream-progress-v1", "0x13a73a0",
+                     "hook 0x13a746b 4 regs\nhook 0x13a758b 4 regs\n"),
+        new HookPart("stream-publish-v1", "0x13a7f30",
+                     "hook 0x13a8077 3 regs\nhook 0x13a80c8 7 regs\n"),
+    };
+
+    private static void addMissingHookParts(List<HookPart> missing, File repairs, HookPart... parts)
+            throws IOException {
+        for (HookPart part : parts) {
+            if (!isArm64Library(part.library(repairs))) missing.add(part);
+        }
+    }
+
+    private static void compileHookParts(Context context, File game, File boot, File bundle,
+                                         File work, File repairs, List<HookPart> parts,
+                                         Consumer<String> status)
             throws InterruptedException {
-        File staged = new File(work, installed.getName());
-        File catalog = new File(work, "render-wake.txt");
-        File log = new File(work.getParentFile(), "repair-render-wake.log");
-        try {
-            Files.deleteIfExists(staged.toPath());
-            // Observe the state after its store through a continuation hook. The
-            // original guest instruction at the hook still runs in native code.
-            Files.writeString(catalog.toPath(), "hook 0x128dcd5 7 regs\n", StandardCharsets.US_ASCII);
-            runCompiler(context, game, boot, bundle, staged,
-                    List.of("--func", "0x128d610", "--variants", catalog.getAbsolutePath(),
-                            "--jobs", "1", "--shards", "1"), true, log, status);
-            publish(staged, installed);
-        } catch (IOException error) {
-            android.util.Log.w("SpiderAot", "Render wake repair unavailable", error);
-        } finally {
-            staged.delete();
+        for (HookPart part : parts) {
+            File staged = part.library(work);
+            File catalog = new File(work, part.name + ".txt");
+            File log = new File(work.getParentFile(), "repair-" + part.name + ".log");
+            try {
+                Files.deleteIfExists(staged.toPath());
+                Files.writeString(catalog.toPath(), part.hooks, StandardCharsets.US_ASCII);
+                runCompiler(context, game, boot, bundle, staged,
+                        List.of("--func", part.function, "--variants", catalog.getAbsolutePath(),
+                                "--jobs", "1", "--shards", "1"), true, log, status);
+                publish(staged, part.library(repairs));
+            } catch (IOException error) {
+                android.util.Log.w("SpiderAot", "Optional AOT part unavailable: " + part.name, error);
+            } finally {
+                staged.delete();
+            }
         }
     }
 

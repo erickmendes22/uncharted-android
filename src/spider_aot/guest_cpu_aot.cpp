@@ -44,9 +44,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #if defined(__x86_64__)
@@ -1001,7 +1003,12 @@ void LoadParts() {
         const bool maskmov = name.starts_with("part-maskmov-");
         const bool recipe = name.starts_with("part-recipe-");
         const bool wake_part = name == "part-render-wake-v1.so";
-        if (!so || !CheckPart(so,&part,maskmov,recipe,wake_part)) {
+#if defined(__ANDROID__) && defined(__aarch64__)
+        auto* work_wait = SpiderWait::FindWorkWaitPart(name);
+#else
+        constexpr bool work_wait = false;
+#endif
+        if (!so || !CheckPart(so,&part,maskmov,recipe,wake_part || work_wait)) {
             std::fprintf(stderr,"AOT: ignored incompatible repair %s\n",name.c_str());
             if (so) dlclose(so);
             continue;
@@ -1015,6 +1022,14 @@ void LoadParts() {
             dlclose(so);
             continue;
         }
+#if defined(__ANDROID__) && defined(__aarch64__)
+        if (work_wait) {
+            if (!SpiderWait::PrepareWorkWait(so, part, *work_wait)) {
+                dlclose(so);
+            }
+            continue;
+        }
+#endif
         parts.push_back(part);
         std::printf("AOT: loaded repair for +0x%x (%u units)\n",part.function.start,part.function.count);
     }
@@ -1210,11 +1225,16 @@ BBR_EXPORT void spider_aot_register_readable_segment(uint64_t offset, uint64_t s
 BBR_EXPORT void spider_aot_cond_signaled(const void* cond) {
     SpiderWait::CondSignaled(reinterpret_cast<uintptr_t>(cond));
 }
+
+BBR_EXPORT void spider_aot_query_published() {
+    SpiderWait::QueryPublished();
+}
 #endif
 
 BBR_EXPORT void bbr_dirty_entry(GuestState* s, uint64_t vaddr) {
 #if defined(__ANDROID__) && defined(__aarch64__)
     if (SpiderWait::PauseIfKnown(s, vaddr)) return;
+    if (SpiderWait::QueryPauseIfKnown(s, vaddr)) return;
 #endif
     if (RunSpiderLibc(s, vaddr)) return;
     if (UnitFn variant = VariantRedirect(vaddr)) { variant(s); return; }  // a patch variant of this unit is active (guest_cpu_aot_hooks.inc)
@@ -1504,6 +1524,11 @@ int guest_cpu_signal_regs(const void* ucontext, GuestRegs* regs) {
         regs->rip = E.base + SpiderWait::RenderEntry;
         return GUEST_CPU_IN_GUEST;
     }
+    if (const auto entry = E.on && t ? SpiderWait::WorkWaitEntryAt(pc) : 0) {
+        std::memcpy(regs->gpr, t->s->gregs, sizeof(regs->gpr));
+        regs->rip = E.base + entry;
+        return GUEST_CPU_IN_GUEST;
+    }
 #endif
     if (E.on && t && pc >= E.so_lo && pc < E.so_hi) {
         // Inside a unit: the registers are those the unit last stored (stale, but valid), rip the unit's entry.
@@ -1564,11 +1589,11 @@ int guest_cpu_handle_fault(int sig, siginfo_t* info, void* ucontext) {
         const uintptr_t pc = bbnative::HostPc(ucontext);
         const bool in_aot = pc >= E.so_lo && pc < E.so_hi;
 #if defined(__ANDROID__) && defined(__aarch64__)
-        const bool in_render_wake = SpiderWait::InRenderWakeText(pc);
+        const bool in_wait_part = SpiderWait::InRenderWakeText(pc) || SpiderWait::WorkWaitEntryAt(pc);
 #else
-        constexpr bool in_render_wake = false;
+        constexpr bool in_wait_part = false;
 #endif
-        if ((in_aot || in_render_wake) && bbnative::HandleUnalignedAtomic(ucontext)) {
+        if ((in_aot || in_wait_part) && bbnative::HandleUnalignedAtomic(ucontext)) {
             unaligned_atomics.fetch_add(1, std::memory_order_relaxed);
             return 1;
         }

@@ -86,15 +86,24 @@ StagingBufferRef StagingBufferPool::RequestFromRing(Ring& ring, u64 size, u64 al
     Block* best{};
     u64 best_offset{};
     const size_t start = FIRST_FIT_RING ? 0 : ring.current;
-    for (size_t i = 0; i < ring.blocks.size(); ++i) {
-        const size_t index = (start + i) % ring.blocks.size();
-        Block* block = &ring.blocks[index];
-        if (const auto offset = block->buffer->Reserve(size, alignment, false)) {
-            ring.current = index;
-            best = block;
-            best_offset = *offset;
-            break;
+    const auto find_space = [&] {
+        for (size_t i = 0; i < ring.blocks.size(); ++i) {
+            const size_t index = (start + i) % ring.blocks.size();
+            Block& block = ring.blocks[index];
+            if (const auto offset = block.buffer->Reserve(size, alignment, false)) {
+                ring.current = index;
+                best = &block;
+                best_offset = *offset;
+                return;
+            }
         }
+    };
+    find_space();
+    if (!best && !ring.blocks.empty()) {
+        // Querying completion once covers the whole ring. A busy first block is
+        // common on Android, where we favor reusing the low-index blocks.
+        scheduler.GetWorkSemaphore()->Refresh();
+        find_space();
     }
 
     if (!best) {

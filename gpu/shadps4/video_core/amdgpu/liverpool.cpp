@@ -34,6 +34,14 @@
 
 namespace AmdGpu {
 
+namespace {
+std::atomic<void (*)()> spider_query_notify{nullptr};
+}
+
+extern "C" void bbgpu_set_spider_query_notify(void (*notify)()) {
+    spider_query_notify.store(notify, std::memory_order_release);
+}
+
 // bbport diagnosis: BB_SUBMIT_DELAY_US=<us> starts each submission no earlier than that long
 // after the guest submitted it, as a GPU still busy with earlier work would. Tests whether the
 // guest finishes data a command buffer reads only after submitting it.
@@ -1710,6 +1718,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         u64* results = event->Address<u64*>();
                         for (s32 i = 0; i < num_counter_pairs; ++i, results += 2) {
                             *results = pixel_counter | OcclusionCounterValidMask;
+                        }
+                        if (const auto notify = spider_query_notify.load(std::memory_order_acquire)) {
+                            notify();
                         }
                         pixel_counter += OcclusionCounterStep;
                     }
