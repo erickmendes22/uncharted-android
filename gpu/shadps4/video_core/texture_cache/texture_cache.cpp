@@ -135,8 +135,77 @@ static void RecordImageDownload(Vulkan::Runtime& runtime, Image& image,
     runtime.DownloadImage(&image, download.buffer, std::span{&copy, 1}, keep_general_layout);
 }
 
-void TextureCache::ProcessDownloadImages() {
+void TextureCache::NoteGuestFlip(u32 frame, u64 draws) {
+    constexpr u32 WarmupFrames = 240;
+    constexpr u32 RequiredSceneFrames = 4;
+    if (spider_gameplay_frames < RequiredSceneFrames) {
+        if (frame >= WarmupFrames && draws - spider_previous_flip_draws >= 256) {
+            ++spider_gameplay_frames;
+        } else {
+            spider_gameplay_frames = 0;
+        }
+    }
+    spider_previous_flip_draws = draws;
+}
+
+bool TextureCache::TryDeferSpiderReadback(Image& image) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_SPIDERMAN_LINEAR_FENCE");
+        const char* async_fences = std::getenv("BB_ASYNC_FENCES");
+        return (!env || env[0] != '0') && (!async_fences || async_fences[0] != '1');
+    }();
+    const auto& info = image.info;
+    constexpr u64 Bytes = 256 * 128 * sizeof(u16);
+    if (!enabled || BbToggle::Disabled(BbToggle::OrderedGuestWrites) ||
+        spider_gameplay_frames < 4 || info.guest_address == 0 ||
+        info.pixel_format != vk::Format::eR16Unorm || info.size.width != 256 ||
+        info.size.height != 128 || info.size.depth != 1 || info.pitch != 256 ||
+        info.resources.levels != 1 || info.resources.layers != 1 || info.num_samples != 1 ||
+        info.props.is_tiled || info.guest_size < Bytes ||
+        False(image.flags & ImageFlagBits::GpuModified)) {
+        return false;
+    }
+    const auto* profiler = Vulkan::GpuProfiler::ForReadback(scheduler);
+    if (profiler && profiler->ReadbackSamplePending()) {
+        return false;
+    }
+    auto slot = std::ranges::find_if(spider_readback_buffers, [](const auto& buffer) {
+        return !buffer || buffer.use_count() == 1;
+    });
+    if (slot == spider_readback_buffers.end()) {
+        return false;
+    }
+    if (!*slot) {
+        *slot = std::make_shared<Buffer>(instance, 0, Bytes, MemoryType::HostCached,
+                                         "Spider-Man linear readback");
+    }
+    const auto buffer = *slot;
+    const Vulkan::StagingBufferRef download{
+        .buffer = buffer.get(),
+        .offset = 0,
+        .size = Bytes,
+        .mapped = buffer->mapped_data.data(),
+        .type = MemoryType::HostCached,
+    };
+    scheduler.ReadbackOverlapBoundary(VideoCore::g_guest_frames.load(std::memory_order_relaxed));
+    RecordImageDownload(runtime, image, download, 0, true);
+    scheduler.SubmitGuestReadback([buffer, download, address = info.guest_address] {
+        download.Invalidate();
+        Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(address), download.mapped,
+                                                  download.size);
+    });
+    BbStats::linear_readback_batches.fetch_add(1, std::memory_order_relaxed);
+    BbStats::linear_readback_bytes.fetch_add(Bytes, std::memory_order_relaxed);
+    BbStats::spider_fenced_linear_readbacks.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+void TextureCache::ProcessDownloadImages(bool before_deferred_fence) {
     std::unique_lock lk{download_images_mutex};
+    if (before_deferred_fence && BbSettings::Get().spider_man && download_images.size() == 1 &&
+        TryDeferSpiderReadback(slot_images[*download_images.begin()])) {
+        download_images.clear();
+    }
     if (BbSettings::Get().spider_man && !download_images.empty()) {
         // One staging block and GPU wait per group. Hold publication until the fence completes.
         constexpr u64 alignment = 16;
@@ -152,6 +221,7 @@ void TextureCache::ProcessDownloadImages() {
             if (pending.empty()) {
                 return;
             }
+            scheduler.WaitGuestReadbackSignals();
             scheduler.ReadbackOverlapBoundary(
                 VideoCore::g_guest_frames.load(std::memory_order_relaxed));
             const auto download =
@@ -389,6 +459,8 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size, bool 
 }
 
 void TextureCache::UnmapMemory(VAddr cpu_addr, size_t size) {
+    // Finish publications while the drained draw pipe still owns the affected pages.
+    scheduler.WaitGuestReadbackSignals();
     std::scoped_lock lk{mutex};
 
     ImageIds deleted_images;
@@ -1552,6 +1624,8 @@ void TextureCache::GarbageCollectImages() {
     if (total_used_memory < trigger_gc_memory) {
         return;
     }
+    // Keep an older publication ahead of a synchronous eviction download or untracking.
+    scheduler.WaitGuestReadbackSignals();
     std::scoped_lock lock{mutex};
     bool pressured = false;
     bool aggresive = false;

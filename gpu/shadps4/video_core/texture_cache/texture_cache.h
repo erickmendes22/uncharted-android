@@ -122,7 +122,8 @@ public:
     void UnmapMemory(VAddr cpu_addr, size_t size);
 
     /// Schedules a copy of pending images for download back to CPU memory.
-    void ProcessDownloadImages();
+    void ProcessDownloadImages(bool before_deferred_fence = false);
+    void NoteGuestFlip(u32 frame, u64 draws);
 
     /// Retrieves the image handle of the image with the provided attributes.
     [[nodiscard]] ImageId FindImage(ImageDesc& desc, bool exact_fmt = false);
@@ -366,6 +367,8 @@ private:
     /// Copies image memory back to CPU.
     void DownloadImageMemory(ImageId image_id, bool sync = false);
 
+    bool TryDeferSpiderReadback(Image& image);
+
     /// Thread function for copying downloaded images out to CPU memory.
     void DownloadedImagesThread(const std::stop_token& token);
 
@@ -452,6 +455,9 @@ private:
     u64 readback_timestamp_mask = 0;
     double readback_timestamp_period = 0;
     u32 readback_probe_batch = 0;
+    std::array<std::shared_ptr<Buffer>, 3> spider_readback_buffers{};
+    u64 spider_previous_flip_draws = 0;
+    u32 spider_gameplay_frames = 0;
     /// bbport: tiny render results (a few pixels) the game reads on the CPU, copied back to
     /// guest memory without waiting (TinyReadback).
     std::unordered_set<ImageId> tiny_download_images;

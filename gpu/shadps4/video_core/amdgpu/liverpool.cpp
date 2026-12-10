@@ -629,9 +629,6 @@ void SignalEop(const PM4CmdEventWriteEop& eop) {
 void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {
     const auto eop = reinterpret_cast<const EopTask*>(data)->eop;
     const u64 seq = reinterpret_cast<const EopTask*>(data)->seq;
-    rasterizer.ProcessDownloadImages();
-    rasterizer.GetBufferCache().CheckStableBindings();
-    rasterizer.CheckConstants();
     // bbport diagnosis: BB_READBACK_RANGE=<hex address>:<hex size>: GPU data there is copied back
     // to guest memory before each end-of-pipe fence.
     static const std::pair<u64, u64> readback = [] {
@@ -645,6 +642,15 @@ void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {
         }
         return range;
     }();
+    static const bool async_fences = [] {
+        const char* env = std::getenv("BB_ASYNC_FENCES");
+        return env && env[0] == '1';
+    }();
+    const bool defer_fence = Vulkan::DrawPipe::OnStageB() &&
+                             !BbToggle::Disabled(BbToggle::RecorderFences);
+    rasterizer.ProcessDownloadImages(defer_fence && !async_fences && !readback.second);
+    rasterizer.GetBufferCache().CheckStableBindings();
+    rasterizer.CheckConstants();
     if (readback.second) {
         rasterizer.GetBufferCache().ReadMemory(readback.first, readback.second, false, true);
     }
@@ -652,16 +658,12 @@ void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {
     // BB_ASYNC_FENCES=1 writes it once they are done instead of waiting for them; measured
     // slower (79 vs 83 FPS): the guest waits on these fences, and later fences stall it more
     // than the wait costs.
-    static const bool async_fences = [] {
-        const char* env = std::getenv("BB_ASYNC_FENCES");
-        return env && env[0] == '1';
-    }();
     if (async_fences && !BbToggle::Disabled(BbToggle::AsyncFences)) {
         BbCopy::AfterCopies([eop, seq] {
             SignalEop(eop);
             FenceWritten(seq);
         });
-    } else if (Vulkan::DrawPipe::OnStageB() && !BbToggle::Disabled(BbToggle::RecorderFences)) {
+    } else if (defer_fence) {
         // The draw recording thread does not wait: the Vulkan recording thread signals the
         // fence after the copies queued before it.
         rasterizer.SignalAfterHostCopies([eop, seq] {
@@ -695,10 +697,12 @@ void SignalAscReleaseMem(const AscReleaseMem& release) {
 
 void RunAscReleaseMem(Vulkan::Rasterizer& rasterizer, const u8* data) {
     const auto release = *reinterpret_cast<const AscReleaseMem*>(data);
-    rasterizer.ProcessDownloadImages();
+    const bool defer_fence = Vulkan::DrawPipe::OnStageB() &&
+                             !BbToggle::Disabled(BbToggle::RecorderFences);
+    rasterizer.ProcessDownloadImages(defer_fence);
     rasterizer.GetBufferCache().CheckStableBindings();
     rasterizer.CheckConstants();
-    if (Vulkan::DrawPipe::OnStageB() && !BbToggle::Disabled(BbToggle::RecorderFences)) {
+    if (defer_fence) {
         // As end-of-pipe fences: written after the copies queued before it.
         rasterizer.SignalAfterHostCopies([release] {
             SignalAscReleaseMem(release);
@@ -871,7 +875,7 @@ void RunEventWriteEos(Vulkan::Rasterizer& rasterizer, const u8* data) {
     const u64 eos_seq = reinterpret_cast<const EosTask*>(data)->seq;
     if (event_eos.command != PM4CmdEventWriteEos::Command::GdsStore && EosDeferred() &&
         Vulkan::DrawPipe::OnStageB() && !BbToggle::Disabled(BbToggle::RecorderFences)) {
-        rasterizer.ProcessDownloadImages();
+        rasterizer.ProcessDownloadImages(true);
         rasterizer.GetBufferCache().CheckStableBindings();
         rasterizer.CheckConstants();
         rasterizer.SignalAfterHostCopies([eos = event_eos, eos_seq] {

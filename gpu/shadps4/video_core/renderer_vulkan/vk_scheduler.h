@@ -902,6 +902,14 @@ public:
     /// it to the copy threads' completion (BbCopy::AfterCopies).
     void SignalAfterHostCopies(std::function<void()> signal);
 
+    /// Submit a guest readback whose publication must precede later guest fences.
+    void SubmitGuestReadback(Common::UniqueFunction<void>&& publish);
+    void WaitGuestReadbackSignals() {
+        if (guest_readback_tick != 0) {
+            WaitDeferredSignals();
+        }
+    }
+
     /// bbport: before a guest-visible write that is not deferred (WriteData, end-of-shader
     /// fences, flip): waits until every signal handed to SignalAfterHostCopies ran, so that
     /// the write cannot overtake an earlier fence. Otherwise the guest, seeing the later value,
@@ -978,11 +986,7 @@ public:
     /// Defers an operation until the gpu has reached the current cpu tick.
     /// Runs as soon as possible in another thread.
     void DeferPriorityOperation(Common::UniqueFunction<void>&& func) {
-        {
-            std::unique_lock lk(priority_pending_ops_mutex);
-            priority_pending_ops.emplace(std::move(func), CurrentTick());
-        }
-        priority_pending_ops_cv.notify_one();
+        QueuePriorityOperation(priority_ops, CurrentTick(), std::move(func));
     }
 
     static std::mutex submit_mutex;
@@ -1007,8 +1011,6 @@ private:
         return deferred_submits_done.load(std::memory_order_acquire) < deferred_submits_issued;
     }
 
-    void PriorityPendingOpsThread(std::stop_token stoken);
-
 private:
     const Instance& instance;
     Semaphore work_semaphore;
@@ -1022,14 +1024,25 @@ private:
         Common::UniqueFunction<void> callback;
         u64 gpu_tick;
     };
+    struct PriorityOps {
+        std::queue<PendingOp> queue;
+        std::mutex mutex;
+        std::condition_variable_any cv;
+        std::jthread thread;
+    };
+    static void QueuePriorityOperation(PriorityOps& lane, u64 tick,
+                                       Common::UniqueFunction<void>&& func);
+    void PriorityPendingOpsThread(std::stop_token stoken, PriorityOps& lane, const char* name);
     std::queue<PendingOp> pending_ops;
     std::recursive_mutex pending_ops_mutex;
     u32 pending_polls = 0; // bbport
     std::atomic<u32> num_pending_ops{0}; ///< bbport: pending_ops.size(), checked without the lock
-    std::queue<PendingOp> priority_pending_ops;
-    std::mutex priority_pending_ops_mutex;
-    std::condition_variable_any priority_pending_ops_cv;
-    std::jthread priority_pending_ops_thread;
+    PriorityOps priority_ops;
+    // Guest fences can depend only on submitted ticks. Other priority work can already
+    // be queued against a later, unsubmitted tick and must never obstruct the fences.
+    PriorityOps guest_fence_ops;
+    u64 guest_readback_tick = 0; // recording owner, after the first deferred readback
+    std::atomic<u64> guest_readback_published{0};
     RenderState render_state;
     bool is_rendering = false;
     bool readback_overlap_enabled = false;
