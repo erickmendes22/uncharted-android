@@ -277,8 +277,10 @@ private:
 
     void BindBuffers(const Shader::Info& stage, const PreparedStage* prepared,
                      Shader::Backend::Bindings& binding,
-                     Shader::PushData& push_data, u32& write_index, u32 copy_records = 0);
-    u32 BoundEldenCopyDestination(const Shader::Info& stage, const PreparedStage* prepared);
+                     Shader::PushData& push_data, u32& write_index, u32 copy_records = 0,
+                     u32 copy_slot = ~0u);
+    u32 BoundEldenCopyDestination(const Shader::Info& stage, const PreparedStage* prepared,
+                                  u32& destination_slot);
     /// `on_helper`: run by the texture binding helper; out-of-date images are not refreshed.
     void BindTextures(const Shader::Info& stage, const PreparedStage* prepared,
                       Shader::Backend::Bindings& binding, u32& write_index, bool& barrier,
