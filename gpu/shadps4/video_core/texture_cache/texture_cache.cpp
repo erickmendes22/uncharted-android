@@ -865,12 +865,14 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     };
     const u64 generation = registry_generation.load(std::memory_order_relaxed);
     const bool elden = BbSettings::Get().elden_ring;
+    const u64 local_epoch = elden ? image_epochs.Get(info.guest_address, info.guest_size, generation)
+                                  : generation;
     // Elden only memoizes unique, non-aliased sampled 2D images. Never accept
     // a stale registry generation, or reuse an overlap/depth/volume result.
     const bool elden_exact = elden && desc.type == BindingType::Texture &&
         info.type == AmdGpu::ImageType::Color2D && !info.props.is_depth &&
         !info.props.has_stencil && !info.props.is_volume && info.size.height > 1 &&
-        EldenPerf::ReuseExact(cached.unique_exact, still_exact(), cached.generation, generation) &&
+        EldenPerf::ReuseExact(cached.unique_exact, still_exact(), cached.generation, local_epoch) &&
         EldenPerf::SameLayout(slot_images[cached.image_id].info, info);
     if ((elden ? elden_exact : (cached.generation == generation || still_exact())) &&
         cached.address == info.guest_address &&
@@ -1001,7 +1003,9 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         .samples = info.num_samples,
         .levels = info.resources.levels,
         .layers = info.resources.layers,
-        .generation = registry_generation.load(std::memory_order_relaxed),
+        .generation = elden ? image_epochs.Get(info.guest_address, info.guest_size,
+                                      registry_generation.load(std::memory_order_relaxed))
+                            : registry_generation.load(std::memory_order_relaxed),
         .image_id = image_id,
         .view_mip = view_mip,
         .view_slice = view_slice,
@@ -1444,7 +1448,9 @@ void TextureCache::RegisterImage(ImageId image_id) {
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered),
                "Trying to register an already registered image");
     image.flags |= ImageFlagBits::Registered;
-    ++registry_generation;
+    const u64 epoch = ++registry_generation;
+    if (BbSettings::Get().elden_ring)
+        image_epochs.Change(image.info.guest_address, image.info.guest_size, epoch);
     total_used_memory += Common::AlignUp(image.info.guest_size, 1024);
     registered_image_bytes += Common::AlignUp(image.info.guest_size, 1024);
     image.lru_id = lru_cache.Insert(image_id, gc_tick);
@@ -1458,7 +1464,9 @@ void TextureCache::UnregisterImage(ImageId image_id) {
     ASSERT_MSG(True(image.flags & ImageFlagBits::Registered),
                "Trying to unregister an already unregistered image");
     image.flags &= ~ImageFlagBits::Registered;
-    ++registry_generation;
+    const u64 epoch = ++registry_generation;
+    if (BbSettings::Get().elden_ring)
+        image_epochs.Change(image.info.guest_address, image.info.guest_size, epoch);
     lru_cache.Free(image.lru_id);
     total_used_memory -= Common::AlignUp(image.info.guest_size, 1024);
     registered_image_bytes -= Common::AlignUp(image.info.guest_size, 1024);

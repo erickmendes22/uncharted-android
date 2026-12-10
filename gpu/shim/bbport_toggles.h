@@ -2,6 +2,7 @@
 // see runtime_memory.c), to find which one changes rendering without restarting.
 #pragma once
 #include <atomic>
+#include <array>
 #include <csetjmp>
 #include <chrono>
 #include <cstdint>
@@ -128,6 +129,26 @@ inline std::atomic<std::uint64_t> arena_requests{0}, arena_bound_bytes{0}, t_spa
     t_bind_resources{0}, t_bind_buffers{0}, t_bind_textures{0},
     find_image_hits{0}, find_image_misses{0}, scatter_ranges{0}, scatter_saved{0},
     scatter_candidates{0}, scatter_eligible{0}, scene_stream_count{0}, scene_stream_size{0}, midframe_flushes{0};
+inline std::atomic<std::uint64_t> desc_decode_hits{0}, desc_decode_misses{0},
+    fault_windows_combined{0}, t_fault_drain{0}, t_fault_buffer{0}, t_fault_texture{0},
+    fault_samples_dropped{0};
+enum class RenderBreak : unsigned { State, Submit, Profile, Transfer, Barrier, Other, Count };
+inline std::array<std::atomic<std::uint64_t>, static_cast<unsigned>(RenderBreak::Count)> render_breaks{};
+struct FaultSample { std::atomic<std::uint64_t> page{0}, count{0}; };
+inline std::array<FaultSample,4096> fault_samples{};
+inline void SampleFault(std::uint64_t addr) {
+    // Fixed-size lock-free sampling: no allocations or logging in the signal handler.
+    static thread_local unsigned seq=0;
+    if ((++seq & 7) != 0) return;
+    const auto page=(addr>>12)+1;
+    auto& slot=fault_samples[(page*0x9e3779b97f4a7c15ull >> 32)%fault_samples.size()];
+    std::uint64_t empty=0;
+    if (slot.page.load(std::memory_order_relaxed)==page ||
+        slot.page.compare_exchange_strong(empty,page,std::memory_order_relaxed))
+        slot.count.fetch_add(1,std::memory_order_relaxed);
+    else
+        fault_samples_dropped.fetch_add(1,std::memory_order_relaxed);
+}
 struct Timer {
     std::atomic<std::uint64_t>& total;
     std::chrono::steady_clock::time_point start =

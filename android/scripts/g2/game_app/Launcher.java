@@ -672,7 +672,7 @@ public class Launcher extends Activity {
         button(helpCard, "Export log", v -> LogExport.pick(this));
         if (eldenRingApp()) {
             button(helpCard, "Export GPU capture", v -> LogExport.pickCapture(this));
-            check(helpCard, "GPU timings (diagnostics)", "elden_gpu_timings", false);
+            check(helpCard, "Full GPU timings (slower diagnostics)", "elden_gpu_timings_full_v34", false);
             check(helpCard, "CPU and submission timings (diagnostics)", "elden_submit_timings", false);
         }
         LinearLayout aboutCard=card(about,appTitle());
@@ -1444,13 +1444,14 @@ public class Launcher extends Activity {
             else env[i]+="-BB_RENDER_RES\n-BB_OUTPUT_RES\n";
             if(upscale>0 && made==null)env[i]+="BB_UPSCALER=none\n";
             if (elden) {
-                env[i] += prefs.getBoolean("elden_gpu_timings", false)
+                env[i] += prefs.getBoolean("elden_gpu_timings_full_v34", false)
                         ? "BB_GPU_PROFILE=1\n" : "BB_GPU_PROFILE=sample\n";
                 env[i] += "BB_IDLE_STATS=1\n";
                 env[i] += "BB_FRAME_STATS=1\nBB_SYNC_STATS=1\n";
                 env[i] += prefs.getBoolean("elden_submit_timings", false)
                         ? "BB_BUFFER_STATS=1\n" : "-BB_BUFFER_STATS\n";
-                env[i] += "BB_MIDFRAME_FLUSH=8\nBB_ADAPTIVE_FLUSH=1,3\nBB_ADAPTIVE_FLUSH_MIN=4\n";
+                // Revert the aggressive mid-frame submissions from 0.1.33.
+                env[i] += "BB_MIDFRAME_FLUSH=0\n-BB_ADAPTIVE_FLUSH\n-BB_ADAPTIVE_FLUSH_MIN\n";
             }
             // U2's aiming autofocus reads a 1x1 render result on the CPU: copied back for U2
             // only, as upstream does (issue #7; it costs elsewhere). More environment overrides.

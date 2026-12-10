@@ -24,6 +24,7 @@
 #include "video_core/multi_level_page_table.h"
 #include "video_core/texture_cache/blit_helper.h"
 #include "video_core/texture_cache/image.h"
+#include "video_core/renderer_vulkan/elden_workload.h"
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/sampler.h"
 #include "video_core/texture_cache/tile_manager.h"
@@ -519,7 +520,8 @@ private:
         int view_slice = -1;
         bool unique_exact = false;
     };
-    std::array<FindImageCacheEntry, 1024> find_image_cache{};
+    std::array<FindImageCacheEntry, 4096> find_image_cache{};
+    EldenWorkload::ImageEpochs image_epochs;
     std::atomic<u64> registry_generation{0};
     std::mutex samplers_mutex;
     std::mutex download_images_mutex;

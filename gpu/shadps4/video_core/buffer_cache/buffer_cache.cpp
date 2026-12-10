@@ -362,7 +362,9 @@ u32 LastGpuUse(VAddr address, u64 size) {
 }
 } // namespace
 
-void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks) {
+static u64 WriteFaultWindow();
+
+void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks, bool write_fault) {
     memory_tracker->InvalidateRegion(device_addr, size, [this, device_addr, size, assume_locks] {
         // bbport: a guest write to a page holding GPU data read that data back first, which
         // waits for the whole GPU queue (U3's Cartagena square: ~70 times a second, 5-20 ms each,
@@ -426,7 +428,7 @@ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_lock
         } else {
             liverpool->SendCommand<true>(std::move(resolve));
         }
-    });
+    }, write_fault ? WriteFaultWindow() : 0);
 }
 
 /// bbport diagnosis: starts the fault history (BB_GPU_CHECKPOINTS=1).
@@ -555,16 +557,18 @@ void BufferCache::SmallGuestCopy(const BbCopy::Item& item) {
     BbCopy::QueueCopy(item);
 }
 
-void BufferCache::ExtendWriteFault(VAddr device_addr) {
+static u64 WriteFaultWindow() {
     static const u64 window = [] {
         const char* env = std::getenv("BB_FAULT_WINDOW");
         const u64 kib = env ? std::strtoull(env, nullptr, 10) : 256;
         return std::bit_ceil(std::clamp<u64>(kib, 4, 1024)) * 1024;
     }();
-    if (window <= TRACKER_BYTES_PER_PAGE || BbToggle::Disabled(BbToggle::FaultWindow)) {
-        return;
-    }
-    memory_tracker->ExtendWriteFault(Common::AlignDown(device_addr, window), window);
+    return window <= TRACKER_BYTES_PER_PAGE || BbToggle::Disabled(BbToggle::FaultWindow) ? 0 : window;
+}
+
+void BufferCache::ExtendWriteFault(VAddr device_addr) {
+    if (const u64 window = WriteFaultWindow())
+        memory_tracker->ExtendWriteFault(Common::AlignDown(device_addr, window), window);
 }
 
 void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool assume_locks) {
