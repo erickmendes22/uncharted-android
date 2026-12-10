@@ -937,33 +937,48 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
 }
 
 ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure_valid) {
-    ImageIds image_ids;
-    ForEachImageInRegion(address, size, [&](ImageId image_id, Image& image) {
-        if (image.info.guest_address != address) {
-            return;
+    if (size == 0 || size > std::numeric_limits<VAddr>::max() - address) {
+        return {};
+    }
+    // Only images that start at the requested address are eligible. They are all
+    // registered on its first page, even when the buffer spans many other pages.
+    const u64 first_page = address >> Traits::PageBits;
+    const u64 extra_pages = ((address + size - 1) >> Traits::PageBits) - first_page;
+    if (extra_pages != 0 && BbSettings::Get().spider_man) {
+        BbStats::spider_alias_pages_skipped.fetch_add(extra_pages, std::memory_order_relaxed);
+    }
+    const auto* images = page_table.find(first_page);
+    if (!images) {
+        return {};
+    }
+    ImageId first;
+    ImageId exact;
+    size_t count = 0;
+    for (const ImageId image_id : *images) {
+        const auto& image = slot_images[image_id];
+        if (image.info.guest_address != address || !image.Overlaps(address, size) ||
+            True(image.flags & ImageFlagBits::Picked) ||
+            (ensure_valid && !image.SafeToDownload())) {
+            continue;
         }
-        if (ensure_valid && !image.SafeToDownload()) {
-            return;
+        if (count++ == 0) {
+            first = image_id;
         }
-        image_ids.push_back(image_id);
-    });
-    if (image_ids.size() == 1) {
+        if (!exact && image.info.guest_size == size) {
+            exact = image_id;
+        }
+    }
+    if (count == 1) {
         // Sometimes image size might not exactly match with requested buffer size
         // If we only found 1 candidate image use it without too many questions.
-        return image_ids.back();
+        return first;
     }
-    if (!image_ids.empty()) {
-        for (s32 i = 0; i < image_ids.size(); ++i) {
-            Image& image = slot_images[image_ids[i]];
-            if (image.info.guest_size == size) {
-                return image_ids[i];
-            }
-        }
+    if (count != 0 && !exact) {
         LOG_WARNING(Render_Vulkan,
                     "Failed to find exact image match for copy addr={:#x}, size={:#x}", address,
                     size);
     }
-    return {};
+    return exact;
 }
 
 ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, ViewMemo* memo,

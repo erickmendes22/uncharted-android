@@ -484,11 +484,12 @@ void ForEachShadowRun(const Shadow& shadow, Fn&& fn) {
     size_t run_begin = 0;
     bool run_owned = false;
     u64 equal_claimed = 0;
+    const bool report = shadow_claim_reports.load(std::memory_order_relaxed) < 20;
     for (size_t i = 0; i < count;) {
         const size_t end = std::min<size_t>(
             count, Common::AlignUp(shadow.start + i + 1, ShadowBlockBytes) - shadow.start);
         const bool owned = std::memcmp(guest + i, shadow.bytes.data() + i, end - i) != 0;
-        if (owned) {
+        if (owned && report) {
             for (size_t k = i; k < end; ++k) {
                 equal_claimed += guest[k] == shadow.bytes[k];
             }
@@ -641,12 +642,9 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     std::vector<std::pair<VAddr, std::vector<u8>>> guest_bytes;
     if (shadow_pages.load(std::memory_order_relaxed)) {
         std::scoped_lock lk{shadow_mutex};
-        for (VAddr page = Common::AlignDown(device_addr, TRACKER_BYTES_PER_PAGE);
-             page < device_addr + size; page += TRACKER_BYTES_PER_PAGE) {
-            const auto it = shadows.find(page);
-            if (it == shadows.end()) {
-                continue;
-            }
+        const auto start = Common::AlignDown(device_addr, TRACKER_BYTES_PER_PAGE);
+        auto it = shadows.lower_bound(start);
+        while (it != shadows.end() && it->first < device_addr + size) {
             for (const auto& shadow : it->second) {
                 const auto* guest = reinterpret_cast<const u8*>(shadow.start);
                 ForEachShadowRun(shadow, [&](size_t begin, size_t end, bool guest_owned) {
@@ -656,7 +654,7 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
                     }
                 });
             }
-            shadows.erase(it);
+            it = shadows.erase(it);
             shadow_pages.fetch_sub(1, std::memory_order_relaxed);
         }
     }
@@ -1200,11 +1198,9 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
             std::scoped_lock lk{shadow_mutex};
             const VAddr end = addr + size;
             VAddr cursor = addr;
-            for (VAddr page = addr; page < end; page += TRACKER_BYTES_PER_PAGE) {
-                const auto it = shadows.find(page);
-                if (it == shadows.end()) {
-                    continue;
-                }
+            const size_t previous_count = shadows.size();
+            auto it = shadows.lower_bound(addr);
+            while (it != shadows.end() && it->first < end) {
                 for (const auto& shadow : it->second) {
                     ForEachShadowRun(shadow, [&](size_t i, size_t j, bool guest_owned) {
                         if (guest_owned) {
@@ -1218,11 +1214,19 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
                         cursor = shadow.start + j;
                     });
                 }
-                shadows.erase(it);
+                it = shadows.erase(it);
                 shadow_pages.fetch_sub(1, std::memory_order_relaxed);
             }
             if (end > cursor) {
                 add_upload(cursor, end - cursor);
+            }
+            if (BbSettings::Get().spider_man) {
+                const u64 page_count = size / TRACKER_BYTES_PER_PAGE;
+                const u64 consumed = previous_count - shadows.size();
+                if (page_count > consumed) {
+                    BbStats::spider_shadow_page_probes_skipped.fetch_add(
+                        page_count - consumed, std::memory_order_relaxed);
+                }
             }
         },
         [&] { src_buffer = UploadCopies(arena, copies, total_size_bytes); });

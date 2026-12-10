@@ -861,6 +861,8 @@ void NotePresentedFrame(bool original, bool generated) {
             u64 detile_flushes_saved = 0;
             u64 upload_ranges_saved = 0;
             u64 texture_sets_retained = 0;
+            u64 alias_pages_skipped = 0;
+            u64 shadow_page_probes_skipped = 0;
             std::array<u64, 2> texture_bind_cpu_ns{};
             std::array<u64, 2> texture_bind_samples{};
             std::array<u64, BbStats::DrawCpuPhaseCount> draw_phase_cpu_ns{};
@@ -921,6 +923,10 @@ void NotePresentedFrame(bool original, bool generated) {
                 BbStats::image_upload_ranges_saved.load(std::memory_order_relaxed);
             current.texture_sets_retained =
                 BbStats::spider_texture_sets_retained.load(std::memory_order_relaxed);
+            current.alias_pages_skipped =
+                BbStats::spider_alias_pages_skipped.load(std::memory_order_relaxed);
+            current.shadow_page_probes_skipped =
+                BbStats::spider_shadow_page_probes_skipped.load(std::memory_order_relaxed);
             for (size_t kind = 0; kind < current.texture_bind_samples.size(); ++kind) {
                 current.texture_bind_cpu_ns[kind] =
                     BbStats::spider_texture_bind_cpu_ns[kind].load(std::memory_order_relaxed);
@@ -1005,6 +1011,15 @@ void NotePresentedFrame(bool original, bool generated) {
                             copy_ms, static_cast<unsigned long long>(copy_samples),
                             double(current.texture_sets_retained - previous.texture_sets_retained) /
                                 frames);
+                if (current.alias_pages_skipped != previous.alias_pages_skipped ||
+                    current.shadow_page_probes_skipped != previous.shadow_page_probes_skipped) {
+                    std::printf("Spider-Man buffer scans: %.1f image-alias pages and %.1f GPU "
+                                "shadow-page lookups skipped/frame\n",
+                                double(current.alias_pages_skipped - previous.alias_pages_skipped) /
+                                    frames,
+                                double(current.shadow_page_probes_skipped -
+                                       previous.shadow_page_probes_skipped) / frames);
+                }
                 if (current.overlap_submits != previous.overlap_submits) {
                     std::printf("Spider-Man readback overlap: %.2f early GPU submissions/frame, "
                                 "%.2f ms/frame CPU submit\n",
