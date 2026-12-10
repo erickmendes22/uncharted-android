@@ -29,6 +29,18 @@ final class SpiderAotEntries {
         0x49, 0x63, 0x14, 0x91, 0x49, 0x89, 0xc0, 0x4c, 0x01, 0xca,
         0x49, 0x0f, 0xc8, 0xff, 0xe2
     };
+    // cmp edx,limit; save the stack canary without changing flags; ja default;
+    // lea rcx,[table]; movsxd rax,[rcx+rax*4]; add rax,rcx; jmp rax.
+    private static final int[] GUARDED_SWITCH = {
+        0x83, 0xfa, -1, 0x49, 0x8b, 0x06, 0x48, 0x89, 0x45, 0xe8,
+        0x0f, 0x87, -1, -1, -1, -1, 0x89, 0xd0, 0x48, 0x8d, 0x0d,
+        -1, -1, -1, -1, 0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xc8, 0xff, 0xe0
+    };
+
+    static final class Scan {
+        final NavigableSet<Long> entries = new TreeSet<>();
+        final List<NavigableSet<Long>> repairs = new ArrayList<>();
+    }
 
     private SpiderAotEntries() {}
 
@@ -51,7 +63,7 @@ final class SpiderAotEntries {
         return result.toString();
     }
 
-    static NavigableSet<Long> forImage(File boot, Iterable<Long> reported) throws IOException {
+    static Scan scan(File boot, Iterable<Long> reported) throws IOException {
         try (FileChannel file = FileChannel.open(boot.toPath(), StandardOpenOption.READ)) {
             long fileSize = file.size();
             if (fileSize < 112 || fileSize > Integer.MAX_VALUE) throw new IOException("Invalid AOT image size");
@@ -62,14 +74,17 @@ final class SpiderAotEntries {
                 throw new IOException("Invalid BBPROBE5 image for AOT");
             int image = (int) (fileSize - imageSize);
             List<Range> ranges = readRanges(bytes, image, imageSize);
-            NavigableSet<Long> entries = new TreeSet<>();
+            Scan scan = new Scan();
             for (long offset : reported)
                 if (ranges.stream().anyMatch(range -> range.executable && range.contains(offset, 1)))
-                    entries.add(offset);
+                    scan.entries.add(offset);
             for (Range range : ranges) {
-                if (range.executable) discoverSwitches(bytes, image, range, ranges, entries);
+                if (!range.executable) continue;
+                discoverSwitches(bytes, image, range, ranges, SWITCH, 9, 19, scan.entries, null);
+                discoverSwitches(bytes, image, range, ranges, GUARDED_SWITCH, 16, 25,
+                        scan.entries, scan.repairs);
             }
-            return entries;
+            return scan;
         }
     }
 
@@ -109,16 +124,20 @@ final class SpiderAotEntries {
     }
 
     private static void discoverSwitches(ByteBuffer bytes, int image, Range code, List<Range> ranges,
-                                         NavigableSet<Long> entries) {
-        int end = image + (int) code.end - SWITCH.length;
+                                         int[] pattern, int branchEnd, int leaEnd,
+                                         NavigableSet<Long> entries, List<NavigableSet<Long>> repairs) {
+        int end = image + (int) code.end - pattern.length;
         for (int at = image + (int) code.start; at <= end; at++) {
-            if ((bytes.get(at) & 0xff) != SWITCH[0] || (bytes.get(at + 1) & 0xff) != SWITCH[1]) continue;
-            if (!matchesSwitch(bytes, at)) continue;
+            if ((bytes.get(at) & 0xff) != pattern[0] || (bytes.get(at + 1) & 0xff) != pattern[1]) continue;
+            if (!matchesSwitch(bytes, at, pattern)) continue;
             long start = (long) at - image;
-            long firstCase = start + SWITCH.length, outOfBounds = start + 9 + bytes.getInt(at + 5);
+            long firstCase = start + pattern.length;
+            long outOfBounds = start + branchEnd + bytes.getInt(at + branchEnd - 4);
             if (outOfBounds < firstCase || !code.contains(outOfBounds, 1)) continue;
-            long table = start + 19 + bytes.getInt(at + 15);
-            int count = Byte.toUnsignedInt(bytes.get(at + 2)) + 1;
+            long table = start + leaEnd + bytes.getInt(at + leaEnd - 4);
+            int bound = Byte.toUnsignedInt(bytes.get(at + 2));
+            if (pattern == GUARDED_SWITCH && bound >= 128) continue; // cmp edx uses a signed imm8
+            int count = bound + 1;
             if (ranges.stream().noneMatch(range -> range.contains(table, 4L * count))) continue;
 
             List<Long> targets = new ArrayList<>();
@@ -127,13 +146,15 @@ final class SpiderAotEntries {
                 if (target < firstCase || target > outOfBounds) break;
                 targets.add(target);
             }
-            if (targets.size() == count) entries.addAll(targets);
+            if (targets.size() != count) continue;
+            entries.addAll(targets);
+            if (repairs != null) repairs.add(new TreeSet<>(targets));
         }
     }
 
-    private static boolean matchesSwitch(ByteBuffer bytes, int at) {
-        for (int i = 2; i < SWITCH.length; i++)
-            if (SWITCH[i] >= 0 && (bytes.get(at + i) & 0xff) != SWITCH[i]) return false;
+    private static boolean matchesSwitch(ByteBuffer bytes, int at, int[] pattern) {
+        for (int i = 2; i < pattern.length; i++)
+            if (pattern[i] >= 0 && (bytes.get(at + i) & 0xff) != pattern[i]) return false;
         return true;
     }
 }
