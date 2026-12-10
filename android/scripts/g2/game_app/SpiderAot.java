@@ -223,8 +223,9 @@ final class SpiderAot {
             new HookPart("render-wake-v1", "0x128d610", "hook 0x128dcd5 7 regs\n");
     private static final HookPart[] STREAM_WAIT = {
         new HookPart("stream-retry-v1", "0x13a79d0", "hook 0x13a7a10 3 regs\n"),
-        new HookPart("stream-progress-v1", "0x13a73a0",
-                     "hook 0x13a746b 4 regs\nhook 0x13a758b 4 regs\n"),
+        new HookPart("stream-progress-v2", "0x13a73a0",
+                     "hook 0x13a73e7 5 regs\nhook 0x13a746b 4 regs\n"
+                         + "hook 0x13a74fc 5 regs\nhook 0x13a758b 4 regs\n"),
         new HookPart("stream-publish-v1", "0x13a7f30",
                      "hook 0x13a8077 3 regs\nhook 0x13a80c8 7 regs\n"),
     };
