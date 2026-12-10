@@ -24,7 +24,7 @@ import java.util.function.Consumer;
 /** Build and cache ARM64 code locally from the exact prepared game and selected patches. */
 final class SpiderAot {
     private static final String FORMAT = "bb-recomp-1.3.0/armv8.2/O2/resume/no-callee-saved/no-tso";
-    private static final String ENTRY_FORMAT = "bounded-switch-entries-v2/maskmov-v2";
+    private static final String ENTRY_FORMAT = "bounded-switch-entries-v2/maskmov-v2/recipe-overlays-v1";
     private static final String[] BUNDLE = {
         "helpers-aarch64.o", "libbbcpu-stub.so", "libm.so", "libclang_rt.builtins-aarch64-android.a"
     };
@@ -58,7 +58,8 @@ final class SpiderAot {
     }
     static boolean available(Context context) { return compiler(context).isFile(); }
 
-    static void compile(Context context, File game, File boot, byte[] patches, Consumer<String> status)
+    static void compile(Context context, File game, File boot, byte[] patches, byte[] baselinePatches,
+                        Consumer<String> status)
             throws Exception {
         if (!available(context)) throw new IOException("ARM64 compiler missing");
         File dir = root(context), cacheKey = new File(dir, "profile.txt"), lib = library(context);
@@ -75,7 +76,8 @@ final class SpiderAot {
             for (int n; (n = input.read(buffer)) != -1;) bootHash.update(buffer, 0, n);
         }
         sha.update(bootHash.digest());
-        String profile = PatchRecipe.hex(sha.digest(patches));
+        String profile = PatchRecipe.hex(sha.digest(baselinePatches));
+        String recipe = PatchRecipe.hex(sha.digest(patches));
         List<String> active = readProfile(cacheKey);
         File misses = profileMissLog(dir, profile);
         NavigableSet<Long> reported = SpiderAotEntries.reported(misses, false);
@@ -90,6 +92,7 @@ final class SpiderAot {
             reported.addAll(old);
         }
         sha.update(ENTRY_FORMAT.getBytes(StandardCharsets.US_ASCII));
+        sha.update(recipe.getBytes(StandardCharsets.US_ASCII));
         String entryKey = PatchRecipe.hex(sha.digest(
                 SpiderAotEntries.compilerEntries(reported).getBytes(StandardCharsets.US_ASCII)));
         List<String> nextProfile = List.of(profile, entryKey);
@@ -97,7 +100,7 @@ final class SpiderAot {
         if (reuse && active.equals(nextProfile)) return;
 
         File selectedBoot = new File(work, "boot-linked.bin");
-        SpiderAotImage.copyForCompiler(boot, patches, selectedBoot);
+        SpiderAotImage.copyForCompiler(boot, baselinePatches, selectedBoot);
         var scan = SpiderAotEntries.scan(selectedBoot, reported);
         NavigableSet<Long> discovered = scan.entries;
         for (String name : BUNDLE) {
@@ -151,6 +154,24 @@ final class SpiderAot {
                         StandardCopyOption.REPLACE_EXISTING);
             }
             compileMaskMovRepairs(context, game, selectedBoot, bundle, work, repairs, lib, status);
+            if (!Arrays.equals(baselinePatches, patches)) {
+                File patchedBoot = new File(work, "patched-boot-linked.bin");
+                try {
+                    SpiderAotImage.copyForCompiler(boot, patches, patchedBoot);
+                    var changed = SpiderAotUnits.changedFunctions(lib, selectedBoot, patchedBoot,
+                            baselinePatches, patches);
+                    File entries = new File(work, "recipe-entries.txt");
+                    Files.writeString(entries.toPath(), SpiderAotEntries.compilerEntries(
+                            SpiderAotEntries.scan(patchedBoot, reported).entries), StandardCharsets.US_ASCII);
+                    for (long address : changed) {
+                        compileRepair(context, game, patchedBoot, bundle, work, repairs, entries,
+                                address, List.of(address),
+                                "recipe-" + Long.toHexString(address) + "-" + recipe, status);
+                    }
+                } finally {
+                    Files.deleteIfExists(patchedBoot.toPath());
+                }
+            }
             Files.write(nextKey.toPath(), nextProfile, StandardCharsets.US_ASCII);
             Files.move(nextKey.toPath(), cacheKey.toPath(), StandardCopyOption.ATOMIC_MOVE,
                     StandardCopyOption.REPLACE_EXISTING);
@@ -162,7 +183,7 @@ final class SpiderAot {
     private static void compileMaskMovRepairs(Context context, File game, File boot, File bundle,
                                                File work, File repairs, File library, Consumer<String> status)
             throws IOException, InterruptedException {
-        for (var entry : SpiderAotMaskMov.catalogs(library, boot).entrySet()) {
+        for (var entry : SpiderAotUnits.catalogs(library, boot).entrySet()) {
             String address = Long.toHexString(entry.getKey());
             File installed = new File(repairs, "part-maskmov-v2-" + address + ".so");
             if (isArm64Library(installed)) continue;

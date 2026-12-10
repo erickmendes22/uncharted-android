@@ -891,6 +891,9 @@ int runtime_memory_write_backing(uintptr_t address, const void *data, uint64_t s
 typedef struct { uint64_t generation; uintptr_t start, end; int kind; } CachedRegion;
 static __thread CachedRegion region_cache[8];
 static __thread unsigned region_cache_next;
+/* Buffer descriptors often cross VMA boundaries inside one mapped guest allocation.
+ * Keep this separate from region_cache, whose entries preserve the true VMA bounds. */
+static __thread CachedRegion mapped_span;
 static const CachedRegion *cached_region(uintptr_t address) {
     uint64_t generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
     if (generation & 1) return NULL;
@@ -908,14 +911,24 @@ static void cache_region(size_t i) {
 }
 /* Mapped length from address, up to size, across adjacent mappings. */
 uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
-    const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
+    const int cached=!(runtime_disabled_optimizations & 1);
+    const CachedRegion *c=cached ? cached_region(address) : NULL;
     if (c && c->kind!=KIND_RESERVED && size<=c->end-address) return size;
+    if (cached && mapped_span.start<=address && address<mapped_span.end &&
+        size<=mapped_span.end-address &&
+        mapped_span.generation==__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE)) return size;
     read_lock();
-    { size_t i=vma_index(address); if (i<vma_count && vmas[i].start<=address) cache_region(i); }
+    const size_t first=vma_index(address);
+    if (cached && first<vma_count && vmas[first].start<=address) cache_region(first);
     uint64_t length=0;
-    for (size_t i=vma_index(address); i<vma_count && length<size; ++i) {
+    for (size_t i=first; i<vma_count && length<size; ++i) {
         if (vmas[i].start>address+length || vmas[i].kind==KIND_RESERVED) break;
         length=vmas[i].end-address;
+    }
+    if (cached && length && address+length>vmas[first].end) {
+        const uint64_t generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
+        if (!(generation & 1))
+            mapped_span=(CachedRegion){generation,vmas[first].start,address+length,KIND_DIRECT};
     }
     read_unlock();
     return length<size ? length : size;
@@ -952,12 +965,7 @@ void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int 
 }
 /* Host view of a guest range, for the GPU backend: the range must be mapped. */
 int runtime_memory_is_mapped(uintptr_t address, uint64_t size) {
-    const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
-    if (c && c->kind!=KIND_RESERVED && size<=c->end-address) return 1;
-    read_lock();
-    int result=covered(address,address+size,0);
-    read_unlock();
-    return result;
+    return runtime_memory_clamp(address,size)==size;
 }
 /* g2-arm64: how many host_protect calls so far (the Memory line prints the rate). */
 size_t runtime_memory_protect_count(void) { return protects; }

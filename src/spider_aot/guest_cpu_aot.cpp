@@ -385,6 +385,7 @@ struct AotPart {
     GranRec function;
     const UnitEntry* units;
     std::vector<std::pair<uint64_t,MaskMov>> maskmov;
+    bool replaces_dirty;
     bool invalidated = false;
 };
 std::vector<AotPart> parts;
@@ -395,11 +396,11 @@ struct MaskMovResume {
 };
 thread_local MaskMovResume* maskmov_resume;
 
-bool PartEntry(GuestState* s,uint64_t target,bool maskmov_only=false) {
+bool PartEntry(GuestState* s,uint64_t target,bool dirty_only=false) {
     for (const auto& part : parts) {
         uint64_t offset=target-E.base;
         if (offset < part.function.start || offset >= part.function.end) continue;
-        if ((maskmov_only && part.maskmov.empty()) || __atomic_load_n(&part.invalidated, __ATOMIC_ACQUIRE)) continue;
+        if ((dirty_only && !part.replaces_dirty) || __atomic_load_n(&part.invalidated, __ATOMIC_ACQUIRE)) continue;
         const auto* first=part.units+part.function.first;
         const auto* last=first+part.function.count;
         MaskMovResume resume{part,s};
@@ -860,7 +861,7 @@ uint64_t MaskMovUnitHash(uint64_t lo, uint64_t hi, const AotPart& part) {
     return Fnv(code.data(),code.size());
 }
 
-bool CheckPart(void* so,AotPart* result,bool maskmov) {
+bool CheckPart(void* so,AotPart* result,bool maskmov,bool recipe) {
     const auto* abi=static_cast<const uint32_t*>(dlsym(so,"bbr_abi_version"));
     const auto* flags=static_cast<const uint64_t*>(dlsym(so,"bbr_abi_flags"));
     const auto* hash=static_cast<const uint64_t*>(dlsym(so,"bbr_image_hash"));
@@ -874,11 +875,12 @@ bool CheckPart(void* so,AotPart* result,bool maskmov) {
     const auto* functions=static_cast<const uint64_t*>(dlsym(so,"bbr_func_count"));
     const auto* granular=static_cast<const uint8_t*>(dlsym(so,"bbr_func_granular"));
     if (!abi || *abi!=BbrAbiVersion || !flags || (*flags&19)!=19 ||
-        !hash || (!maskmov && *hash!=E.image_hash) || !base || !count || !units || !ends || !hashes || !dirty ||
+        !hash || (!maskmov && !recipe && *hash!=E.image_hash) ||
+        !base || !count || !units || !ends || !hashes || !dirty ||
         !function || !functions || *functions!=1 || !granular || !*granular ||
         function->start>=function->end || function->end>E.size || !function->count ||
         function->first!=0 || function->count!=*count) return false;
-    AotPart part{*function,units,{},false};
+    AotPart part{*function,units,{},maskmov || recipe,false};
     if (maskmov && !ReadMaskMovSites(so,part)) return false;
     for (uint64_t i=0; i<*count; ++i) {
         const uint64_t lo=units[i].vaddr, hi=ends[i];
@@ -909,7 +911,8 @@ void LoadParts() {
         void* so=dlopen(path.c_str(),RTLD_NOW|RTLD_LOCAL);
         AotPart part{};
         const bool maskmov = name.starts_with("part-maskmov-");
-        if (!so || !CheckPart(so,&part,maskmov)) {
+        const bool recipe = name.starts_with("part-recipe-");
+        if (!so || !CheckPart(so,&part,maskmov,recipe)) {
             std::fprintf(stderr,"AOT: ignored incompatible repair %s\n",name.c_str());
             if (so) dlclose(so);
             continue;

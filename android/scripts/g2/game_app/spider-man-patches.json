@@ -131,6 +131,249 @@
           "edits": [
             {
               "offset": 0,
+              "bytes": "c5fa1005d7ee7702"
+            }
+          ]
+        },
+        {
+          "address": "0x49060f",
+          "length": 8,
+          "sha256": "3d5b82e013fe21e974073317f2c9682bbf106fbf4322a8a9872edf1a5971f0af",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "c5fa1005a5ee7702"
+            }
+          ]
+        },
+        {
+          "address": "0x490641",
+          "length": 8,
+          "sha256": "9052a824666686ab44ccbc5d4e717c95180024d0dac7e5e471b9f9e10ee967a5",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "c5fa100573ee7702"
+            }
+          ]
+        },
+        {
+          "address": "0x4905f2",
+          "length": 8,
+          "sha256": "be7c07d8481ad3ea9643f74dc8e2c3335228d59e004bddcdca80fec3e8c3a52b",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "c5fa59056ea19102"
+            }
+          ]
+        },
+        {
+          "address": "0x490624",
+          "length": 8,
+          "sha256": "f02380bcd89d4ee9fdcb5e8c64d0ae0319421d3bc0460f2a18188264e8e644eb",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "c5fa59053ca19102"
+            }
+          ]
+        },
+        {
+          "address": "0x490656",
+          "length": 8,
+          "sha256": "91ada71c2f39c32d326ba7eb5ba258ca4c4a8ab250f76fbb28a8cc52e57c02cf",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "c5fa59050aa19102"
+            }
+          ]
+        },
+        {
+          "address": "0x48f6c9",
+          "length": 34,
+          "sha256": "e8192a2a36765341833b3fd5ee24001b78e8794639c4891eb985f3d822b0767c",
+          "edits": [
+            {
+              "offset": 2,
+              "bytes": "0000803e0000803e"
+            },
+            {
+              "offset": 30,
+              "bytes": "0000803e"
+            }
+          ]
+        },
+        {
+          "address": "0x490515",
+          "length": 25,
+          "sha256": "9b54ee985136304953c8538bf4647bd2ead083178115d339304712414c292d9e",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "c5fa10059fef7702"
+            },
+            {
+              "offset": 10,
+              "bytes": "0000803e0000803e"
+            }
+          ]
+        },
+        {
+          "address": "0x48ef86",
+          "length": 5,
+          "sha256": "d3be37413470e2c81bc189fc1504e0819a9df06d7af44dea977fa89e19bc0398",
+          "edits": [
+            {
+              "offset": 1,
+              "bytes": "06000000"
+            }
+          ]
+        },
+        {
+          "address": "0x48efaa",
+          "length": 5,
+          "sha256": "3540e93e4362d43ea29cacf921cefaaa5d638fafa3af6f01e10f5d5ddb5bf603",
+          "edits": [
+            {
+              "offset": 1,
+              "bytes": "06000000"
+            }
+          ]
+        },
+        {
+          "address": "0x490f5b",
+          "length": 5,
+          "sha256": "d3be37413470e2c81bc189fc1504e0819a9df06d7af44dea977fa89e19bc0398",
+          "edits": [
+            {
+              "offset": 1,
+              "bytes": "06000000"
+            }
+          ]
+        },
+        {
+          "address": "0x490f75",
+          "length": 5,
+          "sha256": "3540e93e4362d43ea29cacf921cefaaa5d638fafa3af6f01e10f5d5ddb5bf603",
+          "edits": [
+            {
+              "offset": 1,
+              "bytes": "06000000"
+            }
+          ]
+        },
+        {
+          "address": "0x491a8b",
+          "length": 6,
+          "sha256": "977d93267b16eb1ad5bd9783a0b1f9c76fdb529ecc2e2472f43fc52780b90155",
+          "edits": [
+            {
+              "offset": 2,
+              "bytes": "06000000"
+            }
+          ]
+        },
+        {
+          "address": "0x491aa8",
+          "length": 5,
+          "sha256": "3540e93e4362d43ea29cacf921cefaaa5d638fafa3af6f01e10f5d5ddb5bf603",
+          "edits": [
+            {
+              "offset": 1,
+              "bytes": "06000000"
+            }
+          ]
+        },
+        {
+          "address": "0x491b24",
+          "length": 5,
+          "sha256": "d3be37413470e2c81bc189fc1504e0819a9df06d7af44dea977fa89e19bc0398",
+          "edits": [
+            {
+              "offset": 1,
+              "bytes": "06000000"
+            }
+          ]
+        },
+        {
+          "address": "0x491b3d",
+          "length": 5,
+          "sha256": "3540e93e4362d43ea29cacf921cefaaa5d638fafa3af6f01e10f5d5ddb5bf603",
+          "edits": [
+            {
+              "offset": 1,
+              "bytes": "06000000"
+            }
+          ]
+        },
+        {
+          "address": "0x492d60",
+          "length": 5,
+          "sha256": "d3be37413470e2c81bc189fc1504e0819a9df06d7af44dea977fa89e19bc0398",
+          "edits": [
+            {
+              "offset": 1,
+              "bytes": "06000000"
+            }
+          ]
+        },
+        {
+          "address": "0x492d79",
+          "length": 5,
+          "sha256": "3540e93e4362d43ea29cacf921cefaaa5d638fafa3af6f01e10f5d5ddb5bf603",
+          "edits": [
+            {
+              "offset": 1,
+              "bytes": "06000000"
+            }
+          ]
+        },
+        {
+          "address": "0x460284",
+          "length": 10,
+          "sha256": "c1b28f9ab7d4bfea0753a37e0b4184039b84aabef0bc27daaabe1eebf9c698fd",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "4139c4440f43e041d1ec"
+            }
+          ]
+        },
+        {
+          "address": "0x461eb9",
+          "length": 8,
+          "sha256": "3ed11b96c0e74d99cf22df2c997442fc74779c8e034933a67f7c44c88afac11a",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "39c10f43c8d1e990"
+            }
+          ]
+        },
+        {
+          "address": "0x2c0f4bc",
+          "length": 4,
+          "sha256": "75e253f50979177eba47b2d0805ad36038789108924514d2a761a70de057d16f",
+          "edits": []
+        },
+        {
+          "address": "0x2daa768",
+          "length": 4,
+          "sha256": "48d80cf1e5f92c5011698b07ad46af99eb7506f6b8ff0cfc73e648dfc3651738",
+          "edits": []
+        }
+      ],
+      "note": "Limits moving ambient cars to six, reduces district density, and halves the dynamic parked-car budget after the built-in cap.",
+      "aotBaselineWrites": [
+        {
+          "address": "0x4905dd",
+          "length": 8,
+          "sha256": "0657e4b66f3046571233946054450c92b7baa976c2d78961a0d2338138c3c469",
+          "edits": [
+            {
+              "offset": 0,
               "bytes": "c5fa10055bfa7502"
             }
           ]
@@ -330,13 +573,115 @@
             }
           ]
         }
-      ],
-      "note": "Lowers district density and caps moving ambient traffic at 10 active vehicles. Traffic settings can lower this further."
+      ]
     },
     {
       "id": "pedestrians",
       "label": "Reduce ambient pedestrians",
       "writes": [
+        {
+          "address": "0x4ab6f0",
+          "length": 8,
+          "sha256": "c8e491951a7febca3e3105ffb08987f496dea60b5e82d7f4740748201fd8a8a3",
+          "edits": [
+            {
+              "offset": 4,
+              "bytes": "a88c7402"
+            }
+          ]
+        },
+        {
+          "address": "0x4ab721",
+          "length": 8,
+          "sha256": "4148cc89fe4036b112ca42073188a409231fe17191c8667726f473c2a48947d1",
+          "edits": [
+            {
+              "offset": 4,
+              "bytes": "17aa7402"
+            }
+          ]
+        },
+        {
+          "address": "0x4d5329",
+          "length": 24,
+          "sha256": "554bde8fceebf681e8fb4e28550c69df58b9de3aafae0449bd642c5f38ba7ada",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "c4c17a2ac5c5fa5905de7f8c04c5fa2cc0d1f89090909090"
+            }
+          ]
+        },
+        {
+          "address": "0x2da4e40",
+          "length": 12,
+          "sha256": "aff662a1de98a4cdf1876a465993880bff0bd272cd790c05ebf8a79745bd1ea3",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "600000001800000008000000"
+            }
+          ]
+        },
+        {
+          "address": "0x2da4e50",
+          "length": 12,
+          "sha256": "aff662a1de98a4cdf1876a465993880bff0bd272cd790c05ebf8a79745bd1ea3",
+          "edits": [
+            {
+              "offset": 0,
+              "bytes": "600000001800000008000000"
+            }
+          ]
+        },
+        {
+          "address": "0x15a965f",
+          "length": 6,
+          "sha256": "06e8ee6902cfb7432e14f0d525dbedd25babd216e385a11c1002e7df4c005b0b",
+          "edits": [
+            {
+              "offset": 2,
+              "bytes": "60000000"
+            }
+          ]
+        },
+        {
+          "address": "0x15a966b",
+          "length": 7,
+          "sha256": "8f013c6c71386aac0809d90ce4bc52c884a7b193f4709cd868541df378bd6a98",
+          "edits": [
+            {
+              "offset": 3,
+              "bytes": "18000000"
+            }
+          ]
+        },
+        {
+          "address": "0x15a9678",
+          "length": 7,
+          "sha256": "0ad7f335383e93714d7f07d640d9b45d1ed579cb432aa36c4549f8199385b6c8",
+          "edits": [
+            {
+              "offset": 3,
+              "bytes": "08000000"
+            }
+          ]
+        },
+        {
+          "address": "0x2bf43a0",
+          "length": 4,
+          "sha256": "4f4b9b7d8b86633e2824e2f439819357b0cd010ab410ea1a691b12c5f94e91e0",
+          "edits": []
+        },
+        {
+          "address": "0x2bf6140",
+          "length": 4,
+          "sha256": "b4aca42ecf5564cfe99159477eca089c5e6fab949131340c16c3b71eb637c630",
+          "edits": []
+        }
+      ],
+      "note": "Keeps the original spawn probability and applies a 25% scale; lowers placed, promoted and dynamic ambient budgets and their reset values.",
+      "aotBaselineWrites": [
         {
           "address": "0x4ab6e3",
           "length": 13,
@@ -425,8 +770,7 @@
             }
           ]
         }
-      ],
-      "note": "Reduces procedural spawns and lowers the default budgets for placed and walking ambient pedestrians."
+      ]
     },
     {
       "id": "fps60",
