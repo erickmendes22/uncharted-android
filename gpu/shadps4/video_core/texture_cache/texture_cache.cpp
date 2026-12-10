@@ -113,8 +113,72 @@ static void RecordImageDownload(Vulkan::Runtime& runtime, Image& image,
     runtime.DownloadImage(&image, download.buffer, std::span{&copy, 1});
 }
 
+void TextureCache::QueueExposureReadback(ImageId image_id) {
+    const auto& info = slot_images[image_id].info;
+    if (!info.guest_address || info.pixel_format != vk::Format::eR32G32Sfloat ||
+        info.type != AmdGpu::ImageType::Color2D || info.size != Extent3D{1, 1, 1} ||
+        info.resources != SubresourceExtent{} || info.num_samples != 1 ||
+        info.guest_size < sizeof(float) * 2 ||
+        (info.props.is_tiled && info.array_mode != AmdGpu::ArrayMode::Array1DTiledThin1)) {
+        return;
+    }
+    std::scoped_lock lock{download_images_mutex};
+    download_images.erase(image_id);
+    tiny_download_images.erase(image_id);
+    exposure_downloads.insert(image_id);
+}
+
+void TextureCache::DownloadExposureSamples() {
+    if (exposure_downloads.empty()) {
+        return;
+    }
+    constexpr u64 stride = 16;
+    using Exposure = std::array<float, 2>;
+    const auto staging = runtime.GetStagingPool().Request(
+        exposure_downloads.size() * stride, MemoryType::HostCached, stride);
+    std::vector<VAddr> addresses;
+    addresses.reserve(exposure_downloads.size());
+    for (const auto id : exposure_downloads) {
+        auto& image = slot_images[id];
+        if (!image.SafeToDownload()) {
+            continue;
+        }
+        const vk::BufferImageCopy copy{
+            .bufferOffset = staging.offset + addresses.size() * stride,
+            .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+            .imageExtent = {1, 1, 1},
+        };
+        runtime.DownloadImage(&image, staging.buffer, std::span{&copy, 1});
+        addresses.push_back(image.info.guest_address);
+    }
+    exposure_downloads.clear();
+    if (addresses.empty()) {
+        return;
+    }
+
+    // This function runs before the EOP label is published. Wait once for all selected texels,
+    // and copy only their eight bytes. The pitch padding is not part of the result.
+    scheduler.Finish();
+    staging.Invalidate();
+    auto* memory = Core::Memory::Instance();
+    static unsigned reported = 0;
+    for (size_t i = 0; i < addresses.size(); ++i) {
+        Exposure value;
+        std::memcpy(value.data(), staging.mapped + i * stride, sizeof(value));
+        const bool published = memory->TryWriteBacking(
+            std::bit_cast<void*>(addresses[i]), value.data(), sizeof(value));
+        if (reported < 8) {
+            ++reported;
+            std::printf("Elden exposure readback: addr=%#llx, RG32F=(%g, %g), published=%d\n",
+                        static_cast<unsigned long long>(addresses[i]), value[0], value[1],
+                        published);
+        }
+    }
+}
+
 void TextureCache::ProcessDownloadImages() {
     std::unique_lock lk{download_images_mutex};
+    DownloadExposureSamples();
     if (BbSettings::Get().spider_man && !download_images.empty()) {
         // One staging block and GPU wait per group. Hold publication until the fence completes.
         constexpr u64 alignment = 16;
@@ -1700,6 +1764,7 @@ void TextureCache::DeleteImage(ImageId image_id) {
             download_images.erase(image_id);
         }
         tiny_download_images.erase(image_id);
+        exposure_downloads.erase(image_id);
     }
 
     // g2-arm64 experiment (BB_NO_FREE_IMAGES=1): the Vulkan images of deleted cache entries are
