@@ -2,6 +2,7 @@
  *   <user>/savedata/<user id>/<title id>/<dir name>/        files the game writes
  *   <user>/savedata/<user id>/<title id>/<dir name>.sce_sys/ param.bin, icon0.png
  *   <user>/savedata/<user id>/<title id>.memory/memory.dat  SaveDataMemory
+ *   <user>/savedata/<user id>/<title id>.backup/<dir name>/ data and metadata snapshots
  * A mounted directory appears to the guest as /savedata0../savedata15.
  * Metadata lives beside the directory so the guest's own files are untouched. */
 #define _GNU_SOURCE
@@ -21,6 +22,7 @@
 
 #define ERR_PARAMETER ((int32_t)0x809F0000)
 #define ERR_NOT_INITIALIZED ((int32_t)0x809F0001)
+#define ERR_BUSY ((int32_t)0x809F0003)
 #define ERR_NOT_MOUNTED ((int32_t)0x809F0004)
 #define ERR_EXISTS ((int32_t)0x809F0007)
 #define ERR_NOT_FOUND ((int32_t)0x809F0008)
@@ -56,11 +58,20 @@ typedef struct { int32_t user; int32_t pad; const TitleId *title; const DirName 
 typedef struct { uint64_t blocks, free_blocks; uint8_t reserved[32]; } SearchInfo;
 typedef struct { uint32_t hits; int32_t pad; DirName *names; uint32_t names_capacity, set_count;
                  Param *params; SearchInfo *infos; uint8_t reserved[12]; int32_t pad2; } SearchResult;
-typedef struct { const void *buffer; uint64_t buffer_size, data_size; uint8_t reserved[32]; } Icon;
+typedef struct { void *buffer; uint64_t buffer_size, data_size; uint8_t reserved[32]; } Icon;
+typedef struct {
+    int32_t user, pad; const TitleId *title; const DirName *dir;
+    Param *param; Icon *icon; uint8_t reserved[32];
+} CheckBackup;
+typedef struct {
+    int32_t user, pad; const TitleId *title; const DirName *dir;
+    const void *fingerprint; uint32_t unused; uint8_t reserved[32]; int32_t pad2;
+} RestoreBackup;
 _Static_assert(sizeof(Param)==1328,"OrbisSaveDataParam layout");
 _Static_assert(sizeof(Mount1)==80 && sizeof(Mount2)==64,"OrbisSaveDataMount layouts");
 _Static_assert(sizeof(MountResult)==64,"OrbisSaveDataMountResult layout");
 _Static_assert(sizeof(SearchCond)==64 && sizeof(SearchResult)==56,"dir name search layouts");
+_Static_assert(sizeof(CheckBackup)==72 && sizeof(RestoreBackup)==72,"backup request layouts");
 
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static int initialized;
@@ -68,6 +79,7 @@ static char title_id[16]="UNKNOWN";
 static struct { int used; char host[700], meta[700]; } slots[SLOTS];
 static char memory_path[720];
 static uint64_t memory_size;
+static float backup_progress;
 static size_t mounts_done, memory_writes;
 
 /* Bloodborne "sound hack" (rainvmaker, from the Diegolix29 shadPS4 fork): the game data
@@ -126,7 +138,7 @@ static void write_param(const char *meta, const Param *p) {
     if (f) { Param copy=*p; copy.mtime=time(NULL); fwrite(&copy,sizeof(copy),1,f); fclose(f); }
 }
 static int read_param(const char *meta, Param *p) {
-    char path[700]; snprintf(path,sizeof(path),"%s/param.bin",meta);
+    char path[760]; snprintf(path,sizeof(path),"%s/param.bin",meta);
     memset(p,0,sizeof(*p));
     FILE *f=fopen(path,"rb");
     if (!f) return -1;
@@ -144,6 +156,153 @@ static int remove_entry(const char *path, const struct stat *st, int flag, struc
 static void remove_tree(const char *path) { nftw(path,remove_entry,16,FTW_DEPTH|FTW_PHYS); }
 #endif
 
+static int copy_file(const char *source, const char *target) {
+    FILE *in=fopen(source,"rb");
+    if (!in) return -1;
+    FILE *out=fopen(target,"wb");
+    int result=out ? 0 : -1;
+    if (out) {
+        unsigned char buffer[16384];
+        size_t size;
+        while ((size=fread(buffer,1,sizeof(buffer),in))>0) {
+            if (fwrite(buffer,1,size,out)!=size) { result=-1; break; }
+        }
+        if (ferror(in) || fflush(out) || fsync(fileno(out))) result=-1;
+        if (fclose(out)) result=-1;
+    }
+    fclose(in);
+    return result;
+}
+
+static int copy_tree(const char *source, const char *target, int optional) {
+    struct stat st;
+#ifdef _WIN32
+    if (stat(source,&st))
+#else
+    if (lstat(source,&st))
+#endif
+        return optional && errno==ENOENT ? mkdir(target,0755) : -1;
+    if (S_ISREG(st.st_mode)) return copy_file(source,target);
+    if (!S_ISDIR(st.st_mode) || mkdir(target,0755)) return -1;
+    DIR *dir=opendir(source);
+    if (!dir) return -1;
+    int result=0;
+    for (;;) {
+        errno=0;
+        struct dirent *entry=readdir(dir);
+        if (!entry) { result=errno ? -1 : 0; break; }
+        if (!strcmp(entry->d_name,".") || !strcmp(entry->d_name,"..")) continue;
+        char from[1024], to[1024];
+        if (snprintf(from,sizeof(from),"%s/%s",source,entry->d_name)>=(int)sizeof(from) ||
+            snprintf(to,sizeof(to),"%s/%s",target,entry->d_name)>=(int)sizeof(to) ||
+            copy_tree(from,to,0)) { result=-1; break; }
+    }
+    closedir(dir);
+    return result;
+}
+
+/* The caller holds the save lock through each rename and copy. */
+static void backup_paths(const char *host, char path[700], char previous[720]) {
+    const char *name=strrchr(host,'/');
+    snprintf(path,700,"%.*s.backup%s",(int)(name-host),host,name);
+    snprintf(previous,720,"%.*s.backup/.%s.previous",(int)(name-host),host,name+1);
+}
+static int move_existing(const char *source, const char *target) {
+    if (!rename(source,target)) return 1;
+    return errno==ENOENT ? 0 : -1;
+}
+static int publish_backup(const char *host, const char *meta) {
+    char path[700], stage[720], previous[720], data[740], metadata[740];
+    backup_paths(host,path,previous);
+    const char *name=strrchr(path,'/');
+    char parent[700];
+    snprintf(parent,sizeof(parent),"%.*s",(int)(name-path),path);
+    snprintf(stage,sizeof(stage),"%s/.%s.pending",parent,name+1);
+    snprintf(data,sizeof(data),"%s/data",stage);
+    snprintf(metadata,sizeof(metadata),"%s/meta",stage);
+    if (make_dirs(parent)) return -1;
+    remove_tree(stage);
+    int result=-1;
+    if (mkdir(stage,0755) || copy_tree(host,data,0) || copy_tree(meta,metadata,1)) goto done;
+
+    // Preserve the last complete snapshot until the new one is in place.
+    struct stat st;
+    if (!stat(path,&st)) remove_tree(previous);
+    int moved=move_existing(path,previous);
+    if (moved<0) goto done;
+    if (rename(stage,path)) {
+        if (moved) rename(previous,path);
+        goto done;
+    }
+    remove_tree(previous);
+    result=0;
+done:
+    remove_tree(stage);
+    return result;
+}
+
+static int32_t locate_backup(int32_t user, const TitleId *title, const DirName *dir,
+                             char host[640], char meta[680], char path[720]) {
+    if (user<0) return ERR_INVALID_USER;
+    if (!dir || !valid_name(dir->data,sizeof(dir->data)) ||
+        (title && !valid_name(title->data,sizeof(title->data)))) return ERR_PARAMETER;
+    char base[600];
+    root(user,title ? title->data : NULL,base,sizeof(base));
+    snprintf(host,640,"%s/%s",base,dir->data);
+    snprintf(meta,680,"%s/%s.sce_sys",base,dir->data);
+    for (int i=0;i<SLOTS;++i)
+        if (slots[i].used && !strcmp(slots[i].host,host)) return ERR_BUSY;
+    char current[700], previous[720];
+    backup_paths(host,current,previous);
+    struct stat st;
+    snprintf(path,720,"%s",current);
+    if (stat(path,&st)) {
+        if (errno!=ENOENT) return ERR_INTERNAL;
+        snprintf(path,720,"%s",previous);
+        if (stat(path,&st)) return errno==ENOENT ? ERR_NOT_FOUND : ERR_INTERNAL;
+    }
+    return S_ISDIR(st.st_mode) ? 0 : ERR_INTERNAL;
+}
+
+static int restore_backup(const char *path, const char *host, const char *meta) {
+    char data[740], metadata[740], staged_data[660], staged_meta[700], old_data[660], old_meta[700];
+    const char *name=strrchr(host,'/');
+    int base_len=(int)(name-host);
+    snprintf(data,sizeof(data),"%s/data",path);
+    snprintf(metadata,sizeof(metadata),"%s/meta",path);
+    snprintf(staged_data,sizeof(staged_data),"%.*s/.%s.restore-data",base_len,host,name+1);
+    snprintf(staged_meta,sizeof(staged_meta),"%.*s/.%s.restore-meta",base_len,host,name+1);
+    snprintf(old_data,sizeof(old_data),"%.*s/.%s.old-data",base_len,host,name+1);
+    snprintf(old_meta,sizeof(old_meta),"%.*s/.%s.old-meta",base_len,host,name+1);
+    // Stage both copies before moving any live data. The snapshot remains available for retries.
+    remove_tree(staged_data);
+    remove_tree(staged_meta);
+    int result=-1;
+    if (copy_tree(data,staged_data,0) || copy_tree(metadata,staged_meta,0)) goto done;
+    struct stat st;
+    if (!stat(host,&st)) remove_tree(old_data);
+    if (!stat(meta,&st)) remove_tree(old_meta);
+    int moved_data=move_existing(host,old_data);
+    if (moved_data<0) goto done;
+    int moved_meta=move_existing(meta,old_meta);
+    if (moved_meta<0 || rename(staged_meta,meta)) goto rollback;
+    if (rename(staged_data,host)) {
+        remove_tree(meta);
+        goto rollback;
+    }
+    remove_tree(old_data);
+    remove_tree(old_meta);
+    result=0;
+    goto done;
+rollback:
+    if (moved_data) rename(old_data,host);
+    if (moved_meta>0) rename(old_meta,meta);
+done:
+    remove_tree(staged_data);
+    remove_tree(staged_meta);
+    return result;
+}
+
 static ABI int32_t save_initialize(const void *param) { (void)param; initialized=1; return 0; }
 static ABI int32_t save_terminate(void) {
     if (!initialized) return ERR_NOT_INITIALIZED;
@@ -157,11 +316,11 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32
     root(user,title,base,sizeof(base));
     snprintf(host,sizeof(host),"%s/%s",base,dir->data);
     snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,dir->data);
+    pthread_mutex_lock(&lock);
     struct stat st;
     int exists=!stat(host,&st) && S_ISDIR(st.st_mode);
-    if ((mode & MODE_CREATE) && exists) return ERR_EXISTS;
-    if (!(mode & (MODE_CREATE|MODE_CREATE2)) && !exists) return ERR_NOT_FOUND;
-    pthread_mutex_lock(&lock);
+    if ((mode & MODE_CREATE) && exists) { pthread_mutex_unlock(&lock); return ERR_EXISTS; }
+    if (!(mode & (MODE_CREATE|MODE_CREATE2)) && !exists) { pthread_mutex_unlock(&lock); return ERR_NOT_FOUND; }
     int slot=-1;
     for (int i=0;i<SLOTS;++i) {
         if (slots[i].used && !strcmp(slots[i].host,host)) { pthread_mutex_unlock(&lock); return ERR_BAD_MOUNTED; }
@@ -194,17 +353,88 @@ static ABI int32_t save_mount2(const Mount2 *m, MountResult *result) {
     return mount(m->user,NULL,m->dir,m->mode,result);
 }
 static int slot_of(const MountPoint *point) {
-    if (!point || strncmp(point->data,"/savedata",9)) return -1;
-    int slot=atoi(point->data+9);
-    return slot>=0 && slot<SLOTS && slots[slot].used ? slot : -1;
+    if (!point) return -1;
+    for (int i=0;i<SLOTS;++i) {
+        if (!slots[i].used) continue;
+        char path[16];
+        snprintf(path,sizeof(path),"/savedata%d",i);
+        if (!strncmp(point->data,path,sizeof(point->data))) return i;
+    }
+    return -1;
 }
-static ABI int32_t save_umount(const MountPoint *point) {
+static int32_t unmount_save(const MountPoint *point, int backup) {
     if (!initialized) return ERR_NOT_INITIALIZED;
+    if (!point) return ERR_PARAMETER;
     pthread_mutex_lock(&lock);
     int slot=slot_of(point);
-    if (slot>=0) { runtime_file_unmount(point->data); slots[slot].used=0; }
+    int32_t result=ERR_NOT_FOUND;
+    if (slot>=0) {
+        runtime_file_unmount(point->data);
+        slots[slot].used=0;
+        result=0;
+        if (backup) {
+            backup_progress=0;
+            if (publish_backup(slots[slot].host,slots[slot].meta)) result=ERR_INTERNAL;
+            else backup_progress=1;
+        }
+    }
     pthread_mutex_unlock(&lock);
-    return slot>=0 ? 0 : ERR_NOT_FOUND;
+    return result;
+}
+static ABI int32_t save_umount(const MountPoint *point) { return unmount_save(point,0); }
+static ABI int32_t save_umount_with_backup(const MountPoint *point) { return unmount_save(point,1); }
+
+static int read_backup_icon(const char *meta, Icon *icon) {
+    char path[760];
+    snprintf(path,sizeof(path),"%s/icon0.png",meta);
+    struct stat st;
+    if (stat(path,&st)) return errno==ENOENT ? 0 : -1;
+    FILE *f=fopen(path,"rb");
+    if (!f) return -1;
+    icon->data_size=(uint64_t)st.st_size;
+    size_t size=icon->buffer_size<icon->data_size ? icon->buffer_size : icon->data_size;
+    int result=size && (!icon->buffer || fread(icon->buffer,1,size,f)!=size) ? -1 : 0;
+    fclose(f);
+    return result;
+}
+static ABI int32_t save_check_backup(const CheckBackup *check) {
+    if (!initialized) return ERR_NOT_INITIALIZED;
+    if (!check) return ERR_PARAMETER;
+    char host[640], live_meta[680], path[720], meta[740];
+    pthread_mutex_lock(&lock);
+    int32_t result=locate_backup(check->user,check->title,check->dir,host,live_meta,path);
+    if (!result) {
+        snprintf(meta,sizeof(meta),"%s/meta",path);
+        if ((check->param && read_param(meta,check->param)) ||
+            (check->icon && read_backup_icon(meta,check->icon))) result=ERR_INTERNAL;
+    }
+    pthread_mutex_unlock(&lock);
+    return result;
+}
+static ABI int32_t save_restore_backup(const RestoreBackup *restore) {
+    if (!initialized) return ERR_NOT_INITIALIZED;
+    if (!restore) return ERR_PARAMETER;
+    char host[640], meta[680], path[720];
+    pthread_mutex_lock(&lock);
+    int32_t result=locate_backup(restore->user,restore->title,restore->dir,host,meta,path);
+    if (!result && restore_backup(path,host,meta)) result=ERR_INTERNAL;
+    pthread_mutex_unlock(&lock);
+    return result;
+}
+static ABI int32_t save_clear_progress(void) {
+    if (!initialized) return ERR_NOT_INITIALIZED;
+    pthread_mutex_lock(&lock);
+    backup_progress=0;
+    pthread_mutex_unlock(&lock);
+    return 0;
+}
+static ABI int32_t save_get_progress(float *progress) {
+    if (!initialized) return ERR_NOT_INITIALIZED;
+    if (!progress) return ERR_PARAMETER;
+    pthread_mutex_lock(&lock);
+    *progress=backup_progress;
+    pthread_mutex_unlock(&lock);
+    return 0;
 }
 static ABI int32_t save_set_param(const MountPoint *point, uint32_t type, const void *buffer, uint64_t size) {
     if (!initialized) return ERR_NOT_INITIALIZED;
@@ -251,9 +481,14 @@ static ABI int32_t save_delete(const Delete *d) {
     snprintf(host,sizeof(host),"%s/%s",base,d->dir->data);
     snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,d->dir->data);
     struct stat st;
-    if (stat(host,&st)) return ERR_NOT_FOUND;
-    remove_tree(host);
-    remove_tree(meta);
+    pthread_mutex_lock(&lock);
+    int exists=!stat(host,&st);
+    if (exists) {
+        remove_tree(host);
+        remove_tree(meta);
+    }
+    pthread_mutex_unlock(&lock);
+    if (!exists) return ERR_NOT_FOUND;
     printf("Runtime: save data '%s' deleted\n",d->dir->data);
     return 0;
 }
@@ -378,6 +613,9 @@ static const RuntimeExport exports[]={
     {"sceSaveDataInitialize",save_initialize}, {"sceSaveDataInitialize2",save_initialize},
     {"sceSaveDataInitialize3",save_initialize}, {"sceSaveDataTerminate",save_terminate},
     {"sceSaveDataMount",save_mount}, {"sceSaveDataMount2",save_mount2}, {"sceSaveDataUmount",save_umount},
+    {"sceSaveDataUmountWithBackup",save_umount_with_backup}, {"sceSaveDataCheckBackupData",save_check_backup},
+    {"sceSaveDataRestoreBackupData",save_restore_backup}, {"sceSaveDataClearProgress",save_clear_progress},
+    {"sceSaveDataGetProgress",save_get_progress},
     {"sceSaveDataSetParam",save_set_param}, {"sceSaveDataSaveIcon",save_icon}, {"sceSaveDataDelete",save_delete},
     {"sceSaveDataDirNameSearch",save_search},
     {"sceSaveDataSetupSaveDataMemory",memory_setup}, {"sceSaveDataGetSaveDataMemory",memory_get},
