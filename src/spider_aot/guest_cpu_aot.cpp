@@ -21,6 +21,7 @@
 #if defined(__ANDROID__) && defined(__aarch64__)
 #include "spider_cpu_samples.h"
 #include "spider_cpu_wait.h"
+#include "spider_stream_scan.h"
 #include <condition_variable>
 #include <link.h>
 #endif
@@ -1228,6 +1229,10 @@ BBR_EXPORT void spider_aot_cond_signaled(const void* cond) {
 
 BBR_EXPORT void spider_aot_query_published() {
     SpiderWait::QueryPublished();
+}
+
+BBR_EXPORT void spider_aot_set_stream_mapping(int (*mapped)(uintptr_t, uint64_t)) {
+    SpiderWait::stream_mapping = mapped;
 }
 #endif
 

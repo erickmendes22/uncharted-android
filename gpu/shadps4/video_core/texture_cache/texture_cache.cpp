@@ -1635,9 +1635,6 @@ void TextureCache::GarbageCollectImages() {
     if (total_used_memory < trigger_gc_memory) {
         return;
     }
-    // Keep an older publication ahead of a synchronous eviction download or untracking.
-    scheduler.WaitGuestReadbackSignals();
-    std::scoped_lock lock{mutex};
     bool pressured = false;
     bool aggresive = false;
     u64 ticks_to_destroy = 0;
@@ -1660,6 +1657,30 @@ void TextureCache::GarbageCollectImages() {
         }
         visited=0;
     };
+
+    const u64 pending = retain_recent ? gc_retirement_bytes.load(std::memory_order_relaxed) : 0;
+    if (retain_recent && total_used_memory >= pressure_gc_memory &&
+        total_used_memory < critical_gc_memory &&
+        pending >= total_used_memory - pressure_gc_memory + 16_MB) {
+        // The driver still counts images whose destruction is waiting for an
+        // earlier GPU tick. Avoid selecting more textures for that same excess.
+        ++gc_pressure_deferrals;
+        return;
+    }
+
+    if (retain_recent) {
+        std::scoped_lock lock{mutex};
+        configure(false);
+        const u64 emergency_tick = gc_tick - std::min<u64>(gc_tick, 40);
+        const bool emergency_pending = total_used_memory >= critical_gc_memory &&
+                                       lru_cache.HasItemBelow(emergency_tick);
+        if (!lru_cache.HasItemBelow(below_tick) && !emergency_pending) {
+            return;
+        }
+    }
+    // Keep an older publication ahead of a synchronous eviction download or untracking.
+    scheduler.WaitGuestReadbackSignals();
+    std::scoped_lock lock{mutex};
     const auto clean_up = [&](ImageId image_id) {
         if (num_deletions == 0 || ++visited>256) {
             return true;
@@ -1680,7 +1701,8 @@ void TextureCache::GarbageCollectImages() {
             ++gc_downloads;
         }
         ++gc_evictions;
-        FreeImage(image_id);
+        const u64 retire_bytes = retain_recent ? Common::AlignUp(image.info.guest_size, 1024) : 0;
+        FreeImage(image_id, __LINE__, retire_bytes);
         if (total_used_memory < critical_gc_memory) {
             if (aggresive) {
                 num_deletions >>= 2;
@@ -1709,14 +1731,17 @@ void TextureCache::GarbageCollectImages() {
         if (now - gc_report_time >= std::chrono::seconds(5)) {
             std::printf("Texture cache: memory pressure, %llu of %llu MiB (critical %llu): "
                         "%llu images evicted, %llu written back since the last report "
-                        "(registered images: %llu MiB guest size)\n",
+                        "(registered %llu MiB, %llu MiB pending destruction, "
+                        "%llu passes deferred)\n",
                         (unsigned long long)(total_used_memory >> 20),
                         (unsigned long long)(pressure_gc_memory >> 20),
                         (unsigned long long)(critical_gc_memory >> 20),
                         (unsigned long long)gc_evictions, (unsigned long long)gc_downloads,
-                        (unsigned long long)(registered_image_bytes >> 20));
+                        (unsigned long long)(registered_image_bytes >> 20),
+                        (unsigned long long)(gc_retirement_bytes.load(std::memory_order_relaxed) >> 20),
+                        (unsigned long long)gc_pressure_deferrals);
             gc_report_time = now;
-            gc_evictions = gc_downloads = 0;
+            gc_evictions = gc_downloads = gc_pressure_deferrals = 0;
         }
     }
 }
@@ -1784,7 +1809,7 @@ void TextureCache::TouchImage(const Image& image) {
     lru_cache.Touch(image.lru_id, gc_tick);
 }
 
-void TextureCache::DeleteImage(ImageId image_id) {
+void TextureCache::DeleteImage(ImageId image_id, u64 retire_bytes) {
     Image& image = slot_images[image_id];
     ASSERT_MSG(!image.IsTracked(), "Image was not untracked");
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered), "Image was not unregistered");
@@ -1816,7 +1841,10 @@ void TextureCache::DeleteImage(ImageId image_id) {
         return;
     }
     // Reclaim image and any image views it references.
-    scheduler.DeferOperation([this, image_id] {
+    if (retire_bytes != 0) {
+        gc_retirement_bytes.fetch_add(retire_bytes, std::memory_order_relaxed);
+    }
+    scheduler.DeferOperation([this, image_id, retire_bytes] {
         Image& image = slot_images[image_id];
         for (auto& backing : image.backing_images) {
             for (const ImageViewId image_view_id : backing.image_view_ids) {
@@ -1824,6 +1852,9 @@ void TextureCache::DeleteImage(ImageId image_id) {
             }
         }
         slot_images.erase(image_id);
+        if (retire_bytes != 0) {
+            gc_retirement_bytes.fetch_sub(retire_bytes, std::memory_order_relaxed);
+        }
     });
 }
 

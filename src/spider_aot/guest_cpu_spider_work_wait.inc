@@ -22,6 +22,8 @@ struct WorkRetry {
 };
 thread_local WorkRetry stream_retry, query_retry;
 thread_local bool stream_progress;
+int (*stream_mapping)(uintptr_t, uint64_t) = nullptr;
+bool stream_scan_active = false;
 
 void WaitAfterWorkRetry(WorkRetry& retry, SpiderCpuWait::Event& event, std::uintptr_t key,
                         bool progressed, const char* name) {
@@ -76,6 +78,32 @@ uint64_t StreamProgressHook(GuestState*, uint64_t) {
     return GUEST_HOOK_CONTINUE;
 }
 
+template <bool LowQueue>
+uint64_t StreamScanHook(GuestState* state, uint64_t) {
+    if (!stream_wait_enabled.load(std::memory_order_relaxed) || !stream_scan_active ||
+        Current()->tid != main_tid || state->gregs[R12] != 0 ||
+        state->gregs[R13] != E.base + 0x503e360) {
+        return GUEST_HOOK_CONTINUE;
+    }
+    const auto skip = SpiderStreamScan::PassivePrefix(
+        state->gregs[R13], LowQueue ? SpiderStreamScan::LowQueue : SpiderStreamScan::HighQueue,
+        state->gregs[R15], stream_mapping);
+    state->gregs[R12] = skip;
+    static thread_local uint64_t scans = 0, bypassed = 0, last_report = 0;
+    bypassed += skip;
+    if ((++scans & 4095u) == 0) {
+        const auto now = SpiderCpuWait::MonotonicNs();
+        if (now - last_report >= 5'000'000'000ull) {
+            std::printf("Spider-Man streaming scan: %llu entries advanced in %llu scan passes\n",
+                        static_cast<unsigned long long>(bypassed),
+                        static_cast<unsigned long long>(scans));
+            last_report = now;
+            scans = bypassed = 0;
+        }
+    }
+    return GUEST_HOOK_CONTINUE;
+}
+
 uint64_t StreamPublishHook(GuestState* s, uint64_t) {
     if (stream_wait_enabled.load(std::memory_order_relaxed)) {
         // Both sites follow the original locked write of the publication bit.
@@ -93,7 +121,7 @@ struct WorkWaitPart {
     const char* name;
     uint32_t entry;
     unsigned count;
-    WorkWaitSite sites[2];
+    WorkWaitSite sites[4];
     AotPart part{};
     ExecutableRange text{};
     std::optional<ExactWaitRoute> route;
@@ -104,6 +132,11 @@ WorkWaitPart work_wait_parts[]{
      {{0x13a746b, 4, StreamProgressHook}, {0x13a758b, 4, StreamProgressHook}}},
     {"part-stream-publish-v1.so", 0x13a7f30, 2,
      {{0x13a8077, 3, StreamPublishHook}, {0x13a80c8, 7, StreamPublishHook}}},
+};
+WorkWaitPart stream_scan_part{
+    "part-stream-progress-v2.so", 0x13a73a0, 4,
+    {{0x13a73e7, 5, StreamScanHook<false>}, {0x13a746b, 4, StreamProgressHook},
+     {0x13a74fc, 5, StreamScanHook<true>}, {0x13a758b, 4, StreamProgressHook}},
 };
 
 template <size_t Index>
@@ -123,6 +156,9 @@ constexpr UnitFn WorkWaitDispatch[]{
 static_assert(std::size(WorkWaitDispatch) == std::size(work_wait_parts));
 
 WorkWaitPart* FindWorkWaitPart(const std::string& name) {
+    if (name == stream_scan_part.name) {
+        return &stream_scan_part;
+    }
     const auto part = std::ranges::find_if(work_wait_parts, [&](const auto& item) {
         return name == item.name;
     });
@@ -176,6 +212,10 @@ void InstallWorkWaits() {
         return;
     }
     if (Enabled("BB_SPIDER_STREAM_WAIT") && Matches(StreamLoop)) {
+        if (stream_scan_part.part.units) {
+            stream_scan_active = Enabled("BB_SPIDER_STREAM_SCAN") && stream_mapping;
+            work_wait_parts[1] = std::move(stream_scan_part);
+        }
         std::array<std::optional<uint64_t>, std::size(work_wait_parts)> units;
         for (size_t i = 0; i < units.size(); ++i) {
             const auto& item = work_wait_parts[i];
@@ -194,7 +234,9 @@ void InstallWorkWaits() {
             }
             stream_parts_installed.store(true, std::memory_order_release);
             stream_wait_enabled.store(true, std::memory_order_release);
-            std::puts("Spider-Man CPU waits: Main streaming event enabled");
+            std::puts(stream_scan_active
+                          ? "Spider-Man CPU waits: Main streaming event and scan enabled"
+                          : "Spider-Man CPU waits: Main streaming event enabled");
         }
     }
     if (Enabled("BB_SPIDER_QUERY_WAIT") && Matches(QueryPause) && Matches(QueryLoop)) {

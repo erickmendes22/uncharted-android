@@ -395,16 +395,16 @@ private:
     static u64 MaybeDirtyHash(const Image& image);
 
     /// Removes the image and any views/surface metas that reference it.
-    void DeleteImage(ImageId image_id);
+    void DeleteImage(ImageId image_id, u64 gc_retirement_bytes = 0);
 
     /// Touch the image in the LRU cache.
     void TouchImage(const Image& image);
 
-    void FreeImage(ImageId image_id, u32 line = __builtin_LINE()) {
+    void FreeImage(ImageId image_id, u32 line = __builtin_LINE(), u64 gc_retirement_bytes = 0) {
         NoteFreeImage(image_id, line); // g2-arm64 diagnosis (BB_POOL_LOG): the caller's line
         UntrackImage(image_id);
         UnregisterImage(image_id);
-        DeleteImage(image_id);
+        DeleteImage(image_id, gc_retirement_bytes);
     }
 
     void NoteFreeImage(ImageId image_id, u32 line);
@@ -442,6 +442,8 @@ private:
     std::chrono::steady_clock::time_point gc_next_image_scan{};
     u64 trigger_gc_memory = 0;
     u64 pressure_gc_memory = 0;
+    std::atomic<u64> gc_retirement_bytes{0};
+    u64 gc_pressure_deferrals = 0;
     u64 critical_gc_memory = 0;
     u64 total_used_samplers = 0;
     u64 trigger_gc_samplers = 0;
