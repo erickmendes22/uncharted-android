@@ -501,6 +501,7 @@ private:
         ImageId image_id{};
         int view_mip = -1;
         int view_slice = -1;
+        bool unique_exact = false;
     };
     std::array<FindImageCacheEntry, 1024> find_image_cache{};
     std::atomic<u64> registry_generation{0};

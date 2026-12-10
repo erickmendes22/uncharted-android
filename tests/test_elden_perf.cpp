@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "video_core/renderer_vulkan/elden_perf.h"
+#include <array>
+#include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <numeric>
+#include <random>
+#include <vector>
+
+using namespace EldenPerf;
+struct Range { std::uint64_t src,dst,size; };
+struct Mip { std::uint32_t offset,size,pitch,height; };
+struct Extent { std::uint32_t levels=1,layers=1; bool operator==(const Extent&) const=default; };
+struct Props { bool is_tiled{},is_pow2{},is_block{},is_volume{},is_depth{},has_stencil{}; };
+struct Image {
+    std::uint64_t guest_address=0x1000,guest_size=4096;
+    Extent size{},resources{};
+    std::uint32_t pixel_format=1,type=2,num_bits=32,num_samples=1,pitch=32,
+        tile_mode=1,array_mode=1,bank_swizzle=0,alt_tile=0,micro_tiled_mips=0;
+    Props props{};
+    std::array<Mip,16> mips_layout{};
+};
+int main() {
+    static_assert(FitsSceneStream(0,26624));
+    static_assert(FitsSceneStream(1024*1024-26624,26624));
+    static_assert(!FitsSceneStream(1024*1024-26623,26624));
+    static_assert(!FitsSceneStream(UINT64_MAX,1));
+    static_assert(ReuseExact(true,true,7,7));
+    static_assert(!ReuseExact(true,true,7,8));
+    static_assert(!ReuseExact(false,true,7,7));
+    static_assert(!ReuseExact(true,false,7,7));
+    Image x{}, y=x;
+    x.mips_layout[0]=y.mips_layout[0]={0,4096,32,32};
+    assert(SameLayout(x,y));
+    y.bank_swizzle=1; assert(!SameLayout(x,y)); y=x;
+    y.mips_layout[0].offset=16; assert(!SameLayout(x,y)); y=x;
+    y.props.is_pow2=true; assert(!SameLayout(x,y)); y=x;
+    y.resources.levels=2; assert(!SameLayout(x,y)); y=x;
+    y.pitch=64; assert(!SameLayout(x,y)); y=x;
+    y.pixel_format=2; assert(!SameLayout(x,y));
+    std::mt19937 rng(17);
+    std::uint64_t before=0,after=0;
+    for(unsigned trial=0;trial<2000;++trial) {
+        std::vector<Range> ranges;
+        std::array<unsigned char,32768> src{}, ref{}, opt{};
+        for (auto& b:src) b=static_cast<unsigned char>(rng());
+        for (unsigned i=0;i<108;++i) {
+            const unsigned gap=(trial%3==0)?0:(i/9)*16;
+            ranges.push_back({i*128u+gap,i*128u+gap,128});
+        }
+        std::shuffle(ranges.begin(),ranges.end(),rng);
+        for(auto r:ranges) std::copy_n(src.begin()+r.src,r.size,ref.begin()+r.dst);
+        before+=ranges.size();
+        std::sort(ranges.begin(),ranges.end(),[](auto a,auto b){return a.dst<b.dst;});
+        const auto n=CoalesceSorted(std::span{ranges});
+        after+=n;
+        for(std::size_t i=0;i<n;++i) {
+            auto r=ranges[i];std::copy_n(src.begin()+r.src,r.size,opt.begin()+r.dst);
+        }
+        assert(ref==opt);
+    }
+    std::array<Mip,4> mips{{{0,4096,32,32},{4096,1024,16,16},
+                            {5120,256,8,8},{5376,256,8,8}}};
+    auto w=DenseMipWindow(std::span<const Mip>{mips},2,3,5632,256);
+    assert(w && w->begin==5120 && w->end==5632);
+    assert(!DenseMipWindow(std::span<const Mip>{mips},0,3,5632,256));
+    assert(!DenseMipWindow(std::span<const Mip>{mips},3,4,5632,256));
+    assert(!DenseMipWindow(std::span<const Mip>{mips},2,3,5500,256));
+    mips[3].offset+=16;
+    assert(!DenseMipWindow(std::span<const Mip>{mips},2,3,5632,256));
+    std::printf("PASS: 2000 shuffled-copy equivalence cases; copy regions %llu -> %llu\n",
+        (unsigned long long)before,(unsigned long long)after);
+    std::printf("PASS: exact-cache generation/layout guards; mip window 5632 -> 512 bytes; stream budget 19 -> 39 x 26624 bytes/frame\n");
+}

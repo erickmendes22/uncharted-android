@@ -8,6 +8,7 @@
 #include <span>
 #include <vector>
 #include "common/types.h"
+#include "video_core/renderer_vulkan/elden_perf.h"
 
 namespace Vulkan::EldenCopy {
 
@@ -37,7 +38,8 @@ constexpr bool Contiguous(const CopyRange& a, const CopyRange& b) {
     return a.src + a.size == b.src && a.dst + a.size == b.dst;
 }
 // Replacement copies require disjoint writes and no reads that alias a write.
-inline bool ValidateDisjointWrites(std::span<const CopyRange> ranges) {
+inline bool ValidateDisjointWrites(std::span<const CopyRange> ranges,
+                                   std::vector<CopyRange>* coalesced = nullptr) {
     if (ranges.size() <= 1) {
         return ranges.empty() ||
                !Overlaps(ranges[0].src, ranges[0].size, ranges[0].dst, ranges[0].size);
@@ -60,6 +62,10 @@ inline bool ValidateDisjointWrites(std::span<const CopyRange> ranges) {
             return false;
         }
         last_write_end = write_end;
+    }
+    if (coalesced) {
+        writes.resize(EldenPerf::CoalesceSorted(std::span{writes}));
+        *coalesced = std::move(writes);
     }
     return true;
 }

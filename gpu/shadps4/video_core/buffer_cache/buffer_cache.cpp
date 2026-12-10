@@ -21,6 +21,7 @@
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/buffer_cache/memory_tracker.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+#include "video_core/renderer_vulkan/elden_perf.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -294,9 +295,20 @@ namespace {
 /// GPU heap window, read or written (BufferCache::ObtainBuffer). GPU data still in use, such as
 /// buffers a compute shader made once and every frame draws from, is never taken for dead.
 constexpr VAddr GpuUseLow = 0x1000000000ull, GpuUseHigh = 0x1200000000ull;
-std::unique_ptr<u32[]> gpu_use_frame{new u32[(GpuUseHigh - GpuUseLow) >> 12]{}};
+// Last-use history is consumed only by the experimental dead-page policy
+// and explicit crash diagnostics. No allocation or per-page writes otherwise.
+u32 DeadGpuFrames() {
+    static const u32 frames = [] {
+        const char* env = std::getenv("BB_DEAD_GPU_FRAMES");
+        return env ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 0u;
+    }();
+    return frames;
+}
+std::unique_ptr<u32[]> gpu_use_frame = DeadGpuFrames()
+    ? std::make_unique<u32[]>((GpuUseHigh - GpuUseLow) >> 12) : nullptr;
 
 void NoteGpuUse(VAddr address, u64 size) {
+    if (!gpu_use_frame || !size) return;
     const VAddr begin = std::max(address, GpuUseLow);
     const VAddr end = std::min(address + size, GpuUseHigh);
     if (begin >= end) {
@@ -334,7 +346,7 @@ void NoteFault(VAddr page, u64 length, u32 frame, u32 gpu_write, u32 gpu_use, u3
 
 /// The latest frame the GPU bound a page of the range; outside the window: now (in use).
 u32 LastGpuUse(VAddr address, u64 size) {
-    if (address < GpuUseLow || address + size > GpuUseHigh) {
+    if (!gpu_use_frame || !size || address < GpuUseLow || address + size > GpuUseHigh) {
         return g_guest_frames.load(std::memory_order_relaxed);
     }
     u32 latest = 0;
@@ -359,10 +371,7 @@ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_lock
         // BB_DEAD_GPU_FRAMES=N (diagnosis): GPU data written and not bound for N guest frames is
         // dropped as dead. Wrong for state a solver keeps between runs and idles over a few
         // frames (U3's cloth at ~80 FPS: the GPU hung in its solver, device lost).
-        static const u32 dead_frames = [] {
-            const char* env = std::getenv("BB_DEAD_GPU_FRAMES");
-            return env ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 0u;
-        }();
+        const u32 dead_frames = DeadGpuFrames();
         static const bool merge = [] {
             const char* env = std::getenv("BB_GPU_MERGE");
             return !(env && env[0] == '0');
@@ -418,6 +427,7 @@ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_lock
 
 /// bbport diagnosis: starts the fault history (BB_GPU_CHECKPOINTS=1).
 void EnableFaultHistory() {
+    if (!gpu_use_frame) gpu_use_frame = std::make_unique<u32[]>((GpuUseHigh - GpuUseLow) >> 12);
     fault_history = std::make_unique<FaultEvent[]>(FaultHistorySize);
 }
 
@@ -864,7 +874,8 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     }
     const bool large_scene_stream =
         stream_scene_data && !is_written && size > STREAM_THRESHOLD && size <= 64_KB &&
-        scene_stream_bytes + size <= 512_KB && IsRegionCpuModified(device_addr, size);
+        EldenPerf::FitsSceneStream(scene_stream_bytes, size) &&
+        IsRegionCpuModified(device_addr, size);
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
     if (!is_written && (size <= STREAM_THRESHOLD || large_scene_stream) &&
         !IsRegionGpuModified(device_addr, size) &&

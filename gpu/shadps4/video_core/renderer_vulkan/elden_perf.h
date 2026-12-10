@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+#include <algorithm>
+#include <cstdint>
+#include <span>
+#include <optional>
+
+namespace EldenPerf {
+constexpr std::uint64_t SceneStreamBudget = 1024 * 1024;
+constexpr bool FitsSceneStream(std::uint64_t used, std::uint64_t bytes) {
+    return used <= SceneStreamBudget && bytes <= SceneStreamBudget - used;
+}
+
+// A cache result cannot survive a change in the registered image set.
+constexpr bool ReuseExact(bool unique, bool registered, std::uint64_t saved,
+                          std::uint64_t current) {
+    return unique && registered && saved == current;
+}
+
+template<class Image>
+bool SameLayout(const Image& a, const Image& b) {
+    if (a.guest_address != b.guest_address || a.guest_size != b.guest_size ||
+        a.size != b.size || a.resources != b.resources || a.pixel_format != b.pixel_format ||
+        a.type != b.type || a.num_bits != b.num_bits || a.num_samples != b.num_samples ||
+        a.pitch != b.pitch || a.tile_mode != b.tile_mode || a.array_mode != b.array_mode ||
+        a.bank_swizzle != b.bank_swizzle || a.alt_tile != b.alt_tile ||
+        a.micro_tiled_mips != b.micro_tiled_mips ||
+        a.props.is_tiled != b.props.is_tiled || a.props.is_pow2 != b.props.is_pow2 ||
+        a.props.is_block != b.props.is_block || a.props.is_volume != b.props.is_volume ||
+        a.props.is_depth != b.props.is_depth || a.props.has_stencil != b.props.has_stencil ||
+        a.resources.levels > a.mips_layout.size()) return false;
+    for (std::uint32_t i = 0; i < a.resources.levels; ++i) {
+        const auto& x = a.mips_layout[i];
+        const auto& y = b.mips_layout[i];
+        if (x.offset != y.offset || x.size != y.size || x.pitch != y.pitch ||
+            x.height != y.height) return false;
+    }
+    return true;
+}
+
+// Only after the existing disjoint-write / read-alias validation has passed.
+// Sort by destination is already done by that validator.
+template<class Range>
+std::size_t CoalesceSorted(std::span<Range> ranges) {
+    std::size_t n = 0;
+    for (const auto& r : ranges) {
+        if (n && ranges[n-1].src + ranges[n-1].size == r.src &&
+                 ranges[n-1].dst + ranges[n-1].size == r.dst)
+            ranges[n-1].size += r.size;
+        else
+            ranges[n++] = r;
+    }
+    return n;
+}
+
+struct MipWindow { std::uint64_t begin, end; };
+
+// No gaps, no overflow, no partial tile, and no full-size replacement.
+template<class Mip>
+std::optional<MipWindow> DenseMipWindow(std::span<const Mip> mips, std::uint32_t first,
+    std::uint32_t last, std::uint64_t total, std::uint64_t alignment) {
+    if (first > last || last >= mips.size() || !alignment) return {};
+    const std::uint64_t begin = mips[first].offset;
+    if (begin >= total || begin % alignment) return {};
+    std::uint64_t end = begin;
+    for (std::uint32_t i = first; i <= last; ++i) {
+        const auto& m = mips[i];
+        if (m.offset != end || !m.size || m.size > total - end ||
+            m.size % alignment) return {};
+        end += m.size;
+    }
+    if (end - begin >= total) return {};
+    return MipWindow{begin,end};
+}
+} // namespace EldenPerf

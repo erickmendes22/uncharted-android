@@ -20,6 +20,7 @@
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/elden_perf.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/host_compatibility.h"
@@ -862,7 +863,16 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
                image.info.pixel_format == info.pixel_format && image.info.type == info.type &&
                image.info.num_samples == info.num_samples;
     };
-    if ((cached.generation == registry_generation.load(std::memory_order_relaxed) || still_exact()) &&
+    const u64 generation = registry_generation.load(std::memory_order_relaxed);
+    const bool elden = BbSettings::Get().elden_ring;
+    // Elden only memoizes unique, non-aliased sampled 2D images. Never accept
+    // a stale registry generation, or reuse an overlap/depth/volume result.
+    const bool elden_exact = elden && desc.type == BindingType::Texture &&
+        info.type == AmdGpu::ImageType::Color2D && !info.props.is_depth &&
+        !info.props.has_stencil && !info.props.is_volume && info.size.height > 1 &&
+        EldenPerf::ReuseExact(cached.unique_exact, still_exact(), cached.generation, generation) &&
+        EldenPerf::SameLayout(slot_images[cached.image_id].info, info);
+    if ((elden ? elden_exact : (cached.generation == generation || still_exact())) &&
         cached.address == info.guest_address &&
         cached.size == info.guest_size && cached.extent == info.size &&
         cached.format == info.pixel_format && cached.type == info.type &&
@@ -870,7 +880,6 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         cached.exact_fmt == exact_fmt && cached.binding == desc.type &&
         cached.levels == info.resources.levels && cached.layers == info.resources.layers &&
         (!info.props.is_volume || SameVolumeTiling(slot_images[cached.image_id].info, info)) &&
-        !BbSettings::Get().elden_ring &&
         !BbToggle::Disabled(BbToggle::FindImageCache)) {
         Image& image = slot_images[cached.image_id];
         image.tick_accessed_last = scheduler.CurrentTick();
@@ -921,6 +930,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         image_id = cache_id;
     }
 
+    const bool unique_exact = image_id && image_ids.size() == 1;
     // Try to resolve overlaps (if any)
     int view_mip{-1};
     int view_slice{-1};
@@ -993,6 +1003,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         .image_id = image_id,
         .view_mip = view_mip,
         .view_slice = view_slice,
+        .unique_exact = unique_exact && !created,
     };
     return image_id;
 }
@@ -1348,8 +1359,14 @@ void TextureCache::RefreshImage(Image& image) {
     // Use a smaller staging/dispatch window when only a subset of mips needs a copy.
     // Volume addressing and GPU-written buffers keep their original layout and lookup.
     std::optional<ImageInfo> window;
-    if (BbSettings::Get().spider_man && !is_gpu_dirty && !image.info.props.is_volume &&
-        image_copies.size() < num_mips) {
+    // Elden: reuse the partial upload path only for simple linear or micro-tiled
+    // color images. Macro tiling, volume, MSAA, compressed and depth stay unchanged.
+    const bool elden_window = BbSettings::Get().elden_ring && !image.info.props.is_depth &&
+        !image.info.props.has_stencil && !image.info.props.is_block &&
+        image.info.num_samples == 1 &&
+        (!image.info.props.is_tiled || !AmdGpu::IsMacroTiled(image.info.array_mode));
+    if ((BbSettings::Get().spider_man || elden_window) && !is_gpu_dirty &&
+        !image.info.props.is_volume && image_copies.size() < num_mips) {
         const u32 first = image_copies.front().imageSubresource.mipLevel;
         const u32 last = image_copies.back().imageSubresource.mipLevel;
         const u32 begin = image.info.mips_layout[first].offset;
@@ -1366,7 +1383,10 @@ void TextureCache::RefreshImage(Image& image) {
         const bool complete_tiles = !image.info.props.is_tiled ||
                                     (bytes_per_texel && (end - begin) % (64 * bytes_per_texel) == 0);
         const bool smaller = end - begin < image.info.guest_size;
-        if (dense && expected == end && complete_tiles && smaller &&
+        const bool elden_dense = !elden_window || EldenPerf::DenseMipWindow(
+            std::span<const ImageInfo::MipInfo>{image.info.mips_layout}, first, last,
+            image.info.guest_size, image.info.props.is_tiled ? 64ull * bytes_per_texel : 1ull).has_value();
+        if (dense && expected == end && complete_tiles && smaller && elden_dense &&
             !buffer_cache.IsRegionGpuModified(image.info.guest_address + begin, end - begin)) {
             window = image.info;
             window->guest_address += begin;
