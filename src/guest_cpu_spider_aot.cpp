@@ -8,6 +8,10 @@
 extern "C" {
 void* runtime_low_map(size_t size, int prot);
 void spider_aot_init(void* (*map)(size_t, int));
+#if defined(__ANDROID__) && defined(__aarch64__)
+void spider_aot_query_published();
+void bbgpu_set_spider_query_notify(void (*notify)());
+#endif
 int spider_aot_context_get(GuestContext*);
 int spider_aot_context_set(const GuestContext*);
 uintptr_t spider_aot_return_address(uintptr_t);
@@ -22,6 +26,9 @@ uintptr_t guest_cpu_stack_pointer();
 
 int guest_cpu_init() {
     spider_aot_init(runtime_low_map);
+#if defined(__ANDROID__) && defined(__aarch64__)
+    bbgpu_set_spider_query_notify(spider_aot_query_published);
+#endif
     return 0;
 }
 

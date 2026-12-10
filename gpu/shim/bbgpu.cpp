@@ -153,13 +153,18 @@ bool MemoryManager::IsHostMapped(VAddr virtual_addr, u64 size) {
     return runtime_memory_is_mapped(virtual_addr, size) != 0;
 }
 static void CopySparseSerial(VAddr source, u8* dest, u64 size) {
+    const bool merge_mapped_ranges = size >= 512 * 1024;
     while (size) {
         uintptr_t start = 0, end = 0;
         int mapped = 0;
         if (!runtime_memory_region(source, &start, &end, &mapped)) {
             end = source + size;
         }
-        const u64 n = std::min<u64>(size, end - source);
+        u64 n = std::min<u64>(size, end - source);
+        if (merge_mapped_ranges && mapped && n < size) {
+            // For bulk streaming, walk adjacent mappings once and stop at the first hole.
+            n = std::max(n, runtime_memory_clamp(source, size));
+        }
         if (mapped) std::memcpy(dest, reinterpret_cast<const void*>(source), n);
         else std::memset(dest, 0, n);
         source += n; dest += n; size -= n;

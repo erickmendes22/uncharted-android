@@ -140,6 +140,7 @@ struct StreamBuffer : public Buffer {
     void Commit();
 
     /// Reserves and commits a region in one step.
+    // With allow_wait=false, reuse only space covered by the known completed tick.
     std::optional<u64> Reserve(u64 size, u64 alignment = 0, bool allow_wait = true);
 
     /// Tick of the most recent commit into this buffer, 0 if never used.

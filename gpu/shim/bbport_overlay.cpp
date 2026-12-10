@@ -858,6 +858,8 @@ void NotePresentedFrame(bool original, bool generated) {
             u64 readback_gpu_copy_samples = 0;
             u64 overlap_submits = 0;
             u64 overlap_submit_ns = 0;
+            u64 overlap_backlog_skips = 0;
+            u64 overlap_queued_behind = 0;
             u64 detile_flushes_saved = 0;
             u64 upload_ranges_saved = 0;
             u64 texture_sets_retained = 0;
@@ -919,6 +921,10 @@ void NotePresentedFrame(bool original, bool generated) {
             current.overlap_submits = BbStats::spider_overlap_submits.load(std::memory_order_relaxed);
             current.overlap_submit_ns =
                 BbStats::spider_overlap_submit_ns.load(std::memory_order_relaxed);
+            current.overlap_backlog_skips =
+                BbStats::spider_overlap_backlog_skips.load(std::memory_order_relaxed);
+            current.overlap_queued_behind =
+                BbStats::spider_overlap_queued_behind.load(std::memory_order_relaxed);
             current.detile_flushes_saved =
                 BbStats::detile_barrier_flushes_saved.load(std::memory_order_relaxed);
             current.upload_ranges_saved =
@@ -1026,12 +1032,18 @@ void NotePresentedFrame(bool original, bool generated) {
                                 double(current.shadow_page_probes_skipped -
                                        previous.shadow_page_probes_skipped) / frames);
                 }
-                if (current.overlap_submits != previous.overlap_submits) {
+                if (current.overlap_submits != previous.overlap_submits ||
+                    current.overlap_backlog_skips != previous.overlap_backlog_skips) {
                     std::printf("Spider-Man readback overlap: %.2f early GPU submissions/frame, "
-                                "%.2f ms/frame CPU submit\n",
+                                "%.2f ms/frame CPU submit; %.2f queued behind one tick/frame, "
+                                "%.2f backlog skips/frame\n",
                                 double(current.overlap_submits - previous.overlap_submits) / frames,
                                 (current.overlap_submit_ns - previous.overlap_submit_ns) *
-                                    ns_to_ms_per_frame);
+                                    ns_to_ms_per_frame,
+                                double(current.overlap_queued_behind -
+                                       previous.overlap_queued_behind) / frames,
+                                double(current.overlap_backlog_skips -
+                                       previous.overlap_backlog_skips) / frames);
                 }
                 if (current.fenced_readbacks != previous.fenced_readbacks ||
                     current.guest_fence_wait_ns != previous.guest_fence_wait_ns) {

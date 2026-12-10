@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <linux/futex.h>
@@ -61,5 +62,32 @@ inline void Wake(const std::uint32_t* word) {
     syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, 2, nullptr, nullptr, 0);
     errno = old_errno;
 }
+
+// The guest still checks its original condition. The event only shortens the bounded retry
+// when the producer makes progress. The key limits wakeups to the registered waiter.
+class Event {
+public:
+    std::uint32_t Observe() const {
+        return __atomic_load_n(&sequence, __ATOMIC_ACQUIRE);
+    }
+
+    int ParkAfter(std::uintptr_t key, std::uint32_t observed) {
+        waiting.store(key, std::memory_order_seq_cst);
+        const int result = Park(&sequence, observed);
+        waiting.store(0, std::memory_order_release);
+        return result;
+    }
+
+    void Publish(std::uintptr_t key) {
+        __atomic_add_fetch(&sequence, 1, __ATOMIC_SEQ_CST);
+        if (waiting.load(std::memory_order_seq_cst) == key) {
+            Wake(&sequence);
+        }
+    }
+
+private:
+    alignas(4) std::uint32_t sequence{};
+    std::atomic<std::uintptr_t> waiting{0};
+};
 
 } // namespace SpiderCpuWait
