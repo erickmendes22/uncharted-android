@@ -701,6 +701,8 @@ static void apply_patches(const char *path, Segment *segments, uint64_t ns, cons
             slots[nslots++]=target;
         }
         memcpy(image+offset,data,length);
+        if (memcmp(image+offset,data,length)) fail("patch write verification failed");
+        printf("Patch write verified: guest offset %#" PRIx64 ", %" PRIu64 " bytes\n", offset, length);
         for (size_t s=0;s<nslots;++s) {
             uint64_t value;
             memcpy(&value,image+slots[s],8);
@@ -1363,7 +1365,7 @@ int main(int argc, char **argv) {
     int cpu_only = 0, strict_imports = 0, list_missing = 0;
     BbGameProfile game_profile = BB_PROFILE_UNCHARTED;
     unsigned timeout_seconds = 10;
-    const char *content_profile=NULL, *app0=NULL, *user_dir=NULL, *patch_file=NULL, *guest_argv_file=NULL;
+    const char *content_profile=NULL, *app0=NULL, *user_dir=NULL, *patch_file=NULL, *guest_argv_file=NULL, *patch_labels=NULL;
     for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--cpu-only")) cpu_only = 1;
         else if (!strcmp(argv[i], "--strict-imports")) strict_imports = 1;
@@ -1379,6 +1381,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--app0") && i+1<argc) app0=argv[++i];
         else if (!strcmp(argv[i], "--user") && i+1<argc) user_dir=argv[++i];
         else if (!strcmp(argv[i], "--patches") && i+1<argc) patch_file=argv[++i];
+        else if (!strcmp(argv[i], "--patch-labels") && i+1<argc) patch_labels=argv[++i];
         else if (!strcmp(argv[i], "--guest-argv") && i+1<argc) guest_argv_file=argv[++i];
         else if (!strcmp(argv[i], "--timeout") && i+1<argc) timeout_seconds=(unsigned)strtoul(argv[++i],NULL,10);
         else { fprintf(stderr, "Unknown option: %s\n", argv[i]); return 1; }
@@ -1620,7 +1623,13 @@ int main(int argc, char **argv) {
         }
         memcpy(image + relocs[i].target, &value, 8);
     }
-    if (patch_file) apply_patches(patch_file, segments, ns, relocs, nr);
+    if (patch_file) {
+        apply_patches(patch_file, segments, ns, relocs, nr);
+        if (patch_labels) printf("Patches applied: %s\n", patch_labels);
+    } else if (game_profile == BB_PROFILE_ELDEN_RING) {
+        printf("Patches: none requested by launcher\n");
+    }
+    if (patch_labels && !patch_file) fail("patch labels without patch file");
     install_guest_hooks(segments, ns);
     if (uncharted_fixes) {
         uint64_t image_end=0;

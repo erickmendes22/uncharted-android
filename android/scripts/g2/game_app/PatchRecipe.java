@@ -75,8 +75,10 @@ final class PatchRecipe {
     /** Original Bachata S4 Plus 0.2.7 EldenRing.xml, AppVer 01.00.
      *  The XML has no Expected bytes: require the known original SELF hash instead.
      *  Apply only to the prepared guest image, never modify the user's game files. */
+    static String eldenFailure = "";
     static byte[] eldenRing(File executable, File boot, boolean resolution720, boolean fps60,
                             List<String> included) {
+        eldenFailure = "Invalid prepared guest image";
         if (!resolution720 && !fps60) return new byte[24];
         try {
             MessageDigest sha = MessageDigest.getInstance("SHA-256");
@@ -84,7 +86,11 @@ final class PatchRecipe {
                 byte[] chunk = new byte[65536];
                 for (int n; (n = input.read(chunk)) != -1;) sha.update(chunk, 0, n);
             }
-            if (!hex(sha.digest()).equals("1c47e284f20b449ecccf46f00f2dbf8501f922d802a72aa2768a92fa036a94ae")) return null;
+            String actualHash = hex(sha.digest());
+            if (!actualHash.equals("1c47e284f20b449ecccf46f00f2dbf8501f922d802a72aa2768a92fa036a94ae")) {
+                eldenFailure = "Elden Ring executable SHA-256 differs from verified 01.00: " + actualHash;
+                return null;
+            }
             final long base = 0x400000L;
             List<long[]> places = new ArrayList<>();
             List<byte[]> contents = new ArrayList<>();
@@ -118,7 +124,7 @@ final class PatchRecipe {
             if (resolution720) included.add("720p (Bachata Plus)");
             if (fps60) included.add("60 FPS");
             return out.array();
-        } catch (Exception e) { return null; }
+        } catch (Exception e) { eldenFailure = e.toString(); return null; }
     }
 
     static String hex(byte[] bytes) {

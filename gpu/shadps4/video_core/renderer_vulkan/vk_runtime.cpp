@@ -199,19 +199,6 @@ bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
                       std::optional<VideoCore::SubresourceRange> subres_range) {
     BeforeImageAccess();
     if (scene_targets) scene_targets->NativeAccess(*image, dst_access);
-    // Multiple pending layout changes for the same image are not a sequential
-    // transition when emitted in one VkDependencyInfo. Keep their order.
-    // Elden Ring repeatedly samples and writes different mips of the same backing.
-    if (BbSettings::Get().elden_ring) {
-        bool sequential = false;
-        for (const auto& pending : image_barriers) {
-            if (pending.image == image->GetImage() && pending.newLayout != dst_layout) {
-                sequential = true;
-                break;
-            }
-        }
-        if (sequential) FlushBarriers();
-    }
     const size_t prev_num_barriers = static_cast<size_t>(image_barriers.size());
     image->GetBarriers(image_barriers, dst_layout, dst_access, dst_stage, subres_range);
     return image_barriers.size() != prev_num_barriers;

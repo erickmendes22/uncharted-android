@@ -31,6 +31,7 @@ final class LogExport {
   error.printStackTrace(new PrintWriter(details));
   writeStartup(activity, details.toString(), true);
  }
+ static void note(Activity activity, String message) { writeStartup(activity, message, true); }
  private static void writeStartup(Activity activity, String message, boolean append) {
   File log = new File(logDirectory(activity), gameLogName(activity));
   try (FileOutputStream out = new FileOutputStream(log, append)) {
