@@ -6,6 +6,18 @@
 
 namespace Vulkan {
 
+namespace {
+u64 WriteBlocks(const AddressRange& range) {
+    const u64 first = range.range_start >> 16;
+    const u64 last = range.range_end >> 16;
+    const u64 distance = last - first;
+    if (distance >= 63) {
+        return ~u64{0};
+    }
+    return std::rotl((u64{2} << distance) - 1, static_cast<int>(first & 63));
+}
+} // namespace
+
 BarrierTracker::BarrierTracker() {
     // Having an accessible 0 node makes certain things easier to
     // implement and allows us to use 0 as an invalid node index.
@@ -18,14 +30,23 @@ BarrierTracker::BarrierTracker() {
 }
 
 bool BarrierTracker::FindRange(const AddressRange& range, Access access_type) const {
-    u32 root_index = ComputeRootIndex(range, access_type);
-    u32 node_index = FindNode(range, root_index);
-    return node_index;
+    const u32 root_index = ComputeRootIndex(range, access_type);
+    if (access_type == Access::Write && (root_mask_subtree & (u64{1} << (root_index - 1))) &&
+        !(write_blocks[root_index - HashTableSize - 1] & WriteBlocks(range))) {
+        return false;
+    }
+    return FindNode(range, root_index) != 0;
 }
 
 void BarrierTracker::InsertRange(const AddressRange& range, Access access_type) {
     // If we can just insert the node with no conflicts, we don't have to do anything.
     u32 root_index = ComputeRootIndex(range, access_type);
+    if (access_type == Access::Write) {
+        auto& blocks = write_blocks[root_index - HashTableSize - 1];
+        if (blocks != ~u64{0}) {
+            blocks |= WriteBlocks(range);
+        }
+    }
     u32 node_index = InsertNode(range, root_index);
 
     if (!node_index) [[likely]] {
@@ -82,6 +103,9 @@ void BarrierTracker::InsertRange(const AddressRange& range, Access access_type) 
 }
 
 void BarrierTracker::Clear() {
+    if (HasWrites()) {
+        write_blocks.fill(0);
+    }
     root_mask_valid = 0;
     while (root_mask_subtree) {
         // Free subtrees if any, but keep the root node intact

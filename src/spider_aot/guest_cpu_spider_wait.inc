@@ -245,29 +245,34 @@ struct WaitStats {
 struct WaitState {
     SpiderCpuWait::Backoff backoff;
     WaitStats stats;
+    uint64_t imports_at_report = 0;
     bool unavailable = false;
 };
 
 thread_local WaitState render_wait, main_wait;
 
-void NotePark(WaitStats& stats, Role role, uint64_t begin, int error) {
-    if (!wait_stats) {
-        return;
-    }
+void NotePark(WaitState& wait, Role role, uint64_t begin, int error) {
+    auto& stats = wait.stats;
     const uint64_t end = SpiderCpuWait::MonotonicNs();
     if (stats.began == 0) {
         stats.began = begin;
+        auto* thread = Current();
+        thread->spider_wait_stats = true;
+        wait.imports_at_report = thread->host_calls;
     }
     ++stats.parks;
     stats.woken += error == 0;
     stats.timeouts += error == ETIMEDOUT;
     stats.parked_ns += end - begin;
     if (end - stats.began >= 5'000'000'000ull) {
+        const auto imports = Current()->host_calls;
         std::printf("Spider-Man %s polling: %u parks, %u notified, %u timed out, "
-                    "%.2f ms parked over %.2f s\n",
+                    "%.2f ms parked over %.2f s, %llu native imports\n",
                     role == Render ? "Render Thread" : "Main Thread",
                     stats.parks, stats.woken, stats.timeouts, stats.parked_ns / 1e6,
-                    (end - stats.began) / 1e9);
+                    (end - stats.began) / 1e9,
+                    static_cast<unsigned long long>(imports >= wait.imports_at_report
+                                                        ? imports - wait.imports_at_report : 0));
         stats = {};
     }
 }
@@ -289,7 +294,9 @@ void MaybePark(WaitState& wait, Role role) {
         wait.unavailable = true;
         return;
     }
-    NotePark(wait.stats, role, begin, error);
+    if (wait_stats) {
+        NotePark(wait, role, begin, error);
+    }
 }
 
 bool PauseIfKnown(GuestState* s, uint64_t vaddr) {

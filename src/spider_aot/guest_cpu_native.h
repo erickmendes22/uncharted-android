@@ -15,6 +15,7 @@ bool HandleUnalignedAtomic(void* ucontext);           // SIGBUS BUS_ADRALN at an
 
 // Host-function stubs: 16-byte slots in a region below 1 TiB. The guest calls a host function by calling its slot's address; nothing ever
 // executes the slots (the engine's dispatcher recognises the address and calls the host function).
+inline constexpr size_t StubSize = 16;
 void InitStubs(void* (*map)(size_t size, int prot));
 uintptr_t HostFunction(void* fn);                     // the slot address of a host function (made on first use)
 void* const* Stubs(uintptr_t* base, size_t* bytes);   // the host function of the slot at base + 16 * i is table[i] (NULL: none)
