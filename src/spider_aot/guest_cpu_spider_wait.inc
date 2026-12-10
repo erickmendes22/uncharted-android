@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Included by the Android AOT runtime after the dirty-unit helpers.
+namespace SpiderWait {
+
+constexpr uint32_t PauseEntry = 0x15a7330;
+constexpr uint32_t RenderReturn = 0x128d872;
+constexpr uint32_t MainReturn = 0x128e28c;
+constexpr uint32_t RenderState = 0x4f35da8;
+constexpr uint32_t RenderCondition = RenderState + 0x10;
+constexpr uint32_t MainCondition = RenderState + 0x28;
+
+enum Role : unsigned { Render = 1, Main = 2 };
+
+struct Signature {
+    uint32_t offset, size;
+    uint64_t hash;
+};
+constexpr Signature Pause{PauseEntry, 0x29, 0x70624430f758def0ull};
+constexpr Signature RenderLoop{0x128d83e, 0x48, 0x8a921ad452d67f7aull};
+constexpr Signature PollRenderJobs{0x13a7ad0, 0x49, 0x812f8d46242c96f6ull};
+constexpr Signature MainLoop{0x128e260, 0x3a, 0x116a94f88480ab34ull};
+constexpr Signature MainCaller{0x135d059, 0x05, 0x208740da0b71e2ebull};
+constexpr Signature PublishRenderJob{0x128e354, 0x30, 0x19748ba7dcbebe01ull};
+constexpr Signature PublishRenderDone{0x128d7b0, 0x28, 0xbb25a93a1358307cull};
+constexpr Signature NotifyCondition{0x15ab660, 0x15, 0x4c49f98ea598b044ull};
+
+// The loader registers these after protecting the ELF segments. Gaps in the
+// image are inaccessible, including when an unfamiliar game revision is used.
+std::vector<std::pair<uint64_t, uint64_t>> readable_segments;
+std::atomic<unsigned> roles{0};
+std::atomic<bool> native_pause{false};
+pid_t main_tid;
+bool wait_stats;
+
+bool ReadImage(uint32_t offset, void* data, size_t size) {
+    if (offset >= E.size || size > E.size - offset) {
+        return false;
+    }
+    const auto segment = std::ranges::find_if(readable_segments, [offset, size](const auto& r) {
+        return offset >= r.first && offset + size <= r.second;
+    });
+    if (segment == readable_segments.end()) {
+        return false;
+    }
+    std::memcpy(data, reinterpret_cast<const void*>(E.base + offset), size);
+    return true;
+}
+
+bool Matches(Signature sig) {
+    unsigned char bytes[0x50];
+    if (sig.size > sizeof(bytes) || !ReadImage(sig.offset, bytes, sig.size)) {
+        return false;
+    }
+    uint64_t hash = 1469598103934665603ull;
+    for (uint32_t i = 0; i < sig.size; ++i) {
+        hash = (hash ^ bytes[i]) * 1099511628211ull;
+    }
+    return hash == sig.hash;
+}
+
+template <typename T>
+T Load(uint32_t offset) {
+    return __atomic_load_n(reinterpret_cast<const T*>(E.base + offset), __ATOMIC_ACQUIRE);
+}
+
+const uint32_t* StateWord() {
+    return reinterpret_cast<const uint32_t*>(E.base + RenderState);
+}
+
+bool RenderJobsPending() {
+    // These are the early-out comparisons in the job helper called before
+    // each Render Thread pause. Keep servicing it while its queue has work.
+    if (!Load<uint8_t>(0x503e6f0)) {
+        return false;
+    }
+    return Load<int32_t>(0x503e6f8) < Load<int32_t>(0x503e66c) ||
+           Load<int32_t>(0x503e6f4) < Load<int32_t>(0x503e4cc);
+}
+
+bool Enabled(const char* name) {
+    const char* setting = std::getenv(name);
+    return !setting || setting[0] != '0';
+}
+
+void Install() {
+    if (!E.dirty_flags || !E.ehashes || E.text_end <= PauseEntry || !Matches(Pause) ||
+        !Matches(NotifyCondition)) {
+        return;
+    }
+    const auto* end = E.units + E.count;
+    const auto* unit = std::lower_bound(E.units, end, PauseEntry,
+        [](const UnitEntry& item, uint32_t addr) { return item.vaddr < addr; });
+    if (unit == end || unit->vaddr != PauseEntry) {
+        return;
+    }
+    const uint64_t index = unit - E.units;
+    if (E.dirty[index] || E.extra[index] || UnitEnd(index) != Pause.offset + Pause.size) {
+        return;
+    }
+    uint32_t state = 0, marker = 0;
+    if (!ReadImage(RenderState, &state, sizeof(state))) {
+        return;
+    }
+    unsigned enabled = 0;
+    if (Enabled("BB_SPIDER_RENDER_WAIT") && Matches(RenderLoop) && Matches(PollRenderJobs) &&
+        Matches(PublishRenderJob) &&
+        ReadImage(0x503e6f8, &marker, sizeof(marker)) &&
+        ReadImage(0x503e66c, &marker, sizeof(marker)) &&
+        ReadImage(0x503e4cc, &marker, sizeof(marker))) {
+        enabled |= Render;
+    }
+    if (Enabled("BB_SPIDER_MAIN_WAIT") && Matches(MainLoop) && Matches(MainCaller) &&
+        Matches(PublishRenderDone)) {
+        enabled |= Main;
+    }
+    if (enabled == 0) {
+        return;
+    }
+    main_tid = pid_t(syscall(SYS_gettid));
+    wait_stats = Enabled("BB_SPIDER_WAIT_STATS");
+    // Direct calls in the existing cache also pass through its dirty-entry check.
+    // The PAUSE-only unit has no alternate entry or live register effects.
+    DirtyOne(index);
+    native_pause.store(true, std::memory_order_release);
+    roles.store(enabled, std::memory_order_release);
+    std::printf("Spider-Man CPU waits: Render Thread %s, Main Thread %s\n",
+                enabled & Render ? "adaptive" : "original", enabled & Main ? "adaptive" : "original");
+}
+
+bool Touches(uint64_t lo, uint64_t hi, Signature sig) {
+    return lo < sig.offset + sig.size && hi > sig.offset;
+}
+
+void CodeChanged(uint64_t lo, uint64_t hi) {
+    if (!native_pause.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (Touches(lo, hi, Pause)) {
+        native_pause.store(false, std::memory_order_release);
+        roles.store(0, std::memory_order_release);
+        return;
+    }
+    if (Touches(lo, hi, NotifyCondition)) {
+        roles.store(0, std::memory_order_release);
+        return;
+    }
+    if (Touches(lo, hi, RenderLoop) || Touches(lo, hi, PollRenderJobs) ||
+        Touches(lo, hi, PublishRenderJob)) {
+        roles.fetch_and(~Render, std::memory_order_release);
+    }
+    if (Touches(lo, hi, MainLoop) || Touches(lo, hi, MainCaller) ||
+        Touches(lo, hi, PublishRenderDone)) {
+        roles.fetch_and(~Main, std::memory_order_release);
+    }
+}
+
+struct WaitStats {
+    uint64_t began = 0, parked_ns = 0;
+    unsigned parks = 0, woken = 0, timeouts = 0;
+};
+
+struct WaitState {
+    SpiderCpuWait::Backoff backoff;
+    WaitStats stats;
+    bool unavailable = false;
+};
+
+thread_local WaitState render_wait, main_wait;
+
+void NotePark(WaitStats& stats, Role role, uint64_t begin, int error) {
+    if (!wait_stats) {
+        return;
+    }
+    const uint64_t end = SpiderCpuWait::MonotonicNs();
+    if (stats.began == 0) {
+        stats.began = begin;
+    }
+    ++stats.parks;
+    stats.woken += error == 0;
+    stats.timeouts += error == ETIMEDOUT;
+    stats.parked_ns += end - begin;
+    if (end - stats.began >= 5'000'000'000ull) {
+        std::printf("Spider-Man %s polling: %u parks, %u notified, %u timed out, "
+                    "%.2f ms parked over %.2f s\n",
+                    role == Render ? "Render Thread" : "Main Thread",
+                    stats.parks, stats.woken, stats.timeouts, stats.parked_ns / 1e6,
+                    (end - stats.began) / 1e9);
+        stats = {};
+    }
+}
+
+void MaybePark(WaitState& wait, Role role) {
+    if (wait.unavailable) {
+        return;
+    }
+    const auto state = Load<uint32_t>(RenderState);
+    const bool still_waiting = role == Render ? state == 1 : state == 2 || state == 3;
+    if (!still_waiting || !wait.backoff.ShouldPark(state) ||
+        (role == Render && RenderJobsPending())) {
+        return;
+    }
+    const auto begin = wait_stats ? SpiderCpuWait::MonotonicNs() : 0;
+    const int error = SpiderCpuWait::Park(StateWord(), state);
+    if (error == ENOSYS || error == EPERM || error == EINVAL || error == EFAULT) {
+        wait.unavailable = true;
+        return;
+    }
+    NotePark(wait.stats, role, begin, error);
+}
+
+bool PauseIfKnown(GuestState* s, uint64_t vaddr) {
+    if (vaddr != PauseEntry || !native_pause.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const uint64_t sp = s->gregs[RSP];
+    const uint64_t ret = *reinterpret_cast<const uint64_t*>(sp);
+    const auto enabled = roles.load(std::memory_order_acquire);
+    const uint64_t offset = ret - E.base;
+    if (offset == RenderReturn && (enabled & Render) && s->gregs[R13] == E.base + RenderState) {
+        MaybePark(render_wait, Render);
+    } else if (offset == MainReturn && (enabled & Main) && s->gregs[RBX] == E.base + RenderState) {
+        if (Current()->tid == main_tid) {
+            MaybePark(main_wait, Main);
+        }
+    }
+    // Match the normal AOT unit even for its unrelated callers and short waits.
+    asm volatile(".rept 20\n\tyield\n\t.endr" ::: "memory");
+    s->gregs[RSP] = sp + 8;
+    s->rip = ret;
+    return true;
+}
+
+void CondSignaled(uintptr_t cond) {
+    const auto enabled = roles.load(std::memory_order_acquire);
+    if (enabled == 0) {
+        return;
+    }
+    const uint64_t offset = cond - E.base;
+    if (((enabled & Render) && offset == RenderCondition) ||
+        ((enabled & Main) && offset == MainCondition)) {
+        SpiderCpuWait::Wake(StateWord());
+    }
+}
+
+} // namespace SpiderWait

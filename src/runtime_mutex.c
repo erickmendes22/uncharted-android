@@ -217,7 +217,16 @@ static ABI int32_t posix_cond_init(GuestCond **c, void **a) { return posix_resul
 static ABI int32_t posix_cond_destroy(GuestCond **c) { return posix_result(cond_destroy(c)); }
 static ABI int32_t posix_cond_wait(GuestCond **c, GuestMutex **m) { return posix_result(cond_wait(c, m)); }
 static ABI int32_t posix_cond_timedwait(GuestCond **c, GuestMutex **m, const GuestTimespec *t) { return posix_result(cond_abs_timedwait(c, m, t)); }
-static ABI int32_t posix_cond_signal(GuestCond **c) { return posix_result(cond_signal(c)); }
+#if defined(BB_SPIDER_AOT) && defined(__ANDROID__) && defined(__aarch64__)
+void spider_aot_cond_signaled(const void *cond);
+#endif
+static ABI int32_t posix_cond_signal(GuestCond **c) {
+    int32_t result = posix_result(cond_signal(c));
+#if defined(BB_SPIDER_AOT) && defined(__ANDROID__) && defined(__aarch64__)
+    if (!result) spider_aot_cond_signaled(c);
+#endif
+    return result;
+}
 static ABI int32_t posix_cond_broadcast(GuestCond **c) { return posix_result(cond_broadcast(c)); }
 uintptr_t runtime_mutex_resolve(const char *name) {
     if (!strcmp(name,"m5-2bsNfv7s#p#J")) return (uintptr_t)condattr_init;

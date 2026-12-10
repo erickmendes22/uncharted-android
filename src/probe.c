@@ -64,6 +64,9 @@ int vulkan_smoke(void);
 #ifdef BB_SPIDER_AOT
 void guest_cpu_code(uintptr_t base, size_t size);
 void spider_aot_register_libc(uint64_t offset, uint64_t size);
+#if defined(__ANDROID__) && defined(__aarch64__)
+void spider_aot_register_readable_segment(uint64_t offset, uint64_t size);
+#endif
 #endif
 
 static void fail(const char *message) { fprintf(stderr, "ERROR: %s\n", message); exit(1); }
@@ -1637,6 +1640,11 @@ int main(int argc, char **argv) {
 #ifdef BB_SPIDER_AOT
     guest_cpu_code((uintptr_t)image,size);
     guest_cpu_code((uintptr_t)traps,round_page((import_count+1)*32));
+#if defined(__ANDROID__) && defined(__aarch64__)
+    for (uint64_t i = 0; i < ns; ++i)
+        if (segments[i].flags & 4)
+            spider_aot_register_readable_segment(segments[i].address, segments[i].size);
+#endif
     if (native_libc && module_count)
         spider_aot_register_libc(modules[0].base,modules[0].size);
 #endif
