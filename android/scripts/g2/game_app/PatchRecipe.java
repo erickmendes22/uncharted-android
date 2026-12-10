@@ -72,6 +72,55 @@ final class PatchRecipe {
         }
     }
 
+    /** Original Bachata S4 Plus 0.2.7 EldenRing.xml, AppVer 01.00.
+     *  The XML has no Expected bytes: require the known original SELF hash instead.
+     *  Apply only to the prepared guest image, never modify the user's game files. */
+    static byte[] eldenRing(File executable, File boot, boolean resolution720, boolean fps60,
+                            List<String> included) {
+        if (!resolution720 && !fps60) return new byte[24];
+        try {
+            MessageDigest sha = MessageDigest.getInstance("SHA-256");
+            try (java.io.InputStream input = new java.io.FileInputStream(executable)) {
+                byte[] chunk = new byte[65536];
+                for (int n; (n = input.read(chunk)) != -1;) sha.update(chunk, 0, n);
+            }
+            if (!hex(sha.digest()).equals("1c47e284f20b449ecccf46f00f2dbf8501f922d802a72aa2768a92fa036a94ae")) return null;
+            final long base = 0x400000L;
+            List<long[]> places = new ArrayList<>();
+            List<byte[]> contents = new ArrayList<>();
+            String[][] resolution = {
+                {"0x04258d4c", "00050000"}, {"0x04258d50", "d0020000"}, {"0x02014667", "eb14"}
+            };
+            String[][] fps = {
+                {"0x02021e32", "48b90900000009000000"}, {"0x02021e3c", "b805000000"}, {"0x02021e41", "eb06"}
+            };
+            try (RandomAccessFile f = new RandomAccessFile(boot, "r")) {
+                byte[] head = new byte[16]; f.readFully(head);
+                long imageSize = ByteBuffer.wrap(head, 8, 8).order(ByteOrder.LITTLE_ENDIAN).getLong();
+                if (imageSize <= 0 || f.length() - imageSize < 16) return null;
+                for (String[][] group : new String[][][]{resolution720 ? resolution : new String[0][], fps60 ? fps : new String[0][]}) {
+                    for (String[] write : group) {
+                        long offset = Long.decode(write[0]) - base;
+                        byte[] bytes = unhex(write[1]);
+                        if (offset < 0 || offset > imageSize - bytes.length) return null;
+                        for (long[] r : places)
+                            if (offset < r[0]+r[1] && r[0] < offset+bytes.length) return null;
+                        places.add(new long[]{offset, bytes.length}); contents.add(bytes);
+                    }
+                }
+            }
+            int total = 24;
+            for (byte[] b : contents) total += 16 + b.length;
+            ByteBuffer out = ByteBuffer.allocate(total).order(ByteOrder.LITTLE_ENDIAN);
+            out.put("BBPATCH2".getBytes("US-ASCII")).putLong(base).putLong(places.size());
+            for (int i=0; i<places.size(); i++)
+                out.putLong(places.get(i)[0]).putLong(places.get(i)[1]).put(contents.get(i));
+            if (resolution720) included.add("720p (Bachata Plus)");
+            if (fps60) included.add("60 FPS");
+            return out.array();
+        } catch (Exception e) { return null; }
+    }
+
     static String hex(byte[] bytes) {
         StringBuilder s = new StringBuilder();
         for (byte b : bytes) s.append(String.format(Locale.ROOT, "%02x", b));
