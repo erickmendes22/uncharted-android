@@ -395,7 +395,7 @@ void Liverpool::Process(std::stop_token stoken) {
         while (num_submits || num_commands) {
             ProcessCommands();
 
-            curr_qid = (curr_qid + 1) % num_mapped_queues;
+            curr_qid = (curr_qid + 1) % num_mapped_queues.load(std::memory_order_relaxed);
             if (curr_qid == 0) {
                 if (g_cp_packets.load(std::memory_order_relaxed) == round_packets &&
                     !round_retired) {
@@ -468,11 +468,12 @@ void Liverpool::Process(std::stop_token stoken) {
         }
 
         // g2-arm64 diagnosis: BB_IDLE_STATS (a frame end: decoded, flushed, drained, signaled).
-        const bool frame_end = submit_done && IdleStatsOn();
+        const bool flush_requested = submit_done.exchange(false);
+        const bool frame_end = flush_requested && IdleStatsOn();
         const u64 t_decoded = frame_end ? SteadyNs() : 0;
         u64 t_flushed = t_decoded, t_piped = t_decoded, t_submitted = t_decoded;
         const u64 pending = frame_end && rasterizer ? rasterizer->DrawPipePending() : 0;
-        if (submit_done) {
+        if (flush_requested) {
             VideoCore::EndCapture();
             if (rasterizer) {
                 if (frame_end) {
@@ -484,7 +485,6 @@ void Liverpool::Process(std::stop_token stoken) {
                 t_submitted = frame_end ? SteadyNs() : 0;
                 rasterizer->Flush();
             }
-            submit_done = false;
             t_flushed = frame_end ? SteadyNs() : 0;
         }
 
@@ -510,13 +510,17 @@ void Liverpool::Process(std::stop_token stoken) {
                            t_piped, t_submitted, t_flushed, t_drained ? t_drained : t_flushed,
                            SteadyNs(), pending);
         }
+        bool retired;
         {
             std::scoped_lock lk{submit_mutex};
-            if (num_submits == 0) {
+            retired = num_submits == 0;
+            if (retired) {
                 work_retired = true;
             }
         }
-        Platform::IrqC::Instance()->Signal(Platform::InterruptId::GpuIdle);
+        if (retired) {
+            Platform::IrqC::Instance()->Signal(Platform::InterruptId::GpuIdle);
+        }
     }
 }
 
@@ -2538,7 +2542,7 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
     auto* draw_prep = rasterizer ? &rasterizer->GetDrawPreparation() : nullptr;
     auto prep_submission = draw_prep ? draw_prep->Build(dcb) : nullptr;
     {
-        // Numbering, enqueueing and queueing under one lock keep the three orders identical.
+        // A task must be counted before the command processor can see it in the queue.
         std::scoped_lock lock{queue.m_access};
         u64 seq = NoSeq;
         if (draw_prep) {
@@ -2550,11 +2554,11 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
         if (SubmitDelay().count()) {
             queue.submit_times.push(std::chrono::steady_clock::now());
         }
-    }
 
-    std::scoped_lock lk{submit_mutex};
-    ++num_submits;
-    work_retired = false;
+        std::scoped_lock lk{submit_mutex};
+        ++num_submits;
+        work_retired = false;
+    }
     submit_cv.notify_one();
 }
 
@@ -2570,12 +2574,13 @@ void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
         if (SubmitDelay().count()) {
             queue.submit_times.push(std::chrono::steady_clock::now());
         }
-    }
 
-    std::scoped_lock lk{submit_mutex};
-    num_mapped_queues = std::max(num_mapped_queues, gnm_vqid + 1);
-    ++num_submits;
-    work_retired = false;
+        std::scoped_lock lk{submit_mutex};
+        const u32 mapped = num_mapped_queues.load(std::memory_order_relaxed);
+        num_mapped_queues.store(std::max(mapped, gnm_vqid + 1), std::memory_order_relaxed);
+        ++num_submits;
+        work_retired = false;
+    }
     submit_cv.notify_one();
 }
 

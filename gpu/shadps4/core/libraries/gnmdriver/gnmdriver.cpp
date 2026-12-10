@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
+
 #include "gnm_error.h"
 #include "gnmdriver.h"
 
@@ -68,7 +70,7 @@ static constexpr std::array indirect_sgpr_offsets{0u, 0u, 0x4cu, 0u, 0xccu, 0u, 
 static constexpr bool UseNeoCompatSequences = false;
 
 // In case if `submitDone` is issued we need to block submissions until GPU idle
-static u32 submission_lock{};
+static std::atomic<bool> submission_lock{false};
 std::condition_variable cv_lock{};
 std::mutex m_wait_idle{};
 std::mutex m_submit_lock{};
@@ -83,19 +85,22 @@ static VAddr tessellation_factors_ring_addr = -1;
 static constexpr u32 tessellation_offchip_buffer_size = 0x800000u;
 
 static void ResetSubmissionLock(Platform::InterruptId irq) {
-    std::unique_lock lock{m_wait_idle};
-    submission_lock = 0;
-    cv_lock.notify_all();
+    std::scoped_lock lock{m_wait_idle};
+    // An interrupt from the previous batch can arrive after newer work was queued.
+    if (liverpool->IsGpuIdle()) {
+        submission_lock.store(false, std::memory_order_release);
+        cv_lock.notify_all();
+    }
 }
 
 static void WaitGpuIdle() {
     HLE_TRACE;
     std::unique_lock lock{m_wait_idle};
-    if (submission_lock == 0) {
+    if (!submission_lock.load(std::memory_order_acquire)) {
         return;
     }
     const auto start = std::chrono::steady_clock::now();
-    cv_lock.wait(lock, [] { return submission_lock == 0; });
+    cv_lock.wait(lock, [] { return !submission_lock.load(std::memory_order_acquire); });
     const u64 elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now() - start).count();
     AmdGpu::Liverpool::NoteGuestIdleWait(elapsed);
@@ -176,7 +181,7 @@ s32 PS4_SYSV_ABI sceGnmAddEqEvent(OrbisKernelEqueue eq, u64 id, void* udata) {
 
 int PS4_SYSV_ABI sceGnmAreSubmitsAllowed() {
     LOG_TRACE(Lib_GnmDriver, "called");
-    return submission_lock == 0;
+    return !submission_lock.load(std::memory_order_acquire);
 }
 
 int PS4_SYSV_ABI sceGnmBeginWorkload(u32 workload_stream, u64* workload) {
@@ -2396,8 +2401,9 @@ s32 PS4_SYSV_ABI sceGnmSubmitDone() {
     LOG_DEBUG(Lib_GnmDriver, "called");
     std::scoped_lock lk{m_submit_lock};
     WaitGpuIdle();
-    if (!liverpool->IsGpuIdle()) {
-        submission_lock = true;
+    {
+        std::scoped_lock idle_lock{m_wait_idle};
+        submission_lock.store(!liverpool->IsGpuIdle(), std::memory_order_release);
     }
     liverpool->SubmitDone();
     send_init_packet = true;

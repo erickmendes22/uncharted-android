@@ -132,6 +132,7 @@ public:
             const char* env = std::getenv("BB_WORK_RETIRED");
             return !(env && env[0] == '0');
         }();
+        std::scoped_lock lk{submit_mutex};
         return num_submits == 0 && (work_retired || !use_retired);
     }
 
@@ -262,7 +263,7 @@ private:
         ComputeProgram cs_state{};
     };
     std::array<GpuQueue, NumTotalQueues> mapped_queues{};
-    u32 num_mapped_queues{1u}; // GFX is always available
+    std::atomic<u32> num_mapped_queues{1u}; // GFX is always available
 
     VAddr indirect_args_addr{};
     u32 num_counter_pairs{};
@@ -297,7 +298,7 @@ private:
     std::atomic<bool> work_retired{true};
     std::atomic<u32> num_commands{};
     std::atomic<bool> submit_done{};
-    std::mutex submit_mutex;
+    mutable std::mutex submit_mutex;
     std::condition_variable_any submit_cv;
     std::queue<Common::UniqueFunction<void>> command_queue{};
     static inline thread_local bool on_processor_thread = false;
