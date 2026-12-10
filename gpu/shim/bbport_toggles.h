@@ -132,6 +132,22 @@ inline std::atomic<std::uint64_t> arena_requests{0}, arena_bound_bytes{0}, t_spa
 inline std::atomic<std::uint64_t> desc_decode_hits{0}, desc_decode_misses{0},
     fault_windows_combined{0}, t_fault_drain{0}, t_fault_buffer{0}, t_fault_texture{0},
     fault_samples_dropped{0};
+enum class CpuLoad : unsigned { Compute, DepthOnly, Gbuffer, OtherGraphics, Count };
+inline std::array<std::atomic<std::uint64_t>, static_cast<unsigned>(CpuLoad::Count)> load_bind_ns{}, load_bind_count{};
+struct WorkloadTimer {
+    CpuLoad kind;
+    bool enabled;
+    std::chrono::steady_clock::time_point start;
+    WorkloadTimer(CpuLoad k, bool on) : kind{k}, enabled{on && Enabled()},
+        start{enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}} {}
+    ~WorkloadTimer() {
+        if (!enabled) return;
+        const auto i=static_cast<unsigned>(kind);
+        load_bind_count[i].fetch_add(1,std::memory_order_relaxed);
+        load_bind_ns[i].fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now()-start).count(),std::memory_order_relaxed);
+    }
+};
 enum class RenderBreak : unsigned { State, Submit, Profile, Transfer, Barrier, Other, Count };
 inline std::array<std::atomic<std::uint64_t>, static_cast<unsigned>(RenderBreak::Count)> render_breaks{};
 struct FaultSample { std::atomic<std::uint64_t> page{0}, count{0}; };

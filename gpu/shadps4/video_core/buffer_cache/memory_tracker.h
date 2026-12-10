@@ -108,8 +108,10 @@ public:
                     }
                     const u64 window = !manager->template IsRegionModified<Type::GPU>(offset, size)
                         ? fault_window : 0;
-                    manager->template ChangeRegionState<Type::CPU, true>(
-                        manager->GetCpuAddr() + offset, size, window);
+                    const auto addr = manager->GetCpuAddr() + offset;
+                    manager->template ChangeRegionState<Type::CPU, true>(addr, size, window);
+                    if (fault_window && !window)
+                        manager->ExtendWriteFault(addr & ~(fault_window - 1), fault_window);
                     return false;
                 }();
                 if (should_flush) {
