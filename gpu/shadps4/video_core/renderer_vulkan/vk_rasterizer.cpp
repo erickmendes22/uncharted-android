@@ -1863,6 +1863,12 @@ bool Rasterizer::HandleEldenEffects(const GraphicsPipeline* pipeline) {
     if (target.info.pixel_format != format) {
         return false;
     }
+    const auto is_full_surface = [&](const VideoCore::Image& image) {
+        return image.info.pixel_format == format && image.info.size == target.info.size &&
+               image.info.num_samples == 1 &&
+               image.info.resources == VideoCore::SubresourceExtent{} &&
+               image.info.type == AmdGpu::ImageType::Color2D;
+    };
 
     VideoCore::ImageId source_id{};
     if (!clear_fog) {
@@ -1883,6 +1889,34 @@ bool Rasterizer::HandleEldenEffects(const GraphicsPipeline* pipeline) {
             source.view_info.range != VideoCore::SubresourceRange{}) {
             return false;
         }
+        // Keep the game's temporal resolve for fine geometry and alpha-tested fabric as soon
+        // as its ping-pong history is live. Seed it from current HDR on startup or recreation.
+        if (ps->images.size() > EldenEffects::HistoryHdrSlot) {
+            const auto& history_resource = ps->images[EldenEffects::HistoryHdrSlot];
+            const auto history_sharp = history_resource.GetSharp(*ps);
+            if (!history_resource.is_written && !history_resource.is_depth &&
+                !history_resource.table_count && history_sharp.Address() &&
+                history_sharp.Address() != sharp.Address() &&
+                history_sharp.Address() != target.info.guest_address &&
+                history_sharp.GetType() == AmdGpu::ImageType::Color2D) {
+                VideoCore::TextureCache::ImageDesc history{history_sharp, history_resource};
+                if (history.info.pixel_format == format && history.info.size == target.info.size &&
+                    history.view_info.range == VideoCore::SubresourceRange{}) {
+                    const auto history_id = texture_cache.FindImage(history, true);
+                    const auto& resident = texture_cache.GetImage(history_id);
+                    if (resident.info.guest_address == history.info.guest_address &&
+                        is_full_surface(resident) && resident.SafeToDownload()) {
+                        static bool reported_temporal = false;
+                        if (!reported_temporal) {
+                            reported_temporal = true;
+                            std::printf("Elden Ring: temporal resolve PS %08x has valid HDR history\n",
+                                        u32(ps->pgm_hash));
+                        }
+                        return false;
+                    }
+                }
+            }
+        }
         source_id = texture_cache.FindImage(source, true);
         texture_cache.UpdateImage(source_id);
     }
@@ -1892,12 +1926,6 @@ bool Rasterizer::HandleEldenEffects(const GraphicsPipeline* pipeline) {
         return false;
     }
     auto& dst = texture_cache.GetImage(target_id);
-    const auto is_full_surface = [&](const VideoCore::Image& image) {
-        return image.info.pixel_format == format && image.info.size == target.info.size &&
-               image.info.num_samples == 1 &&
-               image.info.resources == VideoCore::SubresourceExtent{} &&
-               image.info.type == AmdGpu::ImageType::Color2D;
-    };
     if (!is_full_surface(dst) || dst.info.guest_address != target.info.guest_address) {
         return false;
     }

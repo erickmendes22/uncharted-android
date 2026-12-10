@@ -125,7 +125,8 @@ void TextureCache::QueueExposureReadback(ImageId image_id) {
     std::scoped_lock lock{download_images_mutex};
     download_images.erase(image_id);
     tiny_download_images.erase(image_id);
-    exposure_downloads.insert(image_id);
+    std::erase(exposure_downloads, image_id);
+    exposure_downloads.push_back(image_id);
 }
 
 void TextureCache::DownloadExposureSamples() {
@@ -133,9 +134,12 @@ void TextureCache::DownloadExposureSamples() {
         return;
     }
     constexpr u64 stride = 16;
-    using Exposure = std::array<float, 2>;
+    constexpr u32 max_exposure_age = 4;
+    const u32 frame = g_guest_frames.load(std::memory_order_relaxed);
+    const bool needs_sample = !completed_exposure ||
+                              frame - completed_exposure->frame > max_exposure_age;
     const auto staging = runtime.GetStagingPool().Request(
-        exposure_downloads.size() * stride, MemoryType::HostCached, stride);
+        exposure_downloads.size() * stride, MemoryType::HostCached, stride, !needs_sample);
     std::vector<VAddr> addresses;
     addresses.reserve(exposure_downloads.size());
     for (const auto id : exposure_downloads) {
@@ -153,25 +157,48 @@ void TextureCache::DownloadExposureSamples() {
     }
     exposure_downloads.clear();
     if (addresses.empty()) {
+        if (!needs_sample) {
+            runtime.GetStagingPool().FreeDeferred(staging);
+        }
         return;
     }
 
-    // This function runs before the EOP label is published. Wait once for all selected texels,
-    // and copy only their eight bytes. The pitch padding is not part of the result.
-    scheduler.Finish();
-    staging.Invalidate();
+    const u64 sequence = ++exposure_sequence;
+    const auto read_sample = [staging, frame, sequence](size_t i) {
+        ExposureSample sample{.value = {}, .frame = frame, .sequence = sequence};
+        std::memcpy(sample.value.data(), staging.mapped + i * stride, sizeof(sample.value));
+        return sample;
+    };
+    if (needs_sample) {
+        scheduler.Finish();
+        staging.Invalidate();
+        completed_exposure = read_sample(addresses.size() - 1);
+    } else {
+        // Retire the sample on the draw scheduler after a normal submission. Publish the last
+        // completed exposure before the guest fence and keep new readbacks away from freed guest
+        // buffers. Only startup or a stale stream needs to wait for the current texel.
+        scheduler.DeferOperation([this, staging, read_sample, last = addresses.size() - 1] {
+            staging.Invalidate();
+            const auto sample = read_sample(last);
+            if (!completed_exposure || sample.sequence > completed_exposure->sequence) {
+                completed_exposure = sample;
+            }
+            runtime.GetStagingPool().FreeDeferred(staging);
+        });
+    }
+
     auto* memory = Core::Memory::Instance();
     static unsigned reported = 0;
     for (size_t i = 0; i < addresses.size(); ++i) {
-        Exposure value;
-        std::memcpy(value.data(), staging.mapped + i * stride, sizeof(value));
+        const auto sample = needs_sample ? read_sample(i) : *completed_exposure;
+        const auto& value = sample.value;
         const bool published = memory->TryWriteBacking(
             std::bit_cast<void*>(addresses[i]), value.data(), sizeof(value));
         if (reported < 8) {
             ++reported;
-            std::printf("Elden exposure readback: addr=%#llx, RG32F=(%g, %g), published=%d\n",
+            std::printf("Elden exposure readback: addr=%#llx, RG32F=(%g, %g), published=%d, frame age=%u, waited=%d\n",
                         static_cast<unsigned long long>(addresses[i]), value[0], value[1],
-                        published);
+                        published, frame - sample.frame, needs_sample);
         }
     }
 }
@@ -1764,7 +1791,7 @@ void TextureCache::DeleteImage(ImageId image_id) {
             download_images.erase(image_id);
         }
         tiny_download_images.erase(image_id);
-        exposure_downloads.erase(image_id);
+        std::erase(exposure_downloads, image_id);
     }
 
     // g2-arm64 experiment (BB_NO_FREE_IMAGES=1): the Vulkan images of deleted cache entries are

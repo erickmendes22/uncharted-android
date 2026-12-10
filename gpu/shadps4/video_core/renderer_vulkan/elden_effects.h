@@ -12,7 +12,7 @@ enum class DrawAction {
     SkipNoiseFog,
     ClearFogIntermediate,
     ResolveNoiseFog,
-    CopyCurrentHdr,
+    ResolveTemporal,
 };
 
 constexpr DrawAction Action(u64 vertex, u64 pixel) {
@@ -29,13 +29,14 @@ constexpr DrawAction Action(u64 vertex, u64 pixel) {
         return DrawAction::ResolveNoiseFog;
     }
     if (vertex == 0x37e9fb2c && pixel == 0xb86a58ce) {
-        return DrawAction::CopyCurrentHdr;
+        return DrawAction::ResolveTemporal;
     }
     return DrawAction::None;
 }
 
 // Slots 4 and 5 of b86a58ce are current scene color and previous accumulation, respectively.
 constexpr u32 CurrentHdrSlot = 4;
+constexpr u32 HistoryHdrSlot = 5;
 
 // The same PS4 copy program is also dispatched over full-size surfaces.
 // Its 1x1 RG32F output is the exposure result copied to the game's readback allocation.
