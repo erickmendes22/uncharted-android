@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <cstdlib>
+#include "bbport_settings.h"
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -375,6 +376,29 @@ bool Instance::CreateDevice() {
                  image_2d_view_of_3d_features.sampler2DViewOf3D);
     }
     image_view_min_lod = add_extension(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
+    if (const char* env = std::getenv("BB_ELDEN_VRS");
+        BbSettings::Get().elden_ring && env && env[0] == '1') {
+        if (std::ranges::find(available_extensions, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME) !=
+                available_extensions.end() &&
+            VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceFragmentShadingRatesKHR) {
+            const auto rate_features = physical_device.getFeatures2<
+                vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>();
+            if (rate_features.get<vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>()
+                    .pipelineFragmentShadingRate) {
+                const auto [result, rates] = physical_device.getFragmentShadingRatesKHR();
+                elden_vrs = result == vk::Result::eSuccess &&
+                    std::ranges::any_of(rates, [](const auto& rate) {
+                        return rate.fragmentSize.width == 2 && rate.fragmentSize.height == 2 &&
+                               bool(rate.sampleCounts & vk::SampleCountFlagBits::e1);
+                    });
+            }
+        }
+        if (elden_vrs) {
+            add_extension(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+        }
+        std::printf("Elden VRS 2x2: %s\n", elden_vrs ? "available for opaque G-buffer" :
+                                                        "unsupported by active Vulkan driver");
+    }
     supports_memory_budget = add_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     // bbport: FSR 4 v07 INT8 (vk_temporal_upscaler): quad derivatives in compute shaders.
     compute_shader_derivatives = add_extension(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
@@ -633,6 +657,9 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE{
             .shaderMixedFloatDotProductFloat16AccFloat32 = true,
         },
+        vk::PhysicalDeviceFragmentShadingRateFeaturesKHR{
+            .pipelineFragmentShadingRate = elden_vrs,
+        },
         vk::PhysicalDeviceFaultFeaturesEXT{
             .deviceFault = true,
         },
@@ -640,6 +667,9 @@ bool Instance::CreateDevice() {
             .reportAddressBinding = true,
         },
     };
+    if (!elden_vrs) {
+        device_chain.unlink<vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>();
+    }
     if (!g_device_fault_ext) {
         device_chain.unlink<vk::PhysicalDeviceFaultFeaturesEXT>();
     }

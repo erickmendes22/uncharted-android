@@ -76,10 +76,16 @@ final class PatchRecipe {
      *  The XML has no Expected bytes: require the known original SELF hash instead.
      *  Apply only to the prepared guest image, never modify the user's game files. */
     static String eldenFailure = "";
-    static byte[] eldenRing(File executable, File boot, boolean resolution720, boolean fps60,
+    static byte[] eldenRing(File executable, File boot, int width, int height, boolean fps60,
                             List<String> included) {
         eldenFailure = "Invalid prepared guest image";
-        if (!resolution720 && !fps60) return new byte[24];
+        final boolean patchResolution = width != 1920 || height != 1080;
+        if (patchResolution && !(width == 1024 && height == 576 ||
+                width == 1152 && height == 648 || width == 1280 && height == 720)) {
+            eldenFailure = "Unsupported Elden Ring render size: " + width + "x" + height;
+            return null;
+        }
+        if (!patchResolution && !fps60) return new byte[24];
         try {
             MessageDigest sha = MessageDigest.getInstance("SHA-256");
             try (java.io.InputStream input = new java.io.FileInputStream(executable)) {
@@ -95,7 +101,8 @@ final class PatchRecipe {
             List<long[]> places = new ArrayList<>();
             List<byte[]> contents = new ArrayList<>();
             String[][] resolution = {
-                {"0x04258d4c", "00050000"}, {"0x04258d50", "d0020000"}, {"0x02014667", "eb14"}
+                {"0x04258d4c", eldenDimension(width)}, {"0x04258d50", eldenDimension(height)},
+                {"0x02014667", "eb14"}
             };
             String[][] fps = {
                 {"0x02021e32", "48b90900000009000000"}, {"0x02021e3c", "b805000000"}, {"0x02021e41", "eb06"}
@@ -104,7 +111,7 @@ final class PatchRecipe {
                 byte[] head = new byte[16]; f.readFully(head);
                 long imageSize = ByteBuffer.wrap(head, 8, 8).order(ByteOrder.LITTLE_ENDIAN).getLong();
                 if (imageSize <= 0 || f.length() - imageSize < 16) return null;
-                for (String[][] group : new String[][][]{resolution720 ? resolution : new String[0][], fps60 ? fps : new String[0][]}) {
+                for (String[][] group : new String[][][]{patchResolution ? resolution : new String[0][], fps60 ? fps : new String[0][]}) {
                     for (String[] write : group) {
                         long offset = Long.decode(write[0]) - base;
                         byte[] bytes = unhex(write[1]);
@@ -121,10 +128,14 @@ final class PatchRecipe {
             out.put("BBPATCH2".getBytes("US-ASCII")).putLong(base).putLong(places.size());
             for (int i=0; i<places.size(); i++)
                 out.putLong(places.get(i)[0]).putLong(places.get(i)[1]).put(contents.get(i));
-            if (resolution720) included.add("720p (Bachata Plus)");
+            if (patchResolution) included.add(width == 1280 ? "720p (Bachata Plus)" : width + "x" + height);
             if (fps60) included.add("60 FPS");
             return out.array();
         } catch (Exception e) { eldenFailure = e.toString(); return null; }
+    }
+
+    private static String eldenDimension(int value) {
+        return hex(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(value).array());
     }
 
     static String hex(byte[] bytes) {

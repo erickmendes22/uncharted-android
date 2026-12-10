@@ -447,7 +447,7 @@ static void RecordEldenScatterCopy(Rasterizer& rasterizer,
 struct EldenScatterPacket {
     u32 groups;
     u32 count;
-    std::array<EldenCopy::CopyRange, 16> ranges;
+    std::array<EldenCopy::CopyRange, 64> ranges;
 };
 
 static void RunEldenScatterCopy(Rasterizer& rasterizer, const u8* data) {
@@ -558,18 +558,13 @@ static bool ExecuteEldenScatterCopy(const Shader::Info& info,
             !memory->IsValidGpuMapping(range.dst,range.size) ||
             EldenCopy::Overlaps(range.dst,range.size,ctl_addr,ctl_size))
             return reject("copy mapping");
-        for (const auto& old : ranges) {
-            if (EldenCopy::Overlaps(range.dst,range.size,old.dst,old.size) ||
-                EldenCopy::Overlaps(range.dst,range.size,old.src,old.size) ||
-                EldenCopy::Overlaps(range.src,range.size,old.dst,old.size))
-                return reject("cross-record alias");
-        }
-        if (EldenCopy::Overlaps(range.src,range.size,range.dst,range.size))
-            return reject("in-place alias");
         written+=range.size;
         if (!ranges.empty() && EldenCopy::Contiguous(ranges.back(),range))
             ranges.back().size+=range.size;
         else ranges.push_back(range);
+    }
+    if (!EldenCopy::ValidateDisjointWrites(ranges)) {
+        return reject("scatter range alias");
     }
     if (queue) {
         EldenScatterPacket packet;
@@ -586,7 +581,10 @@ static bool ExecuteEldenScatterCopy(const Shader::Info& info,
             }
         }
         static unsigned queued_reports = 0;
-        if (queued_reports++ < 8) {
+        static bool reported_large_queue = false;
+        const bool first_large_queue = ranges.size() > 16 && !reported_large_queue;
+        reported_large_queue |= first_large_queue;
+        if (queued_reports++ < 8 || first_large_queue) {
             std::printf("Elden scatter queued: groups=%u ranges=%zu actual=%llu\n", groups,
                         ranges.size(), static_cast<unsigned long long>(written));
         }

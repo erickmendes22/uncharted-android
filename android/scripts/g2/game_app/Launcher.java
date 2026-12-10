@@ -480,8 +480,24 @@ public class Launcher extends Activity {
         if (spiderMan) buildSpiderManPatchOptions(patches);
         else if (eldenRingApp()) {
             LinearLayout options = card(patches, "RESOLUTION PATCHES");
-            check(options, "720p · 1280×720 (Bachata Plus)", "elden_patch_720p", true);
-            check(card(patches, "Optional patches"), "60 FPS", "elden_patch_60fps", true);
+            String[] sizes = {"1024x576", "1152x648", "1280x720", "1920x1080"};
+            RadioGroup choices = new RadioGroup(this);
+            for (String size : sizes) {
+                RadioButton choice = new RadioButton(this);
+                choice.setText(size.replace('x', '×'));
+                choice.setId(View.generateViewId());
+                choice.setTag(size);
+                choices.addView(choice);
+                if (size.equals(eldenRingResolution())) choices.check(choice.getId());
+            }
+            choices.setOnCheckedChangeListener((group, id) -> {
+                RadioButton choice = group.findViewById(id);
+                if (choice != null) prefs.edit().putString("elden_resolution", (String) choice.getTag()).apply();
+            });
+            options.addView(choices);
+            LinearLayout optional = card(patches, "Optional patches");
+            check(optional, "60 FPS", "elden_patch_60fps", true);
+            check(optional, "VRS 2×2 (Vulkan)", "elden_vrs", false);
             note(options, "Changes apply on the next game start.");
             note(options, "Elden Ring 01.00 · verified executable only.");
         }
@@ -1019,6 +1035,14 @@ public class Launcher extends Activity {
         return prefs.getString("resolution", prefs.getBoolean("native", false) ? "1920x1080" : "1280x720");
     }
 
+    private String eldenRingResolution() {
+        if (prefs.contains("elden_patch_720p")) {
+            return prefs.getString("elden_resolution",
+                prefs.getBoolean("elden_patch_720p", true) ? "1280x720" : "1920x1080");
+        }
+        return prefs.getString("elden_resolution", "1024x576");
+    }
+
     private String spiderManResolution() {
         return prefs.getInt("spider_man_resolution", 720) == 900 ? "1600x900" : "1280x720";
     }
@@ -1255,7 +1279,7 @@ public class Launcher extends Activity {
     /** 60 whatever the display does: at 120 a phone's GPU falls behind and the game runs
      *  ahead of it (issue #5); 120 stays a choice. */
     private String defaultFpsLimit() {
-        return eldenRingApp() ? "30" : "60";
+        return "60";
     }
 
     /** The port's settings file (bbport.ini, BB_CONFIG): the in-game panel writes it; the
@@ -1327,9 +1351,8 @@ public class Launcher extends Activity {
         String selected = standalone ? games[0][0] : prefs.getString("selected_game", "u1");
         int upscale = standalone ? 0 : prefs.getInt("mobile_upscale", 0);
         final boolean elden = games == ELDEN_RING;
-        final boolean elden720 = elden && prefs.getBoolean("elden_patch_720p", true);
         final boolean elden60 = elden && prefs.getBoolean("elden_patch_60fps", true);
-        String resolution = spiderman ? spiderManResolution() : elden720 ? "1280x720" : "1920x1080";
+        String resolution = spiderman ? spiderManResolution() : elden ? eldenRingResolution() : "1920x1080";
         if (!standalone) resolution = UpscalePreset.input(upscale, chosenResolution());
         String[] size = resolution.split("x");
         int width = Integer.parseInt(size[0]), height = Integer.parseInt(size[1]);
@@ -1366,7 +1389,7 @@ public class Launcher extends Activity {
                     return;
                 }
             } else if (elden) {
-                made = PatchRecipe.eldenRing(new File(dir, g[1]), boot, elden720, elden60, includedPatches);
+                made = PatchRecipe.eldenRing(new File(dir, g[1]), boot, width, height, elden60, includedPatches);
                 if (made == null) {
                     LogExport.start(this);
                     LogExport.note(this, "Elden Ring patch verification failed: " + PatchRecipe.eldenFailure + "\n");
@@ -1446,6 +1469,7 @@ public class Launcher extends Activity {
         }
         if (uncapped.isChecked()) e.append("BB_VBLANK_HZ=0\n");
         if (spiderMan60Hz && spiderman) e.append("BB_SPIDERMAN_FRAME_PACING=1\n");
+        if (elden) e.append("BB_ELDEN_VRS=").append(prefs.getBoolean("elden_vrs", false) ? 1 : 0).append('\n');
         e.append("BB_SHOW_FPS=").append(showFps.isChecked()?1:0).append('\n');
         e.append(extraEnv.getText().toString().trim()).append('\n');
         writeText(new File(files, "env.txt"), e.toString());

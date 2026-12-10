@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <utility>
 #include <boost/container/small_vector.hpp>
 
+#include "bbport_settings.h"
 #include "common/assert.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_discard_frag.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
@@ -429,8 +432,36 @@ GraphicsPipeline::GraphicsPipeline(
     // In practice, we use dynamic state for all of it.
     constexpr vk::PipelineDepthStencilStateCreateInfo depth_stencil_info = {};
 
-    const vk::GraphicsPipelineCreateInfo pipeline_info = {
+    elden_gbuffer = BbSettings::Get().elden_ring && key.num_color_attachments >= 3 &&
+                   color_formats[0] == vk::Format::eA2B10G10R10UnormPack32 &&
+                   color_formats[1] == vk::Format::eR8G8B8A8Unorm &&
+                   color_formats[2] == vk::Format::eR8G8B8A8Srgb &&
+                   pipeline_rendering_ci.depthAttachmentFormat == vk::Format::eD32SfloatS8Uint;
+    const auto* fragment = infos[u32(Shader::SwStage::Fragment)];
+    using Shader::IR::Attribute;
+    const bool use_vrs =
+        instance.IsEldenVrsEnabled() && elden_gbuffer && fragment &&
+        sdata.multisampling.rasterizationSamples == vk::SampleCountFlagBits::e1 &&
+        !sdata.multisampling.sampleShadingEnable && !sdata.multisampling.alphaToCoverageEnable &&
+        !color_blending.logicOpEnable && !fragment->has_discard &&
+        !fragment->loads.GetAny(Attribute::SampleIndex) &&
+        !fragment->loads.GetAny(Attribute::SampleMask) &&
+        !fragment->stores.GetAny(Attribute::Depth) &&
+        !fragment->stores.GetAny(Attribute::StencilRef) &&
+        !fragment->stores.GetAny(Attribute::SampleMask) &&
+        !std::ranges::any_of(fragment->buffers, &Shader::BufferResource::is_written) &&
+        !std::ranges::any_of(fragment->images, &Shader::ImageResource::is_written) &&
+        std::ranges::none_of(std::span{attachments}.first(key.num_color_attachments),
+                            &vk::PipelineColorBlendAttachmentState::blendEnable);
+    const vk::PipelineFragmentShadingRateStateCreateInfoKHR vrs_state = {
         .pNext = &pipeline_rendering_ci,
+        .fragmentSize = {2, 2},
+        .combinerOps = {vk::FragmentShadingRateCombinerOpKHR::eKeep,
+                        vk::FragmentShadingRateCombinerOpKHR::eKeep},
+    };
+
+    const vk::GraphicsPipelineCreateInfo pipeline_info = {
+        .pNext = use_vrs ? static_cast<const void*>(&vrs_state) : &pipeline_rendering_ci,
         .stageCount = static_cast<u32>(shader_stages.size()),
         .pStages = shader_stages.data(),
         .pVertexInputState = !instance.IsVertexInputDynamicState() ? &vertex_input_info : nullptr,
@@ -451,6 +482,12 @@ GraphicsPipeline::GraphicsPipeline(
     ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create graphics pipeline: {}",
                vk::to_string(pipeline_result));
     pipeline = std::move(pipe);
+    if (use_vrs) {
+        static std::atomic<unsigned> reports{};
+        if (reports.fetch_add(1, std::memory_order_relaxed) < 4) {
+            std::printf("Elden VRS 2x2: opaque G-buffer ps %08x\n", u32(fragment->pgm_hash));
+        }
+    }
     SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
 }
 

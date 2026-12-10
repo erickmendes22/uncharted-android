@@ -512,6 +512,10 @@ public:
                image_2d_view_of_3d_features.sampler2DViewOf3D;
     }
 
+    bool IsEldenVrsEnabled() const {
+        return elden_vrs;
+    }
+
     /// Returns whether VK_EXT_image_view_min_lod is supported.
     bool IsImageViewMinLodSupported() const {
         return image_view_min_lod;
@@ -616,6 +620,7 @@ private:
     bool shader_clock{};
     bool compute_shader_derivatives{};
     bool mixed_float_dot_product{}; // bbport: VK_VALVE_shader_mixed_float_dot_product (FSR 4.1.1)
+    bool elden_vrs{};
     bool supports_memory_budget{};
     bool supports_block_texel_view{};
     u64 total_memory_budget{};
