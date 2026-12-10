@@ -67,7 +67,9 @@ struct Probe {
     u64 last_run = 0, last_wait = 0;
     u64 window_run = 0, window_wait = 0, window_frames = 0;
     u64 affinity_run = 0, affinity_wait = 0, affinity_frames = 0;
-    cpu_set_t original_affinity{};
+    u64 baseline_run = 0, baseline_wait = 0;
+    cpu_set_t preferred_affinity{}, original_affinity{};
+    bool affinity_tried = false, affinity_trial = false, affinity_confirmed = false;
 };
 
 struct State {
@@ -110,78 +112,110 @@ u64 ReadCoreValue(unsigned parent_cpu, const char* field) {
     return valid ? value : 0;
 }
 
-void ApplySpiderManAffinity(const char* name, Probe& probe) {
+void PrepareSpiderManAffinity(Probe& probe) {
     const char* placement = std::getenv("BB_SPIDERMAN_CPU_AFFINITY");
     const char* explicit_mask = std::getenv("BB_RENDER_CPUS");
     if (probe.fd < 0 || !placement || std::strcmp(placement, "1") != 0 ||
         (explicit_mask && *explicit_mask)) {
         return;
     }
-    static const cpu_set_t preferred = [] {
-        cpu_set_t allowed{};
-        if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
-            return cpu_set_t{};
-        }
-        std::vector<BbAndroidCpu::Core> ranks;
-        for (unsigned cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
-            if (CPU_ISSET(cpu, &allowed)) {
-                ranks.push_back({cpu, ReadCoreValue(cpu, "cpu_capacity"),
-                                 ReadCoreValue(cpu, "cpufreq/cpuinfo_max_freq")});
-            }
-        }
-        return BbAndroidCpu::RenderMask(ranks);
-    }();
-    if (CPU_COUNT(&preferred) == 0) {
+    cpu_set_t allowed{};
+    if (sched_getaffinity(probe.tid, sizeof(allowed), &allowed) != 0) {
         return;
     }
-    cpu_set_t current{}, chosen{};
-    if (sched_getaffinity(0, sizeof(current), &current) != 0) {
-        return;
-    }
-    CPU_AND(&chosen, &preferred, &current);
-    if (CPU_COUNT(&chosen) < 2 || CPU_EQUAL(&current, &chosen)) {
-        return;
-    }
-    if (sched_setaffinity(0, sizeof(chosen), &chosen) != 0) {
-        std::printf("Spider-Man CPU placement: %s affinity unavailable\n", name);
-        return;
-    }
-    probe.original_affinity = current;
-    if (sched_getaffinity(0, sizeof(chosen), &chosen) != 0 || CPU_COUNT(&chosen) < 2) {
-        if (sched_setaffinity(0, sizeof(current), &current) == 0) {
-            CPU_ZERO(&probe.original_affinity);
-        }
-        return;
-    }
-    std::printf("Spider-Man CPU placement: %s CPUs", name);
+    std::vector<BbAndroidCpu::Core> ranks;
     for (unsigned cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
-        if (CPU_ISSET(cpu, &chosen)) {
+        if (CPU_ISSET(cpu, &allowed)) {
+            ranks.push_back({cpu, ReadCoreValue(cpu, "cpu_capacity"),
+                             ReadCoreValue(cpu, "cpufreq/cpuinfo_max_freq")});
+        }
+    }
+    probe.preferred_affinity = BbAndroidCpu::RenderMask(ranks);
+    if (CPU_COUNT(&probe.preferred_affinity) == 0) {
+        std::printf("Spider-Man CPU placement: Android/ADPF on %d available cores; "
+                    "no separate fast set for GPU command\n", CPU_COUNT(&allowed));
+    } else {
+        std::puts("Spider-Man CPU placement: measuring GPU command with Android/ADPF first");
+    }
+}
+
+bool TrySpiderManAffinity(Probe& p) {
+    cpu_set_t current{}, chosen{}, effective{};
+    if (sched_getaffinity(p.tid, sizeof(current), &current) != 0) {
+        return false;
+    }
+    CPU_AND(&chosen, &p.preferred_affinity, &current);
+    if (CPU_COUNT(&chosen) < 3 || CPU_COUNT(&current) - CPU_COUNT(&chosen) < 2 ||
+        sched_setaffinity(p.tid, sizeof(chosen), &chosen) != 0) {
+        return false;
+    }
+    p.original_affinity = current;
+    if (sched_getaffinity(p.tid, sizeof(effective), &effective) != 0 ||
+        !CPU_EQUAL(&chosen, &effective)) {
+        return false;
+    }
+    std::printf("Spider-Man CPU placement: GPU command trial CPUs");
+    for (unsigned cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (CPU_ISSET(cpu, &effective)) {
             std::printf(" %u", cpu);
         }
     }
     std::printf("\n");
+    return true;
 }
 
-void CheckSpiderManAffinity(const char* name, Probe& p, u64 run_ns, u64 wait_ns) {
-    if (CPU_COUNT(&p.original_affinity) == 0) {
+void RestoreSpiderManAffinity(Probe& p, const char* reason) {
+    if (sched_setaffinity(p.tid, sizeof(p.original_affinity), &p.original_affinity) == 0) {
+        CPU_ZERO(&p.original_affinity);
+        std::printf("Spider-Man CPU placement: GPU command restored (%s)\n", reason);
+    }
+}
+
+void CheckSpiderManAffinity(Probe& p, u64 run_ns, u64 wait_ns) {
+    const bool narrowed = CPU_COUNT(&p.original_affinity) != 0;
+    if (narrowed && p.fd < 0) {
+        RestoreSpiderManAffinity(p, "schedstat unavailable");
+        return;
+    }
+    if (p.fd < 0 || CPU_COUNT(&p.preferred_affinity) == 0 || (p.affinity_tried && !narrowed)) {
         return;
     }
     p.affinity_run += run_ns;
     p.affinity_wait += wait_ns;
-    if (++p.affinity_frames < 30 && p.fd >= 0) {
+    const auto frames = ++p.affinity_frames;
+    if (frames < (narrowed ? 60 : 120)) {
         return;
     }
-    // At most once per window, and revert for the rest of the session if the fast cores
-    // are busy. A lost schedstat probe also restores the original mask.
-    const bool release = p.fd < 0 ||
-                         BbAndroidCpu::RenderCoresContended(p.affinity_run, p.affinity_wait,
-                                                           p.affinity_frames);
+    const auto run = p.affinity_run / frames;
+    const auto wait = p.affinity_wait / frames;
+    const bool contended = BbAndroidCpu::RenderCoresContended(p.affinity_run, p.affinity_wait,
+                                                              frames);
     p.affinity_run = p.affinity_wait = p.affinity_frames = 0;
-    if (release &&
-        sched_setaffinity(p.tid, sizeof(p.original_affinity), &p.original_affinity) == 0) {
-        CPU_ZERO(&p.original_affinity);
-        std::printf("Spider-Man CPU placement: %s restored (%s)\n", name,
-                    p.fd < 0 ? "schedstat unavailable" : "run-queue contention");
+    if (!narrowed) {
+        if (contended) {
+            p.affinity_tried = true;
+            p.baseline_run = run;
+            p.baseline_wait = wait;
+            p.affinity_trial = TrySpiderManAffinity(p);
+            if (!p.affinity_trial) {
+                if (CPU_COUNT(&p.original_affinity) != 0) {
+                    RestoreSpiderManAffinity(p, "mask unavailable");
+                } else {
+                    std::puts("Spider-Man CPU placement: GPU command keeps Android/ADPF");
+                }
+            }
+        }
+    } else if (p.affinity_trial) {
+        p.affinity_trial = false;
+        std::printf("Spider-Man CPU placement: GPU command run/queue %.2f/%.2f -> %.2f/%.2f ms/frame\n",
+                    p.baseline_run * 1e-6, p.baseline_wait * 1e-6, run * 1e-6, wait * 1e-6);
+        p.affinity_confirmed = BbAndroidCpu::PlacementImproved(p.baseline_run, p.baseline_wait,
+                                                               run, wait);
+        if (!p.affinity_confirmed) {
+            RestoreSpiderManAffinity(p, "no gain at comparable load");
+        }
+    } else if (contended || !p.affinity_confirmed) {
+        RestoreSpiderManAffinity(p, contended ? "run-queue contention" : "trial ended");
     }
 }
 
@@ -464,7 +498,7 @@ void NoteThreadName(const char* name) {
             Add(tid);
             OpenProbe(s.gpu_probe, tid);
             if (spider) {
-                ApplySpiderManAffinity(name, s.gpu_probe);
+                PrepareSpiderManAffinity(s.gpu_probe);
             }
         }
     } else if (draw || scan) {
@@ -473,7 +507,6 @@ void NoteThreadName(const char* name) {
             Add(tid);
             if (spider) {
                 OpenProbe(s.draw_probe, tid);
-                ApplySpiderManAffinity(name, s.draw_probe);
             }
         }
     } else if (prep) {
@@ -531,7 +564,9 @@ void FrameSubmitted() {
                 p->window_run += run_delta;
                 p->window_wait += wait_delta;
                 ++p->window_frames;
-                CheckSpiderManAffinity(name, *p, run_delta, wait_delta);
+                if (p == &s.gpu_probe) {
+                    CheckSpiderManAffinity(*p, run_delta, wait_delta);
+                }
             }
             measured = true;
         }

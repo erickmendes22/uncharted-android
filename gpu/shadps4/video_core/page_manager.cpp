@@ -131,6 +131,16 @@ struct PageManager::Impl {
         size_t page = addr >> PM_PAGE_BITS;
         const u64 page_end = Common::DivCeil(addr + size, PM_PAGE_SIZE);
 
+        // This warning does not depend on the watcher counts. Check the mapping
+        // before taking the lock used by faults and by the draw recorder.
+        const u64 aligned_addr = page << PM_PAGE_BITS;
+        const u64 aligned_end = page_end << PM_PAGE_BITS;
+        if (!rasterizer->IsMapped(aligned_addr, aligned_end - aligned_addr)) {
+            LOG_WARNING(Render,
+                        "Tracking memory region {:#x} - {:#x} which is not fully GPU mapped.",
+                        aligned_addr, aligned_end);
+        }
+
         // Acquire locks for the range of pages
         const auto lock_start = locks.begin() + (page / PAGES_PER_LOCK);
         const auto lock_end = locks.begin() + Common::DivCeil(page_end, PAGES_PER_LOCK);
@@ -151,14 +161,6 @@ struct PageManager::Impl {
             }
         };
 
-        // Iterate requested pages
-        const u64 aligned_addr = page << PM_PAGE_BITS;
-        const u64 aligned_end = page_end << PM_PAGE_BITS;
-        if (!rasterizer->IsMapped(aligned_addr, aligned_end - aligned_addr)) {
-            LOG_WARNING(Render,
-                        "Tracking memory region {:#x} - {:#x} which is not fully GPU mapped.",
-                        aligned_addr, aligned_end);
-        }
         if (page_end == page + 1) {
             PageState& state = cached_pages[page];
             if (state.AddDelta<track ? 1 : -1, is_read>() == (track ? 1 : 0)) {
