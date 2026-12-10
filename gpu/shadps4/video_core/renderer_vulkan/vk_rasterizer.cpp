@@ -4202,27 +4202,65 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     for (u32 binding_index = 0; binding_index < image_bindings.size(); ++binding_index) {
         auto& [image_id, desc_ptr] = image_bindings[binding_index];
         auto* memo_entry = image_binding_entries[binding_index];
-        const auto& desc = *desc_ptr;
-        bool is_storage = desc.type == VideoCore::TextureCache::BindingType::Storage;
+        bool is_storage = desc_ptr->type == VideoCore::TextureCache::BindingType::Storage;
         if (!image_id) {
             image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
         } else {
             if (auto& old_image = texture_cache.GetImage(image_id);
                 old_image.binding.needs_rebind) {
                 old_image.binding = {};
-                auto& rebind_desc = image_desc_storage.emplace_back(desc);
+                auto& rebind_desc = image_desc_storage.emplace_back(*desc_ptr);
                 desc_ptr = &rebind_desc;
                 image_id = texture_cache.FindImage(rebind_desc);
                 memo_entry = nullptr;
                 set_ok = false;
             }
 
+            const auto& desc = *desc_ptr;
             bound_images.emplace_back(image_id);
 
             auto& image = texture_cache.GetImage(image_id);
             auto& image_view = texture_cache.FindTexture(
                 image_id, desc, memo_entry ? &memo_entry->view_memo : nullptr, !on_helper);
             const auto binding = image.binding;
+            if (FrameCapture::RecordingNow()) {
+                FrameCapture::Binding(stage.pgm_hash, binding_index, desc.info, image.info, image_view.info);
+                // Bounded GPU readback of intermediate color resources before shader consumption.
+                // No guest memory writes, no full-frame downloads, no normal-play overhead.
+                const auto& info = image.info;
+                if (!is_storage && !binding.is_target && !binding.force_general && image.SafeToDownload() &&
+                    !info.props.is_depth && !info.props.has_stencil && !info.props.is_block &&
+                    !info.props.is_volume && info.num_samples == 1 && info.num_bits >= 8 &&
+                    info.num_bits <= 128 && info.num_bits % 8 == 0 &&
+                    image_view.info.range.base.level == 0 && image_view.info.range.base.layer == 0 &&
+                    FrameCapture::ClaimReadback(info.guest_address, stage.pgm_hash)) {
+                    const u32 w = info.size.height == 1 ? std::min(info.size.width, 1024u) : std::min(info.size.width, 4u);
+                    const u32 h = std::min(info.size.height, 4u);
+                    const u32 bytes = w * h * (info.num_bits / 8);
+                    const auto scratch = runtime.GetStagingPool().Request(bytes, VideoCore::MemoryType::HostCached, 16, true);
+                    const vk::BufferImageCopy copy{
+                        .bufferOffset = scratch.offset,
+                        .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                        .imageOffset = {s32((info.size.width - w) / 2), s32((info.size.height - h) / 2), 0},
+                        .imageExtent = {w, h, 1},
+                    };
+                    runtime.DownloadImage(&image, scratch.buffer, std::span{&copy, 1});
+                    scheduler.DeferPriorityOperation([this, scratch, bytes, w, h, address = info.guest_address,
+                                                       shader = stage.pgm_hash, slot = binding_index] {
+                        scratch.Invalidate();
+                        const auto* data = reinterpret_cast<const u8*>(scratch.mapped);
+                        char hex[129]{};
+                        constexpr char digits[] = "0123456789abcdef";
+                        for (u32 i = 0; i < std::min(bytes, 64u); ++i) {
+                            hex[2*i] = digits[data[i] >> 4]; hex[2*i+1] = digits[data[i] & 15];
+                        }
+                        std::printf("Frame GPU sample: shader=%016llx slot=%u addr=%#llx %ux%u bytes=%u hash=%016llx raw=%s\n",
+                                    (unsigned long long)shader, slot, (unsigned long long)address, w, h, bytes,
+                                    (unsigned long long)XXH3_64bits(data, bytes), hex);
+                        runtime.GetStagingPool().FreeDeferred(scratch);
+                    });
+                }
+            }
 
             // bbport: a proxied scene image sampled with normalized coordinates reads the proxy:
             // no resample to the native size (the native image is not touched).

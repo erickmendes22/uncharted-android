@@ -12,6 +12,7 @@
 #include <type_traits>
 #include <cmath>
 #include <cstdio>
+#include <string_view>
 
 #include "imgui.h"
 
@@ -20,6 +21,7 @@
 #include "bbport_touchpad.h"
 #include "bbport_touch_layout.h"
 #include "core/emulator_settings.h"
+#include "video_core/renderer_vulkan/vk_frame_capture.h"
 
 extern "C" void runtime_restart(void);
 extern "C" void runtime_mobile_action(int);
@@ -234,6 +236,12 @@ void AndroidMenu(float base_scale, float frame_ms, bool& keep_open) {
             ImGui::EndDisabled();
         }
         ImGui::EndChild();ImGui::Separator();
+        if (s.elden_ring) {
+            const bool pt = std::string_view(BbLocale::Text("Export log")) != "Export log";
+            if (ImGui::Button(pt ? "Capturar frame GPU" : "Capture GPU frame", {-1, 0})) {
+                if (Vulkan::FrameCapture::Request()) keep_open = false;
+            }
+        }
         const float half=(ImGui::GetContentRegionAvail().x-ImGui::GetStyle().ItemSpacing.x)*.5f;
         if(ImGui::Button(BbLocale::Text("Export log"),{half,0}))runtime_mobile_action(0);
         ImGui::SameLine();
