@@ -129,6 +129,31 @@ class LogComparisonTests(unittest.TestCase):
                 "draws": draws, "gbuffer_binds": draws / 2, "depth_binds": draws / 4,
                 "compute_binds": draws / 12, "other_graphics_binds": draws / 4}
 
+    def test_completion_cpu_and_wall_and_route_metrics_are_separate_and_optional(self):
+        old = self.parse(window(1200))["windows"][0]
+        text = window(1200) + (
+            "Elden completion host-copy: 2.00 waits/frame, 4.000 elapsed-ms/frame, 0.050 on-CPU-ms/frame, 1.50 parks/frame\n"
+            "Elden completion ordered-signal: 3.00 waits/frame, 1.000 elapsed-ms/frame, 0.200 on-CPU-ms/frame, 0.75 parks/frame\n"
+            "Elden descriptor recording: deferred 900.0 calls/frame, 7200.0 writes/frame, 640.0 KiB/frame, 7200.0 payloads/frame; direct 20.0, sets 30.0, pack fallback 4.0 calls/frame\n"
+            "Elden depth read-only: 40.0 STORE_NONE passes/frame, 800.0 sampled read-only draws/frame\n")
+        current = self.parse(text)["windows"][0]
+        self.assertEqual(current["host_completion_wall_ms"], 4)
+        self.assertEqual(current["host_completion_cpu_ms"], .05)
+        self.assertEqual(current["host_completion_parks"], 1.5)
+        self.assertEqual(current["signal_completion_calls"], 3)
+        self.assertEqual(current["signal_completion_cpu_ms"], .2)
+        self.assertEqual(current["descriptor_deferred_calls"], 900)
+        self.assertEqual(current["descriptor_set_calls"], 30)
+        self.assertEqual(current["descriptor_fallbacks"], 4)
+        self.assertEqual(current["depth_store_none_passes"], 40)
+        self.assertEqual(current["depth_sampled_readonly_draws"], 800)
+        mixed = comparison.summarize([{"old": old, "new": current}])
+        self.assertNotIn("host_completion_cpu_ms", mixed)
+        self.assertNotIn("depth_store_none_passes", mixed)
+        measured = comparison.summarize([{"old": current, "new": current}])
+        self.assertEqual(measured["host_completion_cpu_ms"]["paired_median_delta"], 0)
+        self.assertEqual(measured["descriptor_deferred_calls"]["n"], 1)
+
     def test_matching_uses_workload_not_fps(self):
         old = [self.record(1, 1200, fps=30), self.record(2, 1600, fps=60)]
         new = [self.record(3, 1600, fps=30), self.record(4, 1200, fps=60)]

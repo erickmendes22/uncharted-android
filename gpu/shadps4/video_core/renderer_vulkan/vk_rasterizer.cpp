@@ -38,6 +38,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
 #include "video_core/texture_cache/image_view.h"
+#include "video_core/texture_cache/image_barrier_state.h"
 #include "video_core/texture_cache/texture_cache.h"
 
 namespace Vulkan {
@@ -4644,9 +4645,28 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                                          ? vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal
                                          : vk::ImageLayout::eDepthStencilReadOnlyOptimal;
                     }
+                    bool read_only_target = false;
+                    if (BbSettings::Get().elden_ring && image.info.props.is_depth &&
+                        binding.is_target && db_desc.first == image_id &&
+                        image.info.resources == VideoCore::SubresourceExtent{} &&
+                        image.backing->subresource_states.empty()) {
+                        const auto& depth_regs = Regs();
+                        const bool clear = depth_regs.depth_render_control.depth_clear_enable ||
+                            texture_cache.IsMetaCleared(depth_regs.depth_htile_data_base.GetAddress(),
+                                                       db_desc.second.view_info.range.base.layer);
+                        read_only_target = VideoCore::ImageBarrierState::UseStoreNone(
+                            true, !upscaler->Enabled() && !binding.force_general,
+                            depth_regs.depth_buffer.DepthValid(), db_desc.second.view_info.is_storage,
+                            image.info.props.has_stencil && depth_regs.depth_control.stencil_enable,
+                            clear, depth_regs.depth_render_control.stencil_clear_enable, new_layout);
+                    }
+                    // PrepareRenderState marked the target before this first sampled read.
+                    // Cover both consumers in its original RAW, before BeginRenderingFull
+                    // and the shared FlushBarriers. The stage scope is unchanged.
                     barrier |= runtime.Transit(
                         &image, new_layout, vk::PipelineStageFlagBits2::eAllCommands,
-                        vk::AccessFlagBits2::eShaderRead, image_view.info.range);
+                        VideoCore::ImageBarrierState::SampledDepthAccess(read_only_target),
+                        image_view.info.range);
                 }
             }
             image.usage.storage |= is_storage;
@@ -5088,11 +5108,28 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
                                               : vk::ImageLayout::eDepthReadOnlyOptimal;
         auto stages = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
                       vk::PipelineStageFlagBits2::eLateFragmentTests;
-        auto access = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
-                      vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+        const bool store_none = VideoCore::ImageBarrierState::UseStoreNone(
+            BbSettings::Get().elden_ring,
+            !reduced && !upscaler->Enabled() && !image.binding.force_general &&
+                VideoCore::ImageBarrierState::SampledDepthScopeReady(
+                    image.binding.is_bound, new_layout, image.backing->state,
+                    image.info.resources, !image.backing->subresource_states.empty()),
+            regs.depth_buffer.DepthValid(), desc.view_info.is_storage, stencil_write,
+            is_depth_clear, is_stencil_clear, new_layout);
+        // A STORE operation can write even when depth writes are disabled.
+        // Remove write access only together with an explicitly NONE-store pass.
+        vk::AccessFlags2 access = vk::AccessFlagBits2::eDepthStencilAttachmentRead;
+        if (!store_none) {
+            access |= vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+        } else {
+            state.depth_store_op = state.stencil_store_op = vk::AttachmentStoreOp::eNone;
+        }
         if (image.binding.is_bound) {
             stages |= vk::PipelineStageFlagBits2::eAllGraphics;
             access |= vk::AccessFlagBits2::eShaderRead;
+            if (store_none && BbStats::Enabled()) {
+                BbStats::depth_sampled_readonly_draws.fetch_add(1, std::memory_order_relaxed);
+            }
         }
         if (!reduced) needs_barrier |= runtime.Transit(&image, new_layout, stages, access,
                                                         image_view.info.range);

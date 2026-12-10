@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <condition_variable>
@@ -20,6 +21,7 @@
 #include <queue>
 
 #include "bbport_toggles.h"
+#include "bbport_completion.h"
 #include "bbport_tsc.h"
 #include "common/assert.h"
 #include "common/interval_set.h"
@@ -60,12 +62,36 @@ struct RenderState {
     u16 height;
     u16 num_layers;
     u16 num_color_attachments;
+    // Part of render-state equality: a pass that cleared/wrote depth must not
+    // be continued as a NONE-store pass merely because its clear was consumed.
+    vk::AttachmentStoreOp depth_store_op = vk::AttachmentStoreOp::eStore;
+    vk::AttachmentStoreOp stencil_store_op = vk::AttachmentStoreOp::eStore;
 
     bool operator==(const RenderState& other) const noexcept {
         return std::memcmp(this, &other, sizeof(RenderState)) == 0;
     }
 };
 static_assert(std::has_unique_object_representations_v<RenderState>);
+
+// Shared with state tests; Scheduler additionally requires an open pass.
+inline bool ContinueClearedRenderState(RenderState& current, const RenderState& next) {
+    if (current == next || current.num_color_attachments != next.num_color_attachments ||
+        next.depth_stencil_attachment.depth_clear || next.depth_stencil_attachment.stencil_clear) {
+        return false;
+    }
+    RenderState continued = current;
+    for (u32 i = 0; i < continued.num_color_attachments; ++i) {
+        if (next.color_attachments[i].is_clear) return false;
+        continued.color_attachments[i].is_clear = 0;
+        continued.color_attachments[i].clear_value = next.color_attachments[i].clear_value;
+    }
+    continued.depth_stencil_attachment.depth_clear = false;
+    continued.depth_stencil_attachment.stencil_clear = false;
+    continued.depth_stencil_attachment.clear_value = next.depth_stencil_attachment.clear_value;
+    if (continued != next) return false;
+    current = next;
+    return true;
+}
 
 struct SubmitInfo {
     std::array<vk::Semaphore, 4> wait_semas;
@@ -798,13 +824,42 @@ public:
         if (!IsRecordingDeferred()) {
             return;
         }
-        if (bytes + 1024 > RecordChunk::Capacity) {
+        if (bytes > RecordChunk::Capacity - 1024) {
             bytes = 0; // RecordData puts it in the chunk's overflow storage; keep room for the command
         }
         if (RecordChunk::Capacity - record_chunk->Size() < bytes + 1024) {
             full_chunks.push_back(std::move(record_chunk));
             record_chunk = AcquireChunk();
         }
+    }
+
+    /// Uninitialized, owned data for one deferred command. Enqueue its consuming
+    /// command immediately; both storage and command then belong to one chunk.
+    void* AllocateRecordData(size_t bytes, size_t alignment,
+                            std::source_location where = std::source_location::current()) {
+        ASSERT(IsRecordingDeferred());
+        ASSERT(alignment && !(alignment & (alignment - 1)) &&
+               alignment <= alignof(std::max_align_t));
+        // Do not overflow arithmetic for large packets. Overflow storage is
+        // owned by the current chunk, with room reserved for the command itself.
+        const bool fits_inline = alignment <= RecordChunk::Capacity - 1024 &&
+            bytes <= RecordChunk::Capacity - 1024 - alignment;
+        ReserveRecordData(fits_inline ? bytes + alignment : RecordChunk::Capacity);
+        void* storage = nullptr;
+        if (fits_inline && RecordChunk::Capacity - record_chunk->Size() >= bytes + alignment + 1024) {
+            storage = record_chunk->Allocate(bytes, alignment);
+        }
+        if (!storage) {
+            // More than a chunk holds (thousands of copy regions or barriers): heap storage owned
+            // by the same chunk, so it lives until the command has been recorded.
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true, std::memory_order_relaxed)) {
+                std::fprintf(stderr, "Recording: %zu bytes of command data from %s:%u, over a chunk\n",
+                             bytes, where.file_name(), unsigned(where.line()));
+            }
+            storage = record_chunk->AllocateOverflow(bytes);
+        }
+        return storage;
     }
 
     /// Copies `data` into recording storage that lives until the command that uses it has
@@ -815,7 +870,6 @@ public:
         if (!IsRecordingDeferred() || data.empty()) {
             return data;
         }
-        // Room for the data and the command that follows it, so both stay in one chunk.
         const size_t bytes = data.size_bytes();
         ReserveRecordData(bytes + alignof(T));
         void* storage = nullptr;
@@ -823,8 +877,6 @@ public:
             storage = record_chunk->Allocate(bytes, alignof(T));
         }
         if (!storage) {
-            // More than a chunk holds (thousands of copy regions or barriers): heap storage owned
-            // by the same chunk, so it lives until the command has been recorded.
             static std::atomic<bool> logged{false};
             if (!logged.exchange(true, std::memory_order_relaxed)) {
                 std::fprintf(stderr, "Recording: %zu bytes of command data from %s:%u, over a chunk\n",
@@ -895,7 +947,7 @@ public:
         Record([copy = std::forward<Func>(copy), this,
                 seq = ++host_copies_issued](vk::CommandBuffer) {
             copy();
-            host_copies_done.store(seq, std::memory_order_release);
+            host_copies_done.Publish(seq);
         });
     }
 
@@ -1023,12 +1075,12 @@ private:
     bool recorder_sleeping = false; ///< waiting on recorder_cv (guarded by recorder_mutex)
     bool direct_mode = false; ///< the command buffer is recorded on the caller's thread
     u64 host_copies_issued = 0;
-    std::atomic<u64> host_copies_done{0};
+    BbCompletion::Counter host_copies_done;
     u64 deferred_submits_issued = 0; ///< g2-arm64: by the thread recording (A or B)
     std::atomic<u64> deferred_submits_done{0};
     std::atomic<u64> deferred_signals_issued{0}; ///< by the thread recording (A or B)
-    std::shared_ptr<std::atomic<u64>> deferred_signals_done =
-        std::make_shared<std::atomic<u64>>(0);
+    std::shared_ptr<BbCompletion::Counter> deferred_signals_done =
+        std::make_shared<BbCompletion::Counter>();
     // bbport: whether recorder_thread runs, read on every Record(). std::jthread::joinable()
     // compares thread ids, which on Windows (libc++ over winpthreads) costs two system calls.
     bool recording_threaded{false};

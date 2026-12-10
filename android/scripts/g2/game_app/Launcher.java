@@ -1449,7 +1449,8 @@ public class Launcher extends Activity {
                 env[i] += "BB_IDLE_STATS=1\n";
                 env[i] += "BB_FRAME_STATS=1\nBB_SYNC_STATS=1\n";
                 env[i] += prefs.getBoolean("elden_submit_timings", false)
-                        ? "BB_BUFFER_STATS=1\n" : "-BB_BUFFER_STATS\n";
+                        ? "BB_BUFFER_STATS=1\nBB_TRACKER_LOCK_STATS=1\n"
+                        : "-BB_BUFFER_STATS\n-BB_TRACKER_LOCK_STATS\n";
                 // Revert the aggressive mid-frame submissions from 0.1.33.
                 env[i] += "BB_MIDFRAME_FLUSH=0\n-BB_ADAPTIVE_FLUSH\n-BB_ADAPTIVE_FLUSH_MIN\n";
             }

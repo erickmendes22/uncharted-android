@@ -51,6 +51,14 @@ jobs:
           "$RUNNER_TEMP/elden-submit-test"
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_elden_workload.cpp -o "$RUNNER_TEMP/elden-workload-test"
           "$RUNNER_TEMP/elden-workload-test"
+      - name: Validate copy completion and owner handoff
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -Igpu/shim -Igpu/shadps4 \
+            tests/test_completion_wait.cpp gpu/shim/bbport_copy.cpp \
+            -o "$RUNNER_TEMP/completion-wait-test"
+          BB_COPY_THREADS=0 "$RUNNER_TEMP/completion-wait-test"
+          BB_COPY_THREADS=2 "$RUNNER_TEMP/completion-wait-test"
       - name: Install native build tools and SDK
         shell: bash
         run: |
@@ -146,6 +154,23 @@ jobs:
             -Wl,--gc-sections -o "$RUNNER_TEMP/image-desc-cache-test"
           BB_FRAME_STATS=0 "$RUNNER_TEMP/image-desc-cache-test"
           BB_FRAME_STATS=1 "$RUNNER_TEMP/image-desc-cache-test"
+      - name: Validate deferred descriptor recording ownership
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unknown-pragmas \
+            -Igpu/shim -Igpu/shadps4 -isystem "$WORK/deps/prefix/include" \
+            tests/test_descriptor_recording.cpp -o "$RUNNER_TEMP/descriptor-recording-test"
+          BB_FRAME_STATS=0 "$RUNNER_TEMP/descriptor-recording-test"
+          BB_FRAME_STATS=1 "$RUNNER_TEMP/descriptor-recording-test"
+      - name: Validate depth read synchronization and image barrier state
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -DFMT_HEADER_ONLY -Wall -Wextra -Werror \
+            -Wno-unknown-pragmas -Wno-unused-value -Igpu/shim -Igpu/shadps4 \
+            -isystem "$WORK/deps/prefix/include" tests/test_image_barrier_state.cpp \
+            -o "$RUNNER_TEMP/image-barrier-state-test"
+          "$RUNNER_TEMP/image-barrier-state-test" > "$RUNNER_TEMP/image-barrier-state-test.log"
+          head -1 "$RUNNER_TEMP/image-barrier-state-test.log"
       - name: Verify texture aliasing and CMask values
         shell: bash
         run: |
