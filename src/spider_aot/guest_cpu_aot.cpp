@@ -1238,6 +1238,9 @@ BBR_EXPORT void bbr_dirty_entry(GuestState* s, uint64_t vaddr) {
 #endif
     if (RunSpiderLibc(s, vaddr)) return;
     if (UnitFn variant = VariantRedirect(vaddr)) { variant(s); return; }  // a patch variant of this unit is active (guest_cpu_aot_hooks.inc)
+#if defined(__ANDROID__) && defined(__aarch64__)
+    if (SpiderWait::RunExactWaitPart(s, vaddr)) return;
+#endif
     if (PartEntry(s, E.base + vaddr, true)) return;
     s->rip = E.base + vaddr;
     NoteMiss(s, E.base + vaddr, Current(), MissKind::Patched);

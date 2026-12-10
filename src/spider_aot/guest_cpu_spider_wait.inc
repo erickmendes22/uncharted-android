@@ -172,6 +172,33 @@ bool Enabled(const char* name) {
 
 #include "guest_cpu_spider_work_wait.inc"
 
+std::optional<size_t> render_wake_index;
+
+bool RunExactWaitPart(GuestState* state, uint64_t entry) {
+    auto index = entry == RenderEntry ? render_wake_index : std::nullopt;
+    if (entry != RenderEntry) {
+        for (const auto& wait : work_wait_parts) {
+            if (entry == wait.entry) {
+                index = wait.installed_index;
+                break;
+            }
+        }
+    }
+    if (!index) {
+        return false;
+    }
+    const AotPart& part = parts[*index];
+    if (__atomic_load_n(&part.invalidated, __ATOMIC_ACQUIRE)) {
+        return false;
+    }
+    // Installation checked that the part is an exact, single native unit with
+    // no alternate entry. Keep the generic search for every other address.
+    state->rip = E.base + entry;
+    state->_pad1 = 0;
+    part.units[0].fn(state);
+    return true;
+}
+
 void Install() {
     main_tid = pid_t(syscall(SYS_gettid));
     InstallWorkWaits();
@@ -201,9 +228,11 @@ void Install() {
         ReadImage(0x503e4cc, &marker, sizeof(marker))) {
         enabled |= Render;
     }
+    const auto next_part_index = parts.size();
     if (Enabled("BB_SPIDER_MAIN_WAIT") && Matches(MainLoop) && Matches(MainCaller) &&
         EnableRenderWake()) {
         enabled |= Main;
+        render_wake_index = next_part_index;
     }
     if (enabled == 0) {
         return;

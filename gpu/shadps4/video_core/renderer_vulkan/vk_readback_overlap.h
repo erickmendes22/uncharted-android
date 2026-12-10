@@ -35,17 +35,27 @@ public:
 
     void Submitted() noexcept {
         last_submit = draws;
-        scene_tail = {};
+        if (scene_tail.active && scene_tail.first_submit == Clock::time_point{}) {
+            scene_tail.first_submit = Clock::now();
+        }
     }
 
-    void ReadbackBoundary(u32 guest_frame) noexcept {
+    void ReadbackBoundary(u32 guest_frame, bool scene_image) noexcept {
         if (candidate.draw != 0 && candidate_frame == guest_frame) {
             auto& lesson = history[SlotFor(candidate.shader)];
             lesson = {candidate.shader, draws - candidate.draw};
         }
         candidate = {};
-        if (scene_tail.active && scene_tail.frame == guest_frame) {
-            if (Clock::now() - scene_tail.start >= MinSceneTail) {
+        if (!scene_image) {
+            return;
+        }
+        scene_boundary_draw = draws;
+        if (scene_tail.active && guest_frame - scene_tail.frame <= 1) {
+            // Ordinary submissions can occur before the linear image's EOP. Keep
+            // the lesson, but only count the CPU window before the first submit.
+            const auto end = scene_tail.first_submit != Clock::time_point{}
+                                 ? scene_tail.first_submit : Clock::now();
+            if (end - scene_tail.start >= MinSceneTail) {
                 scene_tail_streak = HasRecentSceneTail(guest_frame) ? 2 : 1;
             } else {
                 scene_tail_streak = 0;
@@ -65,7 +75,10 @@ public:
         }
         candidate = {compute_shader, draws};
         const auto& lesson = history[SlotFor(compute_shader)];
-        return lesson.shader == compute_shader && lesson.draw >= MinTailDraws &&
+        // Leave this frame's split for the measured dispatch when a recent
+        // lesson matches the actual fenced image.
+        return !(scene_tail_streak >= 2 && guest_frame - scene_tail_frame == 1) &&
+               lesson.shader == compute_shader && lesson.draw >= MinTailDraws &&
                guest_frame != last_split_frame;
     }
 
@@ -74,17 +87,18 @@ public:
     }
 
     bool CanSubmitScene(u32 guest_frame) noexcept {
-        if (draws - last_submit < MinSceneDraws || last_split_frame == guest_frame ||
-            (scene_tail.active && scene_tail.frame == guest_frame) ||
+        if (draws - scene_boundary_draw < MinSceneDraws ||
+            (scene_tail.active && guest_frame - scene_tail.frame <= 1) ||
             (scene_tail_streak != 0 && scene_tail_frame == guest_frame)) {
             return false;
         }
         StartSceneTail(guest_frame);
-        return scene_tail_streak >= 2 && HasRecentSceneTail(guest_frame);
+        return last_split_frame != guest_frame && draws - last_submit >= MinSceneDraws &&
+               scene_tail_streak >= 2 && HasRecentSceneTail(guest_frame);
     }
 
     void StartSceneTail(u32 guest_frame) noexcept {
-        scene_tail = {Clock::now(), guest_frame, true};
+        scene_tail = {.start = Clock::now(), .frame = guest_frame, .active = true};
     }
 
 private:
@@ -114,9 +128,11 @@ private:
     u32 last_split_frame = std::numeric_limits<u32>::max();
     struct {
         Clock::time_point start{};
+        Clock::time_point first_submit{};
         u32 frame = 0;
         bool active = false;
     } scene_tail;
+    u64 scene_boundary_draw = 0;
     u32 scene_tail_frame = 0;
     u32 scene_tail_streak = 0;
 };

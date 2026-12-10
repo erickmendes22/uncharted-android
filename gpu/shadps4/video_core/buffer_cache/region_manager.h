@@ -201,6 +201,23 @@ public:
         }
 
         RegionBits& bits = GetRegionBits<type>();
+        if constexpr (type == Type::CPU && clear) {
+            if (end_page == start_page + 1 && num_hot == 0 &&
+                !BbToggle::Disabled(BbToggle::PageTrackingEarlyExit)) {
+                if (!bits.Get(start_page)) {
+                    return;
+                }
+                // CPU dirty bits and writeable agree at entry under the region
+                // lock. Only this page changes, so update its watcher directly.
+                bits.Unset(start_page);
+                cpu_dirty.store(cpu.Any(), std::memory_order_relaxed);
+                writeable.Unset(start_page);
+                const VAddr page = cpu_addr + start_page * TRACKER_BYTES_PER_PAGE;
+                tracker->UpdatePageWatchers<true>(page, TRACKER_BYTES_PER_PAGE);
+                func(page, TRACKER_BYTES_PER_PAGE);
+                return;
+            }
+        }
         // bbport: nothing modified in the range means nothing to clear or re-protect (CPU bits
         // always match `writeable` after a change); this runs for every buffer binding, so
         // it is checked before building the range mask.

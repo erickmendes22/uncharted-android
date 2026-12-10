@@ -3,7 +3,6 @@
 
 constexpr Signature QueryPause{0x15a7360, 0x65, 0x0477db6004e24c88ull};
 constexpr Signature QueryLoop{0x12884a0, 0x46, 0xddd3eae4f9f75e5cull};
-constexpr Signature TimedQueryLoops{0x1287e20, 0x70, 0x6de67ae7e2d162b4ull};
 constexpr Signature StreamLoop{0x13a7a10, 0x12, 0x30e6cc9b42ed0465ull};
 
 SpiderCpuWait::Event stream_event, query_event;
@@ -97,6 +96,7 @@ struct WorkWaitPart {
     WorkWaitSite sites[2];
     AotPart part{};
     ExecutableRange text{};
+    std::optional<size_t> installed_index;
 };
 WorkWaitPart work_wait_parts[]{
     {"part-stream-retry-v1.so", 0x13a79d0, 1, {{0x13a7a10, 3, StreamRetryHook}}},
@@ -171,6 +171,7 @@ void InstallWorkWaits() {
             for (size_t i = 0; i < units.size(); ++i) {
                 auto& part = work_wait_parts[i].part;
                 part.replaces_dirty = true;
+                work_wait_parts[i].installed_index = parts.size();
                 parts.push_back(part);
                 DirtyOne(*units[i]);
             }
@@ -179,13 +180,12 @@ void InstallWorkWaits() {
             std::puts("Spider-Man CPU waits: Main streaming event enabled");
         }
     }
-    if (Enabled("BB_SPIDER_QUERY_WAIT") && Matches(QueryPause) && Matches(QueryLoop) &&
-        Matches(TimedQueryLoops)) {
+    if (Enabled("BB_SPIDER_QUERY_WAIT") && Matches(QueryPause) && Matches(QueryLoop)) {
         if (const auto unit = ExactOriginalUnit(QueryPause.offset, QueryPause.offset + QueryPause.size)) {
             DirtyOne(*unit);
             query_wait_enabled.store(true, std::memory_order_release);
             query_pause_installed.store(true, std::memory_order_release);
-            std::puts("Spider-Man CPU waits: Render occlusion event enabled");
+            std::puts("Spider-Man CPU waits: Render occlusion event enabled for untimed query");
         }
     }
 }
@@ -206,7 +206,7 @@ void InvalidateWorkWaits(uint64_t lo, uint64_t hi) {
     if (touches(QueryPause)) {
         query_pause_installed.store(false, std::memory_order_release);
         query_wait_enabled.store(false, std::memory_order_release);
-    } else if (touches(QueryLoop) || touches(TimedQueryLoops)) {
+    } else if (touches(QueryLoop)) {
         query_wait_enabled.store(false, std::memory_order_release);
     }
     if (std::ranges::any_of(work_wait_parts, [=](const auto& item) {
@@ -223,12 +223,14 @@ bool QueryPauseIfKnown(GuestState* s, uint64_t vaddr) {
     const uint64_t sp = s->gregs[RSP];
     const uint64_t ret = *reinterpret_cast<const uint64_t*>(sp);
     const uint64_t offset = ret - E.base;
-    if (query_wait_enabled.load(std::memory_order_relaxed) &&
-        (offset == 0x12884c6 || offset == 0x1287e43 || offset == 0x1287e84)) {
-        pid_t expected = 0;
+    // The other callers use a guest TSC deadline. A futex timeout can exceed
+    // that budget and change which result the guest sees.
+    if (offset == 0x12884c6 && query_wait_enabled.load(std::memory_order_relaxed)) {
         const pid_t tid = Current()->tid;
-        if (query_tid.compare_exchange_strong(expected, tid, std::memory_order_relaxed) ||
-            expected == tid) {
+        pid_t owner = query_tid.load(std::memory_order_relaxed);
+        if (owner == tid || (owner == 0 &&
+                            query_tid.compare_exchange_strong(owner, tid,
+                                                              std::memory_order_relaxed))) {
             WaitAfterWorkRetry(query_retry, query_event, 1, false, "Render occlusion");
         }
     }

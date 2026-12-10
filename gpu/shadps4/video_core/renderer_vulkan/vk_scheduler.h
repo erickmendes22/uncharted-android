@@ -944,9 +944,9 @@ public:
         }
     }
 
-    void ReadbackOverlapBoundary(u32 guest_frame) noexcept {
+    void ReadbackOverlapBoundary(u32 guest_frame, bool scene_image) noexcept {
         if (readback_overlap_enabled) {
-            readback_overlap.ReadbackBoundary(guest_frame);
+            readback_overlap.ReadbackBoundary(guest_frame, scene_image);
         }
     }
 
@@ -1023,6 +1023,7 @@ private:
     struct PendingOp {
         Common::UniqueFunction<void> callback;
         u64 gpu_tick;
+        bool readback_publication = false;
     };
     struct PriorityOps {
         std::queue<PendingOp> queue;
@@ -1031,7 +1032,8 @@ private:
         std::jthread thread;
     };
     static void QueuePriorityOperation(PriorityOps& lane, u64 tick,
-                                       Common::UniqueFunction<void>&& func);
+                                       Common::UniqueFunction<void>&& func,
+                                       bool readback_publication = false);
     void PriorityPendingOpsThread(std::stop_token stoken, PriorityOps& lane, const char* name);
     std::queue<PendingOp> pending_ops;
     std::recursive_mutex pending_ops_mutex;

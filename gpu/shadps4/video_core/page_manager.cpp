@@ -159,6 +159,13 @@ struct PageManager::Impl {
                         "Tracking memory region {:#x} - {:#x} which is not fully GPU mapped.",
                         aligned_addr, aligned_end);
         }
+        if (page_end == page + 1) {
+            PageState& state = cached_pages[page];
+            if (state.AddDelta<track ? 1 : -1, is_read>() == (track ? 1 : 0)) {
+                Protect(aligned_addr, PM_PAGE_SIZE, state.Perms());
+            }
+            return;
+        }
 
         for (; page != page_end; ++page) {
             PageState& state = cached_pages[page];
