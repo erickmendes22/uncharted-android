@@ -545,6 +545,22 @@ void VideoOutDriver::Flip(const Request& req) {
                 double(alias_hits-prev_alias_hits)/frames,
                 double(target_alias_hits-prev_target_alias_hits)/frames);
             prev_alias_hits=alias_hits;prev_target_alias_hits=target_alias_hits;
+            static u64 prev_identity_scope[6]{};
+            const u64 identity_scope[] = {
+                BbStats::find_image_extended_hits.load(std::memory_order_relaxed),
+                BbStats::find_image_extended_texture_hits.load(std::memory_order_relaxed),
+                BbStats::find_image_extended_storage_hits.load(std::memory_order_relaxed),
+                BbStats::find_image_extended_render_target_hits.load(std::memory_order_relaxed),
+                BbStats::find_image_extended_depth_target_hits.load(std::memory_order_relaxed),
+                BbStats::find_image_extended_video_out_hits.load(std::memory_order_relaxed)};
+            double identity_scope_delta[6]{};
+            for (unsigned i = 0; i < 6; ++i) {
+                identity_scope_delta[i] = double(identity_scope[i] - prev_identity_scope[i]) / frames;
+                prev_identity_scope[i] = identity_scope[i];
+            }
+            std::printf("Elden exact-image identity: all binding types, volume-key guarded; extended %.1f hits/frame (texture %.1f, storage %.1f, render-target %.1f, depth-target %.1f, video-out %.1f; subsets of cache hits)\n",
+                identity_scope_delta[0], identity_scope_delta[1], identity_scope_delta[2],
+                identity_scope_delta[3], identity_scope_delta[4], identity_scope_delta[5]);
             static u64 prev_completion[2][4]{};
             const BbStats::CompletionWaitMetrics* completion_metrics[] = {
                 &BbStats::host_completion_wait, &BbStats::signal_completion_wait};

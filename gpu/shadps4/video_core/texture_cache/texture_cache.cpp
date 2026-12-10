@@ -857,14 +857,17 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     const u64 local_epoch = elden && key_matches
         ? image_epochs.Get(info.guest_address, info.guest_size, generation) : generation;
     // The exact scan already selects one image without resolving its aliases.
-    // Reuse that choice while the regional registry and complete layout match.
-    // FindRenderTarget still refreshes contents and rebinds metadata each time.
+    // Reuse that choice while the regional registry and exact-match inputs agree.
+    // Texture and target callers still refresh contents, views and metadata.
     const bool elden_exact = elden && key_matches &&
         ImageIdentity::CanReuseExact(cached, desc, slot_images, local_epoch);
     if (key_matches && (elden ? elden_exact :
             (cached.generation == generation || still_exact())) &&
         (!info.props.is_volume || SameVolumeTiling(slot_images[cached.image_id].info, info))) {
         BbStats::find_image_hits.fetch_add(1, std::memory_order_relaxed);
+        if (elden) {
+            ImageIdentity::RecordExtendedHit(desc);
+        }
         if (elden && desc.type == BindingType::RenderTarget && BbStats::Enabled()) {
             BbStats::find_image_target_hits.fetch_add(1, std::memory_order_relaxed);
         }

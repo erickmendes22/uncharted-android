@@ -146,6 +146,10 @@ inline std::atomic<std::uint64_t> arena_requests{0}, arena_bound_bytes{0}, t_spa
     scatter_candidates{0}, scatter_eligible{0}, scene_stream_count{0}, scene_stream_size{0}, midframe_flushes{0};
 inline std::atomic<std::uint64_t> find_image_target_hits{0}, find_image_target_misses{0};
 inline std::atomic<std::uint64_t> find_image_alias_hits{0}, find_image_target_alias_hits{0};
+inline std::atomic<std::uint64_t> find_image_extended_hits{0},
+    find_image_extended_texture_hits{0}, find_image_extended_storage_hits{0},
+    find_image_extended_render_target_hits{0}, find_image_extended_depth_target_hits{0},
+    find_image_extended_video_out_hits{0};
 inline std::atomic<std::uint64_t> find_image_region_samples{0}, find_image_region_entries{0},
     find_image_region_overlaps{0}, find_image_region_exact{0}, find_image_region_aliased_exact{0};
 inline std::atomic<std::uint64_t> desc_decode_hits{0}, desc_decode_misses{0},

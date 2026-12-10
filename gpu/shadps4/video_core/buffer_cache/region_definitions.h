@@ -13,7 +13,9 @@ namespace VideoCore {
 constexpr u64 TRACKER_PAGE_BITS = 12; // 4K pages
 constexpr u64 TRACKER_BYTES_PER_PAGE = 1ULL << TRACKER_PAGE_BITS;
 
-constexpr u64 TRACKER_HIGHER_PAGE_BITS = 22; // each region is 4MB
+// PageManager uses this same domain. It contains every supported aligned
+// write-fault window (4 KiB through 1 MiB).
+constexpr u64 TRACKER_HIGHER_PAGE_BITS = 22; // each region is 4 MiB
 constexpr u64 TRACKER_HIGHER_PAGE_SIZE = 1ULL << TRACKER_HIGHER_PAGE_BITS;
 constexpr u64 TRACKER_HIGHER_PAGE_MASK = TRACKER_HIGHER_PAGE_SIZE - 1ULL;
 constexpr u64 NUM_PAGES_PER_REGION = TRACKER_HIGHER_PAGE_SIZE / TRACKER_BYTES_PER_PAGE;

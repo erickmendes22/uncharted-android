@@ -28,12 +28,14 @@ namespace VideoCore {
 
 #ifdef PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP
 using LockType = Common::AdaptiveMutex;
+inline constexpr const char* RegionLockName = "adaptive";
 #else
 using LockType = Common::SpinLock;
+inline constexpr const char* RegionLockName = "spin";
 #endif
 
 /**
- * Allows tracking CPU and GPU modification of pages in a contigious 16MB virtual address region.
+ * Tracks CPU and GPU modification of pages in one contiguous tracker region.
  * Information is stored in bitsets for spacial locality and fast update of single pages.
  */
 class RegionManager {
