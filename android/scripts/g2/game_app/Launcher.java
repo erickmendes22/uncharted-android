@@ -478,6 +478,13 @@ public class Launcher extends Activity {
 
         LinearLayout page = root;
         if (spiderMan) buildSpiderManPatchOptions(patches);
+        else if (eldenRingApp()) {
+            LinearLayout options = card(patches, "RESOLUTION PATCHES");
+            check(options, "720p · 1280×720 (Bachata Plus)", "elden_patch_720p", false);
+            check(card(patches, "Optional patches"), "60 FPS", "elden_patch_60fps", false);
+            note(options, "Changes apply on the next game start.");
+            note(options, "Elden Ring 01.00 · verified executable only.");
+        }
         else if (!standalone) {
             root = card(patches, "RESOLUTION PATCHES"); // the settings widgets below go into the card
             text(root, "The game renders at:", 14, false);
@@ -1319,7 +1326,10 @@ public class Launcher extends Activity {
         boolean standalone = games != GAMES;
         String selected = standalone ? games[0][0] : prefs.getString("selected_game", "u1");
         int upscale = standalone ? 0 : prefs.getInt("mobile_upscale", 0);
-        String resolution = spiderman ? spiderManResolution() : "1920x1080";
+        final boolean elden = games == ELDEN_RING;
+        final boolean elden720 = elden && prefs.getBoolean("elden_patch_720p", false);
+        final boolean elden60 = elden && prefs.getBoolean("elden_patch_60fps", false);
+        String resolution = spiderman ? spiderManResolution() : elden720 ? "1280x720" : "1920x1080";
         if (!standalone) resolution = UpscalePreset.input(upscale, chosenResolution());
         String[] size = resolution.split("x");
         int width = Integer.parseInt(size[0]), height = Integer.parseInt(size[1]);
@@ -1355,6 +1365,12 @@ public class Launcher extends Activity {
                     status(report.append(AppLanguage.text("The selected resolution could not be verified.")).toString());
                     return;
                 }
+            } else if (elden) {
+                made = PatchRecipe.eldenRing(new File(dir, g[1]), boot, elden720, elden60, includedPatches);
+                if (made == null) {
+                    status(AppLanguage.text("Incompatible patch") + " · Elden Ring 01.00: SHA-256 mismatch or invalid prepared image. Disable the selected patches to start.");
+                    return;
+                }
             } else {
                 made = g[3] == null ? null : makePreset(g[3], boot, width, height);
             }
@@ -1368,7 +1384,7 @@ public class Launcher extends Activity {
                     preset = p.getAbsolutePath();
                 } catch (IOException e) {
                     report.append(g[0].toUpperCase(Locale.ROOT)).append(": cannot write its patches. ");
-                    if (spiderman) {
+                    if (spiderman || elden) {
                         status(report.toString());
                         return;
                     }
