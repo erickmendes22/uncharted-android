@@ -35,7 +35,20 @@ int main() {
     static_assert(!CanCheckMaybeCpuDirty(static_cast<ImageFlagBits>(
         u32(ImageFlagBits::MaybeCpuDirty) | u32(ImageFlagBits::CpuDirty))));
     static_assert(!CanCheckMaybeCpuDirty(ImageFlagBits::GpuDirty));
-    using Vulkan::EldenCopy::DestinationRecords;
+    using namespace Vulkan::EldenCopy;
+    static_assert(IsLinearU32Word(0x24004));
+    static_assert(IsLinearU32Word(0x28024004)); // memory type does not change linear access
+    static_assert(!IsLinearU32Word(0x00824004)); // ADD_TID changes address calculation
+    static_assert(!IsLinearU32Word(0x40024004)); // not a buffer
+    static_assert(FitsParameterWindow(0, 199, 201));
+    static_assert(!FitsParameterWindow(1, 199, 201));
+    static_assert(!FitsParameterWindow(0xffffffffu, 199, 201));
+    constexpr auto table199 = [] {
+        std::array<u32, 201> table{};
+        for (u32 i = 0; i < table.size(); ++i) table[i] = i * 64;
+        return table;
+    }();
+    static_assert(DestinationRecords(table199, 64, 473497667) == 199u * 64u);
     constexpr u32 advertised = 0x1f1ee740;
     static_assert(DestinationRecords(std::array{0u, 599u, 99u}, 64, advertised) == 64);
     static_assert(DestinationRecords(std::array{17u, 0u, 31u}, 64, advertised) == 49);

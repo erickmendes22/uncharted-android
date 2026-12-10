@@ -2516,6 +2516,15 @@ void Rasterizer::DispatchDirect() {
     }
     if (pipelined) {
         const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
+        // The copy shader can advertise a multi-gigabyte destination even for a few
+        // groups. Stage A would register that whole pending write before the bound
+        // is calculated, poisoning later ring eligibility. Resolve it in command
+        // order with the real parameter data, not an optimistic queued snapshot.
+        if (BbSettings::Get().elden_ring && cs.pgm_hash == EldenCopy::ShaderHash) {
+            DrainDrawPipe();
+            DispatchRecord(pipeline);
+            return;
+        }
         if (!IsGuestMemoryShaderHLE(cs.pgm_hash) ||
             PipelineGuestMemoryShaderHLE(cs, CsRegs(), *this)) {
             PostDraw(pipeline, nullptr, false, 0, &CsRegs());
@@ -3072,7 +3081,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, bool direct_compute) {
                               stage->samplers.size());
             stage->PushUd(binding, push_data);
             const PreparedStage* prepared = FindPreparedStage(*stage);
-            const u32 copy_records = direct_compute ? BoundEldenCopyDestination(*stage) : 0;
+            const u32 copy_records = direct_compute ? BoundEldenCopyDestination(*stage, prepared) : 0;
             BindBuffers(*stage, prepared, binding, push_data, set_write_index, copy_records);
             BindTextures(*stage, prepared, binding, set_write_index, needs_barrier);
             uses_dma |= stage->uses_dma;
@@ -3565,12 +3574,13 @@ VAddr WatchedGpuWrite() {
 }
 } // namespace
 
-u32 Rasterizer::BoundEldenCopyDestination(const Shader::Info& stage) {
+u32 Rasterizer::BoundEldenCopyDestination(const Shader::Info& stage,
+                                         const PreparedStage* prepared) {
     if (stage.pgm_hash != EldenCopy::ShaderHash || !BbSettings::Get().elden_ring ||
         stage.buffers.size() != 3) {
         return 0;
     }
-    const auto& parameters = stage.buffers[1];
+    const auto& parameters = stage.buffers[EldenCopy::ParameterSlot];
     const auto& destination = stage.buffers[EldenCopy::DestinationSlot];
     if (parameters.IsSpecial() || !parameters.is_formatted || parameters.is_written ||
         destination.IsSpecial() || !destination.is_formatted || !destination.is_written) {
@@ -3582,12 +3592,14 @@ u32 Rasterizer::BoundEldenCopyDestination(const Shader::Info& stage) {
         cs.start_z || !cs.dim_x || !cs.dim_y || !cs.dim_z) {
         return 0;
     }
-    const auto input = parameters.GetSharp(stage);
-    const auto output = destination.GetSharp(stage);
+    const auto input = prepared ? prepared->buffer_sharps[EldenCopy::ParameterSlot]
+                                : parameters.GetSharp(stage);
+    const auto output = prepared ? prepared->buffer_sharps[EldenCopy::DestinationSlot]
+                                 : destination.GetSharp(stage);
     const auto is_linear_u32 = [](const AmdGpu::Buffer& buffer) {
         return buffer.GetStride() == sizeof(u32) && !buffer.swizzle_enable &&
                !buffer.cache_swizzle && buffer.base_address && !(buffer.base_address & 3) &&
-               std::bit_cast<std::array<u32, 4>>(buffer)[3] == 0x24004;
+               EldenCopy::IsLinearU32Word(std::bit_cast<std::array<u32, 4>>(buffer)[3]);
     };
     if (!is_linear_u32(input) || !is_linear_u32(output) || output.num_records < 0x04000000) {
         return 0;
@@ -3596,33 +3608,59 @@ u32 Rasterizer::BoundEldenCopyDestination(const Shader::Info& stage) {
     // s12 is a user SGPR or the first enabled workgroup axis after the twelve user SGPRs.
     u32 first = 0;
     u32 groups = 1;
-    if (cs.settings.num_user_regs >= 13 && stage.FlatUserData().size() >= 13) {
-        first = stage.FlatUserData()[12];
+    if (cs.settings.num_user_regs >= 13 && stage.UserData().size() >= 13) {
+        first = stage.UserData()[12];
     } else if (cs.settings.num_user_regs == 12 && cs.settings.tgid_enable) {
         const std::array dimensions{cs.dim_x, cs.dim_y, cs.dim_z};
-        groups = dimensions[std::countr_zero(u32(cs.settings.tgid_enable))];
+        const u32 axis = std::countr_zero(u32(cs.settings.tgid_enable));
+        if (axis >= dimensions.size()) return 0;
+        groups = dimensions[axis];
     } else {
         return 0;
     }
-    if (!groups || groups > EldenCopy::MaxGroups || u64(first) + groups + 2 > input.num_records) {
+    if (!EldenCopy::FitsParameterWindow(first, groups, input.num_records)) {
         return 0;
     }
 
     const VAddr address = input.base_address + u64(first) * sizeof(u32);
     const u64 bytes = u64(groups + 2) * sizeof(u32);
-    if (!memory->IsValidGpuMapping(address, bytes) || !memory->IsHostMapped(address, bytes) ||
-        buffer_cache.IsRegionGpuModified(address, bytes)) {
+    if (!memory->IsValidGpuMapping(address, bytes)) {
         return 0;
     }
-    const u8* data = reinterpret_cast<const u8*>(address);
-    if (const auto* ring = num_ring_stages ? FindRingBinding(stage, 1) : nullptr) {
+    std::array<u32, EldenCopy::MaxGroups + 2> table;
+    const char* source = "guest";
+    // Exactly the ring bytes that BindBuffers will consume take precedence over
+    // the guest page's later GPU ownership. A page-wide flag alone is not proof
+    // that these parameter bytes were written by a preceding GPU command.
+    if (const auto* ring = num_ring_stages
+                               ? FindRingBinding(stage, EldenCopy::ParameterSlot) : nullptr) {
         if (ring->address != input.base_address || u64(first) * sizeof(u32) + bytes > ring->size) {
             return 0;
         }
-        data = constant_ring->Data(ring->offset) + u64(first) * sizeof(u32);
+        std::memcpy(table.data(), constant_ring->Data(ring->offset) + u64(first) * sizeof(u32), bytes);
+        source = "ring";
+    } else if (buffer_cache.IsRegionGpuModified(address, bytes)) {
+        // Read the actual GPU buffer, not its stale CPU backing. Keep the
+        // parameter allocation bounded; only this exact validated copy shader
+        // with an oversized destination takes the synchronous small readback.
+        const u64 input_bytes = u64(input.num_records) * sizeof(u32);
+        if (input_bytes > (4u * 1024u * 1024u) || input_bytes != input.GetSize() ||
+            memory->ClampRangeSize(input.base_address, input_bytes) != input_bytes) {
+            return 0;
+        }
+        const auto [buffer, offset] =
+            buffer_cache.ObtainBuffer(input.base_address, static_cast<u32>(input_bytes), false, true);
+        const auto scratch = runtime.GetStagingPool().Request(bytes, VideoCore::MemoryType::HostCached, 16);
+        const vk::BufferCopy copy{offset + u64(first) * sizeof(u32), scratch.offset, bytes};
+        runtime.CopyBuffer(buffer, scratch.buffer, std::span{&copy, 1});
+        scheduler.Finish();
+        scratch.Invalidate();
+        std::memcpy(table.data(), scratch.mapped, bytes);
+        source = "gpu";
+    } else {
+        if (!memory->IsHostMapped(address, bytes)) return 0;
+        std::memcpy(table.data(), reinterpret_cast<const void*>(address), bytes);
     }
-    std::array<u32, EldenCopy::MaxGroups + 2> table;
-    std::memcpy(table.data(), data, bytes);
     const u32 records = EldenCopy::DestinationRecords(std::span{table}.first(groups + 2),
                                                      cs.num_thread_x.full, output.num_records);
     if (records == output.num_records ||
@@ -3630,13 +3668,14 @@ u32 Rasterizer::BoundEldenCopyDestination(const Shader::Info& stage) {
          address < output.base_address + u64(records) * sizeof(u32))) {
         return 0;
     }
-    static unsigned reported = 0;
-    if (reported < 8) {
+    static unsigned small_reports = 0, large_reports = 0;
+    auto& reported = groups >= 128 ? large_reports : small_reports;
+    if (reported < 12) {
         ++reported;
-        std::printf("Elden copy a3dcd95b: dst=%#llx bytes=%llu -> %llu, groups=%u\n",
+        std::printf("Elden copy a3dcd95b: dst=%#llx bytes=%llu -> %llu, groups=%u, source=%s\n",
                     static_cast<unsigned long long>(output.base_address),
                     static_cast<unsigned long long>(u64(output.num_records) * sizeof(u32)),
-                    static_cast<unsigned long long>(u64(records) * sizeof(u32)), groups);
+                    static_cast<unsigned long long>(u64(records) * sizeof(u32)), groups, source);
     }
     return records;
 }
@@ -3811,6 +3850,16 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
             } else {
                 const u64 size = memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
+                if (BbSettings::Get().elden_ring && stage.pgm_hash == EldenCopy::ShaderHash &&
+                    buffer_index == EldenCopy::DestinationSlot && size >= 256ull * 1024 * 1024) {
+                    static unsigned remaining_reports = 0;
+                    if (remaining_reports++ < 16) {
+                        std::printf("Elden copy oversized fallback: groups=%u dst=%#llx bytes=%llu raw=%#x\n",
+                            CsRegs().dim_x, static_cast<unsigned long long>(vsharp.base_address),
+                            static_cast<unsigned long long>(size),
+                            std::bit_cast<std::array<u32, 4>>(vsharp)[3]);
+                    }
+                }
                 if (size != vsharp.GetSize()) {
                     LOG_ERROR(Render, "Clamped size from {} to {} for stage {:#x}",
                               vsharp.GetSize(), size, stage.pgm_hash);
