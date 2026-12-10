@@ -50,18 +50,32 @@ constexpr bool IsLinearU32Word(u32 word) {
     return (word & 0xc087ffffu) == 0x00024004u;
 }
 
-constexpr bool FitsParameterWindow(u32 first, u32 groups, u32 records) {
-    return groups != 0 && groups <= MaxGroups && u64(first) + groups + 2 <= records;
+constexpr bool FitsParameterWindow(u32 first, u32 groups, u32 records, u32 stride_words = 1) {
+    if (!groups || groups > MaxGroups || (stride_words != 1 && stride_words != 3)) return false;
+    return u64(first) + groups + (stride_words == 1 ? 2 : 0) <= records;
 }
 
-// Bachata C2. Each group reads a stride-four XYZ record. X is the destination
-// index and Z is the inclusive limit on the local thread index.
-constexpr u32 DestinationRecords(std::span<const u32> table, u32 threads, u32 original) {
-    if (table.size() < 3 || table.size() > MaxGroups + 2 || threads == 0 || threads > 1024) {
+// BUFFER_LOAD_FORMAT_XYZ accepts a linear UINT XYZ record. Only the first
+// three destination selectors matter; the unused W selector may vary.
+constexpr bool IsLinearU32XYZWord(u32 word) {
+    return (word & 0xc087f1ffu) == (0x0006c000u | 4u | (5u << 3) | (6u << 6));
+}
+
+constexpr bool SkipVolumetricComposition(bool elden, u64 vs, u64 ps) {
+    return elden && vs == 0x8af5628d && ps == 0x44d8355d;
+}
+
+// The three components are destination index, source index and inclusive
+// local-thread limit. A stride-12 V# reads non-overlapping XYZ records.
+constexpr u32 DestinationRecords(std::span<const u32> table, u32 threads, u32 original,
+                                 u32 stride_words = 1) {
+    if ((stride_words != 1 && stride_words != 3) || table.size() < 3 ||
+        table.size() > MaxGroups * stride_words + (stride_words == 1 ? 2 : 0) ||
+        (stride_words == 3 && table.size() % 3 != 0) || threads == 0 || threads > 1024) {
         return original;
     }
     u64 records = 0;
-    for (size_t group = 0; group + 2 < table.size(); ++group) {
+    for (size_t group = 0; group + 2 < table.size(); group += stride_words) {
         const u32 first = table[group];
         const u64 count = std::min(u64(table[group + 2]) + 1, u64(threads));
         const u64 end = first + count;
