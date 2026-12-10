@@ -480,8 +480,8 @@ public class Launcher extends Activity {
         if (spiderMan) buildSpiderManPatchOptions(patches);
         else if (eldenRingApp()) {
             LinearLayout options = card(patches, "RESOLUTION PATCHES");
-            check(options, "720p · 1280×720 (Bachata Plus)", "elden_patch_720p", false);
-            check(card(patches, "Optional patches"), "60 FPS", "elden_patch_60fps", false);
+            check(options, "720p · 1280×720 (Bachata Plus)", "elden_patch_720p", true);
+            check(card(patches, "Optional patches"), "60 FPS", "elden_patch_60fps", true);
             note(options, "Changes apply on the next game start.");
             note(options, "Elden Ring 01.00 · verified executable only.");
         }
@@ -1327,8 +1327,8 @@ public class Launcher extends Activity {
         String selected = standalone ? games[0][0] : prefs.getString("selected_game", "u1");
         int upscale = standalone ? 0 : prefs.getInt("mobile_upscale", 0);
         final boolean elden = games == ELDEN_RING;
-        final boolean elden720 = elden && prefs.getBoolean("elden_patch_720p", false);
-        final boolean elden60 = elden && prefs.getBoolean("elden_patch_60fps", false);
+        final boolean elden720 = elden && prefs.getBoolean("elden_patch_720p", true);
+        final boolean elden60 = elden && prefs.getBoolean("elden_patch_60fps", true);
         String resolution = spiderman ? spiderManResolution() : elden720 ? "1280x720" : "1920x1080";
         if (!standalone) resolution = UpscalePreset.input(upscale, chosenResolution());
         String[] size = resolution.split("x");
@@ -1368,7 +1368,9 @@ public class Launcher extends Activity {
             } else if (elden) {
                 made = PatchRecipe.eldenRing(new File(dir, g[1]), boot, elden720, elden60, includedPatches);
                 if (made == null) {
-                    status(AppLanguage.text("Incompatible patch") + " · Elden Ring 01.00: SHA-256 mismatch or invalid prepared image. Disable the selected patches to start.");
+                    LogExport.start(this);
+                    LogExport.note(this, "Elden Ring patch verification failed: " + PatchRecipe.eldenFailure + "\n");
+                    status(AppLanguage.text("Incompatible patch") + " · " + PatchRecipe.eldenFailure);
                     return;
                 }
             } else {
@@ -1443,7 +1445,7 @@ public class Launcher extends Activity {
             else report.append("The chosen driver package is missing or broken: the system driver is used. ");
         }
         if (uncapped.isChecked()) e.append("BB_VBLANK_HZ=0\n");
-        if (spiderMan60Hz) e.append("BB_SPIDERMAN_FRAME_PACING=1\n");
+        if (spiderMan60Hz && spiderman) e.append("BB_SPIDERMAN_FRAME_PACING=1\n");
         e.append("BB_SHOW_FPS=").append(showFps.isChecked()?1:0).append('\n');
         e.append(extraEnv.getText().toString().trim()).append('\n');
         writeText(new File(files, "env.txt"), e.toString());

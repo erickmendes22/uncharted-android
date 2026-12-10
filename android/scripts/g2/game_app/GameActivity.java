@@ -102,7 +102,7 @@ public class GameActivity extends SDLActivity {
                 out.add(a);
                 out.add(d + "/" + game + "/content.bin");
                 i++;
-            } else if (a.equals("--patches") && i + 1 < u1.size()) {
+            } else if ((a.equals("--patches") || a.equals("--patch-labels")) && i + 1 < u1.size()) {
                 i++;
             } else {
                 out.add(a);
@@ -208,6 +208,12 @@ public class GameActivity extends SDLActivity {
             // old per-game environment files so their stale defaults cannot force English.
             Os.setenv("BB_LANGUAGE",Integer.toString(GameLanguage.id(AppLanguage.code(),android.content.res.Resources.getSystem().getConfiguration().getLocales().get(0))),true);
             if (game.equals("elden-ring")) {
+                int p = bootArgs.indexOf("--patches"), label = bootArgs.indexOf("--patch-labels");
+                LogExport.note(this, "Launcher patch arguments: " +
+                    (p >= 0 && p+1 < bootArgs.size()
+                        ? new File(bootArgs.get(p+1)).getName() + " (" + new File(bootArgs.get(p+1)).length() + " bytes)"
+                        : "none") + "; labels: " +
+                    (label >= 0 && label+1 < bootArgs.size() ? bootArgs.get(label+1) : "none") + "\n");
                 File captures = new File(d, "captures");
                 captures.mkdirs();
                 Os.setenv("BB_CAPTURE_DIR", captures.getAbsolutePath(), true);
