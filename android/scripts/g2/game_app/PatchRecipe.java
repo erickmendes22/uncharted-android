@@ -87,6 +87,12 @@ final class PatchRecipe {
     static byte[] spiderMan(JSONObject catalog, File boot, int width, int height,
                             Predicate<String> enabled, List<String> skipped,
                             List<String> included) throws JSONException {
+        return spiderMan(catalog, boot, width, height, enabled, skipped, included, false);
+    }
+
+    static byte[] spiderMan(JSONObject catalog, File boot, int width, int height,
+                            Predicate<String> enabled, List<String> skipped,
+                            List<String> included, boolean aotBaseline) throws JSONException {
         String base = catalog.getString("base");
         JSONArray patches = catalog.getJSONArray("patches");
         JSONArray writes = new JSONArray();
@@ -97,7 +103,8 @@ final class PatchRecipe {
             String id = patch.getString("id");
             boolean isResolution = patch.has("height");
             if (isResolution ? patch.getInt("height") != height : !enabled.test(id)) continue;
-            JSONArray group = patch.getJSONArray("writes");
+            JSONArray group = patch.getJSONArray(
+                    aotBaseline && patch.has("aotBaselineWrites") ? "aotBaselineWrites" : "writes");
             if (build(new JSONObject().put("base", base).put("writes", group), boot, width, height) == null) {
                 skipped.add(patch.getString("label"));
                 continue;

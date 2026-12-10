@@ -1297,6 +1297,7 @@ public class Launcher extends Activity {
         String[] env = new String[games.length];
         boolean spiderMan60Hz = false;
         byte[] aotPatches = null;
+        byte[] aotBaselinePatches = null;
         for (int i = 0; i < games.length; i++) {
             String[] g = games[i];
             String out = g[2].isEmpty() ? d : d + "/" + g[2];
@@ -1312,6 +1313,11 @@ public class Launcher extends Activity {
                     JSONObject catalog = new JSONObject(readAsset(SPIDER_MAN_PATCHES));
                     made = PatchRecipe.spiderMan(catalog, boot, width, height,
                         id -> prefs.getBoolean("spider_man_patch_" + id, false), skipped, includedPatches);
+                    if (aot && made != null) {
+                        aotBaselinePatches = PatchRecipe.spiderMan(catalog, boot, width, height,
+                            id -> prefs.getBoolean("spider_man_patch_" + id, false),
+                            new ArrayList<>(), new ArrayList<>(), true);
+                    }
                 } catch (org.json.JSONException | NullPointerException error) {
                     made = null;
                 }
@@ -1416,6 +1422,7 @@ public class Launcher extends Activity {
         if (report.length() > 0) status(report.toString());
         if (aot && spiderman) {
             final byte[] patches = aotPatches != null ? aotPatches : new byte[0];
+            final byte[] baseline = aotBaselinePatches != null ? aotBaselinePatches : patches;
             busy = true;
             refresh();
             status("Preparing ARM64 AOT");
@@ -1423,7 +1430,7 @@ public class Launcher extends Activity {
                 String failure = null;
                 try {
                     SpiderAot.compile(this, new File(dir), new File(files, "spiderman/boot-linked.bin"),
-                            patches, stage -> status(AppLanguage.text("Preparing ARM64 AOT") + " · " + stage));
+                            patches, baseline, stage -> status(AppLanguage.text("Preparing ARM64 AOT") + " · " + stage));
                 } catch (Exception error) {
                     failure = error.getMessage() != null ? error.getMessage() : error.getClass().getSimpleName();
                 }
