@@ -3,6 +3,7 @@
 #include <cassert>
 #include "video_core/amdgpu/resource.h"
 #include "video_core/renderer_vulkan/elden_copy.h"
+#include "video_core/renderer_vulkan/elden_effects.h"
 #include "video_core/texture_cache/cmask.h"
 #include "video_core/texture_cache/image_flags.h"
 #include "video_core/texture_cache/tile.h"
@@ -54,9 +55,16 @@ int main() {
     static_assert(FindSlot(sgpr_order, params, false) == 1);
     static_assert(FindSlot(sgpr_order, dst, true) == 3);
     static_assert(FindSlot(usage_order, params, true) == InvalidSlot);
-    static_assert(SkipVolumetricComposition(true, 0x8af5628d, 0x44d8355d));
-    static_assert(!SkipVolumetricComposition(false, 0x8af5628d, 0x44d8355d));
-    static_assert(!SkipVolumetricComposition(true, 0x8af5628d, 0xedf1fda0));
+    using Vulkan::EldenEffects::Action;
+    using Vulkan::EldenEffects::DrawAction;
+    static_assert(Action(0x8af5628d, 0x44d8355d) == DrawAction::SkipVolumeComposite);
+    static_assert(Action(0x94ccd458, 0x36431c64) == DrawAction::SkipNoiseFog);
+    static_assert(Action(0xbb6763bc, 0x44236b15) == DrawAction::ClearFogIntermediate);
+    static_assert(Action(0x37e9fb2c, 0xb86a58ce) == DrawAction::CopyCurrentHdr);
+    static_assert(Action(0xbb6763bc, 0xc0d21719) == DrawAction::None);
+    static_assert(Action(0xe8b088cf, 0x65b63fb0) == DrawAction::None);
+    static_assert(Action(0xbb6763bc, 0x9b8bdc02) == DrawAction::None);
+    static_assert(Action(0x8af5628d, 0xedf1fda0) == DrawAction::None);
     static_assert(IsLinearU32XYZWord(0x6c1ac));
     static_assert(!IsLinearU32XYZWord(0x24004));
     static_assert(RecordRange(0,0,63,64,13176,563587740).size == 256);
