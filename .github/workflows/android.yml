@@ -118,6 +118,22 @@ jobs:
           BB_FRAME_STATS=0 BB_TRACKER_LOCK_STATS=0 "$RUNNER_TEMP/tracker-contention-test"
           BB_FRAME_STATS=1 BB_TRACKER_LOCK_STATS=0 "$RUNNER_TEMP/tracker-contention-test"
           BB_FRAME_STATS=1 BB_TRACKER_LOCK_STATS=1 "$RUNNER_TEMP/tracker-contention-test"
+      - name: Validate page protection ownership and region boundaries
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror \
+            -Wno-unknown-pragmas -Wno-unused-parameter -Wno-sign-compare \
+            -DFMT_HEADER_ONLY -pthread \
+            -Itests/page_manager_fixture -Igpu/shim -Igpu/shadps4 \
+            -isystem "$WORK/deps/prefix/include" \
+            tests/test_page_manager_watchers.cpp \
+            gpu/shadps4/video_core/page_manager.cpp \
+            gpu/shadps4/common/spin_lock.cpp \
+            gpu/shadps4/common/error.cpp \
+            gpu/shadps4/common/signal_context.cpp \
+            -o "$RUNNER_TEMP/page-manager-watchers-test"
+          BB_FRAME_STATS=0 "$RUNNER_TEMP/page-manager-watchers-test"
+          BB_FRAME_STATS=1 "$RUNNER_TEMP/page-manager-watchers-test"
       - name: Validate image lookup order and registry invalidation
         shell: bash
         run: |
@@ -138,6 +154,16 @@ jobs:
             -o "$RUNNER_TEMP/image-identity-cache-test"
           BB_FRAME_STATS=0 "$RUNNER_TEMP/image-identity-cache-test"
           BB_FRAME_STATS=1 "$RUNNER_TEMP/image-identity-cache-test"
+      - name: Validate exact image identity scope and volume key
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unknown-pragmas \
+            -Igpu/shim -Igpu/shadps4 -isystem "$WORK/deps/prefix/include" \
+            tests/test_image_identity_scope.cpp \
+            gpu/shadps4/video_core/texture_cache/host_compatibility.cpp \
+            -o "$RUNNER_TEMP/image-identity-scope-test"
+          BB_FRAME_STATS=0 timeout 20s "$RUNNER_TEMP/image-identity-scope-test"
+          BB_FRAME_STATS=1 timeout 20s "$RUNNER_TEMP/image-identity-scope-test"
       - name: Validate immutable image descriptor decoding
         shell: bash
         run: |

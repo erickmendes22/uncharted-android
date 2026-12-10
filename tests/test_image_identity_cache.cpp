@@ -117,7 +117,7 @@ Desc MakeDesc(VAddr address, u32 bytes = 65536, Binding binding = Binding::Textu
     auto& info = desc.info;
     info.guest_address = address;
     info.guest_size = bytes;
-    info.size = {256, 256, 1};
+    info.size = {128, 128, 1};
     info.type = AmdGpu::ImageType::Color2D;
     info.pixel_format = vk::Format::eR8G8B8A8Unorm;
     info.num_bits = 32;
@@ -163,7 +163,17 @@ Outcome FullCollect(Registry& registry, const Query& query, ImageIds* out = null
     return outcome;
 }
 
-enum class Policy { UniqueOnly, AliasedExact };
+#ifdef IMAGE_IDENTITY_BASELINE_39
+constexpr bool BaselineColorOnly = true;
+constexpr const char* PolicyName = "color-only-0.1.39";
+#else
+constexpr bool BaselineColorOnly = false;
+constexpr const char* PolicyName = "all-exact-selector";
+#endif
+template <class E>
+constexpr bool HasVolumeKey = requires(E entry) { entry.is_volume; };
+static_assert(HasVolumeKey<Entry> == !BaselineColorOnly,
+              "historical label requires the historical header overlay");
 struct Cache {
     std::unique_ptr<std::array<Entry, CacheSize>> entries =
         std::make_unique<std::array<Entry, CacheSize>>();
@@ -173,34 +183,31 @@ struct Cache {
     }
 };
 
-// The only policy difference is the former uniqueness restriction. Both sides
-// call real key/layout/liveness/epoch helpers and the same production collector.
-// The legacy side gets no new alias-hit atomics; all existing diagnostics stay.
-template <Policy policy>
+// Each executable uses one actual production header. Historical comparisons
+// compile this same harness with that header in an include overlay and define
+// IMAGE_IDENTITY_BASELINE_39. Aliased exact reuse already exists in that baseline.
+// The new executable includes the real new hit instrumentation. Both retain the
+// outer volume-tiling check performed by FindImage after CanReuseExact.
 Outcome Lookup(Cache& cache, Registry& registry, const Query& query) {
     auto& entry = cache.For(query);
     const bool key_matches = ImageIdentity::KeyMatches(entry, query.desc, query.exact_fmt);
     const u64 epoch = key_matches ? registry.Epoch(query.desc) : registry.generation;
-    bool reuse = false;
-    if (key_matches) {
-        if constexpr (policy == Policy::UniqueOnly) {
-            reuse = !entry.aliased_exact &&
-                ImageIdentity::CanReuseExact(entry, query.desc, registry.images, epoch);
-        } else {
-            reuse = ImageIdentity::CanReuseExact(entry, query.desc, registry.images, epoch);
-        }
-    }
+    const bool reuse = key_matches &&
+        ImageIdentity::CanReuseExact(entry, query.desc, registry.images, epoch) &&
+        (!query.desc.info.props.is_volume ||
+         SameVolumeTiling(registry.images[entry.image_id].info, query.desc.info));
     if (reuse) {
         BbStats::find_image_hits.fetch_add(1, std::memory_order_relaxed);
+#ifndef IMAGE_IDENTITY_BASELINE_39
+        ImageIdentity::RecordExtendedHit(query.desc);
+#endif
         if (query.desc.type == Binding::RenderTarget && BbStats::Enabled()) {
             BbStats::find_image_target_hits.fetch_add(1, std::memory_order_relaxed);
         }
-        if constexpr (policy == Policy::AliasedExact) {
-            if (entry.aliased_exact && BbStats::Enabled()) {
-                BbStats::find_image_alias_hits.fetch_add(1, std::memory_order_relaxed);
-                if (query.desc.type == Binding::RenderTarget) {
-                    BbStats::find_image_target_alias_hits.fetch_add(1, std::memory_order_relaxed);
-                }
+        if (entry.aliased_exact && BbStats::Enabled()) {
+            BbStats::find_image_alias_hits.fetch_add(1, std::memory_order_relaxed);
+            if (query.desc.type == Binding::RenderTarget) {
+                BbStats::find_image_target_alias_hits.fetch_add(1, std::memory_order_relaxed);
             }
         }
         return {.exact = entry.image_id, .hit = true};
@@ -220,11 +227,13 @@ Outcome Lookup(Cache& cache, Registry& registry, const Query& query) {
 }
 
 size_t checks = 0;
+// Two independent cache histories are each compared with the full collector.
+// They use the same executable's policy; the A/B comparison uses two binaries.
 void CheckBoth(Registry& registry, Cache& old_cache, Cache& new_cache, const Query& query) {
     ImageIds reference_ids;
     const auto reference = FullCollect(registry, query, &reference_ids);
-    const auto old = Lookup<Policy::UniqueOnly>(old_cache, registry, query);
-    const auto now = Lookup<Policy::AliasedExact>(new_cache, registry, query);
+    const auto old = Lookup(old_cache, registry, query);
+    const auto now = Lookup(new_cache, registry, query);
     assert(old.exact == reference.exact && now.exact == reference.exact);
     assert(old.Digest() == reference.Digest() && now.Digest() == reference.Digest());
     if (!reference.exact) {
@@ -243,8 +252,8 @@ void Correctness() {
     const Query query{MakeDesc(0x100010000ULL, 65536, Binding::RenderTarget)};
     const auto first = registry.Register(query.desc.info);
     CheckBoth(registry, old_cache, new_cache, query);
-    assert(Lookup<Policy::UniqueOnly>(old_cache, registry, query).hit);
-    assert(Lookup<Policy::AliasedExact>(new_cache, registry, query).hit);
+    assert(Lookup(old_cache, registry, query).hit);
+    assert(Lookup(new_cache, registry, query).hit);
 
     // Persistent aliases and multiple exact matches: the LAST one must win.
     auto overlap = query.desc.info;
@@ -253,11 +262,11 @@ void Correctness() {
     const auto last = registry.Register(query.desc.info);
     for (int i = 0; i < 8; ++i) CheckBoth(registry, old_cache, new_cache, query);
     assert(new_cache.For(query).image_id == last);
-    assert(!Lookup<Policy::UniqueOnly>(old_cache, registry, query).hit);
-    assert(Lookup<Policy::AliasedExact>(new_cache, registry, query).hit);
+    assert(Lookup(old_cache, registry, query).hit);
+    assert(Lookup(new_cache, registry, query).hit);
     const auto alias_before = BbStats::find_image_alias_hits.load();
     const auto rt_before = BbStats::find_image_target_alias_hits.load();
-    Lookup<Policy::AliasedExact>(new_cache, registry, query);
+    Lookup(new_cache, registry, query);
     assert(BbStats::find_image_alias_hits.load() - alias_before == u64(BbStats::Enabled()));
     assert(BbStats::find_image_target_alias_hits.load() - rt_before == u64(BbStats::Enabled()));
 
@@ -324,7 +333,10 @@ void Correctness() {
         }
         assert(!ImageIdentity::KeyMatches(remembered, changed.desc, exact_fmt));
     }
-    // Layout is not part of the direct-mapped key, but MUST reject identity reuse.
+    // These nonvolume layout fields are absent from both the direct-mapped key
+    // and the perfect-match predicate. The current selection-only cache can
+    // reuse them; the historical full-layout guard rejected them. Every result
+    // is still compared with a fresh full ordered scan below.
     CheckBoth(registry, old_cache, new_cache, query);
     remembered = new_cache.For(query);
     for (int field = 0; field < 13; ++field) {
@@ -346,13 +358,17 @@ void Correctness() {
         case 12: ++info.mips_layout[0].height; break;
         }
         assert(ImageIdentity::KeyMatches(remembered, changed.desc, false));
-        assert(!ImageIdentity::CanReuseExact(remembered, changed.desc, registry.images, registry.Epoch(changed.desc)));
+        assert(ImageLookup::IsPerfectMatch(registry.images[remembered.image_id].info,
+            changed.desc.info, changed.desc.view_info.type, false));
+        assert(ImageIdentity::CanReuseExact(remembered, changed.desc, registry.images,
+            registry.Epoch(changed.desc)) == !BaselineColorOnly);
         CheckBoth(registry, old_cache, new_cache, changed);
         CheckBoth(registry, old_cache, new_cache, query);
     }
 
-    // RT and sampled color are eligible. Storage/depth/videoout/volume/array,
-    // stencil and one-row aliases must still scan on every query.
+    // Every requested category is checked against the full ordered collector.
+    // The historical overlay keeps its color-only guard; the new helper may
+    // reuse all exact categories when the remaining safety guards hold.
     for (int mode = 0; mode < 11; ++mode) {
         Query q{MakeDesc(0x2000000000ULL + u64(mode) * 4 * PageSize)};
         if (mode == 1) q.desc.type = Binding::RenderTarget;
@@ -370,8 +386,8 @@ void Correctness() {
         registry.Register(q.desc.info);
         registry.Register(q.desc.info);
         CheckBoth(registry, old_cache, new_cache, q);
-        const auto r = Lookup<Policy::AliasedExact>(new_cache, registry, q);
-        assert(r.hit == (mode < 2));
+        const auto r = Lookup(new_cache, registry, q);
+        assert(r.hit == (!BaselineColorOnly || mode < 2));
         CheckBoth(registry, old_cache, new_cache, q);
     }
 
@@ -445,122 +461,231 @@ void Correctness() {
         checks, int(BbStats::Enabled()));
 }
 
+// These defaults are deliberately generic. Workload inputs, query ordering and
+// reuse distances are supplied assumptions, not a reconstructed capture.
 struct Config {
-    u64 total = 10000, old_hits = 5000, misses = 5000;
-    double entries = 12, overlaps = 3, exact_pct = 90, aliased_pct = 60;
-    double eligible_pct = 50, target_pct = 50;
-    u32 frames = 24, repeats = 4, keys_per_kind = 16, pages = 1;
-    std::string condition = "all";
+    u64 common = 4096, focus = 2048;
+    double entries = 12, overlaps = 2, exact_pct = 90, aliased_pct = 25;
+    u32 batches = 24, keys_per_kind = 16;
+    std::string category = "storage", condition = "warm";
 };
-enum class Kind { OldHit, EligibleAlias, IneligibleAlias, IneligibleExact, Fallback };
+
+enum class Category { Color, Storage, DepthTarget, VideoOut, DepthTexture, Volume, Array, Row };
+Category ParseCategory(std::string_view value) {
+    if (value == "color") return Category::Color;
+    if (value == "storage") return Category::Storage;
+    if (value == "depth-target") return Category::DepthTarget;
+    if (value == "video-out") return Category::VideoOut;
+    if (value == "depth-texture") return Category::DepthTexture;
+    if (value == "volume") return Category::Volume;
+    if (value == "array") return Category::Array;
+    if (value == "row") return Category::Row;
+    throw std::string("unknown category");
+}
+
+Desc CategoryDesc(VAddr address, Category category) {
+    auto desc = MakeDesc(address);
+    auto& info = desc.info;
+    switch (category) {
+    case Category::Color: desc.type = Binding::RenderTarget; break;
+    case Category::Storage: desc.type = Binding::Storage; break;
+    case Category::DepthTarget:
+        desc.type = Binding::DepthTarget;
+        info.props.is_depth = 1;
+        info.pixel_format = vk::Format::eD32Sfloat;
+        break;
+    case Category::VideoOut: desc.type = Binding::VideoOut; break;
+    case Category::DepthTexture:
+        info.props.is_depth = 1;
+        info.pixel_format = vk::Format::eD32Sfloat;
+        break;
+    case Category::Volume:
+        info.type = AmdGpu::ImageType::Color3D;
+        info.props.is_volume = 1;
+        info.size = {64, 64, 4};
+        break;
+    case Category::Array:
+        // ImageInfo(AmdGpu::Image) normalizes an array through GetBaseType().
+        // The array kind remains in the view. This is an already-eligible
+        // control for the historical color guard, not a new cache category.
+        info.type = AmdGpu::ImageType::Color2D;
+        info.size = {64, 64, 1};
+        info.resources.layers = 4;
+        break;
+    case Category::Row: info.size = {16384, 1, 1}; break;
+    }
+    info.pitch = info.size.width;
+    info.mips_layout[0] = {info.guest_size / info.resources.layers,
+                          info.pitch, info.size.height, 0};
+    desc.view_info.type = category == Category::Array ? AmdGpu::ImageType::Color2DArray : info.type;
+    desc.view_info.format = info.pixel_format;
+    return desc;
+}
+
+enum class Kind { Common, Exact, Aliased, Fallback };
 struct Specification {
     Kind kind;
     u32 entries, overlaps;
-    Binding binding;
     auto operator<=>(const Specification&) const = default;
+};
+struct WorkQuery {
+    Query query;
+    bool focused = false;
+    ImageId churn_id{};
 };
 struct Workload {
     Registry registry;
-    std::vector<Query> queries;
+    std::vector<WorkQuery> queries;
     std::vector<size_t> order;
-    u64 miss_entries = 0, miss_overlaps = 0, exact = 0, aliased = 0, eligible_aliases = 0;
+    u64 focus_entries = 0, focus_overlaps = 0, exact = 0, aliased = 0;
+    u64 reference_checksum = 0, reference_fallbacks = 0;
+    u64 input_digest = 0xcbf29ce484222325ULL;
 };
+
+// Nonperfect aliases keep the same byte range but a different coherent extent.
+ImageInfo AliasInfo(ImageInfo info) {
+    info.size.width /= 2;
+    info.size.height *= 2;
+    info.pitch = info.size.width;
+    info.mips_layout[0].pitch = info.pitch;
+    info.mips_layout[0].height = info.size.height;
+    return info;
+}
 
 std::unique_ptr<Workload> MakeWorkload(const Config& config) {
     auto work = std::make_unique<Workload>();
-    const u64 exact = std::llround(config.misses * config.exact_pct / 100.0);
-    const u64 aliased = std::llround(config.misses * config.aliased_pct / 100.0);
-    const u64 eligible = std::llround(aliased * config.eligible_pct / 100.0);
-    const u64 target_overlaps = std::llround(config.misses * config.overlaps);
-    const u64 extra = target_overlaps - config.misses;
-    if ((aliased == 0 && extra != 0) || (aliased && extra < aliased)) {
-        throw std::string("mean overlaps cannot be realized by this unique/aliased mixture");
+    const auto category = ParseCategory(config.category);
+    const bool fallback = config.condition == "fallback";
+    const bool cold = config.condition == "cold";
+    const bool collisions = config.condition == "collision";
+    const u64 exact = fallback ? 0 : std::llround(config.focus * config.exact_pct / 100.0);
+    const u64 aliased = fallback ? 0 : std::llround(config.focus * config.aliased_pct / 100.0);
+    const u64 target_overlaps = std::llround(config.focus * config.overlaps);
+    const u64 extra = target_overlaps - config.focus;
+    const u64 extra_receivers = fallback ? config.focus : aliased;
+    if ((extra_receivers == 0 && extra != 0) || (!fallback && extra < aliased)) {
+        throw std::string("mean overlaps cannot be realized by this exact/aliased mixture");
     }
     std::map<Specification, std::vector<size_t>> pools;
     std::map<Specification, size_t> sequences;
     std::array<bool, CacheSize> used_buckets{};
+    std::array<bool, EldenWorkload::ImageEpochs::Limit> used_epochs{};
     u64 next_page = 0x6000000000ULL / PageSize;
-    u64 miss_index = 0, alias_index = 0;
-    for (u64 n = 0; n < config.total; ++n) {
-        Kind kind = Kind::OldHit;
-        u32 overlaps = 1;
-        u32 entries = u32(std::floor(config.entries));
-        if (n >= config.old_hits) {
-            const u64 m = n - config.old_hits;
-            kind = m < eligible ? Kind::EligibleAlias : m < aliased ? Kind::IneligibleAlias :
-                   m < exact ? Kind::IneligibleExact : Kind::Fallback;
-            entries = u32(std::llround((miss_index + 1) * config.entries) -
-                          std::llround(miss_index * config.entries));
-            ++miss_index;
-            if (m < aliased) {
-                overlaps += u32(extra / aliased + (alias_index < extra % aliased));
-                ++alias_index;
+    u64 extra_index = 0;
+    const u64 total = config.common + config.focus;
+    for (u64 n = 0; n < total; ++n) {
+        const bool focused = n >= config.common;
+        Kind kind = Kind::Common;
+        u32 overlaps = 1, entries = 1;
+        if (focused) {
+            const u64 m = n - config.common;
+            kind = m < aliased ? Kind::Aliased : m < exact ? Kind::Exact : Kind::Fallback;
+            entries = u32(std::llround((m + 1) * config.entries) -
+                          std::llround(m * config.entries));
+            if (fallback || m < aliased) {
+                overlaps += u32(extra / extra_receivers + (extra_index < extra % extra_receivers));
+                ++extra_index;
             }
         }
-        // Entries count every page-table visit, including duplicate IDs across
-        // pages. Never interpret an observed total as a per-page density.
-        if (entries < overlaps * config.pages) {
-            throw std::string("entries must cover all repeated multi-page overlaps");
-        }
-        const bool color = kind == Kind::OldHit || kind == Kind::EligibleAlias || kind == Kind::Fallback;
-        const bool target = (n * 37 % 10000) < u64(std::llround(config.target_pct * 100));
-        const Binding binding = color ? (target ? Binding::RenderTarget : Binding::Texture) :
-            (n % 3 == 0 ? Binding::Storage : n % 3 == 1 ? Binding::DepthTarget : Binding::VideoOut);
-        const Specification spec{kind, entries, overlaps, binding};
+        if (entries < overlaps) throw std::string("entries must cover all overlaps");
+        const Specification spec{kind, entries, overlaps};
         auto& pool = pools[spec];
         size_t query_index = 0;
-        if (pool.size() < config.keys_per_kind) {
+        if ((cold && focused) || pool.size() < config.keys_per_kind) {
+            const bool collision_partner = collisions && focused && pool.size() % 2 == 1;
+            const size_t target_bucket = collision_partner
+                ? ImageIdentity::Hash(work->queries[pool.back()].query.desc, false) % CacheSize : 0;
             Query query;
-            for (;;) {
-                const u64 base = next_page * PageSize;
-                next_page += config.pages + 1;
-                query = {MakeDesc(base + PageSize / 2,
-                    config.pages == 1 ? 65536 : u32(PageSize * (config.pages - 1)), binding)};
-                if (binding == Binding::DepthTarget) query.desc.info.props.is_depth = 1;
-                const size_t bucket = ImageIdentity::Hash(query.desc, false) % CacheSize;
-                if (!used_buckets[bucket]) { used_buckets[bucket] = true; break; }
-                if (next_page >= (u64{1} << 40) / PageSize) throw std::string("address space exhausted");
+            bool found = false;
+            // Address choices are synthetic. Pair collisions use the REAL hash;
+            // all other working keys and regional epochs are disjoint. Trying
+            // aligned offsets within a page avoids artificial epoch collisions.
+            for (u64 attempts = 0; !found && attempts < (1u << 20); ++attempts, ++next_page) {
+                if (next_page >= (u64{1} << Traits::AddressSpaceBits) / PageSize)
+                    throw std::string("address space exhausted");
+                if (used_epochs[next_page % used_epochs.size()]) continue;
+                for (u64 offset = PageSize / 2; offset + 65536 <= PageSize; offset += 256) {
+                    query = {CategoryDesc(next_page * PageSize + offset,
+                                          focused ? category : Category::Color)};
+                    if (!focused) query.desc.type = Binding::Texture;
+                    const size_t bucket = ImageIdentity::Hash(query.desc, false) % CacheSize;
+                    if (collision_partner ? bucket == target_bucket : !used_buckets[bucket]) {
+                        used_buckets[bucket] = true;
+                        used_epochs[next_page % used_epochs.size()] = true;
+                        found = true;
+                        break;
+                    }
+                }
             }
+            if (!found) throw std::string("working set exceeds collision/epoch capacity");
+            ImageId last{};
             for (u32 i = 0; i < overlaps; ++i) {
                 auto info = query.desc.info;
-                // Include nonperfect aliases between exact candidates. Last
-                // perfect match order is verified, not assumed interchangeable.
-                if (kind == Kind::Fallback || (i != 0 && i + 1 != overlaps)) ++info.size.width;
-                work->registry.Register(info);
+                if (kind == Kind::Fallback || (i != 0 && i + 1 != overlaps)) info = AliasInfo(info);
+                last = work->registry.Register(info);
             }
-            for (u32 i = overlaps * config.pages; i < entries; ++i) {
+            for (u32 i = overlaps; i < entries; ++i) {
                 auto filler = MakeDesc((query.desc.info.guest_address / PageSize) * PageSize +
                                       4096 * (i + 1), 2048).info;
+                filler.size = {32, 16, 1};
+                filler.pitch = 32;
+                filler.mips_layout[0] = {2048, 32, 16, 0};
                 work->registry.Register(filler);
             }
+            if (focused && config.condition == "layout") {
+                // This field is absent from both direct-mapped keys, and the
+                // nonvolume perfect-match scan permits it. SameLayout still
+                // fails, but the current selection-only cache may reuse it.
+                query.desc.info.pitch += 16;
+                query.desc.info.mips_layout[0].pitch += 16;
+            }
             query_index = work->queries.size();
-            work->queries.push_back(query);
+            work->queries.push_back({query, focused, last});
             pool.push_back(query_index);
             ImageIds ids;
             const auto actual = ImageLookup::Collect<Traits::PageBits, true>(query.desc.info,
                 query.desc.view_info.type, false, work->registry.pages, work->registry.images, ids);
             assert(actual.page_entries == entries && ids.size() == overlaps);
             assert(bool(actual.exact) == (kind != Kind::Fallback));
+            if (focused && config.condition == "layout" && actual.exact) {
+                const auto memo = ImageIdentity::Remember(query.desc, false, actual.exact,
+                    work->registry.Epoch(query.desc), -1, -1, true, ids.size() > 1);
+                assert(ImageIdentity::KeyMatches(memo, query.desc, false));
+                assert(!EldenPerf::SameLayout(work->registry.images[actual.exact].info, query.desc.info));
+                assert(ImageIdentity::CanReuseExact(memo, query.desc, work->registry.images,
+                    work->registry.Epoch(query.desc)) == !BaselineColorOnly);
+            }
         } else {
             query_index = pool[sequences[spec]++ % pool.size()];
         }
         work->order.push_back(query_index);
-        if (kind != Kind::OldHit) {
-            work->miss_entries += entries;
-            work->miss_overlaps += overlaps;
+        if (focused) {
+            work->focus_entries += entries;
+            work->focus_overlaps += overlaps;
             work->exact += kind != Kind::Fallback;
-            work->aliased += kind == Kind::EligibleAlias || kind == Kind::IneligibleAlias;
-            work->eligible_aliases += kind == Kind::EligibleAlias;
+            work->aliased += kind == Kind::Aliased;
         }
     }
-    // A fixed seed is repeatable, but real interleaving/reuse/type mix are not
-    // present in aggregate logs. Collision-free working keys are an assumption;
-    // cold and total epoch-churn controls demonstrate its optimistic limits.
+    // This order and reuse distance are assumptions, not inferred trace data.
     std::mt19937 random(0x19421);
     std::shuffle(work->order.begin(), work->order.end(), random);
-    Cache old_cache, new_cache;
-    for (const auto& query : work->queries) CheckBoth(work->registry, old_cache, new_cache, query);
-    for (const auto& query : work->queries) CheckBoth(work->registry, old_cache, new_cache, query);
+    Cache first_cache, second_cache;
+    std::vector<Outcome> references;
+    for (const auto& q : work->queries) {
+        references.push_back(FullCollect(work->registry, q.query));
+        CheckBoth(work->registry, first_cache, second_cache, q.query);
+        CheckBoth(work->registry, first_cache, second_cache, q.query);
+    }
+    for (const auto index : work->order) {
+        const auto& q = work->queries[index].query;
+        work->reference_checksum += references[index].Digest();
+        work->reference_fallbacks += !references[index].exact;
+        for (const u64 word : {u64(index), q.desc.info.guest_address,
+             u64(q.desc.info.guest_size), u64(q.desc.info.pitch),
+             ImageIdentity::Hash(q.desc, q.exact_fmt), u64(q.desc.info.props.is_volume)}) {
+            work->input_digest = (work->input_digest ^ word) * 0x100000001b3ULL;
+        }
+    }
     return work;
 }
 
@@ -569,106 +694,170 @@ double ClockMs(clockid_t clock) {
     if (clock_gettime(clock, &time) != 0) std::abort();
     return double(time.tv_sec) * 1000 + double(time.tv_nsec) / 1e6;
 }
-double Percentile(std::vector<double> samples, double p) {
-    std::sort(samples.begin(), samples.end());
-    const size_t index = size_t(std::ceil(p * samples.size())) - 1;
-    return samples[std::min(index, samples.size() - 1)];
-}
-struct Counters { u64 hits, misses, aliases, target_aliases, samples; };
+enum Counter : size_t {
+    Hits, Misses, Aliases, TargetAliases, Samples, SampleEntries, SampleOverlaps,
+    Extended, ExtTexture, ExtStorage, ExtTarget, ExtDepth, ExtVideo, CounterCount
+};
+using Counters = std::array<u64, CounterCount>;
 Counters ReadCounters() {
     return {BbStats::find_image_hits.load(), BbStats::find_image_misses.load(),
         BbStats::find_image_alias_hits.load(), BbStats::find_image_target_alias_hits.load(),
-        BbStats::find_image_region_samples.load()};
+        BbStats::find_image_region_samples.load(), BbStats::find_image_region_entries.load(),
+        BbStats::find_image_region_overlaps.load(), BbStats::find_image_extended_hits.load(),
+        BbStats::find_image_extended_texture_hits.load(), BbStats::find_image_extended_storage_hits.load(),
+        BbStats::find_image_extended_render_target_hits.load(), BbStats::find_image_extended_depth_target_hits.load(),
+        BbStats::find_image_extended_video_out_hits.load()};
 }
-struct Trial { u64 checksum; double cpu_ms; };
+struct BatchResult {
+    u64 checksum = 0, fallbacks = 0, hits = 0, misses = 0, aliases = 0, extended = 0;
+    u64 scan_entries = 0, scan_overlaps = 0;
+};
 
-template <Policy policy>
-Trial Run(Workload& work, const Config& config, std::string_view condition, u32 pair, u32 slot) {
-    Cache cache;
-    // Both policies receive the same untimed priming queries. Controls below
-    // then invalidate each queried entry/region BEFORE every measured lookup.
-    for (const auto index : work.order) Lookup<policy>(cache, work.registry, work.queries[index]);
+void Prime(Cache& cache, Workload& work, bool common_only) {
+    for (const auto index : work.order) {
+        const auto& q = work.queries[index];
+        if (!common_only || !q.focused) Lookup(cache, work.registry, q.query);
+    }
     cache.sample_sequence = 0;
-    const auto before = ReadCounters();
-    std::vector<double> cpu, wall;
-    cpu.reserve(config.frames);
-    wall.reserve(config.frames);
-    u64 checksum = 0, fallbacks = 0;
-    for (u32 frame = 0; frame < config.frames; ++frame) {
-        const double wall_begin = ClockMs(CLOCK_MONOTONIC);
-        const double cpu_begin = ClockMs(CLOCK_PROCESS_CPUTIME_ID);
-        for (const auto index : work.order) {
-            const auto& query = work.queries[index];
-            if (condition == "cold") cache.For(query) = Entry{};
-            if (condition == "churn") work.registry.Change(query.desc.info);
-            const auto result = Lookup<policy>(cache, work.registry, query);
-            checksum += result.Digest();
-            fallbacks += !result.exact;
+}
+
+// Auditing runs separately, without timing. The measured loop adds only the
+// common checksum/fallback sinks; no per-candidate counters or timer are added.
+// Churn unregisters/re-registers the last relevant image, preserving SlotId and
+// candidate order. Its real registry work is intentionally inside that control.
+template <bool Churn, bool Audit>
+BatchResult ExecuteBatch(Cache& cache, Workload& work) {
+    BatchResult out;
+    for (const auto index : work.order) {
+        auto& q = work.queries[index];
+        if constexpr (Churn) {
+            if (q.focused) {
+                const auto id = q.churn_id;
+                const auto info = work.registry.images[id].info;
+                work.registry.Unregister(id);
+                q.churn_id = work.registry.Register(info);
+                assert(q.churn_id == id);
+            }
         }
-        cpu.push_back(ClockMs(CLOCK_PROCESS_CPUTIME_ID) - cpu_begin);
-        wall.push_back(ClockMs(CLOCK_MONOTONIC) - wall_begin);
+        const auto result = Lookup(cache, work.registry, q.query);
+        out.checksum += result.Digest();
+        out.fallbacks += !result.exact;
+        if constexpr (Audit) {
+            out.hits += result.hit;
+            out.misses += !result.hit;
+            if (result.hit) {
+                out.aliases += cache.For(q.query).aliased_exact;
+                out.extended += !BaselineColorOnly && !EldenImageCache::IsExactColorLookup(q.query.desc);
+            } else {
+                ImageIds ids;
+                const auto full = ImageLookup::Collect<Traits::PageBits, true>(q.query.desc.info,
+                    q.query.desc.view_info.type, q.query.exact_fmt,
+                    work.registry.pages, work.registry.images, ids);
+                const auto reference = CollectedOutcome(full.exact, ids);
+                assert(reference.exact == result.exact && reference.Digest() == result.Digest());
+                out.scan_entries += full.page_entries;
+                out.scan_overlaps += ids.size();
+            }
+        }
     }
-    const auto after = ReadCounters();
-    const double cpu_total = std::accumulate(cpu.begin(), cpu.end(), 0.0);
-    assert(after.hits + after.misses - before.hits - before.misses == config.total * config.frames);
-    const u64 expected_misses = condition == "warm"
-        ? (policy == Policy::UniqueOnly ? config.misses : config.misses - work.eligible_aliases)
-        : config.total;
-    assert(after.misses - before.misses == expected_misses * config.frames);
-    if constexpr (policy == Policy::AliasedExact) {
-        assert(after.aliases - before.aliases ==
-            (BbStats::Enabled() && condition == "warm" ? work.eligible_aliases * config.frames : 0));
-    } else {
-        assert(after.aliases == before.aliases && after.target_aliases == before.target_aliases);
-    }
-    std::printf("{\"kind\":\"trial\",\"condition\":\"%.*s\",\"policy\":\"%s\","
-        "\"pair\":%u,\"slot\":%u,\"frames\":%u,\"cpu_ms_per_batch\":%.9f,"
-        "\"cpu_p99_batch_ms\":%.9f,\"wall_p99_batch_ms\":%.9f,"
-        "\"hits\":%llu,\"misses\":%llu,\"alias_hits\":%llu,\"target_alias_hits\":%llu,"
-        "\"region_samples\":%llu,\"fallbacks\":%llu,\"checksum\":%llu}\n",
-        int(condition.size()), condition.data(), policy == Policy::UniqueOnly ? "old_unique" : "new_exact",
-        pair, slot, config.frames, cpu_total / config.frames, Percentile(cpu, 0.99), Percentile(wall, 0.99),
-        (unsigned long long)(after.hits - before.hits), (unsigned long long)(after.misses - before.misses),
-        (unsigned long long)(after.aliases - before.aliases),
-        (unsigned long long)(after.target_aliases - before.target_aliases),
-        (unsigned long long)(after.samples - before.samples), (unsigned long long)fallbacks,
-        (unsigned long long)checksum);
-    return {checksum, cpu_total / config.frames};
+    return out;
+}
+
+template <bool Audit>
+BatchResult DispatchBatch(Cache& cache, Workload& work, bool churn) {
+    return churn ? ExecuteBatch<true, Audit>(cache, work) : ExecuteBatch<false, Audit>(cache, work);
+}
+
+void PrintSamples(const char* name, const std::vector<double>& values) {
+    std::printf(",\"%s\":[", name);
+    for (size_t i = 0; i < values.size(); ++i) std::printf("%s%.9f", i ? "," : "", values[i]);
+    std::printf("]");
 }
 
 void Benchmark(const Config& config) {
     auto work = MakeWorkload(config);
-    std::printf("{\"kind\":\"config\",\"total\":%llu,\"old_hits\":%llu,\"misses\":%llu,"
-        "\"entries_per_old_miss\":%.9f,\"overlaps_per_old_miss\":%.9f,"
-        "\"exact_old_misses\":%llu,\"aliased_exact_old_misses\":%llu,\"eligible_aliases\":%llu,"
-        "\"eligible_alias_pct_assumption\":%.4f,\"target_pct_assumption\":%.4f,"
-        "\"pages_assumption\":%u,\"working_keys\":%zu,\"image_stride\":%zu,\"stats\":%s,"
-        "\"frames\":%u,\"abba_pairs\":%u}\n",
-        (unsigned long long)config.total, (unsigned long long)config.old_hits,
-        (unsigned long long)config.misses, double(work->miss_entries) / config.misses,
-        double(work->miss_overlaps) / config.misses, (unsigned long long)work->exact,
-        (unsigned long long)work->aliased, (unsigned long long)work->eligible_aliases,
-        config.eligible_pct, config.target_pct, config.pages, work->queries.size(), sizeof(LookupImage),
-        BbStats::Enabled() ? "true" : "false", config.frames, config.repeats);
-    std::fprintf(stderr, "MODEL: collision-free working keys, seeded interleaving, assumed type mix; "
-        "unexplained unique-exact old misses use ineligible bindings. Entries are total page visits. "
-        "Cold=clear before each lookup; churn=epoch change before each lookup. Process CPU batch timing; "
-        "p99 from %u batches is not game-frame p99. No Vulkan, resolve, create or refresh costs.\n", config.frames);
-    for (const std::string_view condition : {"warm", "cold", "churn"}) {
-        if (config.condition != "all" && config.condition != condition) continue;
-        for (u32 pair = 0; pair < config.repeats; ++pair) {
-            const auto a1 = Run<Policy::UniqueOnly>(*work, config, condition, pair, 0);
-            const auto b1 = Run<Policy::AliasedExact>(*work, config, condition, pair, 1);
-            const auto b2 = Run<Policy::AliasedExact>(*work, config, condition, pair, 2);
-            const auto a2 = Run<Policy::UniqueOnly>(*work, config, condition, pair, 3);
-            assert(a1.checksum == b1.checksum && a1.checksum == b2.checksum && a1.checksum == a2.checksum);
-            std::printf("{\"kind\":\"pair\",\"condition\":\"%.*s\",\"pair\":%u,"
-                "\"old_cpu_ms_per_batch\":%.9f,\"new_cpu_ms_per_batch\":%.9f,\"delta_pct\":%.6f}\n",
-                int(condition.size()), condition.data(), pair, (a1.cpu_ms + a2.cpu_ms) / 2,
-                (b1.cpu_ms + b2.cpu_ms) / 2,
-                100 * ((b1.cpu_ms + b2.cpu_ms) / (a1.cpu_ms + a2.cpu_ms) - 1));
-        }
+    const bool cold = config.condition == "cold", churn = config.condition == "churn";
+    Cache audit_cache;
+    Prime(audit_cache, *work, cold);
+    const auto audit = DispatchBatch<true>(audit_cache, *work, churn);
+    assert(audit.checksum == work->reference_checksum && audit.fallbacks == work->reference_fallbacks);
+    assert(audit.hits + audit.misses == config.common + config.focus);
+    if (cold || churn) assert(audit.misses == config.focus);
+    if (config.condition == "warm" || config.condition == "fallback" || config.condition == "layout") {
+        const bool scope = !BaselineColorOnly || config.category == "color" || config.category == "array";
+        const bool reusable = scope && (!BaselineColorOnly || config.condition != "layout");
+        assert(audit.misses == config.focus - (reusable ? work->exact : 0));
     }
+    Cache cache;
+    Prime(cache, *work, cold);
+    std::vector<double> cpu, wall;
+    cpu.reserve(config.batches);
+    wall.reserve(config.batches);
+    Counters counters{};
+    u64 checksum = 0, fallbacks = 0;
+    for (u32 batch = 0; batch < config.batches; ++batch) {
+        if (cold) {
+            // Unique focused queries per batch, reset/priming OUTSIDE timing.
+            // This is a cold identity-cache control, not cold physical memory.
+            *cache.entries = {};
+            Prime(cache, *work, true);
+        }
+        const auto before = ReadCounters();
+        const double wall_begin = ClockMs(CLOCK_MONOTONIC);
+        const double cpu_begin = ClockMs(CLOCK_PROCESS_CPUTIME_ID);
+        const auto result = DispatchBatch<false>(cache, *work, churn);
+        cpu.push_back(ClockMs(CLOCK_PROCESS_CPUTIME_ID) - cpu_begin);
+        wall.push_back(ClockMs(CLOCK_MONOTONIC) - wall_begin);
+        const auto after = ReadCounters();
+        for (size_t i = 0; i < counters.size(); ++i) counters[i] += after[i] - before[i];
+        assert(result.checksum == work->reference_checksum && result.fallbacks == work->reference_fallbacks);
+        checksum += result.checksum;
+        fallbacks += result.fallbacks;
+    }
+    assert(counters[Hits] == audit.hits * config.batches);
+    assert(counters[Misses] == audit.misses * config.batches);
+    assert(counters[Aliases] == (BbStats::Enabled() ? audit.aliases * config.batches : 0));
+    assert(counters[Extended] == (BbStats::Enabled() ? audit.extended * config.batches : 0));
+    assert(counters[Extended] == counters[ExtTexture] + counters[ExtStorage] +
+        counters[ExtTarget] + counters[ExtDepth] + counters[ExtVideo]);
+    const double cpu_total = std::accumulate(cpu.begin(), cpu.end(), 0.0);
+    const double wall_total = std::accumulate(wall.begin(), wall.end(), 0.0);
+    std::printf("{\"kind\":\"trial\",\"policy\":\"%s\",\"category\":\"%s\",\"condition\":\"%s\","
+        "\"stats\":%s,\"common_queries_per_batch\":%llu,\"focus_queries_per_batch\":%llu,"
+        "\"batches\":%u,\"keys_per_kind_assumption\":%u,\"working_keys\":%zu,\"registered_images\":%zu,"
+        "\"image_stride\":%zu,\"image_info_bytes\":%zu,\"entry_bytes\":%zu,\"cache_entries\":%zu,"
+        "\"focus_page_entries_per_batch\":%llu,\"focus_overlaps_per_batch\":%llu,"
+        "\"focus_exact_per_batch\":%llu,\"focus_aliased_exact_per_batch\":%llu,"
+        "\"audited_scan_entries_per_batch\":%llu,\"audited_scan_overlaps_per_batch\":%llu,"
+        "\"cpu_total_ms\":%.9f,\"wall_total_ms\":%.9f,\"cpu_ms_per_batch\":%.9f,\"wall_ms_per_batch\":%.9f,"
+        "\"hits\":%llu,\"misses\":%llu,\"alias_hits\":%llu,\"target_alias_hits\":%llu,"
+        "\"region_samples\":%llu,\"sampled_entries\":%llu,\"sampled_overlaps\":%llu,"
+        "\"extended_hits\":%llu,\"extended_texture_hits\":%llu,\"extended_storage_hits\":%llu,"
+        "\"extended_target_hits\":%llu,\"extended_depth_hits\":%llu,\"extended_video_hits\":%llu,"
+        "\"fallbacks\":%llu,\"checksum\":%llu,\"input_digest\":%llu",
+        PolicyName, config.category.c_str(), config.condition.c_str(), BbStats::Enabled() ? "true" : "false",
+        (unsigned long long)config.common, (unsigned long long)config.focus, config.batches,
+        config.keys_per_kind, work->queries.size(), work->registry.images.size(),
+        sizeof(LookupImage), sizeof(ImageInfo), sizeof(Entry), CacheSize,
+        (unsigned long long)work->focus_entries, (unsigned long long)work->focus_overlaps,
+        (unsigned long long)work->exact, (unsigned long long)work->aliased,
+        (unsigned long long)audit.scan_entries, (unsigned long long)audit.scan_overlaps,
+        cpu_total, wall_total, cpu_total / config.batches, wall_total / config.batches,
+        (unsigned long long)counters[Hits], (unsigned long long)counters[Misses],
+        (unsigned long long)counters[Aliases], (unsigned long long)counters[TargetAliases],
+        (unsigned long long)counters[Samples], (unsigned long long)counters[SampleEntries],
+        (unsigned long long)counters[SampleOverlaps], (unsigned long long)counters[Extended],
+        (unsigned long long)counters[ExtTexture], (unsigned long long)counters[ExtStorage],
+        (unsigned long long)counters[ExtTarget], (unsigned long long)counters[ExtDepth],
+        (unsigned long long)counters[ExtVideo], (unsigned long long)fallbacks,
+        (unsigned long long)checksum, (unsigned long long)work->input_digest);
+    PrintSamples("cpu_batch_ms", cpu);
+    PrintSamples("wall_batch_ms", wall);
+    std::puts("}");
+    std::fprintf(stderr, "MODEL: type-specific assumed reuse/order; common color hits plus focused queries. "
+        "Cold uses unique focused keys and untimed per-batch reset/priming. Churn includes registry updates. "
+        "Process CPU/wall covers the lookup fragment and common checksum sinks, not renderer/game frames. "
+        "No Vulkan, resolve, create, refresh or metadata work is simulated. No frame/op p99 is estimated.\n");
 }
 
 double Number(const char* value) {
@@ -692,45 +881,46 @@ int main(int argc, char** argv) {
         for (int arg = 1; arg < argc; ++arg) {
             const std::string_view option = argv[arg];
             if (option == "--help") {
-                std::puts("No arguments: correctness only. --benchmark adds JSONL CPU measurements.\n"
-                    "--total N --old-hits N --misses N --entries N --overlaps N\n"
-                    "--exact-pct P --aliased-exact-pct P --eligible-alias-pct P --target-pct P\n"
-                    "--frames N --repeats N (ABBA pairs) --keys-per-kind N --pages N\n"
-                    "--condition warm|cold|churn|all; set BB_FRAME_STATS=1 to include diagnostics.\n"
-                    "Percentages exact/aliased are fractions of OLD misses; eligible is a fraction\n"
-                    "of aliased exact misses. These are assumptions, not inferred trace eligibility.");
+                std::puts("No arguments: correctness only. --benchmark adds one JSONL CPU/wall trial.\n"
+                    "--common N --focus N --entries N --overlaps N --exact-pct P --aliased-exact-pct P\n"
+                    "--batches N --keys-per-kind N --category color|storage|depth-target|video-out|depth-texture|volume|array|row\n"
+                    "--condition warm|cold|collision|churn|fallback|layout; BB_FRAME_STATS=1 includes diagnostics.\n"
+                    "Exact and aliased percentages use focused queries as denominator. Interleaving, repetition,\n"
+                    "category and cache geometry are explicit assumptions. Cold uses unique focused keys per\n"
+                    "batch with untimed cache reset/priming; it does not flush physical memory.\n"
+                    "Historical comparisons require the actual historical header overlay and\n"
+                    "-DIMAGE_IDENTITY_BASELINE_39; the macro alone does NOT replace the helper.");
                 return 0;
             }
             if (option == "--benchmark") { benchmark = true; continue; }
             if (arg + 1 == argc) throw std::string("missing option value");
             const char* value = argv[++arg];
-            if (option == "--total") config.total = Integer(value, 1000000);
-            else if (option == "--old-hits") config.old_hits = Integer(value, 1000000);
-            else if (option == "--misses") config.misses = Integer(value, 1000000);
+            if (option == "--common") config.common = Integer(value, 1000000);
+            else if (option == "--focus") config.focus = Integer(value, 1000000);
             else if (option == "--entries") config.entries = Number(value);
             else if (option == "--overlaps") config.overlaps = Number(value);
             else if (option == "--exact-pct") config.exact_pct = Number(value);
             else if (option == "--aliased-exact-pct") config.aliased_pct = Number(value);
-            else if (option == "--eligible-alias-pct") config.eligible_pct = Number(value);
-            else if (option == "--target-pct") config.target_pct = Number(value);
-            else if (option == "--frames") config.frames = u32(Integer(value, 4096));
-            else if (option == "--repeats") config.repeats = u32(Integer(value, 16));
+            else if (option == "--batches") config.batches = u32(Integer(value, 4096));
             else if (option == "--keys-per-kind") config.keys_per_kind = u32(Integer(value, 32));
-            else if (option == "--pages") config.pages = u32(Integer(value, 4));
+            else if (option == "--category") config.category = value;
             else if (option == "--condition") config.condition = value;
             else throw std::string("unknown option: ") + std::string(option);
         }
-        if (!config.total || !config.misses || config.old_hits + config.misses != config.total ||
-            !config.frames || !config.repeats || !config.keys_per_kind || !config.pages ||
-            config.entries < 1 || config.entries > 64 || config.overlaps < 1 ||
-            config.overlaps > config.entries || config.exact_pct < 0 || config.exact_pct > 100 ||
-            config.aliased_pct < 0 || config.aliased_pct > config.exact_pct ||
-            config.eligible_pct < 0 || config.eligible_pct > 100 ||
-            config.target_pct < 0 || config.target_pct > 100 ||
-            (config.condition != "all" && config.condition != "warm" &&
-             config.condition != "cold" && config.condition != "churn")) {
+        if (!config.focus || config.common + config.focus > 1000000 || !config.batches ||
+            !config.keys_per_kind || config.entries < 1 || config.entries > 64 ||
+            config.overlaps < 1 || config.overlaps > config.entries ||
+            config.exact_pct < 0 || config.exact_pct > 100 || config.aliased_pct < 0 ||
+            config.aliased_pct > config.exact_pct ||
+            (config.condition == "cold" && config.focus + config.keys_per_kind > CacheSize) ||
+            (config.condition == "collision" && config.keys_per_kind % 2 != 0) ||
+            (config.condition != "warm" && config.condition != "cold" && config.condition != "churn" &&
+             config.condition != "collision" && config.condition != "fallback" && config.condition != "layout")) {
             throw std::string("inconsistent workload or options out of range");
         }
+        const auto category = ParseCategory(config.category);
+        if (config.condition == "layout" && category == Category::Volume)
+            throw std::string("nonvolume layout control required");
         Correctness();
         if (benchmark) Benchmark(config);
         return 0;

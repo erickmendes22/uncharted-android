@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdio>
 #include <deque>
 #include <mutex>
 #include <type_traits>
@@ -25,7 +26,11 @@ public:
 
 public:
     explicit MemoryTracker(PageManager& tracker_)
-        : tracker{&tracker_}, measure_invalidation_locks{BbStats::TrackerLockStatsEnabled()} {}
+        : tracker{&tracker_}, measure_invalidation_locks{BbStats::TrackerLockStatsEnabled()} {
+        std::printf("Buffer tracker: region %llu bytes, page %llu bytes, lock %s\n",
+                    static_cast<unsigned long long>(TRACKER_HIGHER_PAGE_SIZE),
+                    static_cast<unsigned long long>(TRACKER_BYTES_PER_PAGE), RegionLockName);
+    }
     ~MemoryTracker() = default;
 
     /// Returns true if a region has been modified from the CPU
@@ -246,7 +251,7 @@ private:
                 free_managers.push_back(&last_pool[i]);
             }
         }
-        // Each manager tracks a 4_MB virtual address space.
+        // Each manager tracks TRACKER_HIGHER_PAGE_SIZE bytes of virtual address space.
         auto* new_manager = free_managers.back();
         new_manager->SetCpuAddress(base_cpu_addr);
         free_managers.pop_back();
