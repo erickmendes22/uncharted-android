@@ -881,6 +881,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         cached.levels == info.resources.levels && cached.layers == info.resources.layers &&
         (!info.props.is_volume || SameVolumeTiling(slot_images[cached.image_id].info, info)) &&
         !BbToggle::Disabled(BbToggle::FindImageCache)) {
+        BbStats::find_image_hits.fetch_add(1, std::memory_order_relaxed);
         Image& image = slot_images[cached.image_id];
         image.tick_accessed_last = scheduler.CurrentTick();
         TouchImage(image);
@@ -897,6 +898,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         return cached.image_id;
     }
 
+    BbStats::find_image_misses.fetch_add(1, std::memory_order_relaxed);
     ImageIds image_ids;
     ForEachImageInRegion(info.guest_address, info.guest_size,
                          [&](ImageId image_id, Image& image) { image_ids.push_back(image_id); });

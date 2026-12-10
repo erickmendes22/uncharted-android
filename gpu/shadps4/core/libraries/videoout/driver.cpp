@@ -321,6 +321,9 @@ void VideoOutDriver::Flip(const Request& req) {
         const auto now = Clock::now();
         const double frame_ms = std::chrono::duration<double, std::milli>(now - last).count();
         worst_ms = std::max(worst_ms, frame_ms);
+        static auto last_stall_report = Clock::time_point{};
+        const bool report_stall = frame_ms > 40.0 && now - last_stall_report >= std::chrono::seconds(1);
+        if (report_stall) last_stall_report = now;
         static std::vector<double> intervals;
         intervals.push_back(frame_ms);
         last = now;
@@ -336,7 +339,7 @@ void VideoOutDriver::Flip(const Request& req) {
         static u64 last_proc_flt, last_copy_ns, last_copy_bytes, last_rf, last_trf, last_twf;
         const u64 rf = BbStats::read_faults.load(), trf = BbStats::t_read_faults.load(),
                   twf = BbStats::t_write_faults.load();
-        if (frame_ms > 40.0 && last_gpu_ns != 0) {
+        if (report_stall && last_gpu_ns != 0) {
             std::printf("       fault handlers: %llu read faults %.1f ms, write faults %.1f ms\n",
                         static_cast<unsigned long long>(rf - last_rf), (trf - last_trf) / 1e6,
                         (twf - last_twf) / 1e6);
@@ -368,7 +371,7 @@ void VideoOutDriver::Flip(const Request& req) {
         const u64 images = BbStats::images_registered.load();
         const u64 image_bytes = BbStats::image_upload_bytes.load();
         const u64 buffer_bytes = BbStats::buffer_upload_bytes.load();
-        if (frame_ms > 40.0 && last_gpu_ns != 0) {
+        if (report_stall && last_gpu_ns != 0) {
             std::printf("Stall: %.1f ms frame; GPU thread on CPU %.1f ms; %llu images registered, "
                         "%.1f MB image uploads, %.1f MB buffer uploads\n",
                         frame_ms, (gpu_ns - last_gpu_ns) / 1e6,
@@ -383,7 +386,7 @@ void VideoOutDriver::Flip(const Request& req) {
                         (sys_us - last_sys) / 1e3, static_cast<unsigned long long>(invol - last_invol),
                         static_cast<unsigned long long>(vol - last_vol));
         }
-        if (frame_ms > 40.0 && last_gpu_ns != 0) {
+        if (report_stall && last_gpu_ns != 0) {
             std::printf("       ms in: resident %.1f, protect %.1f, image create %.1f, "
                         "image refresh %.1f, staging %.1f, waiting for host copies %.1f\n",
                         (t_now[0] - last_t[0]) / 1e6, (t_now[1] - last_t[1]) / 1e6,
@@ -404,7 +407,7 @@ void VideoOutDriver::Flip(const Request& req) {
         last_rc = rc;
         last_rp = rp;
         last_minflt = minflt;
-        if (frame_ms > 40.0 && last_gpu_ns != 0 && copy_ns > last_copy_ns) {
+        if (report_stall && last_gpu_ns != 0 && copy_ns > last_copy_ns) {
             std::printf("       guest copies %.1f MB in %.1f thread-ms, %.1f ms on CPU (kernel %.1f ms, "
                         "%llu page faults in large copies) (%.2f GB/s per thread)\n",
                         (copy_bytes - last_copy_bytes) / 1e6, (copy_ns - last_copy_ns) / 1e6,
@@ -477,6 +480,31 @@ void VideoOutDriver::Flip(const Request& req) {
                         BbStats::tick_wait_ns.exchange(0) / (window * 1e7),
                         frames ? double(BbStats::reduced_draws.exchange(0)) / frames : 0.0,
                         frames ? double(BbStats::scene_draws.exchange(0)) / frames : 0.0);
+            // These are window totals divided by presented frames, not per-thread critical-path sums.
+            // Nested timers overlap. Cumulative counters remain available to other reporters.
+            static u64 previous[20]{};
+            const u64 values[20] = {
+                BbStats::t_protect.load(), BbStats::t_write_faults.load(), BbStats::t_read_faults.load(),
+                BbStats::t_resident.load(), BbStats::t_sparse_alloc.load(), BbStats::t_refresh.load(),
+                BbStats::t_bind_resources.load(), BbStats::t_bind_buffers.load(),
+                BbStats::t_bind_textures.load(), pc, BbStats::arena_requests.load(),
+                BbStats::arena_allocations.load(), BbStats::arena_bound_bytes.load(),
+                BbStats::find_image_hits.load(), BbStats::find_image_misses.load(),
+                BbStats::scatter_ranges.load(), BbStats::scatter_saved.load(),
+                BbStats::scatter_candidates.load(), BbStats::scatter_eligible.load(),
+                BbStats::scene_stream_size.load()
+            };
+            double delta[20]{};
+            for (u32 i=0; i<20; ++i) {
+                delta[i] = double(values[i] - previous[i]) / frames;
+                previous[i] = values[i];
+            }
+            std::printf("Elden costs per presented frame (thread-ms, nested): protect %.3f (%0.1f calls), write fault %.3f, read fault %.3f, resident %.3f (allocate %.3f), refresh %.3f, bind %.3f (buffers %.3f, textures %.3f)\n",
+                delta[0]/1e6,delta[9],delta[1]/1e6,delta[2]/1e6,delta[3]/1e6,delta[4]/1e6,
+                delta[5]/1e6,delta[6]/1e6,delta[7]/1e6,delta[8]/1e6);
+            std::printf("Elden work per presented frame: residency %.2f requests -> %.2f allocs, %.2f KiB bound; image cache %.1f hits / %.1f misses; scatter %.1f ranges, %.1f saved, %.1f candidates / %.1f eligible; scene stream %.1f KiB\n",
+                delta[10],delta[11],delta[12]/1024,delta[13],delta[14],delta[15],delta[16],
+                delta[17],delta[18],delta[19]/1024);
             // Frame pacing: spread of the guest flip intervals (judder that the mean hides).
             if (intervals.size() > 2) {
                 std::vector<double> sorted = intervals;

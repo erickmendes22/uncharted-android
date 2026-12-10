@@ -16,6 +16,7 @@
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/fault_manager.h"
 #include "video_core/buffer_cache/range_set.h"
+#include "video_core/buffer_cache/sparse_pool.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 
 namespace AmdGpu {
@@ -237,7 +238,7 @@ private:
 
     struct Backing : public Interval {
         vk::DeviceMemory memory;
-        u64 offset;
+        u64 offset; // allocation offset in sparse blocks, not bytes
         constexpr bool CanMergeWith(const Backing& other) const noexcept {
             return memory == other.memory && offset + (end - start) == other.offset;
         }
@@ -246,6 +247,8 @@ private:
         }
     };
     IntervalList<Backing> resident_ranges;
+    EldenSparse::Pool sparse_pool;
+    vk::DeviceMemory sparse_pool_memory{};
 
     u32 arena_memory_type_index{};
     u32 block_size{};

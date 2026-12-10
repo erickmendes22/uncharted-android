@@ -895,6 +895,8 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         }
         if (large_scene_stream) {
             scene_stream_bytes += size;
+            BbStats::scene_stream_count.fetch_add(1, std::memory_order_relaxed);
+            BbStats::scene_stream_size.fetch_add(size, std::memory_order_relaxed);
             static unsigned reports = 0;
             if (reports++ < 4) {
                 std::printf("Elden G-buffer: streamed %u CPU-backed bytes without an arena upload\n",
@@ -1047,7 +1049,7 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
             .resourceOffset = (start - base_block) << block_shift,
             .size = (end - start) << block_shift,
             .memory = backing.memory,
-            .memoryOffset = backing.offset + ((start - backing.start) << block_shift),
+            .memoryOffset = EldenSparse::MemoryByteOffset(backing.offset, start - backing.start, block_shift),
         });
     });
 
@@ -1093,13 +1095,29 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     }
     BbStats::Timer timer{BbStats::t_resident};
 
-    const vk::MemoryAllocateInfo alloc_info = {
-        .allocationSize = resident_blocks << block_shift,
-        .memoryTypeIndex = arena_memory_type_index,
-    };
-    const auto device_memory = Vulkan::Check(instance.GetDevice().allocateMemory(alloc_info));
-    BbStats::arena_bytes += alloc_info.allocationSize;
-    ++BbStats::arena_allocations;
+    // Pool small sparse residency requests. A physical allocation is shared
+    // only between disjoint aligned blocks, never between guest pages.
+    static const bool pool_enabled = [] {
+        const char* env = std::getenv("BB_ELDEN_SPARSE_POOL");
+        return !env || env[0] != '0';
+    }();
+    const auto plan = BbSettings::Get().elden_ring && pool_enabled
+        ? sparse_pool.Reserve(resident_blocks, block_size)
+        : EldenSparse::Plan{resident_blocks, 0, false};
+    vk::DeviceMemory device_memory = sparse_pool_memory;
+    if (plan.allocate) {
+        BbStats::Timer allocation_timer{BbStats::t_sparse_alloc};
+        const vk::MemoryAllocateInfo alloc_info = {
+            .allocationSize = plan.allocate << block_shift,
+            .memoryTypeIndex = arena_memory_type_index,
+        };
+        device_memory = Vulkan::Check(instance.GetDevice().allocateMemory(alloc_info));
+        if (plan.pooled) sparse_pool_memory = device_memory;
+        BbStats::arena_bytes += alloc_info.allocationSize;
+        ++BbStats::arena_allocations;
+    }
+    BbStats::arena_requests.fetch_add(1, std::memory_order_relaxed);
+    BbStats::arena_bound_bytes.fetch_add(u64(resident_blocks) << block_shift, std::memory_order_relaxed);
     static const bool arena_log = [] {
         const char* env = std::getenv("BB_ARENA_LOG");
         return env && env[0] == '1';
@@ -1137,7 +1155,7 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     const auto staging =
         staging_pool.Request(resident_blocks * sizeof(vk::DeviceAddress), MemoryType::HostUncached);
 
-    u64 memory_offset{};
+    u64 memory_offset = plan.offset << block_shift;
     ArenaBinds* binds = BindsForArena(arena);
     auto* bda_addrs = reinterpret_cast<vk::DeviceAddress*>(staging.mapped);
     u64 offset = staging.offset;
@@ -1146,7 +1164,7 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
         backing.start = range.start;
         backing.end = range.end;
         backing.memory = device_memory;
-        backing.offset = memory_offset;
+        backing.offset = memory_offset >> block_shift;
         resident_ranges.Add(backing);
 
         LOG_INFO(Render, "Making range start={}, end={} resident", backing.start, backing.end);

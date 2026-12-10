@@ -432,7 +432,9 @@ static void RecordEldenScatterCopy(Rasterizer& rasterizer,
     // or GPU-written bytes. Only reorder disjoint, CPU-backed stream copies.
     std::vector<EldenCopy::CopyRange> merged;
     const auto original_count = ranges.size();
+    BbStats::scatter_ranges.fetch_add(original_count, std::memory_order_relaxed);
     if (ranges.size() >= 8) {
+        BbStats::scatter_candidates.fetch_add(1, std::memory_order_relaxed);
         u64 src_begin = ~0ull, src_end = 0, dst_begin = ~0ull, dst_end = 0;
         for (const auto& range : ranges) {
             src_begin = std::min(src_begin, range.src);
@@ -444,6 +446,7 @@ static void RecordEldenScatterCopy(Rasterizer& rasterizer,
             EldenPerf::SeparatePages(src_begin, src_end, dst_begin, dst_end) &&
             !cache.IsRegionGpuModified(src_begin, src_end - src_begin) &&
             !textures.HasImageOrMetadataInRange(src_begin, src_end - src_begin)) {
+            BbStats::scatter_eligible.fetch_add(1, std::memory_order_relaxed);
             merged.assign(ranges.begin(), ranges.end());
             std::ranges::sort(merged, {}, &EldenCopy::CopyRange::dst);
             merged.resize(EldenPerf::CoalesceSorted(std::span{merged},
@@ -452,6 +455,7 @@ static void RecordEldenScatterCopy(Rasterizer& rasterizer,
         }
     }
     if (ranges.size() < original_count) {
+        BbStats::scatter_saved.fetch_add(original_count - ranges.size(), std::memory_order_relaxed);
         static unsigned reports = 0;
         if (reports++ < 8)
             std::printf("Elden scatter coalesced: %zu -> %zu ranges\n",
