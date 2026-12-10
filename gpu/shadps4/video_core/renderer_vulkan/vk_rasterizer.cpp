@@ -3242,7 +3242,18 @@ void Rasterizer::JoinBindHelper(void* context) {
 }
 
 bool Rasterizer::BindResources(const Pipeline* pipeline, bool direct_compute) {
-    BbStats::Timer binding_timer{BbStats::t_bind_resources};
+    // Keep CPU load classification independent from the shader optimization toggle.
+    const bool elden_profile = BbSettings::Get().elden_ring && BbStats::Enabled();
+    BbStats::CpuLoad load = BbStats::CpuLoad::Compute;
+    if (elden_profile && !pipeline->IsCompute()) {
+        const auto* graphics = static_cast<const GraphicsPipeline*>(pipeline);
+        const auto mask = graphics->GetGraphicsKey().mrt_mask & 0xff;
+        load = mask == 0 ? BbStats::CpuLoad::DepthOnly
+             : graphics->IsEldenGbuffer() ? BbStats::CpuLoad::Gbuffer
+             : BbStats::CpuLoad::OtherGraphics;
+    }
+    BbStats::WorkloadTimer binding_timer{load, elden_profile};
+    BbStats::Timer binding_total{BbStats::t_bind_resources};
     if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
         IsComputeImageClear(pipeline)) {
         return false;
@@ -5396,10 +5407,11 @@ bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks, bool 
 bool Rasterizer::OnWriteFault(VAddr addr, bool assume_locks) {
     const bool elden = BbSettings::Get().elden_ring;
     if (elden) BbStats::SampleFault(addr);
-    if (!InvalidateMemory(addr, 8, assume_locks, elden)) {
+    const bool combined = elden && (addr & 4095) <= 4096 - 8;
+    if (!InvalidateMemory(addr, 8, assume_locks, combined)) {
         return false;
     }
-    if (!elden) buffer_cache.ExtendWriteFault(addr);
+    if (!combined) buffer_cache.ExtendWriteFault(addr);
     return true;
 }
 

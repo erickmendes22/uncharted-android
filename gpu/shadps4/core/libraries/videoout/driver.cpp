@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <algorithm>
+#include <functional>
 #include <cmath>
 #include <vector>
 #include <chrono>
@@ -528,6 +529,15 @@ void VideoOutDriver::Flip(const Request& req) {
                     top_faults.back()={n,slot.page.load(std::memory_order_relaxed)};
                     std::sort(top_faults.begin(),top_faults.end(),std::greater<>{});
                 }
+            }
+            static u64 prev_load_ns[static_cast<unsigned>(BbStats::CpuLoad::Count)]{};
+            static u64 prev_load_n[static_cast<unsigned>(BbStats::CpuLoad::Count)]{};
+            const char* load_names[]={"compute","depth-only","G-buffer","other graphics"};
+            for(unsigned i=0;i<std::size(prev_load_ns);++i){
+                const u64 ns=BbStats::load_bind_ns[i].load(), n=BbStats::load_bind_count[i].load();
+                std::printf("CPU load %s: %.3f thread-ms/frame, %.1f binds/frame\n",load_names[i],
+                    double(ns-prev_load_ns[i])/frames/1e6,double(n-prev_load_n[i])/frames);
+                prev_load_ns[i]=ns;prev_load_n[i]=n;
             }
             std::printf("Elden sampled fault pages (1/8; collisions %llu):",
                 static_cast<unsigned long long>(BbStats::fault_samples_dropped.exchange(0)));
