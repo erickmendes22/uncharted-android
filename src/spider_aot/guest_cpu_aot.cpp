@@ -20,6 +20,7 @@
 
 #if defined(__ANDROID__) && defined(__aarch64__)
 #include "spider_cpu_wait.h"
+#include <link.h>
 #endif
 
 #include <dlfcn.h>
@@ -885,7 +886,7 @@ uint64_t MaskMovUnitHash(uint64_t lo, uint64_t hi, const AotPart& part) {
     return Fnv(code.data(),code.size());
 }
 
-bool CheckPart(void* so,AotPart* result,bool maskmov,bool recipe) {
+bool CheckPart(void* so,AotPart* result,bool maskmov,bool recipe,bool wake_part) {
     const auto* abi=static_cast<const uint32_t*>(dlsym(so,"bbr_abi_version"));
     const auto* flags=static_cast<const uint64_t*>(dlsym(so,"bbr_abi_flags"));
     const auto* hash=static_cast<const uint64_t*>(dlsym(so,"bbr_image_hash"));
@@ -898,10 +899,11 @@ bool CheckPart(void* so,AotPart* result,bool maskmov,bool recipe) {
     const auto* function=static_cast<const GranRec*>(dlsym(so,"bbr_funcs"));
     const auto* functions=static_cast<const uint64_t*>(dlsym(so,"bbr_func_count"));
     const auto* granular=static_cast<const uint8_t*>(dlsym(so,"bbr_func_granular"));
-    if (!abi || *abi!=BbrAbiVersion || !flags || (*flags&19)!=19 ||
+    const uint64_t required_flags = wake_part ? 11 : 19;
+    if (!abi || *abi!=BbrAbiVersion || !flags || (*flags & required_flags) != required_flags ||
         !hash || (!maskmov && !recipe && *hash!=E.image_hash) ||
         !base || !count || !units || !ends || !hashes || !dirty ||
-        !function || !functions || *functions!=1 || !granular || !*granular ||
+        !function || !functions || *functions!=1 || !granular || (!*granular && !wake_part) ||
         function->start>=function->end || function->end>E.size || !function->count ||
         function->first!=0 || function->count!=*count) return false;
     AotPart part{*function,units,{},maskmov || recipe,false};
@@ -936,9 +938,19 @@ void LoadParts() {
         AotPart part{};
         const bool maskmov = name.starts_with("part-maskmov-");
         const bool recipe = name.starts_with("part-recipe-");
-        if (!so || !CheckPart(so,&part,maskmov,recipe)) {
+        const bool wake_part = name == "part-render-wake-v1.so";
+        if (!so || !CheckPart(so,&part,maskmov,recipe,wake_part)) {
             std::fprintf(stderr,"AOT: ignored incompatible repair %s\n",name.c_str());
             if (so) dlclose(so);
+            continue;
+        }
+        if (wake_part) {
+#if defined(__ANDROID__) && defined(__aarch64__)
+            if (SpiderWait::PrepareRenderWake(so,part)) {
+                continue;
+            }
+#endif
+            dlclose(so);
             continue;
         }
         parts.push_back(part);
@@ -1419,6 +1431,13 @@ uintptr_t guest_cpu_stack_pointer(void) {
 int guest_cpu_signal_regs(const void* ucontext, GuestRegs* regs) {
     const uintptr_t pc = bbnative::HostPc(ucontext);
     Thread* t = self;
+#if defined(__ANDROID__) && defined(__aarch64__)
+    if (E.on && t && SpiderWait::InRenderWakeText(pc)) {
+        std::memcpy(regs->gpr, t->s->gregs, sizeof(regs->gpr));
+        regs->rip = E.base + SpiderWait::RenderEntry;
+        return GUEST_CPU_IN_GUEST;
+    }
+#endif
     if (E.on && t && pc >= E.so_lo && pc < E.so_hi) {
         // Inside a unit: the registers are those the unit last stored (stale, but valid), rip the unit's entry.
         std::memcpy(regs->gpr, t->s->gregs, sizeof(regs->gpr));
@@ -1476,7 +1495,13 @@ int guest_cpu_handle_fault(int sig, siginfo_t* info, void* ucontext) {
     // goes on after the instruction.
     if (E.on && sig == SIGBUS && info->si_code == BUS_ADRALN) {
         const uintptr_t pc = bbnative::HostPc(ucontext);
-        if (pc >= E.so_lo && pc < E.so_hi && bbnative::HandleUnalignedAtomic(ucontext)) {
+        const bool in_aot = pc >= E.so_lo && pc < E.so_hi;
+#if defined(__ANDROID__) && defined(__aarch64__)
+        const bool in_render_wake = SpiderWait::InRenderWakeText(pc);
+#else
+        constexpr bool in_render_wake = false;
+#endif
+        if ((in_aot || in_render_wake) && bbnative::HandleUnalignedAtomic(ucontext)) {
             unaligned_atomics.fetch_add(1, std::memory_order_relaxed);
             return 1;
         }

@@ -43,8 +43,8 @@ private:
     std::uint64_t started = 0;
 };
 
-inline int Park(const std::uint32_t* word, std::uint32_t expected) {
-    const timespec timeout{0, PollNs};
+inline int Park(const std::uint32_t* word, std::uint32_t expected, long timeout_ns = PollNs) {
+    const timespec timeout{0, timeout_ns};
     // The kernel compares the word before parking, so a signal between the guest's
     // read and this call cannot lose the transition. The bounded timeout also lets
     // the Render Thread keep looking for other work on the guest job queue.
