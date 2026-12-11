@@ -83,6 +83,68 @@ static struct { uint64_t address, size; } prt_apertures[3];
 /* Type overrides for direct-memory pages. Zero retains the original allocation's type. */
 static uint8_t *direct_page_types;
 static Vma *vmas; static size_t vma_count, vma_capacity;
+#ifdef BB_SPIDER_AOT
+/* One word covers 1 MiB of the GPU's 40-bit address space. The VMA table
+ * still owns permissions and backing. This index only records coverage. */
+#define MAPPED_LIMIT (UINT64_C(1) << 40)
+#define MAPPED_WORD_BYTES (64 * PAGE)
+static uint64_t mapped_pages[MAPPED_LIMIT / MAPPED_WORD_BYTES];
+static uint64_t mapping_generation;
+
+static void begin_mapping_change(void) {
+    __atomic_add_fetch(&mapping_generation, 1, __ATOMIC_ACQ_REL);
+}
+
+static void end_mapping_change(void) {
+    __atomic_add_fetch(&mapping_generation, 1, __ATOMIC_RELEASE);
+}
+
+static uint64_t page_mask(unsigned first, unsigned last) {
+    return (UINT64_MAX >> (63 - last)) & (UINT64_MAX << first);
+}
+
+/* Called while changing the VMA table under write_lock. Store whole words
+ * with release ordering so a reader seeing a change also sees its epoch. */
+static void mark_mapped(uintptr_t start, uintptr_t end, int mapped) {
+    if (start >= MAPPED_LIMIT || end <= start) return;
+    uint64_t first = start / PAGE;
+    const uint64_t last = ((end < MAPPED_LIMIT ? end : MAPPED_LIMIT) - 1) / PAGE;
+    while (first <= last) {
+        const unsigned low = first % 64;
+        const unsigned high = first / 64 == last / 64 ? last % 64 : 63;
+        const uint64_t mask = page_mask(low, high);
+        uint64_t *word = &mapped_pages[first / 64];
+        const uint64_t old = __atomic_load_n(word, __ATOMIC_RELAXED);
+        __atomic_store_n(word, mapped ? old | mask : old & ~mask, __ATOMIC_RELEASE);
+        first += 64 - low;
+    }
+}
+
+/* Most buffer bindings take one word. Bound the walk for large queries,
+ * where the VMA table can skip entire allocations in one step. */
+static int clamp_mapped_pages(uintptr_t address, uint64_t size, uint64_t *length) {
+    if (address >= MAPPED_LIMIT || size > MAPPED_LIMIT - address || size > 8 * MAPPED_WORD_BYTES)
+        return 0;
+    const uint64_t epoch = __atomic_load_n(&mapping_generation, __ATOMIC_ACQUIRE);
+    if (epoch & 1) return 0;
+    uintptr_t at = address;
+    const uintptr_t end = address + size;
+    while (at < end) {
+        const uint64_t word = __atomic_load_n(&mapped_pages[at / MAPPED_WORD_BYTES],
+                                             __ATOMIC_ACQUIRE);
+        const uint64_t holes = ~word >> ((at / PAGE) % 64);
+        if (holes) {
+            at = (at & ~(PAGE - 1)) + __builtin_ctzll(holes) * PAGE;
+            if (at < address) at = address;
+            break;
+        }
+        at = (at & ~(MAPPED_WORD_BYTES - 1)) + MAPPED_WORD_BYTES;
+    }
+    if (epoch != __atomic_load_n(&mapping_generation, __ATOMIC_ACQUIRE)) return 0;
+    *length = (at < end ? at : end) - address;
+    return 1;
+}
+#endif
 #ifndef _WIN32
 static int pool_fd=-1;
 #endif
@@ -344,6 +406,10 @@ static int vma_insert(size_t at, Vma v) {
     vmas[at]=v; ++vma_count; return 0;
 }
 static void vma_erase(size_t at, size_t n) {
+#ifdef BB_SPIDER_AOT
+    for (size_t i=at; i<at+n; ++i)
+        if (vmas[i].kind!=KIND_RESERVED) mark_mapped(vmas[i].start,vmas[i].end,0);
+#endif
     memmove(vmas+at,vmas+at+n,(vma_count-at-n)*sizeof(*vmas)); vma_count-=n;
 }
 static int split_at(uintptr_t a) {
@@ -412,10 +478,23 @@ static int32_t place(void **inout, uint64_t size, int prot, int flags, uint64_t 
         address=find_free(start,end,size,alignment);
         if (!address) return NO_MEMORY;
     }
-    if (host_map(address,size,host_prot(prot),kind==KIND_RESERVED,phys,use_flexible_base)) return NO_MEMORY;
+#ifdef BB_SPIDER_AOT
+    begin_mapping_change();
+#endif
+    if (host_map(address,size,host_prot(prot),kind==KIND_RESERVED,phys,use_flexible_base)) {
+#ifdef BB_SPIDER_AOT
+        end_mapping_change();
+#endif
+        return NO_MEMORY;
+    }
     void *mapped=(void *)address;
     drop_range(address,address+size);
-    if (vma_insert(vma_index(address),(Vma){address,address+size,kind,prot,type,phys})) return NO_MEMORY;
+    const int inserted=!vma_insert(vma_index(address),(Vma){address,address+size,kind,prot,type,phys});
+#ifdef BB_SPIDER_AOT
+    if (inserted && kind!=KIND_RESERVED) mark_mapped(address,address+size,1);
+    end_mapping_change();
+#endif
+    if (!inserted) return NO_MEMORY;
     if (kind==KIND_FLEXIBLE) flexible_bytes+=size;
     if (kind!=KIND_RESERVED) queue_hook(HOOK_MAP,address,size);
     *inout=mapped;
@@ -511,11 +590,22 @@ static int32_t unmap_locked(uintptr_t start, uint64_t size) {
             uintptr_t a=vmas[i].start>start ? vmas[i].start : start, b=vmas[i].end<end ? vmas[i].end : end;
             queue_hook(HOOK_UNMAP,a,b-a);
         }
+#ifdef BB_SPIDER_AOT
+    begin_mapping_change();
+#endif
     for (size_t i=vma_index(start); i<vma_count && vmas[i].start<end; ++i) {
         uintptr_t a=vmas[i].start>start ? vmas[i].start : start, b=vmas[i].end<end ? vmas[i].end : end;
-        if (host_unmap(a,b-a)) return INVALID;
+        if (host_unmap(a,b-a)) {
+#ifdef BB_SPIDER_AOT
+            end_mapping_change();
+#endif
+            return INVALID;
+        }
     }
     drop_range(start,end);
+#ifdef BB_SPIDER_AOT
+    end_mapping_change();
+#endif
     return 0;
 }
 static ABI int32_t direct_unmap(void *address, uint64_t size) {
@@ -911,7 +1001,11 @@ static void cache_region(size_t i) {
 }
 /* Mapped length from address, up to size, across adjacent mappings. */
 uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
-    const int cached=!(runtime_disabled_optimizations & 1);
+    const int cached=!(__atomic_load_n(&runtime_disabled_optimizations,__ATOMIC_RELAXED) & 1);
+#ifdef BB_SPIDER_AOT
+    uint64_t word_length;
+    if (cached && clamp_mapped_pages(address,size,&word_length)) return word_length;
+#endif
     const CachedRegion *c=cached ? cached_region(address) : NULL;
     if (c && c->kind!=KIND_RESERVED && size<=c->end-address) return size;
     if (cached && mapped_span.start<=address && address<mapped_span.end &&
