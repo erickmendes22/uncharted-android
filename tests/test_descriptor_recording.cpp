@@ -255,6 +255,15 @@ void Correctness() {
     scalar.writes[1].dstBinding = 8;
     assert(!Packing::PackTemplate(scalar.writes, scalar_types, allocate));
     assert(templates.Chunk().Size() == size_before_fallback);
+    scalar.writes[0].dstBinding = 7;
+    payload = static_cast<const std::byte*>(
+        Packing::PackTemplate(scalar.writes, scalar_types, allocate, 7));
+    assert(payload);
+    std::memcpy(&result_buffer, payload, sizeof(result_buffer));
+    std::memcpy(&result_image, payload + Packing::TemplateStride, sizeof(result_image));
+    assert(result_buffer == *scalar.writes[0].pBufferInfo);
+    assert(result_image == *scalar.writes[1].pImageInfo);
+    assert(!Packing::PackTemplate(scalar.writes, scalar_types, allocate, 8));
 
     // Mixed descriptors, count arrays, null pointers and even multiple ordinary
     // pointer fields are preserved, without relying on padding-byte equality.

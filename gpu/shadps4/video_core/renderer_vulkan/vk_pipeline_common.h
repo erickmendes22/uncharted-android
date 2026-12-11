@@ -96,6 +96,7 @@ protected:
     vk::UniqueDescriptorSetLayout desc_layout;
     vk::UniqueDescriptorUpdateTemplate push_template;
     std::vector<vk::DescriptorType> push_template_types;
+    u32 push_template_first_binding{};
     std::array<const Shader::Info*, Shader::MaxStageTypes> stages{};
     bool uses_push_descriptors{};
     bool is_compute;
