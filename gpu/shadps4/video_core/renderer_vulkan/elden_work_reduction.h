@@ -10,6 +10,14 @@
 #include <span>
 
 namespace Vulkan::EldenWork {
+// Retain the full buffer hazard history when flushing image transitions alone.
+// No write visibility or read-before-write dependency may be dropped.
+constexpr bool FlushBufferHistory(bool enabled, bool buffer_dependency,
+                                  bool has_images, bool has_writes,
+                                  unsigned retained) {
+    return !enabled || buffer_dependency || !has_images || has_writes || retained >= 16;
+}
+
 
 // Zero width/height encodes the whole attachment. Nonzero rectangles are
 // aligned atlas cells, not a change in viewport, scissor or image resolution.

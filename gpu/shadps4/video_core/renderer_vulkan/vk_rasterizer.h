@@ -510,6 +510,7 @@ private:
     bool fault_process_pending{};
     bool attachment_feedback_loop{};
     bool needs_barrier{};
+    bool needs_image_barrier{};
     // bbport: two-stage draw pipeline (stage B state; the thread is the last member so it
     // stops first).
     // g2-arm64: stage B only, read after DrawPipe::OnStageB() (were thread_local: the dynamic

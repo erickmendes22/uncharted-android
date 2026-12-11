@@ -54,4 +54,9 @@ constexpr GpuLoad Classify(std::string_view s) {
     }
     return GpuLoad::Other;
 }
+constexpr bool IsShadowAtlas(std::string_view label) {
+    return Classify(label) == GpuLoad::DepthOnly &&
+           label.starts_with("pass 4096x4096 ") &&
+           label.find("depth D16Unorm") != label.npos;
+}
 }
