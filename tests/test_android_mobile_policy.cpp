@@ -18,9 +18,14 @@ static void TestRenderCpuPlacement() {
  const auto split=BbAndroidCpu::SplitRenderLanes(ranked);
  cpu_set_t overlap{};
  CPU_AND(&overlap,&split.guest,&split.recorder);
- assert(CPU_COUNT(&overlap)==0 && CPU_COUNT(&split.guest)==4 &&
-        CPU_COUNT(&split.recorder)==4 && CPU_ISSET(8,&split.guest) &&
-        CPU_ISSET(10,&split.recorder));
+ assert(CPU_COUNT(&overlap)==6 && CPU_COUNT(&split.guest)==7 &&
+        CPU_COUNT(&split.recorder)==7 && CPU_ISSET(8,&split.guest) &&
+        CPU_ISSET(10,&split.recorder) && !CPU_ISSET(8,&split.recorder) &&
+        !CPU_ISSET(10,&split.guest));
+ const auto current_core = BbAndroidCpu::SplitRenderLanes(ranked,10);
+ assert(current_core.guest_prime == 10 && current_core.recorder_prime == 8);
+ assert(CPU_EQUAL(&split.guest,&current_core.recorder) &&
+        CPU_EQUAL(&split.recorder,&current_core.guest));
  auto single_prime=dual_prime;
  for (unsigned i=0;i<4;++i) single_prime[i].capacity=420;
  single_prime[6].capacity=800;
@@ -74,7 +79,7 @@ static void TestRecorderQueueTrial() {
     after.frame_ns = 30'100'000;
     after.cpu[Recorder].wait = 2'520'000;
 
-    assert(RecorderContended(before));
+    assert(RenderContended(before));
     assert(ConfirmRenderSplit(before, split, after));
     assert(!ConfirmRenderSplit(before, split, split)); // Scene became cheaper on its own.
 
@@ -86,6 +91,7 @@ static void TestRecorderQueueTrial() {
     assert(!ConfirmRenderSplit(before, worse, after));
     worse = split;
     worse.cpu[Recorder].run += 800'000;
+    worse.cpu[Recorder].wait = before.cpu[Recorder].wait;
     assert(!ConfirmRenderSplit(before, worse, after));
     worse = split;
     worse.frame_p95_ns += 5'000'000;
@@ -93,6 +99,14 @@ static void TestRecorderQueueTrial() {
     worse = split;
     worse.frame_ns = before.frame_ns;
     assert(!ConfirmRenderSplit(before, worse, after));
+    auto command_wait = before;
+    command_wait.cpu[Recorder].wait = 120'000;
+    command_wait.cpu[Command].wait = 2'200'000;
+    assert(RenderContended(command_wait));
+    auto command_split = command_wait;
+    command_split.cpu[Command].wait = 1'500'000;
+    command_split.frame_ns -= 800'000;
+    assert(ConfirmRenderSplit(command_wait, command_split, command_wait));
     std::puts("Recorder queue: PASS (repeatable gain, workload changes, cost transfers and tail)");
 }
 

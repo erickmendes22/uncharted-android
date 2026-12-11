@@ -1136,6 +1136,11 @@ void OpenImage(uintptr_t base, size_t size) {
     E.size = std::min<size_t>(size, 0xFFFFFFF0u);
     *static_cast<uint64_t*>(dlsym(E.so, "bbr_image_base")) = base;
 }
+
+[[gnu::noinline]] void DispatchCounted(GuestState* state, UnitFn unit) {
+    ++Current()->unit_dispatch;
+    unit(state);
+}
 }  // namespace
 
 // ============================================================================================ bbr_* helpers ====
@@ -1143,8 +1148,13 @@ BBR_EXPORT void bbr_dispatch(GuestState* s, uint64_t target) {
     const uint64_t offset = target - E.base;
     if (__builtin_expect(offset < E.size, 1)) {
         if (UnitFn fn = Lookup(offset)) {
-            if (E.stats) ++Current()->unit_dispatch;
-            fn(s);
+            // Keep the profiling call out of the normal tail branch. On ARM64
+            // saving LR for Current() otherwise adds a stack frame to every dispatch.
+            if (__builtin_expect(E.stats, 0)) {
+                DispatchCounted(s, fn);
+            } else {
+                fn(s);
+            }
             return;
         }
     }
@@ -1178,8 +1188,11 @@ BBR_EXPORT void bbr_dispatch_tail(GuestState* s) {
     const uint64_t offset = target - E.base;
     if (__builtin_expect(offset < E.size, 1)) {
         if (UnitFn fn = Lookup(offset)) {
-            if (E.stats) ++Current()->unit_dispatch;
-            fn(s);
+            if (__builtin_expect(E.stats, 0)) {
+                DispatchCounted(s, fn);
+            } else {
+                fn(s);
+            }
             return;
         }
     }

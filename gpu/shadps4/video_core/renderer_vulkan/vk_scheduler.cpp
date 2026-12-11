@@ -610,31 +610,41 @@ void Scheduler::Flush() {
 }
 
 void Scheduler::TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame, bool pass_boundary,
-                                         bool scene_dispatch,
-                                         const std::function<void()>& prepare_scene_readback) {
+                                         bool scene_dispatch, bool readback_producer,
+                                         const std::function<bool()>& prepare_scene_readback) {
+    const bool learned_producer =
+        readback_producer && readback_overlap.CanSubmitProducer(compute_shader, guest_frame);
     const bool learned_scene = scene_dispatch && readback_overlap.CanSubmitScene(guest_frame);
-    if (!learned_scene && !(pass_boundary && readback_overlap.CanSubmit(compute_shader, guest_frame))) {
+    const bool regular_prefix = learned_scene ||
+        (pass_boundary && readback_overlap.CanSubmit(compute_shader, guest_frame));
+    if (!learned_producer && !regular_prefix) {
         return;
     }
+    const bool long_tail = learned_producer || learned_scene;
     const u64 current_tick = CurrentTick();
     u64 completed_tick = work_semaphore.KnownGpuTick();
-    if (!ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, learned_scene)) {
+    if (!ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, long_tail)) {
         work_semaphore.Refresh();
         completed_tick = work_semaphore.KnownGpuTick();
-        if (!ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, learned_scene)) {
+        if (!ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, long_tail)) {
             BbStats::spider_overlap_backlog_skips.fetch_add(1, std::memory_order_relaxed);
             return;
         }
     }
-    // Both policies already decided to submit this prefix. A compatible linear
-    // image can ride on it, with guest publication still ordered by the fence.
-    prepare_scene_readback();
+    // A producer-only prefix needs a staging slot. On the other prefixes a
+    // compatible image can ride along, with publication still ordered by EOP.
+    if (!prepare_scene_readback() && !regular_prefix) {
+        return;
+    }
     readback_overlap.Split(guest_frame);
     BbStats::WaitTimer timer{BbStats::spider_overlap_submit_ns};
     Flush();
     if (scene_dispatch) {
         // Measure the work after this submit, excluding its CPU cost from the next decision.
         readback_overlap.StartSceneTail(guest_frame);
+    }
+    if (readback_producer) {
+        readback_overlap.RestartProducerTail(guest_frame);
     }
     if (!ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, false)) {
         BbStats::spider_overlap_queued_behind.fetch_add(1, std::memory_order_relaxed);

@@ -131,6 +131,7 @@ public:
         std::atomic<bool> scanned{false};
         std::atomic<bool> claimed{false};
         std::atomic<bool> gpu_done{false};
+        std::atomic<u32> consumed_draws{0};
     };
 
 private:

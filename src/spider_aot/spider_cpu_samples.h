@@ -9,8 +9,10 @@
 #include <pthread.h>
 #include <signal.h>
 #include <span>
+#include <sys/syscall.h>
 #include <time.h>
 #include <ucontext.h>
+#include <unistd.h>
 
 namespace SpiderCpuSamples {
 
@@ -20,8 +22,13 @@ constexpr long SampleNs = 8'019'000;
 constexpr size_t Capacity = 2048;
 enum class Role : unsigned { Render, Main };
 
+struct Sample {
+    uintptr_t pc = 0;
+    int cpu = -1;
+};
+
 struct Buffer {
-    std::array<uintptr_t, Capacity> pc{};
+    std::array<Sample, Capacity> samples{};
     std::atomic<unsigned> read{0};
     std::atomic<unsigned> written{0};
     std::atomic<pid_t> owner{0};
@@ -39,13 +46,17 @@ inline void OnSignal(int, siginfo_t* info, void* context) {
     auto* target = static_cast<Buffer*>(info->si_value.sival_ptr);
     if (target == &buffers[0] || target == &buffers[1]) {
         const unsigned i = target->written.load(std::memory_order_relaxed);
-        if (i - target->read.load(std::memory_order_acquire) < target->pc.size()) {
+        if (i - target->read.load(std::memory_order_acquire) < target->samples.size()) {
             const auto& mc = static_cast<const ucontext_t*>(context)->uc_mcontext;
+            auto& sample = target->samples[i % Capacity];
 #if defined(__aarch64__)
-            target->pc[i % Capacity] = mc.pc;
+            sample.pc = mc.pc;
 #elif defined(__x86_64__)
-            target->pc[i % Capacity] = mc.gregs[REG_RIP];
+            sample.pc = mc.gregs[REG_RIP];
 #endif
+            unsigned cpu = 0;
+            sample.cpu = syscall(SYS_getcpu, &cpu, nullptr, nullptr) == 0
+                             ? static_cast<int>(cpu) : -1;
             target->written.store(i + 1, std::memory_order_release);
         }
     }
@@ -102,13 +113,13 @@ inline int Start(Role role, pid_t tid) {
 
 // The reporting thread owns the read counter. Slots it has not consumed are
 // never overwritten by the signal handler.
-inline size_t Drain(Role role, std::span<uintptr_t, Capacity> out) {
+inline size_t Drain(Role role, std::span<Sample, Capacity> out) {
     auto& target = buffers[static_cast<unsigned>(role)];
     const unsigned first = target.read.load(std::memory_order_relaxed);
     const unsigned end = target.written.load(std::memory_order_acquire);
     const unsigned count = end - first;
     for (unsigned j = 0; j < count; ++j) {
-        out[j] = target.pc[(first + j) % Capacity];
+        out[j] = target.samples[(first + j) % Capacity];
     }
     target.read.store(end, std::memory_order_release);
     return count;
