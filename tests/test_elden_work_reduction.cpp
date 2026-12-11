@@ -19,6 +19,14 @@ struct Payload {
 };
 
 int main() {
+    using Vulkan::EldenWork::FlushBufferHistory;
+    static_assert(!FlushBufferHistory(true,false,true,false,0));
+    static_assert(!FlushBufferHistory(true,false,true,false,15));
+    static_assert(FlushBufferHistory(true,false,true,false,16));
+    static_assert(FlushBufferHistory(true,true,true,false,0));
+    static_assert(FlushBufferHistory(true,false,true,true,0));
+    static_assert(FlushBufferHistory(true,false,false,false,0));
+    static_assert(FlushBufferHistory(false,false,true,false,0));
     assert(ChooseShadowArea(1024, 2048, 1024, 1024, false, {}) ==
            (ShadowArea{1024, 2048, 1024, 1024}));
     const auto area = ChooseShadowArea(0, 0, 2048, 2048, false, {});

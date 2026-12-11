@@ -2117,8 +2117,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         EmitIndexBuffer();
     }
 
-    if (needs_barrier) {
-        runtime.FlushBarriers();
+    if (needs_barrier || needs_image_barrier || runtime.HasImageBarriers()) {
+        runtime.FlushBarriers(needs_barrier || fault_process_pending);
     }
 
     // bbport: screen-space (clip disabled) draws into the upscaler's output-size images.
@@ -2668,8 +2668,8 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         needs_barrier |= runtime.IsBufferAccessed(count_buffer, count_offset, 4);
     }
 
-    if (needs_barrier) {
-        runtime.FlushBarriers();
+    if (needs_barrier || needs_image_barrier || runtime.HasImageBarriers()) {
+        runtime.FlushBarriers(needs_barrier || fault_process_pending);
     }
 
     // bbport: screen-space (clip disabled) draws into the upscaler's output-size images.
@@ -2982,7 +2982,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         std::scoped_lock lock{stats_mutex};
         auto& entry = stats[cs.pgm_hash];
         ++entry.first;
-        entry.second += needs_barrier;
+        entry.second += needs_barrier || needs_image_barrier;
         if (++total % 20000 == 0) {
             std::vector<std::pair<u64, std::pair<u64, u64>>> top(stats.begin(), stats.end());
             std::sort(top.begin(), top.end(),
@@ -2997,11 +2997,11 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             stats.clear();
         }
     }
-    if (needs_barrier &&
-        !(std::find(no_barrier.begin(), no_barrier.end(), u64(u32(cs.pgm_hash))) !=
-              no_barrier.end() &&
-          !runtime.HasImageBarriers())) {
-        runtime.FlushBarriers();
+    if (needs_image_barrier || runtime.HasImageBarriers() ||
+        (needs_barrier &&
+         std::find(no_barrier.begin(), no_barrier.end(), u64(u32(cs.pgm_hash))) ==
+             no_barrier.end())) {
+        runtime.FlushBarriers(needs_barrier || fault_process_pending);
     }
 
     scheduler.EndRendering();
@@ -3085,8 +3085,8 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     const auto [buffer, base] = buffer_cache.ObtainBuffer(address + offset, size, false);
     needs_barrier |= runtime.IsBufferAccessed(buffer, base, size);
 
-    if (needs_barrier) {
-        runtime.FlushBarriers();
+    if (needs_barrier || needs_image_barrier || runtime.HasImageBarriers()) {
+        runtime.FlushBarriers(needs_barrier || fault_process_pending);
     }
 
     scheduler.EndRendering();
@@ -3329,7 +3329,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, bool direct_compute) {
                 ? BoundEldenCopyDestination(*stage, prepared, copy_slot) : 0;
             BindBuffers(*stage, prepared, binding, push_data, set_write_index, copy_records,
                         copy_slot, stream_scene_data);
-            BindTextures(*stage, prepared, binding, set_write_index, needs_barrier);
+            BindTextures(*stage, prepared, binding, set_write_index, needs_image_barrier);
             uses_dma |= stage->uses_dma;
         }
     } else {
@@ -3382,14 +3382,14 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, bool direct_compute) {
             draw_inputs.resolved = true;
         }
         bind_helper.Join();
-        needs_barrier |= task.barrier;
+        needs_image_barrier |= task.barrier;
         ++(task.completed == task.count ? helper_full
                                         : task.completed ? helper_partial : helper_serial);
         // Stages the helper left (an image needing work that records commands).
         for (u32 i = task.completed; i < task.count; ++i) {
             auto& stage = task.stages[i];
             u32 write_index = stage.write_index;
-            BindTextures(*stage.info, stage.prepared, stage.binding, write_index, needs_barrier);
+            BindTextures(*stage.info, stage.prepared, stage.binding, write_index, needs_image_barrier);
         }
     }
 
@@ -3657,6 +3657,7 @@ void Rasterizer::ResetBindings(bool is_compute) {
     bound_buffers.clear();
     num_checkpoint_buffers = 0;
     needs_barrier = false;
+    needs_image_barrier = false;
 }
 
 bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
@@ -5029,7 +5030,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
             ASSERT_MSG(!image->binding.force_general,
                        "Having image both as storage and render target is unsupported");
             runtime.FlushBarriers();
-            needs_barrier |=
+            needs_image_barrier |=
                 runtime.Transit(image,
                                 instance.IsAttachmentFeedbackLoopLayoutSupported()
                                     ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
@@ -5039,7 +5040,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
                                     vk::AccessFlagBits2::eColorAttachmentRead);
             attachment_feedback_loop = true;
         } else {
-            needs_barrier |= runtime.Transit(image, vk::ImageLayout::eColorAttachmentOptimal,
+            needs_image_barrier |= runtime.Transit(image, vk::ImageLayout::eColorAttachmentOptimal,
                                              vk::PipelineStageFlagBits2::eColorAttachmentOutput,
                                              vk::AccessFlagBits2::eColorAttachmentWrite |
                                                  vk::AccessFlagBits2::eColorAttachmentRead,
@@ -5135,7 +5136,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
                 BbStats::depth_sampled_readonly_draws.fetch_add(1, std::memory_order_relaxed);
             }
         }
-        if (!reduced) needs_barrier |= runtime.Transit(&image, new_layout, stages, access,
+        if (!reduced) needs_image_barrier |= runtime.Transit(&image, new_layout, stages, access,
                                                         image_view.info.range);
         if (FrameCapture::RecordingNow() && image.binding.is_bound) {
             FrameCapture::Note(fmt::format("\n  depth feedback addr {:#x} layout {} depthwrite {} stencil {}",
@@ -5911,7 +5912,7 @@ void Rasterizer::PrepareEldenRendering(const GraphicsPipeline* pipeline, RenderS
     scheduler.ContinueClearedRendering(state);
     static const bool enabled = [] {
         const char* env = std::getenv("BB_ELDEN_SHADOW_AREA");
-        return !env || env[0] != '0';
+        return env && env[0] == '1';
     }();
     if (!enabled || state.width != 4096 || state.height != 4096 ||
         state.num_color_attachments != 0 || state.num_layers != 1 ||

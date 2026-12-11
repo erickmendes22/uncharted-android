@@ -163,14 +163,25 @@ void GpuProfiler::Print() {
                 static_cast<unsigned long long>(out_of_order));
     skipped = out_of_order = 0;
     std::array<Total, static_cast<unsigned>(EldenWorkload::GpuLoad::Count)> workload{};
+    Total shadow_atlas{}, other_depth{};
     for (const auto& [key,total] : sorted) {
-        auto& group=workload[static_cast<unsigned>(EldenWorkload::Classify(described[key]))];
+        const auto classification = EldenWorkload::Classify(described[key]);
+        if (classification == EldenWorkload::GpuLoad::DepthOnly) {
+            auto& detail = EldenWorkload::IsShadowAtlas(described[key]) ? shadow_atlas : other_depth;
+            detail.ms += total.ms;
+            detail.segments += total.segments;
+        }
+        auto& group=workload[static_cast<unsigned>(classification)];
         group.ms+=total.ms;group.segments+=total.segments;
     }
     const char* names[]={"inter-submit gap","depth only","G-buffer","other color","compute","transfer","other"};
     for (unsigned i=0;i<workload.size();++i)
         std::printf("GPU load %s: %.3f ms/sample, %.1f segments/sample\n",names[i],
                     workload[i].ms/frames,double(workload[i].segments)/frames);
+    std::printf("GPU detail shadow atlas 4096 D16: %.3f ms/sample, %.1f segments/sample\n",
+                shadow_atlas.ms/frames,double(shadow_atlas.segments)/frames);
+    std::printf("GPU detail other depth: %.3f ms/sample, %.1f segments/sample\n",
+                other_depth.ms/frames,double(other_depth.segments)/frames);
     for (size_t i = 0; i < std::min<size_t>(sorted.size(), 30); ++i) {
         const auto& [key, total] = sorted[i];
         std::printf("  %6.3f ms/frame %5.1f/frame  %s\n", total.ms / frames,

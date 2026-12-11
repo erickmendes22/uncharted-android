@@ -95,7 +95,7 @@ public:
     bool IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
                           bool check_read_access = false);
 
-    void FlushBarriers();
+    void FlushBarriers(bool buffer_dependency = true);
     /// g2-arm64: image barriers are waiting for the next FlushBarriers.
     [[nodiscard]] bool HasImageBarriers() const noexcept {
         return !image_barriers.empty();
@@ -134,6 +134,7 @@ private:
     };
     std::array<AccessMemo, 512> access_memo{};
     u32 access_epoch = 1;
+    unsigned retained_image_flushes = 0;
 };
 
 } // namespace Vulkan

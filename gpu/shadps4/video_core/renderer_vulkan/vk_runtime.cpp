@@ -798,11 +798,18 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
     memory_barrier.srcAccessMask |= src_access & WRITE_MASK;
 }
 
-void Runtime::FlushBarriers() {
+void Runtime::FlushBarriers(bool buffer_dependency) {
     BeforeImageAccess();
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_ELDEN_SPLIT_IMAGE_BARRIERS");
+        return !env || env[0] != '0';
+    }();
+    const bool flush_buffer_history = EldenWork::FlushBufferHistory(
+        enabled && BbSettings::Get().elden_ring, buffer_dependency,
+        !image_barriers.empty(), bool(memory_barrier.srcAccessMask), retained_image_flushes);
     vk::DependencyInfo dep_info{};
 
-    if (memory_barrier.srcStageMask) {
+    if (flush_buffer_history && memory_barrier.srcStageMask) {
         dep_info.pMemoryBarriers = &memory_barrier;
         dep_info.memoryBarrierCount = 1U;
     }
@@ -828,12 +835,17 @@ void Runtime::FlushBarriers() {
         cmdbuf.pipelineBarrier2(info);
     });
 
-    memory_barrier.srcStageMask = vk::PipelineStageFlagBits2::eNone;
-    memory_barrier.srcAccessMask = vk::AccessFlagBits2::eNone;
-
     image_barriers.clear();
-    barrier_tracker.Clear();
-    ++access_epoch;
+    if (flush_buffer_history) {
+        memory_barrier.srcStageMask = vk::PipelineStageFlagBits2::eNone;
+        memory_barrier.srcAccessMask = vk::AccessFlagBits2::eNone;
+        barrier_tracker.Clear();
+        ++access_epoch;
+        retained_image_flushes = 0;
+    } else {
+        // Keep read ranges, stage scopes, and memo epoch alive for a later WAR.
+        ++retained_image_flushes;
+    }
 }
 
 } // namespace Vulkan
