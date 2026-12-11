@@ -8,6 +8,7 @@
 extern "C" {
 void* runtime_low_map(size_t size, int prot);
 void spider_aot_init(void* (*map)(size_t, int));
+void runtime_mutex_init_stats();
 #if defined(__ANDROID__) && defined(__aarch64__)
 void spider_aot_query_published();
 void bbgpu_set_spider_query_notify(void (*notify)());
@@ -27,6 +28,7 @@ uintptr_t guest_cpu_stack_pointer();
 }
 
 int guest_cpu_init() {
+    runtime_mutex_init_stats();
     spider_aot_init(runtime_low_map);
 #if defined(__ANDROID__) && defined(__aarch64__)
     bbgpu_set_spider_query_notify(spider_aot_query_published);

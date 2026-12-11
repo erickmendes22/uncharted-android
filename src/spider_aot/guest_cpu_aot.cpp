@@ -80,6 +80,14 @@ constexpr size_t StackHeadroom = 256;
 }
 
 // ------------------------------------------------------------------------------------------------ state ----
+// A fiber can replace the active guest registers without replacing its host thread.
+// Nested imports need their own return address and replacement flag.
+struct HostFrame {
+    GuestState* state;
+    uint64_t return_address;
+    bool replaced = false;
+};
+
 struct Thread {
     GuestState* s = nullptr;
     uintptr_t stack_top = 0;        // given by guest_cpu_thread_stack, or our own allocation
@@ -97,17 +105,14 @@ struct Thread {
     uint64_t prev_host = 0, prev_units = 0;  // the previous report's values
     bool spider_wait_stats = false; // count imports on the two identified game threads
     unsigned host_depth = 0;
+    HostFrame* host_frame = nullptr;
     unsigned unwound_depth = 0;     // bbr_unwound runs nested on this thread
     pid_t tid = 0;
     Thread* next_registered = nullptr;
 };
 thread_local Thread* self;
 
-// Guest x86-64 state may move between fibers, not the host thread's TLS.
 static_assert(sizeof(SpiderAotContext) == 144);
-thread_local GuestState* fiber_host_state = nullptr;
-thread_local uint64_t fiber_host_return = 0;
-thread_local bool fiber_host_replaced = false;
 
 struct Engine {
     bool on = false;                // the unit library is loaded and accepted
@@ -348,21 +353,18 @@ static_assert(offsetof(GuestState, xmm.sse.data) == 448 &&
 static_assert(RDI == 7 && RSI == 6 && RDX == 2 && RCX == 1 && RSP == 4 && R8 == 8 && R9 == 9);
 static_assert(offsetof(HostResult, v) == 16);
 
-void CallHostFn(GuestState* s, void* fn) {
+void CallHostFn(GuestState* s, void* fn, const HostFrame& frame) {
     HostResult r;
     bbcpu_host_call_state(fn, s, &r);
-    if (fiber_host_replaced) return;
+    if (frame.replaced) return;
     s->gregs[RAX] = r.x[0];
     s->gregs[RDX] = r.x[1];
     std::memcpy(s->xmm.sse.data[0], &r.v[0], 16);
     std::memcpy(s->xmm.sse.data[1], &r.v[1], 16);
 }
 #else
-[[noreturn]] void CallHostFn(GuestState*, void*) { Fatal("host function calls need an AArch64 host (this x86-64 build is for the unit tests)"); }
+[[noreturn]] void CallHostFn(GuestState*, void*, const HostFrame&) { Fatal("host function calls need an AArch64 host (this x86-64 build is for the unit tests)"); }
 #endif
-thread_local uint64_t guest_rsp_at_host_call;
-inline void NoteGuestRsp(uint64_t rsp) { guest_rsp_at_host_call = rsp; }
-inline uint64_t GuestRspAtHostCall() { return guest_rsp_at_host_call; }
 inline uint64_t Sentinel() { return bbnative::Sentinel(); }
 
 // ---------------------------------------------------------------------------------------------- threads ----
@@ -385,26 +387,16 @@ inline void HostCall(GuestState* s, void* fn, Thread* t) {
     const uint64_t sp = s->gregs[RSP];
     const uint64_t ret = *reinterpret_cast<const uint64_t*>(sp);
     Trace(t, EvHost, reinterpret_cast<uint64_t>(fn), sp, ret);
-    const uint64_t saved = GuestRspAtHostCall();
-    NoteGuestRsp(sp);
     const uint64_t h0 = E.stats && !t->host_depth ? Ticks() : 0;
     ++t->host_depth;
 
-    GuestState* saved_host_state = fiber_host_state;
-    uint64_t saved_host_ret = fiber_host_return;
-    bool saved_host_replaced = fiber_host_replaced;
-    fiber_host_state = s;
-    fiber_host_return = ret;
-    fiber_host_replaced = false;
-    CallHostFn(s, fn);
-    const bool was_replaced = fiber_host_replaced;
-    fiber_host_state = saved_host_state;
-    fiber_host_return = saved_host_ret;
-    fiber_host_replaced = saved_host_replaced;
+    HostFrame frame{s, ret};
+    auto* previous_frame = std::exchange(t->host_frame, &frame);
+    CallHostFn(s, fn, frame);
+    t->host_frame = previous_frame;
     --t->host_depth;
     if (h0) t->host_ticks += Ticks() - h0;
-    NoteGuestRsp(saved);
-    if (!was_replaced) {
+    if (!frame.replaced) {
         s->gregs[RSP] = sp + 8;
         s->rip = ret;
     }
@@ -1240,6 +1232,10 @@ BBR_EXPORT void spider_aot_readback_published() {
 BBR_EXPORT void bbr_dirty_entry(GuestState* s, uint64_t vaddr) {
 #if defined(__ANDROID__) && defined(__aarch64__)
     if (vaddr == SpiderWait::StreamScanEntry && SpiderWait::RunStreamScanAtEntry(s)) return;
+    if (vaddr == SpiderWait::RenderEntry && !s->_pad1 &&
+        SpiderWait::RunExactWaitPart(s, vaddr)) {
+        return;
+    }
     if (SpiderWait::PauseIfKnown(s, vaddr)) return;
     if (SpiderWait::QueryPauseIfKnown(s, vaddr)) return;
 #endif
@@ -1356,25 +1352,27 @@ extern "C" {
 // actual caller RIP and consume its return slot exactly once. A fiber can
 // subsequently resume from a return site via --resume-entries.
 int guest_context_get(SpiderAotContext* out) {
-    if (!out || !fiber_host_state) return 0;
-    const GuestState& s = *fiber_host_state;
+    const auto* frame = self ? self->host_frame : nullptr;
+    if (!out || !frame) return 0;
+    const GuestState& s = *frame->state;
     std::memcpy(out->gpr, s.gregs, sizeof(out->gpr));
     out->gpr[RSP] += 8;
-    out->rip = fiber_host_return;
+    out->rip = frame->return_address;
     out->mxcsr = s.mxcsr;
     out->fcw = s.FCW;
     return 1;
 }
 int guest_context_set(const SpiderAotContext* in) {
-    if (!in || !fiber_host_state) return 0;
-    GuestState& s = *fiber_host_state;
+    auto* frame = self ? self->host_frame : nullptr;
+    if (!in || !frame) return 0;
+    GuestState& s = *frame->state;
     std::memcpy(s.gregs, in->gpr, sizeof(in->gpr));
     s.rip = in->rip;
     s.mxcsr = in->mxcsr;
     s.FCW = in->fcw;
     // The HLE call return and saved result must not overwrite the new fiber.
     // Only guest register state changes: FS/GS remain assigned to this worker.
-    fiber_host_replaced = true;
+    frame->replaced = true;
     return 1;
 }
 void guest_cpu_init(void* (*map)(size_t size, int prot)) {
@@ -1430,7 +1428,6 @@ uint64_t guest_cpu_call_floats(uintptr_t fn, unsigned count, const uint64_t* arg
     uint64_t saved[16];
     std::memcpy(saved, s.gregs, sizeof(saved));
     const uint64_t saved_rip = s.rip;
-    const uint64_t saved_host_rsp = GuestRspAtHostCall();
     uintptr_t sp;
     if (t->depth) {
         sp = s.gregs[RSP] - 128;  // below the red zone of the guest code that called the host
@@ -1470,7 +1467,6 @@ uint64_t guest_cpu_call_floats(uintptr_t fn, unsigned count, const uint64_t* arg
         else NoteMiss(&s, rip, t, MissKind::Unwind);
     }
     --t->depth;
-    NoteGuestRsp(saved_host_rsp);
     const uint64_t result = s.gregs[RAX];
     std::memcpy(s.gregs, saved, sizeof(saved));
     s.rip = saved_rip;
@@ -1494,10 +1490,7 @@ void guest_cpu_abandon(void) {
     self->depth = 0;
     self->host_depth = 0;
     self->unwound_depth = 0;
-    NoteGuestRsp(0);
-    fiber_host_state = nullptr;
-    fiber_host_return = 0;
-    fiber_host_replaced = false;
+    self->host_frame = nullptr;
 }
 
 void guest_cpu_thread_end(void) {
@@ -1515,7 +1508,7 @@ void guest_cpu_thread_end(void) {
 }
 
 uintptr_t guest_cpu_return_address(uintptr_t) {
-    if (fiber_host_state) return fiber_host_return;
+    if (self && self->host_frame) return self->host_frame->return_address;
     if (!E.on || !self || !self->depth) return 0;
     return ReadGuest(self->s->gregs[RSP]);
 }
