@@ -30,6 +30,17 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
         IsCompute() ? vk::PipelineBindPoint::eCompute : vk::PipelineBindPoint::eGraphics;
     const auto stage_flags = IsCompute() ? vk::ShaderStageFlagBits::eCompute : AllGraphicsStageBits;
     const vk::PipelineLayout layout = *pipeline_layout;
+    // Keep the ordinary Vulkan commands in order, but dispatch a single closure
+    // for the common deferred path. Record owns the descriptor pointees.
+    if (uses_push_descriptors && !set_writes.empty() && scheduler.IsRecordingDeferred()) {
+        const auto writes = DescriptorRecording::Record(scheduler,
+            std::span<const vk::WriteDescriptorSet>{set_writes});
+        scheduler.Record([layout, stage_flags, push_data, bind_point, writes](vk::CommandBuffer cmdbuf) {
+            cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
+            cmdbuf.pushDescriptorSetKHR(bind_point, layout, 0, writes);
+        });
+        return;
+    }
     scheduler.Record([layout, stage_flags, push_data](vk::CommandBuffer cmdbuf) {
         cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
     });
@@ -40,21 +51,11 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
     }
 
     if (uses_push_descriptors) {
-        if (!scheduler.IsRecordingDeferred()) {
-            if (BbStats::Enabled()) {
-                BbStats::descriptor_direct_calls.fetch_add(1, std::memory_order_relaxed);
-            }
-            scheduler.Record([&](vk::CommandBuffer cmdbuf) {
-                cmdbuf.pushDescriptorSetKHR(bind_point, layout, 0, set_writes);
-            });
-            return;
+        if (BbStats::Enabled()) {
+            BbStats::descriptor_direct_calls.fetch_add(1, std::memory_order_relaxed);
         }
-        // One owned allocation preserves all pointees through deferred recording,
-        // including packets larger than the chunk's inline capacity.
-        const auto writes = DescriptorRecording::Record(scheduler,
-            std::span<const vk::WriteDescriptorSet>{set_writes});
-        scheduler.Record([bind_point, layout, writes](vk::CommandBuffer cmdbuf) {
-            cmdbuf.pushDescriptorSetKHR(bind_point, layout, 0, writes);
+        scheduler.Record([&](vk::CommandBuffer cmdbuf) {
+            cmdbuf.pushDescriptorSetKHR(bind_point, layout, 0, set_writes);
         });
         return;
     }

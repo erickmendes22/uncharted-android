@@ -11,6 +11,7 @@
 // (a nested call from inside a host function).
 #include "guest_cpu.h"
 #include "guest_host_registry.h"
+#include "guest_callret_stack.h"
 extern "C" {
 void runtime_report(void);
 int runtime_fiber_describe(char* out, size_t size, uint64_t rsp);
@@ -261,12 +262,12 @@ void EnsureThread() {
   }
   t.fex = g_context->CreateThread(0, reinterpret_cast<uint64_t>(t.stack_top) - 16);
   if (!t.fex) Fatal("CreateThread failed");
-  void* callret = mmap(nullptr, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (callret == MAP_FAILED) Fatal("cannot map the call-return stack");
+  constexpr auto size = FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE;
+  void* callret = GuestCallRet::Allocate(size);
+  if (!callret) Fatal("cannot map the guarded call-return stack");
   t.fex->CallRetStackBase = callret;
   auto& state = t.fex->CurrentFrame->State;
-  state.callret_sp = reinterpret_cast<uint64_t>(callret) + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE / 4;
+  state.callret_sp = GuestCallRet::Initial(reinterpret_cast<uintptr_t>(callret), size);
   t.segments = new GuestSegments;
   t.segments->Initialize(state);
   // The eboot reads its TCB through gs (fs:[0] loads rewritten by the linker scripts); other
@@ -594,7 +595,17 @@ int guest_cpu_signal(int sig, void* info_, void* context_) {
   auto* info = static_cast<siginfo_t*>(info_);
   auto* context = static_cast<ucontext_t*>(context_);
   HostThread& t = t_host;
-  if (sig != SIGBUS || !info || !context || !t.fex || info->si_code != BUS_ADRALN) return 0;
+  if (!info || !context || !t.fex) return 0;
+  if (sig == SIGSEGV && info->si_code == SEGV_ACCERR) {
+    constexpr auto size = FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE;
+    const auto base = reinterpret_cast<uintptr_t>(t.fex->CallRetStackBase);
+    auto& cursor = context->uc_mcontext.regs[25];
+    if (!GuestCallRet::AtBoundary(base, size, cursor, reinterpret_cast<uintptr_t>(info->si_addr)) ||
+        !g_context->IsAddressInCodeBuffer(t.fex, context->uc_mcontext.pc)) return 0;
+    cursor = GuestCallRet::Initial(base, size);
+    return 1;
+  }
+  if (sig != SIGBUS || info->si_code != BUS_ADRALN) return 0;
   const auto pc = static_cast<uintptr_t>(context->uc_mcontext.pc);
   if (!g_context->IsAddressInCodeBuffer(t.fex, pc)) return 0;
   auto* registers = reinterpret_cast<uint64_t*>(context->uc_mcontext.regs);
