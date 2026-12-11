@@ -477,7 +477,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             sel.graphics_key.z_format != AmdGpu::DepthBuffer::ZFormat::Invalid;
         it.value() = std::make_unique<GraphicsPipeline>(
             instance, scheduler, desc_heap, profile, sel.graphics_key, *pipeline_cache, sel.infos,
-            sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, false);
+            sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, false, GraphicsRecoveryWords());
 
         RegisterPipelineData(sel.graphics_key, pipeline_hash, sdata);
         ++num_new_pipelines;
@@ -974,7 +974,7 @@ std::tuple<vk::ShaderModule, bool, bool> PipelineCache::CompileModule(
     }
 
     if (!is_patched && !Shader::Backend::SPIRV::IsForcedShader(info.pgm_hash)) {
-        RememberStartupWords(module, info.hw_stage, spv);
+        RememberStartupWords(module, spv);
         if(BbSettings::Get().elden_ring && info.hw_stage==HwStage::Fragment)
             Shader::EldenDiagnostics::Report(u32(info.pgm_hash),spv,
                 Shader::AllowsEldenCoarseShading(info,runtime_info.hw.fs),false);
@@ -1140,11 +1140,20 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     return std::make_tuple(&program->info, module, selected.fetch_shader_data, perm_hash);
 }
 
-void PipelineCache::RememberStartupWords(vk::ShaderModule module, Shader::HwStage stage,
-                                         std::span<const u32> words) {
-    if (stage != Shader::HwStage::Compute || !BbSettings::Get().elden_ring ||
+void PipelineCache::RememberStartupWords(vk::ShaderModule module, std::span<const u32> words) {
+    if (!BbSettings::Get().elden_ring ||
         instance.GetDriverID() != vk::DriverId::eQualcommProprietary || words.empty()) return;
-    startup_modules.insert_or_assign(module, std::vector<u32>(words.begin(),words.end()));
+    if (!startup_modules.contains(module))
+        startup_modules.emplace(module, std::vector<u32>(words.begin(),words.end()));
+}
+
+GraphicsPipeline::RecoveryModules PipelineCache::GraphicsRecoveryWords() const {
+    GraphicsPipeline::RecoveryModules words{};
+    if (!BbSettings::Get().elden_ring ||
+        instance.GetDriverID() != vk::DriverId::eQualcommProprietary) return words;
+    for (unsigned i=0;i<words.size();++i)
+        if(sel.modules[i]) words[i]=StartupWords(sel.modules[i]);
+    return words;
 }
 
 std::span<const u32> PipelineCache::StartupWords(vk::ShaderModule module) const {

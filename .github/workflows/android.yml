@@ -114,6 +114,7 @@ jobs:
           fi
           spirv-val --target-env vulkan1.3 "$preload_output/elden-r16-trimmed.spv"
           python3 tests/test_elden_startup_capture.py
+          python3 tests/test_elden_graphics_capture.py
           python3 scripts/extract_elden_startup_spirv.py "$preload_output/elden-r16-trimmed.spv.capture" "$preload_output/elden-captured.spv"
           cmp "$preload_output/elden-captured.spv" "$preload_output/elden-r16-trimmed.spv.original"
           spirv-val --target-env vulkan1.3 "$preload_output/elden-captured.spv"
@@ -256,9 +257,13 @@ jobs:
           preload_icd=$(rg --files /usr/share/vulkan/icd.d | rg '/lvp[^/]*\.json$' | head -n 1)
           test -n "$preload_icd"
           for shader in preload_depth.vert preload_stale.frag preload_compute.comp; do
-            glslangValidator -V --target-env vulkan1.1 "tests/shaders/$shader" -o "$preload_output/$shader.spv"
-            spirv-val --target-env vulkan1.1 "$preload_output/$shader.spv"
+            target=vulkan1.3
+            if [ "$shader" = preload_compute.comp ]; then target=vulkan1.1; fi
+            glslangValidator -V --target-env "$target" "tests/shaders/$shader" -o "$preload_output/$shader.spv"
+            spirv-val --target-env "$target" "$preload_output/$shader.spv"
           done
+          spirv-as --target-env vulkan1.3 tests/shaders/elden_graphics_integer.frag.spvasm -o "$preload_output/elden-graphics-integer.spv"
+          spirv-val --target-env vulkan1.3 "$preload_output/elden-graphics-integer.spv"
           g++ -std=c++23 -O2 -DFMT_HEADER_ONLY -DBB_NATIVE_SRT -Wall -Wextra -Werror \
             -Wno-unknown-pragmas -Wno-missing-field-initializers -Wno-unused-parameter \
             -Wno-unused-variable -Wno-strict-aliasing -Wno-class-memaccess -Wno-reorder \
@@ -266,11 +271,11 @@ jobs:
             -Igpu/third_party/half/include -Igpu/third_party/sirit/include \
             -Igpu/third_party/sirit/externals/SPIRV-Headers/include \
             -isystem "$WORK/deps/prefix/include" tests/test_pipeline_preload_vulkan.cpp \
-            -Wl,-l:libvulkan.so.1 -o "$preload_output/test-pipeline-preload"
+            -Wl,-l:libvulkan.so.1 -lSPIRV-Tools-opt -lSPIRV-Tools -o "$preload_output/test-pipeline-preload"
           VK_ICD_FILENAMES="$preload_icd" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
             VK_LOADER_DEBUG=layer LP_NUM_THREADS=2 timeout 60s "$preload_output/test-pipeline-preload" \
             "$preload_output/preload_depth.vert.spv" "$preload_output/preload_stale.frag.spv" \
-            "$preload_output/preload_compute.comp.spv" > "$preload_output/driver.log" 2>&1 || {
+            "$preload_output/preload_compute.comp.spv" "$preload_output/elden-graphics-integer.spv" > "$preload_output/driver.log" 2>&1 || {
               cat "$preload_output/driver.log"; exit 1;
             }
           if rg -q 'Validation Error|VUID-' "$preload_output/driver.log"; then

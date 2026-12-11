@@ -176,7 +176,8 @@ private:
     bool RefreshGraphicsStages(PipelineSelection& sel);
     bool RefreshComputeKey();
 
-    void RememberStartupWords(vk::ShaderModule module, Shader::HwStage stage, std::span<const u32> words);
+    void RememberStartupWords(vk::ShaderModule module, std::span<const u32> words);
+    GraphicsPipeline::RecoveryModules GraphicsRecoveryWords() const;
     std::span<const u32> StartupWords(vk::ShaderModule module) const;
     void DumpShader(std::span<const u32> code, u64 hash, Shader::HwStage stage, size_t perm_idx,
                     std::string_view ext);
@@ -202,7 +203,8 @@ private:
     vk::UniquePipelineCache pipeline_cache;
     vk::UniquePipelineLayout pipeline_layout;
     Shader::Profile profile{};
-    // Original translated compute modules, only Elden on Qualcomm (including warm cache).
+    // Original translated modules for Qualcomm Elden recovery, including warm cache.
+    // Never retain duplicate SPIR-V copies on Turnip.
     std::unordered_map<vk::ShaderModule, std::vector<u32>> startup_modules;
     Shader::Pools pools;
     tsl::robin_map<size_t, std::unique_ptr<Program>> program_cache;

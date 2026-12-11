@@ -1,0 +1,60 @@
+; Synthetic graphics compiler recovery fixture: live interpolator, UBO,
+; exact 32x32 wide multiply, integer select through float bitcasts and depth.
+OpCapability Shader
+OpCapability Int64
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %token %params %depth
+OpExecutionMode %main OriginUpperLeft
+OpExecutionMode %main DepthReplacing
+OpDecorate %token Flat
+OpDecorate %token Location 0
+OpDecorate %depth BuiltIn FragDepth
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %params DescriptorSet 0
+OpDecorate %params Binding 1
+%void = OpTypeVoid
+%bool = OpTypeBool
+%u32 = OpTypeInt 32 0
+%u64 = OpTypeInt 64 0
+%f32 = OpTypeFloat 32
+%v2u = OpTypeVector %u32 2
+%pair = OpTypeStruct %u32 %u32
+%block = OpTypeStruct %f32
+%pin = OpTypePointer Input %u32
+%pout = OpTypePointer Output %f32
+%pubo = OpTypePointer Uniform %block
+%pf = OpTypePointer Uniform %f32
+%fn = OpTypeFunction %void
+%zero = OpConstant %u32 0
+%one = OpConstant %u32 1
+%multiplier = OpConstant %u32 4294967281
+%expected = OpConstant %u32 4294967191
+%zero64 = OpConstant %u64 0
+%wrong = OpConstant %f32 0.125
+%token = OpVariable %pin Input
+%params = OpVariable %pubo Uniform
+%depth = OpVariable %pout Output
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%v = OpLoad %u32 %token
+%a = OpUConvert %u64 %v
+%b = OpUConvert %u64 %multiplier
+%p = OpIMul %u64 %a %b
+%p0 = OpIAdd %u64 %p %zero64
+%parts = OpBitcast %v2u %p0
+%lo = OpCompositeExtract %u32 %parts 0
+%hi = OpCompositeExtract %u32 %parts 1
+%bit = OpBitwiseAnd %u32 %v %one
+%odd = OpINotEqual %bool %bit %zero
+%lof = OpBitcast %f32 %lo
+%hif = OpBitcast %f32 %hi
+%sel = OpSelect %f32 %odd %lof %hif
+%selected = OpBitcast %u32 %sel
+%ok = OpIEqual %bool %selected %expected
+%ptr = OpAccessChain %pf %params %zero
+%value = OpLoad %f32 %ptr
+%final = OpSelect %f32 %ok %value %wrong
+OpStore %depth %final
+OpReturn
+OpFunctionEnd

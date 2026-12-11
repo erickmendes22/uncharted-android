@@ -9,8 +9,10 @@ namespace Shader::EldenStartup {
 // Canonical little-endian SPIR-V, independent of the host's byte order.
 // Bound the failure-only capture to 16 KiB binary (normally ~5.6 KiB).
 inline constexpr std::size_t MaxCaptureWords=4096;
-inline std::string EncodeFailureModule(std::span<const std::uint32_t> words) {
-    if(words.size()<5 || words.size()>MaxCaptureWords || words[0]!=0x07230203u) return {};
+inline constexpr std::size_t MaxGraphicsCaptureWords=16384;
+inline std::string EncodeFailureModule(std::span<const std::uint32_t> words,
+                                       std::size_t limit=MaxCaptureWords) {
+    if(words.size()<5 || words.size()>limit || limit>MaxGraphicsCaptureWords || words[0]!=0x07230203u) return {};
     constexpr char alphabet[]="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string out;
     const std::size_t bytes=words.size()*4;

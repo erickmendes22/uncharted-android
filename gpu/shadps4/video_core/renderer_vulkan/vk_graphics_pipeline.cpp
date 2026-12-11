@@ -11,6 +11,11 @@
 #include "common/assert.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_discard_frag.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
+#include "shader_recompiler/elden_graphics_recovery.h"
+#include "shader_recompiler/elden_startup_capture.h"
+#ifdef BB_ELDEN_SPIRV_TOOLS
+#include "shader_recompiler/elden_startup_optimizer.h"
+#endif
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -36,7 +41,8 @@ GraphicsPipeline::GraphicsPipeline(
     vk::PipelineCache pipeline_cache, std::span<const Shader::Info*, MaxShaderStages> infos,
     std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader_,
-    std::span<const vk::ShaderModule> modules, SerializationSupport& sdata, bool preloading)
+    std::span<const vk::ShaderModule> modules, SerializationSupport& sdata, bool preloading,
+    const RecoveryModules& recovery_words)
     : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache}, key{key_},
       omit_elden_fragment{sdata.omit_elden_fragment},
       fetch_shader{std::move(fetch_shader_)} {
@@ -62,8 +68,7 @@ GraphicsPipeline::GraphicsPipeline(
     ASSERT_MSG(layout_result == vk::Result::eSuccess,
                "Failed to create graphics pipeline layout: {}", vk::to_string(layout_result));
     pipeline_layout = std::move(layout);
-    CreatePushTemplate(descriptor_bindings);
-    SetObjectName(device, *pipeline_layout, "Graphics PipelineLayout {}", debug_str);
+    // Create the push template only after the final descriptor layout is selected.
 
     if (!preloading) {
         VertexInputs<AmdGpu::Buffer> guest_buffers;
@@ -449,7 +454,7 @@ GraphicsPipeline::GraphicsPipeline(
                    pipeline_rendering_ci.depthAttachmentFormat == vk::Format::eD32SfloatS8Uint;
     const auto* fragment = infos[u32(Shader::SwStage::Fragment)];
     using Shader::IR::Attribute;
-    const bool use_vrs =
+    bool use_vrs =
         instance.IsEldenVrsEnabled() && elden_gbuffer && fragment &&
         sdata.multisampling.rasterizationSamples == vk::SampleCountFlagBits::e1 &&
         !sdata.multisampling.sampleShadingEnable && !sdata.multisampling.alphaToCoverageEnable &&
@@ -464,7 +469,7 @@ GraphicsPipeline::GraphicsPipeline(
                                   vk::FragmentShadingRateCombinerOpKHR::eKeep},
     };
 
-    const vk::GraphicsPipelineCreateInfo pipeline_info = {
+    vk::GraphicsPipelineCreateInfo pipeline_info = {
         .pNext = use_vrs ? static_cast<const void*>(&vrs_state) : &pipeline_rendering_ci,
         .stageCount = static_cast<u32>(shader_stages.size()),
         .pStages = shader_stages.data(),
@@ -483,9 +488,190 @@ GraphicsPipeline::GraphicsPipeline(
 
     auto [pipeline_result, pipe] =
         device.createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
-    ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create graphics pipeline: {}",
-               vk::to_string(pipeline_result));
+    const bool qualcomm = BbSettings::Get().elden_ring &&
+        instance.GetDriverID()==vk::DriverId::eQualcommProprietary;
+    if (pipeline_result==vk::Result::eErrorUnknown && qualcomm) {
+        const auto pipeline_hash=static_cast<unsigned long long>(std::hash<GraphicsPipelineKey>{}(key));
+        const auto stage_index=[](vk::ShaderStageFlagBits bit) -> size_t {
+            return static_cast<size_t>(std::ranges::find(LogicalStageToStageBit,bit)-
+                                       LogicalStageToStageBit.begin());
+        };
+        const auto words_for=[&](vk::ShaderStageFlagBits bit)->std::span<const u32> {
+            const auto i=stage_index(bit);
+            if(i<infos.size() && infos[i])return recovery_words[i];
+            if(bit==vk::ShaderStageFlagBits::eTessellationControl)return sdata.tcs;
+            if(bit==vk::ShaderStageFlagBits::eTessellationEvaluation)return sdata.tes;
+            if(bit==vk::ShaderStageFlagBits::eFragment)return sdata.fragment;
+            return {};
+        };
+        const auto report=[&](const char* name) {
+            std::printf("Elden graphics %s: key=%016llx result=%s preload=%u colors=%u depth=%u stencil=%u topology=%u samples=%u sampleShading=%u push=%u vrs=%u omitPS=%u stages=%zu\n",
+                name,pipeline_hash,vk::to_string(pipeline_result).c_str(),unsigned(preloading),
+                key.num_color_attachments,unsigned(pipeline_rendering_ci.depthAttachmentFormat),
+                unsigned(pipeline_rendering_ci.stencilAttachmentFormat),unsigned(topology),
+                unsigned(sdata.multisampling.rasterizationSamples),
+                unsigned(sdata.multisampling.sampleShadingEnable),unsigned(uses_push_descriptors),
+                unsigned(use_vrs),unsigned(omit_elden_fragment),shader_stages.size());
+            std::fflush(stdout);
+        };
+        report("initial failure");
+        for(size_t i=0;i<infos.size();++i)if(infos[i])
+            std::printf("Elden graphics guest stage: slot=%zu hash=%08x words=%zu buffers=%zu images=%zu samplers=%zu\n",
+                i,u32(infos[i]->pgm_hash),recovery_words[i].size(),infos[i]->buffers.size(),
+                infos[i]->images.size(),infos[i]->samplers.size());
+        for(u32 i=0;i<key.num_color_attachments;++i)
+            std::printf("Elden graphics attachment: index=%u format=%u writeMask=%u blend=%u\n",
+                i,unsigned(color_formats[i]),static_cast<u32>(attachments[i].colorWriteMask),
+                unsigned(attachments[i].blendEnable));
+        const auto retry=[&](const char* name,vk::PipelineCreateFlags flags={}) {
+            if(pipeline_result!=vk::Result::eErrorUnknown)return;
+            pipeline_info.flags=flags;
+            pipeline_info.stageCount=static_cast<u32>(shader_stages.size());
+            pipeline_info.pStages=shader_stages.data();
+            auto [result,candidate]=device.createGraphicsPipelineUnique(vk::PipelineCache{},pipeline_info);
+            pipeline_result=result;
+            if(result==vk::Result::eSuccess)pipe=std::move(candidate);
+            report(name);
+        };
+        // Start with identical state and shaders: avoid changing successful pipelines.
+        retry("uncached");
+        if(pipeline_result==vk::Result::eErrorUnknown && uses_push_descriptors) {
+            const vk::DescriptorSetLayoutCreateInfo regular_ci{
+                .bindingCount=static_cast<u32>(descriptor_bindings.size()),
+                .pBindings=descriptor_bindings.data()};
+            auto [set_result,regular]=device.createDescriptorSetLayoutUnique(regular_ci);
+            if(set_result==vk::Result::eSuccess) {
+                const vk::DescriptorSetLayout new_set=*regular;
+                auto new_layout_info=layout_info;
+                new_layout_info.pSetLayouts=&new_set;
+                auto [layout_result2,regular_layout]=device.createPipelineLayoutUnique(new_layout_info);
+                if(layout_result2==vk::Result::eSuccess) {
+                    pipeline_layout=std::move(regular_layout);
+                    desc_layout=std::move(regular);
+                    pipeline_info.layout=*pipeline_layout;
+                    uses_push_descriptors=false;
+                    retry("regular sets");
+                } else {
+                    std::printf("Elden graphics regular pipeline layout: %s\n",vk::to_string(layout_result2).c_str());
+                }
+            } else {
+                std::printf("Elden graphics regular descriptor layout: %s\n",vk::to_string(set_result).c_str());
+            }
+        }
+        const auto drop_redundant_wave=[&] {
+            bool changed=false;
+            for(auto& st:shader_stages) {
+                if(st.pNext && Shader::EldenGraphics::MayDropWave64(words_for(st.stage),instance.SubgroupSize())) {
+                    st.pNext=nullptr;changed=true;
+                }
+            }
+            return changed;
+        };
+        if(pipeline_result==vk::Result::eErrorUnknown && drop_redundant_wave())
+            retry("redundant wave64 removed");
+
+#ifdef BB_ELDEN_SPIRV_TOOLS
+        const auto clean_variants=[&] {
+            using Mode=Shader::EldenStartup::CleanupMode;
+            const Shader::EldenStartup::CleanupOptions features{
+                instance.IsScalarBlockLayoutEnabled(),instance.IsUniformBufferStandardLayoutEnabled(),
+                instance.IsMaintenance4Enabled()};
+            constexpr std::array modes{Mode::CanonicalInteger,Mode::ExpandedInteger,Mode::LegacySpirv};
+            constexpr const char* names[]={"canonical graphics SPIR-V","expanded graphics SPIR-V","legacy graphics SPIR-V"};
+            for(unsigned m=0;m<modes.size() && pipeline_result==vk::Result::eErrorUnknown;++m) {
+                std::array<vk::UniqueShaderModule,MaxShaderStages> cleaned{};
+                std::array<vk::ShaderModule,MaxShaderStages> originals{};
+                bool changed=false;
+                for(size_t j=0;j<shader_stages.size();++j) {
+                    auto& st=shader_stages[j];originals[j]=st.module;
+                    const auto words=words_for(st.stage);
+                    if(words.empty())continue;
+                    const auto variant=Shader::EldenStartup::CleanModule(words,features,modes[m],true);
+                    std::printf("Elden graphics cleanup: mode=%u stage=%u valid=%u words=%zu->%zu bindings=%u->%u wide=%u selects=%u caps=%u %s\n",
+                        m,unsigned(st.stage),unsigned(variant.output_valid),words.size(),variant.words.size(),
+                        variant.bindings_before,variant.bindings_after,variant.wide_products,
+                        variant.integer_selects,variant.removed_caps,variant.error.c_str());
+                    if(!variant.output_valid || variant.bindings_before!=variant.bindings_after ||
+                       variant.words.empty() || std::ranges::equal(words,variant.words))continue;
+                    const vk::ShaderModuleCreateInfo ci{.codeSize=variant.words.size()*sizeof(u32),
+                                                       .pCode=variant.words.data()};
+                    auto [module_result,candidate]=device.createShaderModuleUnique(ci);
+                    if(module_result!=vk::Result::eSuccess)continue;
+                    cleaned[j]=std::move(candidate);st.module=*cleaned[j];changed=true;
+                }
+                if(changed)retry(names[m]);
+                // Pipeline creation consumes modules synchronously. Restore all
+                // original handles before local candidate modules are destroyed.
+                for(size_t j=0;j<shader_stages.size();++j)shader_stages[j].module=originals[j];
+            }
+        };
+        if(pipeline_result==vk::Result::eErrorUnknown)clean_variants();
+#endif
+        // Only the failing pipeline loses an optional optimization. Restore
+        // the actual PS (never a dummy) and turn its resource binding back on.
+        if(pipeline_result==vk::Result::eErrorUnknown && omit_elden_fragment && fragment) {
+            shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
+                .pNext=wave64 && instance.IsSubgroupSize64Supported(vk::ShaderStageFlagBits::eFragment)
+                        ? &subgroup_size_ci : nullptr,
+                .stage=vk::ShaderStageFlagBits::eFragment,
+                .module=modules[u32(Shader::SwStage::Fragment)],.pName="main"});
+            omit_elden_fragment=false;
+            const auto& fs=runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
+            sdata.multisampling.sampleShadingEnable=
+                (fs.addr_flags.persp_sample_ena || fs.addr_flags.linear_sample_ena) &&
+                !std::getenv("BB_NO_SAMPLE_SHADING") && !sdata.uses_elden_vrs;
+            drop_redundant_wave();
+            retry("original depth fragment restored");
+        }
+        if(pipeline_result==vk::Result::eErrorUnknown && use_vrs) {
+            use_vrs=false;
+            pipeline_info.pNext=&pipeline_rendering_ci;
+            retry("native 1x1 fragment rate");
+        }
+#ifdef BB_ELDEN_SPIRV_TOOLS
+        if(pipeline_result==vk::Result::eErrorUnknown &&
+           (omit_elden_fragment!=sdata.omit_elden_fragment || use_vrs!=uses_elden_vrs))clean_variants();
+#endif
+        if(pipeline_result==vk::Result::eErrorUnknown)
+            retry("driver optimization disabled",vk::PipelineCreateFlagBits::eDisableOptimization);
+        if(pipeline_result!=vk::Result::eSuccess && !preloading) {
+            // Bounded, final-failure-only module captures. Identify the actual
+            // stages, not just the last compiled shader. No per-frame logging.
+            static std::atomic<bool> captured{false};
+            if(!captured.exchange(true,std::memory_order_relaxed)) {
+                for(const auto& st:shader_stages) {
+                    const auto i=stage_index(st.stage);
+                    const auto hash=i<infos.size() && infos[i]?u32(infos[i]->pgm_hash):0u;
+                    const auto words=words_for(st.stage);
+                    const auto encoded=Shader::EldenStartup::EncodeFailureModule(
+                        words,Shader::EldenStartup::MaxGraphicsCaptureWords);
+                    std::printf("Elden graphics SPV capture: key=%016llx stage=%u shader=%08x words=%zu base64_chars=%zu\n",
+                        pipeline_hash,unsigned(st.stage),hash,words.size(),encoded.size());
+                    constexpr size_t chunk=384;
+                    const auto parts=(encoded.size()+chunk-1)/chunk;
+                    for(size_t j=0;j<parts;++j)
+                        std::printf("Elden graphics SPV stage=%u %zu/%zu %.*s\n",
+                            unsigned(st.stage),j+1,parts,int(std::min(chunk,encoded.size()-j*chunk)),
+                            encoded.data()+j*chunk);
+                }
+                std::fflush(stdout);
+            }
+        }
+        if(pipeline_result==vk::Result::eSuccess) {
+            if(uses_elden_vrs && !use_vrs)sdata.uses_elden_vrs=false;
+            sdata.omit_elden_fragment=omit_elden_fragment;
+        }
+    }
+    if(pipeline_result!=vk::Result::eSuccess) {
+        LOG_ERROR(Render_Vulkan,"Graphics pipeline {:#x} shaders {} preload {} failed: {}",
+                  std::hash<GraphicsPipelineKey>{}(key),debug_str,preloading,vk::to_string(pipeline_result));
+        ASSERT_MSG(preloading,"Failed to create graphics pipeline: {}",vk::to_string(pipeline_result));
+        return;
+    }
+    uses_elden_vrs=use_vrs;
     pipeline = std::move(pipe);
+    CreatePushTemplate(descriptor_bindings);
+    SetObjectName(device, *pipeline_layout, "Graphics PipelineLayout {}", debug_str);
     if (elden_gbuffer && fragment) {
         const u32 hash = u32(fragment->pgm_hash);
         if (hash == 0x9c0e8998 || hash == 0x455f6cb8 || hash == 0xb572822e ||

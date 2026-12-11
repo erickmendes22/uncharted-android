@@ -17,6 +17,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_pipeline_preload.h"
+#include "shader_recompiler/elden_startup_optimizer.h"
 
 void assert_fail_impl() { std::abort(); }
 [[noreturn]] void unreachable_impl() { std::abort(); }
@@ -75,9 +76,10 @@ public:
     VkPipelineLayout layout{};
     std::array<VkShaderModule, 3> shaders{};
 
-    Driver(const char* vertex, const char* fragment, const char* compute) {
+    Driver(const char* vertex, const char* fragment, const char* compute,
+           std::optional<Shader::EldenStartup::CleanupMode> recovery={}) {
         const VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr,
-            "preload-lifetime-gate", 1, "test", 1, VK_API_VERSION_1_1};
+            "preload-lifetime-gate", 1, "test", 1, VK_API_VERSION_1_3};
         VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         ici.pApplicationInfo = &app;
         VkCheck(vkCreateInstance(&ici, nullptr, &instance), "vkCreateInstance");
@@ -187,7 +189,21 @@ public:
         VkCheck(vkCreateFramebuffer(device, &fci, nullptr, &framebuffer), "framebuffer");
         const char* files[]{vertex, fragment, compute};
         for (size_t i = 0; i < shaders.size(); ++i) {
-            const auto code = ReadSpv(files[i]);
+            auto code = ReadSpv(files[i]);
+            if (recovery && i<2) {
+                const auto clean=Shader::EldenStartup::CleanModule(code,{},*recovery,true);
+                if(!clean.output_valid)std::fprintf(stderr,"cleanup error: %s\n",clean.error.c_str());
+                Check(clean.input_valid && clean.output_valid,"graphics SPIR-V cleanup validates");
+                Check(clean.bindings_before==clean.bindings_after,"graphics bindings preserved");
+                if(i==1) {
+                    Check(clean.wide_products==1 && clean.integer_selects==1,"fragment exact integer rewrite");
+                    for(size_t j=5;j<clean.words.size();j+=clean.words[j]>>16) {
+                        if((clean.words[j]&65535)==17)Check(clean.words[j+1]!=11,"Int64 capability removed");
+                        if((clean.words[j]&65535)==21)Check(clean.words[j+2]!=64,"Int64 type removed");
+                    }
+                }
+                code=clean.words;
+            }
             const VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
                 nullptr, 0, code.size() * 4, code.data()};
             VkCheck(vkCreateShaderModule(device, &smci, nullptr, &shaders[i]), "shader module");
@@ -211,7 +227,7 @@ public:
         vkDestroyDevice(device, nullptr); vkDestroyInstance(instance, nullptr);
     }
 
-    float Draw(const Vulkan::PipelineSelection& selection) {
+    float Draw(const Vulkan::PipelineSelection& selection, bool disable_optimization=false) {
         std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
         uint32_t count = 0;
         const auto add = [&](VkShaderStageFlagBits stage, VkShaderModule module) {
@@ -236,6 +252,7 @@ public:
         depth.depthTestEnable = depth.depthWriteEnable = VK_TRUE; depth.depthCompareOp = VK_COMPARE_OP_ALWAYS;
         const VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
         VkGraphicsPipelineCreateInfo pci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        pci.flags=disable_optimization?VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT:0;
         pci.stageCount = count; pci.pStages = stages.data(); pci.pVertexInputState = &vi;
         pci.pInputAssemblyState = &ia; pci.pViewportState = &vs; pci.pRasterizationState = &raster;
         pci.pMultisampleState = &ms; pci.pDepthStencilState = &depth; pci.pColorBlendState = &blend;
@@ -376,8 +393,8 @@ float Sequence(Driver& driver) {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 4) {
-        std::fprintf(stderr, "usage: %s depth.vert.spv stale.frag.spv compute.comp.spv\n", argv[0]);
+    if (argc != 5) {
+        std::fprintf(stderr, "usage: %s depth.vert.spv stale.frag.spv compute.comp.spv integer.frag.spv\n", argv[0]);
         return 2;
     }
     Driver driver(argv[1], argv[2], argv[3]);
@@ -387,4 +404,17 @@ int main(int argc, char** argv) {
     Check(std::fabs(fixed - .75f) < .00001f, "transactional selection must preserve depth-only output");
     Check(legacy != fixed, "regression oracle must distinguish policies");
     std::puts("PASS: real Vulkan warm/partial-preload/depth/compute sequence; legacy stale-stage error reproduced");
+    using Mode=Shader::EldenStartup::CleanupMode;
+    for (const auto mode:{Mode::CanonicalInteger,Mode::ExpandedInteger,Mode::LegacySpirv}) {
+        // Int64 is deliberately NOT enabled on the VkDevice. A successful
+        // pipeline and exact depth verify the actual rewritten integer path.
+        Driver recovered(argv[1],argv[4],argv[3],mode);
+        Check(std::fabs(Sequence<true>(recovered)-.75f)<.00001f,"recovered depth-only output");
+        Vulkan::PipelineSelection selection{};
+        selection.modules[VertexIndex]=recovered.shaders[0];
+        selection.modules[FragmentIndex]=recovered.shaders[1];
+        Check(std::fabs(recovered.Draw(selection,true)-.25f)<.00001f,
+              "graphics no-opt fallback retains linked varying, UBO and depth result");
+        std::printf("PASS: graphics recovery mode %u linked VS/FS, original depth and uniform readback, no Int64 feature\n",unsigned(mode));
+    }
 }

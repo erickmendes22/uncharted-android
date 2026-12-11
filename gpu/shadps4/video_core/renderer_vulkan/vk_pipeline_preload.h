@@ -22,6 +22,7 @@ private:
     void Clear() {
         selection.infos.fill(nullptr);
         selection.modules.fill(nullptr);
+        selection.runtime_infos = {};
         selection.fetch_shader.reset();
     }
 

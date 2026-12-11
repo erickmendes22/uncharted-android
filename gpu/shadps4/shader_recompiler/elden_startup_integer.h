@@ -16,7 +16,7 @@ struct IntegerRewrite {
     unsigned wide_products{}, integer_selects{}, expanded_products{};
 };
 inline IntegerRewrite RewriteIntegerPaths(std::span<const std::uint32_t> in,
-                                          bool expand_products=false) {
+                                          bool expand_products=false, bool graphics=false) {
     using U=std::uint32_t;
     using W=std::vector<U>;
     IntegerRewrite result;
@@ -30,7 +30,7 @@ inline IntegerRewrite RewriteIntegerPaths(std::span<const std::uint32_t> in,
         const U n=in[i]>>16, op=in[i]&65535;
         if(!n || n>in.size()-i) return {};
         auto a=in.subspan(i,n); instructions.push_back(a);
-        if(op==15 && n>=4) { ++entries; compute=a[1]==5; }
+        if(op==15 && n>=4) { ++entries; compute=a[1]==5 || (graphics && a[1]<5); }
         if(op>=19 && op<=39 && n>=2) defs[a[1]]=a;
         if(op==21 && n==4 && a[2]==32 && a[3]==0) uint32=a[1];
         if(op==22 && n==3 && a[2]==32) float32=a[1];
@@ -123,7 +123,7 @@ inline IntegerRewrite RewriteIntegerPaths(std::span<const std::uint32_t> in,
 // SPIR-V <=1.3 lists only Input/Output globals in OpEntryPoint. Keep all
 // executable code and decorations, and let the Vulkan validator reject any
 // instruction or capability that cannot be represented in that version.
-inline std::vector<std::uint32_t> TrySpirv13(std::span<const std::uint32_t> in) {
+inline std::vector<std::uint32_t> TrySpirv13(std::span<const std::uint32_t> in, bool graphics=false) {
     using U=std::uint32_t;
     if(in.size()<5 || in[0]!=0x07230203u || in[1]<=0x00010300u) return {};
     std::unordered_set<U> io;
@@ -139,7 +139,7 @@ inline std::vector<std::uint32_t> TrySpirv13(std::span<const std::uint32_t> in) 
         const U n=in[i]>>16,op=in[i]&65535;
         if(op!=15)out.insert(out.end(),in.begin()+i,in.begin()+i+n);
         else {
-            if(n<4 || in[i+1]!=5 || ++entries!=1)return {};
+            if(n<4 || (in[i+1]!=5 && !(graphics && in[i+1]<5)) || ++entries!=1)return {};
             U j=3;
             for(;j<n;++j) {
                 const U v=in[i+j];
