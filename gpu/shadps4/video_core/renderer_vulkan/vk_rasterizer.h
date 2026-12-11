@@ -181,6 +181,8 @@ public:
 
 private:
     void PrepareRenderState(const GraphicsPipeline* pipeline);
+    bool TryElideEldenDepthTestDraw(const GraphicsPipeline* pipeline);
+    bool ShouldBindEldenGraphics(vk::Pipeline handle);
     bool HandleEldenEffects(const GraphicsPipeline* pipeline);
     RenderState BeginRendering(const GraphicsPipeline* pipeline);
     RenderState BeginRenderingFull(const GraphicsPipeline* pipeline);
