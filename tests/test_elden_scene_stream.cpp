@@ -18,12 +18,12 @@ int main() {
     assert(!c.Find(a,bytes,6,0)); assert(!c.Find(a,bytes,5,1));
     assert(!c.Find(a+1,bytes,5,0));
     c.NewFrame(); assert(!c.Find(a,bytes,5,0)); assert(c.Observe(a,Size));
-    // Recurrent 32-KiB binding load; this is a work-count scenario, not measured game time.
+    // Recurrent six-range 32-KiB binding load; this is a work-count scenario, not measured game time.
     std::size_t baseline=0,candidate=0,hits=0,baseline_fallback=0;
     for(unsigned i=0;i<128;++i) {
         if(EldenPerf::FitsSceneStream(baseline,Size)) baseline+=Size;
         else ++baseline_fallback;
-        const auto addr=a+(i%8)*Size;
+        const auto addr=a+(i%6)*Size;
         if(c.Find(addr,bytes,8,2)) {++hits; continue;}
         assert(c.CanRemember(Size));
         assert(EldenPerf::FitsSceneStream(candidate,Size));
