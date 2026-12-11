@@ -13,6 +13,7 @@
 #define _GNU_SOURCE
 #endif
 #include "guest_state.h"
+#include "aot_function_lookup.h"
 #include "guest_maskmov.h"
 #include "guest_cpu_atomics.h"
 #include "guest_cpu_native.h"
@@ -116,7 +117,7 @@ static_assert(sizeof(SpiderAotContext) == 144);
 
 struct Engine {
     bool on = false;                // the unit library is loaded and accepted
-    bool ready = false;             // image checked, dirty units marked
+    std::atomic<bool> ready{false}; // image checked, dirty units marked
     std::once_flag once;
     void* so = nullptr;
     const UnitEntry* units = nullptr;
@@ -342,25 +343,15 @@ bool BuildTable() {
 // A guest call of a host function (an address of the stub region) runs the host function with the guest's argument registers and stack slots, on
 // the host stack (cpu/host_call_arm64.S). AArch64 only: the x86-64 build of this file is for the unit tests, which call no host functions.
 #if defined(__aarch64__)
-struct HostResult {
-    uint64_t x[2];
-    __uint128_t v[2];
-};
-extern "C" void bbcpu_host_call_state(void* fn, const GuestState* state, HostResult* result);
+extern "C" void bbcpu_host_call_state(void* fn, GuestState* state, const bool* replaced);
 static_assert(offsetof(GuestState, gregs) == 32 && offsetof(GuestState, xmm) == 448);
 static_assert(offsetof(GuestState, xmm.sse.data) == 448 &&
               sizeof(GuestState::xmm.sse.data[0]) == 16);
-static_assert(RDI == 7 && RSI == 6 && RDX == 2 && RCX == 1 && RSP == 4 && R8 == 8 && R9 == 9);
-static_assert(offsetof(HostResult, v) == 16);
+static_assert(RAX == 0 && RDI == 7 && RSI == 6 && RDX == 2 && RCX == 1 &&
+              RSP == 4 && R8 == 8 && R9 == 9 && sizeof(bool) == 1);
 
 void CallHostFn(GuestState* s, void* fn, const HostFrame& frame) {
-    HostResult r;
-    bbcpu_host_call_state(fn, s, &r);
-    if (frame.replaced) return;
-    s->gregs[RAX] = r.x[0];
-    s->gregs[RDX] = r.x[1];
-    std::memcpy(s->xmm.sse.data[0], &r.v[0], 16);
-    std::memcpy(s->xmm.sse.data[1], &r.v[1], 16);
+    bbcpu_host_call_state(fn, s, &frame.replaced);
 }
 #else
 [[noreturn]] void CallHostFn(GuestState*, void*, const HostFrame&) { Fatal("host function calls need an AArch64 host (this x86-64 build is for the unit tests)"); }
@@ -416,12 +407,13 @@ void* StubFunction(uint64_t target) {
 // Granular entries (docs/RECOMP_ABI.md): the units of a function marked in bbr_func_granular[] can be entered at any instruction boundary they
 // hold: a unit called with the resume flag set (GuestState::_pad1 = 1) and rip at the wanted address continues there and clears the flag, or
 // returns at once with the flag still set when the address is not one of its boundaries. The dispatcher asks the function's units one by one.
-struct GranRec { uint32_t start, end, first, count; };   // bbr_funcs[] (the same record guest_cpu_aot_hooks.inc calls FuncRec)
+using GranRec = bbaot::FunctionRange; // bbr_funcs[]
 struct Gran {
     const GranRec* funcs = nullptr;
     uint64_t nfuncs = 0;
     const uint8_t* flags = nullptr;    // bbr_func_granular[]
     bool resumes = false;            // bbr_abi_flags bit 0: unit return switches
+    bbaot::FunctionLookup lookup;
     std::atomic<uint64_t> resume_hits {0};
     std::atomic<uint64_t> entries {0}, rejected {0};
 } G;
@@ -474,13 +466,8 @@ bool PartEntry(GuestState* s,uint64_t target,bool dirty_only=false) {
 
 bool GranularEntry(GuestState* s, uint64_t target, Thread* t) {
     if (!G.flags) return false;
-    const uint64_t offset = target - E.base;
-    if (offset >= E.size) return false;
-    const GranRec* end = G.funcs + G.nfuncs;
-    const GranRec* f = std::upper_bound(G.funcs, end, offset, [](uint64_t v, const GranRec& r) { return v < r.start; });
-    if (f == G.funcs) return false;
-    --f;
-    if (offset >= f->end || !G.flags[f - G.funcs]) return false;
+    const auto* f = G.lookup.Find(target - E.base);
+    if (!f || !G.flags[f - G.funcs]) return false;
     for (uint32_t u = f->first; u < f->first + f->count; ++u) {
         UnitFn fn = CurrentUnitFn(u);
         s->rip = target;
@@ -503,15 +490,9 @@ bool GranularEntry(GuestState* s, uint64_t target, Thread* t) {
 // The first SotC miss (+0x3bbe1) is a valid switch case of unit +0x3bbb0.
 // Reuse the ABI's _pad1=1 probe contract; never run an unrecognised address.
 bool ResumeEntry(GuestState* s, uint64_t target, Thread* t) {
-    if (!G.resumes || !G.funcs) return false;
-    const uint64_t offset = target - E.base;
-    if (offset >= E.size) return false;
-    const GranRec* end = G.funcs + G.nfuncs;
-    const GranRec* f = std::upper_bound(G.funcs, end, offset,
-        [](uint64_t v, const GranRec& r) { return v < r.start; });
-    if (f == G.funcs) return false;
-    --f;
-    if (offset >= f->end) return false;
+    if (!G.resumes) return false;
+    const auto* f = G.lookup.Find(target - E.base);
+    if (!f) return false;
     // Probe only this function's units, never all ~68k units globally.
     for (uint32_t u = f->first; u < f->first + f->count; ++u) {
         UnitFn fn = CurrentUnitFn(u);
@@ -1033,6 +1014,9 @@ void LoadParts() {
 // bytes with what the .so was built from.
 void PrepareImage() {
     if (!E.base) Fatal("no guest image was registered; native code cannot run");
+    if (G.funcs && G.nfuncs) {
+        G.lookup.Build({G.funcs, G.nfuncs}, E.size);
+    }
     const auto t0 = std::chrono::steady_clock::now();
     uint64_t bad = 0;
     std::vector<uint64_t> bad_units;
@@ -1062,7 +1046,7 @@ void PrepareImage() {
 #if defined(__ANDROID__) && defined(__aarch64__)
     SpiderWait::Install();
 #endif
-    E.ready = true;
+    E.ready.store(true, std::memory_order_release);
 }
 
 // ------------------------------------------------------------------------------------------------ loading ----
@@ -1419,7 +1403,7 @@ uint64_t guest_cpu_call_floats(uintptr_t fn, unsigned count, const uint64_t* arg
 uint64_t guest_cpu_call(uintptr_t fn, unsigned count, const uint64_t* args) { return guest_cpu_call_floats(fn, count, args, 0, nullptr); }
 uint64_t guest_cpu_call_floats(uintptr_t fn, unsigned count, const uint64_t* args, unsigned nfloats, const float* floats) {
     static constexpr unsigned arg_regs[6] = {RDI, RSI, RDX, RCX, R8, R9};
-    if (!E.ready) {
+    if (!E.ready.load(std::memory_order_acquire)) {
         static std::once_flag once;
         std::call_once(once, PrepareImage);
     }

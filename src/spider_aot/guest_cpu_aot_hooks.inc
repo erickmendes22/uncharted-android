@@ -198,7 +198,8 @@ void ResolveUnits(const std::vector<uint64_t>& units) {  // E.lock held
 
 // bbr_dirty_entry: the variant unit of a dirty unit, or null (a miss).
 inline UnitFn VariantRedirect(uint64_t vaddr) {
-    if (!V.enabled) return nullptr;
+    // The dispatch table also supports dirty units in images with zero variants.
+    if (!V.nvfuncs) return nullptr;
     const int64_t i = TableIndex(vaddr);
     if (i < 0) return nullptr;
     return __atomic_load_n(&V.redirect[i], __ATOMIC_ACQUIRE);
