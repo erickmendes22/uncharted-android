@@ -30,7 +30,8 @@ thread_local bool stream_progress;
 thread_local bool stream_poll_progress;
 
 void WaitAfterWorkRetry(WorkRetry& retry, SpiderCpuWait::Event& event, std::uintptr_t key,
-                        bool progressed, const char* name) {
+                        bool progressed, const char* name,
+                        long repeated_timeout_ns = SpiderCpuWait::PollNs) {
     if (retry.unavailable) {
         return;
     }
@@ -48,7 +49,8 @@ void WaitAfterWorkRetry(WorkRetry& retry, SpiderCpuWait::Event& event, std::uint
     if (!retry.parked && !retry.backoff.ShouldPark(sequence)) {
         return;
     }
-    const int error = event.ParkAfter(key, sequence);
+    const auto timeout_ns = retry.parked ? repeated_timeout_ns : SpiderCpuWait::PollNs;
+    const int error = event.ParkAfter(key, sequence, timeout_ns);
     if (error == ENOSYS || error == EPERM || error == EINVAL || error == EFAULT) {
         retry.unavailable = true;
         return;
@@ -290,7 +292,10 @@ bool QueryPauseIfKnown(GuestState* s, uint64_t vaddr) {
         if (owner == tid || (owner == 0 &&
                             query_tid.compare_exchange_strong(owner, tid,
                                                               std::memory_order_relaxed))) {
-            WaitAfterWorkRetry(query_retry, query_event, 1, false, "Render occlusion");
+            // The untimed query has its own publication event. Keep its short
+            // first retry and allow more sleep only after a timeout on the same query.
+            WaitAfterWorkRetry(query_retry, query_event, 1, false, "Render occlusion",
+                               SpiderCpuWait::OcclusionRetryNs);
         }
     }
     asm volatile(".rept 50\n\tyield\n\t.endr" ::: "memory");

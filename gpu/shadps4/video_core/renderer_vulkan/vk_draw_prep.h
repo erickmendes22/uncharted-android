@@ -45,8 +45,6 @@ struct PreparedStage {
     const AmdGpu::Sampler* sampler_sharps;
     const AmdGpu::Buffer* buffer_sharps;
     u32 num_images, num_samplers, num_buffers;
-    const u32* mapped_buffer_sizes = nullptr;
-    u64 buffer_mapping_epoch = 1;
 };
 
 /// Key of Rasterizer's texture description cache for a T# bound through `res`.
