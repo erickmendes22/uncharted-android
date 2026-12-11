@@ -7,13 +7,13 @@
 
 namespace Common::ShaderCacheVersion {
 
-inline constexpr u32 Binary = 18u;
+inline constexpr u32 Binary = 19u;
 inline constexpr u32 PipelineKey = 8u;
 inline constexpr u32 NativeSrt = 2u;
 #if defined(BB_NATIVE_SRT) || defined(BB_GUEST_AOT)
-inline constexpr u32 Metadata = 0xA0700003u;
+inline constexpr u32 Metadata = 0xA0700004u;
 #else
-inline constexpr u32 Metadata = 11u;
+inline constexpr u32 Metadata = 12u;
 #endif
 
 inline std::string GenerationSuffix() {

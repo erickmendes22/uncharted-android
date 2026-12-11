@@ -51,6 +51,9 @@ public:
 
     /// Returns the current physical device
     /// bbport: device features the temporal upscaler reports as enabled.
+    bool IsStorageImageExtendedFormatsEnabled() const {
+        return features.shaderStorageImageExtendedFormats;
+    }
     bool IsStorageImageWriteWithoutFormatEnabled() const {
         return features.shaderStorageImageWriteWithoutFormat;
     }

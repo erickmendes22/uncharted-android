@@ -58,6 +58,7 @@ struct Profile {
     bool needs_clip_distance_emulation{};
     bool supports_shader_stencil_export{};
     bool needs_elden_typed_storage{};
+    bool needs_elden_r16_storage{};
 
     bool operator==(const Profile&) const = default;
 };

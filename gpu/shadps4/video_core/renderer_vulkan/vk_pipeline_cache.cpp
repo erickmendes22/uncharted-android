@@ -379,6 +379,10 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .needs_elden_typed_storage = BbSettings::Get().elden_ring &&
             instance.IsFormatSupported(vk::Format::eR32G32B32A32Sfloat,
                                        vk::FormatFeatureFlagBits2::eStorageImage),
+        .needs_elden_r16_storage = BbSettings::Get().elden_ring &&
+            instance.IsStorageImageExtendedFormatsEnabled() &&
+            instance.IsFormatSupported(vk::Format::eR16Unorm,
+                                       vk::FormatFeatureFlagBits2::eStorageImage),
     };
     // Warm-up creates pipelines and therefore needs a valid Vulkan pipeline cache first.
     auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
@@ -930,13 +934,16 @@ std::tuple<vk::ShaderModule, bool, bool> PipelineCache::CompileModule(
     auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
     if (BbSettings::Get().elden_ring && info.hw_stage == HwStage::Compute &&
         info.pgm_hash == Shader::EldenStartupCompute) {
-        std::printf("Elden startup compute: typed=%u images=%zu SPIR-V words=%zu\n",
-                    unsigned(profile.needs_elden_typed_storage), info.images.size(), spv.size());
+        std::printf("Elden startup compute: rgba32f=%u r16=%u extended=%u images=%zu SPIR-V words=%zu\n",
+                    unsigned(profile.needs_elden_typed_storage), unsigned(profile.needs_elden_r16_storage),
+                    unsigned(instance.IsStorageImageExtendedFormatsEnabled()), info.images.size(), spv.size());
         for (const auto& desc : info.images) {
             const auto sharp = desc.GetSharp(info);
-            std::printf("Elden startup resource: data=%u number=%u written=%u atomic=%u table=%u\n",
-                        unsigned(sharp.GetDataFmt()), unsigned(sharp.GetNumberFmt()),
-                        unsigned(desc.is_written), unsigned(desc.is_atomic), unsigned(desc.table_count));
+            const auto selected = Shader::SelectEldenStorageFormat(profile.needs_elden_typed_storage,
+                profile.needs_elden_r16_storage, info.pgm_hash, desc, sharp);
+            std::printf("Elden startup resource: data=%u number=%u written=%u depth=%u atomic=%u table=%u selected=%u\n",
+                        unsigned(sharp.GetDataFmt()), unsigned(sharp.GetNumberFmt()), unsigned(desc.is_written),
+                        unsigned(desc.is_depth), unsigned(desc.is_atomic), unsigned(desc.table_count), unsigned(selected));
         }
         for (size_t ix = 5; ix < spv.size();) {
             const auto wc = spv[ix] >> 16;

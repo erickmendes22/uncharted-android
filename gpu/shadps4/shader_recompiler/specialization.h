@@ -51,7 +51,7 @@ struct ImageSpecialization {
     bool is_storage = false;
     bool is_cube = false;
     bool is_srgb = false;
-    bool elden_typed_storage = false;
+    EldenStorageFormat elden_storage_format = EldenStorageFormat::Unknown;
     AmdGpu::CompMapping dst_select{};
     AmdGpu::NumberConversion num_conversion{};
     // FIXME any pipeline cache changes needed?
@@ -143,8 +143,9 @@ struct StageSpecialization {
                          spec.is_cube = sharp.IsCube();
                          if (spec.is_storage) {
                              spec.dst_select = sharp.DstSelect();
-                             spec.elden_typed_storage = UseEldenTypedStorage(
-                                 profile_.needs_elden_typed_storage, info->pgm_hash, desc, sharp);
+                             spec.elden_storage_format = SelectEldenStorageFormat(
+                                 profile_.needs_elden_typed_storage, profile_.needs_elden_r16_storage,
+                                 info->pgm_hash, desc, sharp);
                          } else {
                              spec.is_srgb = sharp.GetNumberFmt() == AmdGpu::NumberFormat::Srgb;
                          }

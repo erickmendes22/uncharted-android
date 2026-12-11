@@ -1024,9 +1024,11 @@ spv::ImageFormat GetFormat(const AmdGpu::Image& image) {
 
 Id ImageType(EmitContext& ctx, const ImageResource& desc, Id sampled_type) {
     const auto image = desc.GetSharp(ctx.info);
-    const bool typed = UseEldenTypedStorage(ctx.profile.needs_elden_typed_storage,
-                                            ctx.info.pgm_hash, desc, image);
-    const auto format = desc.is_atomic || typed ? GetFormat(image) : spv::ImageFormat::Unknown;
+    static_assert(u32(EldenStorageFormat::R16) == u32(spv::ImageFormat::R16));
+    static_assert(u32(EldenStorageFormat::Rgba32f) == u32(spv::ImageFormat::Rgba32f));
+    const auto typed = SelectEldenStorageFormat(ctx.profile.needs_elden_typed_storage,
+        ctx.profile.needs_elden_r16_storage, ctx.info.pgm_hash, desc, image);
+    const auto format = desc.is_atomic ? GetFormat(image) : static_cast<spv::ImageFormat>(typed);
     const auto type = image.GetViewType(desc.is_array);
     const u32 sampled = desc.is_written ? 2 : 1;
     switch (type) {

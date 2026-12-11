@@ -279,11 +279,13 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
     }
     if (info.has_storage_images) {
         ctx.AddCapability(spv::Capability::StorageImageExtendedFormats);
-        const bool formatless = !profile.needs_elden_typed_storage ||
-            info.pgm_hash != EldenStartupCompute ||
+        const bool formatless = info.pgm_hash != EldenStartupCompute ||
+            !(profile.needs_elden_typed_storage || profile.needs_elden_r16_storage) ||
             std::ranges::any_of(info.images, [&](const ImageResource& desc) {
                 return desc.is_written && !desc.is_atomic &&
-                       !UseEldenTypedStorage(true, info.pgm_hash, desc, desc.GetSharp(info));
+                    SelectEldenStorageFormat(profile.needs_elden_typed_storage,
+                        profile.needs_elden_r16_storage, info.pgm_hash, desc, desc.GetSharp(info)) ==
+                        EldenStorageFormat::Unknown;
             });
         if (formatless) {
             ctx.AddCapability(spv::Capability::StorageImageReadWithoutFormat);
@@ -680,7 +682,8 @@ std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_in
     PatchPhiNodes(program, ctx);
     binding.user_data += program.info.ud_mask.NumRegs();
     auto words = ctx.Assemble();
-    if (profile.needs_elden_typed_storage && program.info.hw_stage == HwStage::Compute &&
+    if ((profile.needs_elden_typed_storage || profile.needs_elden_r16_storage) &&
+        program.info.hw_stage == HwStage::Compute &&
         program.info.pgm_hash == EldenStartupCompute) {
         EldenStartup::TrimImageCapabilities(words);
     }
