@@ -3890,7 +3890,14 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 }
                 push_data.AddOffset(binding.buffer, adjust);
                 buffer_infos.emplace_back(buffer->Handle(), offset_aligned, size + adjust);
-                bound_buffers.emplace_back(buffer, offset, size, desc.is_written);
+                // ObtainBuffer reserves a new stream range for these read-only descriptors.
+                // The stream waits for its last use before reusing storage, and submission
+                // waits for the host copy. This reservation cannot overlap an earlier access.
+                const bool track_access = buffer != &buffer_cache.GetStreamBuffer() || size == 0 ||
+                                          desc.is_written || !BbSettings::Get().spider_man;
+                if (track_access) {
+                    bound_buffers.emplace_back(buffer, offset, size, desc.is_written);
+                }
                 if (g_gpu_checkpoints && num_checkpoint_buffers < std::size(checkpoint_buffers)) {
                     checkpoint_buffers[num_checkpoint_buffers++] = {
                         vsharp.base_address, static_cast<u32>(size), desc.is_written};
@@ -3902,8 +3909,10 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                     // Raw storage-buffer writes can also make an aliased cached image stale.
                     texture_cache.InvalidateMemoryFromGPU(vsharp.base_address, size);
                 }
-                needs_barrier =
-                    needs_barrier || runtime.NeedsBufferBarrier(buffer, offset, size, desc.is_written);
+                if (track_access) {
+                    needs_barrier = needs_barrier ||
+                                    runtime.NeedsBufferBarrier(buffer, offset, size, desc.is_written);
+                }
                 if (sample) {
                     sample->Mark(Phase::Buffers);
                 }
