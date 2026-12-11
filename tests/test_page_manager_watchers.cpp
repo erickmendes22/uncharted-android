@@ -35,7 +35,7 @@
 #endif
 
 extern "C" { std::uint64_t runtime_disabled_optimizations = 0; }
-static_assert(std::is_same_v<VideoCore::LockType, Common::SpinLock>);
+static_assert(std::is_same_v<VideoCore::LockType, VideoCore::RegionLock>);
 void assert_fail_impl() { std::abort(); }
 [[noreturn]] void unreachable_impl() { std::abort(); }
 namespace Common {
