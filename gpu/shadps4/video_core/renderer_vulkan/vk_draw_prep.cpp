@@ -14,6 +14,7 @@
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/amdgpu/pm4_stream.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
+#include "video_core/renderer_vulkan/elden_work_reduction.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include <xxhash.h>
 
@@ -349,6 +350,7 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
     PrepWorker prep_worker{};
     sel.worker = &prep_worker;
     FlatArena arena;
+    EldenWork::StagePayloadCache<PreparedStage> payloads;
     std::vector<std::shared_ptr<Submission>> path;
 
     // The nearest scanned buffer the GPU thread has not reached and no worker has claimed.
@@ -357,7 +359,8 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
         for (const auto& submission : submissions) {
             if (submission->seq >= gpu && submission->seq >= tail_seq &&
                 submission->scanned.load(std::memory_order_acquire) &&
-                !submission->claimed.load(std::memory_order_relaxed)) {
+                !submission->claimed.load(std::memory_order_relaxed) &&
+                !submission->progress.AllConsumed(submission->num_draws)) {
                 return submission;
             }
         }
@@ -394,14 +397,22 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
         }
         path.clear();
         u32 ordinal = 0;
+        u64 reused = 0, generated = 0;
+        payloads.Clear();
         arena = FlatArena{};
-        ForEachPacket(target->commands, [&](std::span<const u32> packet, const auto* header) {
-            // Even an obsolete draw contributes register effects to the next draw/buffer.
-            // The scanner already hashed this immutable stream and stamped every draw.
+        const auto obsolete = [&] {
+            return target->seq < gpu_seq.load(std::memory_order_acquire) ||
+                   target->progress.AllConsumed(target->num_draws);
+        };
+        const bool replayed = !obsolete() &&
+            DrawPrep::ForEachPacketWhile(target->commands,
+                [&](std::span<const u32> packet, const auto* header) {
+            const bool direct = IsDirectDraw(header);
+            if (direct && obsolete()) return false;
+            // The scanner already stamped the draws and captured every register
+            // block changed by this submission, including the trailing packets.
             AmdGpu::Liverpool::ReplayGraphicsRegisterPacket(*regs, packet);
-            if (!IsDirectDraw(header)) {
-                return;
-            }
+            if (!direct) return true;
             // Past the GPU thread the draws are no longer worth preparing.
             if (ordinal < target->num_draws &&
                 target->seq >= gpu_seq.load(std::memory_order_acquire)) {
@@ -421,16 +432,24 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
                     },
                     [&](u32 i) {
                         const auto& stage = prep_worker.stages[i];
-                        draw.stages[i] = {
+                        PreparedStage key{
                             .program = stage.program,
                             .hash = stage.hash,
                             .hw_stage = stage.hw_stage,
                             .pgm_base = stage.pgm_base,
-                            .flat = arena.Append(*stage.flat),
+                            .flat = stage.flat->data(),
                             .flat_size = static_cast<u32>(stage.flat->size()),
                         };
-                        PrepareResources(prep_worker.infos.at(stage.program), draw.stages[i],
-                                         arena);
+                        if (const auto* hit = payloads.Find(key)) {
+                            draw.stages[i] = *hit;
+                            ++reused;
+                        } else {
+                            key.flat = arena.Append(*stage.flat);
+                            PrepareResources(prep_worker.infos.at(stage.program), key, arena);
+                            draw.stages[i] = key;
+                            payloads.Store(key);
+                            ++generated;
+                        }
                     },
                     [&] {
                         draw.vertex.valid = false;
@@ -446,7 +465,19 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
                 }
             }
             ++ordinal;
+            return true;
         });
+        if (!replayed) {
+            // Applying the scanner's final block values is equivalent to the
+            // remaining immutable packet replay, including ClearState.
+            target->delta.Apply(*regs);
+        }
+        if (BbStats::Enabled()) {
+            BbStats::prep_resources_reused.fetch_add(reused, std::memory_order_relaxed);
+            BbStats::prep_resources_generated.fetch_add(generated, std::memory_order_relaxed);
+            if (!replayed)
+                BbStats::prep_obsolete_suffixes.fetch_add(1, std::memory_order_relaxed);
+        }
         // The arena's chunks live as long as the submission.
         target->flat_chunks = std::move(arena.chunks);
         position = target->seq + 1;

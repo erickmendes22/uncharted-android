@@ -160,6 +160,9 @@ inline std::atomic<std::uint64_t> descriptor_deferred_calls{0}, descriptor_defer
     descriptor_deferred_bytes{0}, descriptor_deferred_payloads{0}, descriptor_direct_calls{0},
     descriptor_set_calls{0}, descriptor_pack_fallbacks{0};
 inline std::atomic<std::uint64_t> depth_store_none_passes{0}, depth_sampled_readonly_draws{0};
+inline std::atomic<std::uint64_t> shadow_area_passes{0}, shadow_area_pixels_saved{0},
+    sparse_copy_batches{0}, prep_resources_reused{0}, prep_resources_generated{0},
+    prep_obsolete_suffixes{0};
 // Invalidation scopes include time waiting for the buffer region lock. Keep it
 // visible separately; steady_clock timers measure elapsed time, not CPU time.
 inline std::atomic<std::uint64_t> fault_buffer_lock_calls{0}, fault_buffer_lock_waits{0},

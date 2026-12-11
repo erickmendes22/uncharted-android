@@ -51,6 +51,8 @@ jobs:
           "$RUNNER_TEMP/elden-submit-test"
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_elden_workload.cpp -o "$RUNNER_TEMP/elden-workload-test"
           "$RUNNER_TEMP/elden-workload-test"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_elden_work_reduction.cpp -o "$RUNNER_TEMP/elden-work-reduction-test"
+          "$RUNNER_TEMP/elden-work-reduction-test"
       - name: Validate guest dispatch registry and native runtime
         shell: bash
         run: |

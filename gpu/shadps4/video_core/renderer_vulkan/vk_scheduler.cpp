@@ -173,11 +173,20 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
                                          vk::ClearDepthStencilValue{.stencil = db.clear_value[1]}},
     };
 
+    const auto area = render_state.shadow_area;
+    const bool restricted = area.Restricted();
+    if (restricted && BbStats::Enabled()) {
+        BbStats::shadow_area_passes.fetch_add(1, std::memory_order_relaxed);
+        BbStats::shadow_area_pixels_saved.fetch_add(
+            u64(render_state.width) * render_state.height - u64(area.width) * area.height,
+            std::memory_order_relaxed);
+    }
     const vk::RenderingInfo rendering_info = {
         .renderArea =
             {
-                .offset = {0, 0},
-                .extent = {render_state.width, render_state.height},
+                .offset = {restricted ? s32(area.x) : 0, restricted ? s32(area.y) : 0},
+                .extent = {restricted ? u32(area.width) : u32(render_state.width),
+                           restricted ? u32(area.height) : u32(render_state.height)},
             },
         .layerCount = render_state.num_layers,
         .colorAttachmentCount = render_state.num_color_attachments,
@@ -202,6 +211,21 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         }
         cmdbuf.beginRendering(info);
     });
+}
+
+void Scheduler::SelectShadowArea(RenderState& next) {
+    if (dynamic_state.scissors.size() != 1 || dynamic_state.viewports.size() != 1) return;
+    const auto& s = dynamic_state.scissors.front();
+    bool same = false;
+    EldenWork::ShadowArea previous{};
+    if (is_rendering) {
+        auto base = render_state;
+        previous = base.shadow_area;
+        base.shadow_area = {};
+        same = base == next;
+    }
+    next.shadow_area = EldenWork::ChooseShadowArea(s.offset.x, s.offset.y, s.extent.width,
+                                                   s.extent.height, same, previous);
 }
 
 bool Scheduler::ContinueClearedRendering(const RenderState& next) {

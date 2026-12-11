@@ -2485,14 +2485,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             }
         }
     }
-    if (!attachment_feedback_loop && IsEldenGbufferDraw(pipeline) &&
-        scheduler.ContinueClearedRendering(state)) {
-        static bool reported = false;
-        if (!reported) {
-            reported = true;
-            std::printf("Elden G-buffer: kept rendering after attachment clear\n");
-        }
-    }
+    PrepareEldenRendering(pipeline, state);
     MarkPass(pipeline, state);
     scheduler.BeginRendering(state);
 
@@ -2690,6 +2683,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         draw_jitter = upscaler->Jitter();
     }
     UpdateDynamicState(pipeline, is_indexed);
+    PrepareEldenRendering(pipeline, state);
     MarkPass(pipeline, state);
     scheduler.BeginRendering(state);
 
@@ -5909,6 +5903,31 @@ u32 Rasterizer::GetGpuCommandProcessorThreadId() {
 } // namespace Vulkan
 
 namespace Vulkan {
+
+void Rasterizer::PrepareEldenRendering(const GraphicsPipeline* pipeline, RenderState& state) {
+    if (!BbSettings::Get().elden_ring || attachment_feedback_loop) return;
+    // Load-op clears happen once. Continue only identical attachments/layouts
+    // and store ops, without another clear, including depth and other color passes.
+    scheduler.ContinueClearedRendering(state);
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_ELDEN_SHADOW_AREA");
+        return !env || env[0] != '0';
+    }();
+    if (!enabled || state.width != 4096 || state.height != 4096 ||
+        state.num_color_attachments != 0 || state.num_layers != 1 ||
+        !state.depth_stencil_attachment.has_depth ||
+        state.depth_stencil_attachment.has_stencil ||
+        state.depth_stencil_attachment.depth_clear ||
+        state.depth_stencil_attachment.stencil_clear ||
+        pipeline->GetGraphicsKey().depth_samples != 1 || !db_desc.first ||
+        upscaler->Enabled() || target_scale[0] != 1.0f || target_scale[1] != 1.0f) {
+        return;
+    }
+    const auto& image = texture_cache.GetImage(db_desc.first);
+    if (image.info.pixel_format != vk::Format::eD16Unorm || image.binding.is_bound ||
+        image.binding.force_general) return;
+    scheduler.SelectShadowArea(state);
+}
 
 void Rasterizer::MarkPass(const GraphicsPipeline* pipeline, const RenderState& state) {
     auto* profiler = GpuProfiler::Get();
