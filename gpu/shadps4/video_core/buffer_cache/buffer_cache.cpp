@@ -911,7 +911,9 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     const bool snapshot_eligible = recurrent && !stream_buffer.mapped_data.empty() &&
         IsRegionCpuModified(device_addr, size) && !IsRegionGpuModified(device_addr, size) &&
         memory->IsHostMapped(device_addr, size);
-    const auto guest_bytes = std::span<const u8>{reinterpret_cast<const u8*>(device_addr), size};
+    const auto guest_bytes = snapshot_eligible
+        ? std::span<const u8>{reinterpret_cast<const u8*>(device_addr), size}
+        : std::span<const u8>{};
     if (snapshot_eligible) {
         if (const auto offset = scene_stream_cache.Find(
                 device_addr, guest_bytes, scheduler.CurrentTick(), stream_buffer.WrapGeneration())) {
