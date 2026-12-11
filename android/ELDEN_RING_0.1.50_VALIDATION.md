@@ -8,10 +8,10 @@ Assumptions (low / middle / high): repeat probability 20/50/80%; bind CPU cost 0
 
 | Scenario | Synthetic redundant binds/frame | Conditional CPU work hypothesis (ms/frame) | Conditional GPU hypothesis (ms/sample) |
 |---|---:|---:|---:|
-| Low | 241–246 | 0.365–0.455 | 0.885–1.125 |
-| Middle | 596–599 | 0.964–1.147 | 1.898–2.363 |
-| High | 953–994 | 1.965–2.276 | 2.975–3.656 |
+| Low | 241–246 | 0.365–0.455 | 1.048–1.200 |
+| Middle | 596–599 | 0.964–1.147 | 2.223–2.512 |
+| High | 953–994 | 1.965–2.276 | 3.462–3.881 |
 
-The CPU estimate includes potential elapsed texture-bind savings, not guaranteed on-CPU savings. The GPU middle estimate is below the ~3 ms goal. The high estimate is not a prediction. Actual net gains can be zero or negative. GPU top shader times include vertex, synchronization and other costs; the assumed fragment fractions reflect that. Missing data should be measured with compact telemetry in the test APK: draw coverage by group and actual VRS flags (including four historically costly hashes); depth first blocker, candidate and skipped totals; graphics bind attempted/candidate/skipped and 1/64 thread CPU samples; exact texture-set hits and generation misses; GPU valid sample count, drops, discarded samples and tail of the top labels. GPU reporting defaults to 10 top labels and two idle gaps, preserving grouped totals; use BB_ELDEN_GPU_PROFILE_VERBOSE=1 for full detail. Counts refer to presented-frame windows and GPU times to sampled display intervals, so exact alignment must not be assumed.
+The CPU estimate includes potential elapsed texture-bind savings, not guaranteed on-CPU savings. The GPU middle estimate is below the ~3 ms goal. The high estimate is not a prediction. Actual net gains can be zero or negative. GPU top shader times include vertex, synchronization and other costs; the assumed fragment fractions reflect that. Missing data should be measured with compact telemetry in the test APK: draw coverage by group and actual VRS flags (including four historically costly hashes); depth first blocker, candidate and skipped totals; graphics bind attempted/candidate/skipped and 1/64 thread CPU samples; exact texture-set hits and generation misses; GPU valid sample count, drops, discarded samples and tail of the top labels. GPU reporting defaults to 10 top labels and two idle gaps, preserving grouped totals and aggregating every G-buffer segment label for the four costly PS hashes (even when not in the top ten); use BB_ELDEN_GPU_PROFILE_VERBOSE=1 for full detail. Counts refer to presented-frame windows and GPU times to sampled display intervals, so exact alignment must not be assumed.
 
 Build on GitHub Actions before real Adreno A/B. Compare the same driver, resolution, VRS setting, camera/workload, thermal conditions and warm cache; identify actual CPU/GPU changes, startup and rendering correctness separately. The new binary cache generation requires warming the cache before comparison.

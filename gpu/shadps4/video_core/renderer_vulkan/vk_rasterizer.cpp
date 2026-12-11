@@ -5025,7 +5025,9 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
         ++texture_set_misses;
         if (elden && BbStats::Enabled()) {
             BbStats::elden_texture_set_misses.fetch_add(1, std::memory_order_relaxed);
-            if (set.generation != generation) BbStats::elden_texture_set_generation_misses.fetch_add(1, std::memory_order_relaxed);
+            if (set.key == key && set.stage == &stage && set.count == count &&
+                set.generation != generation)
+                BbStats::elden_texture_set_generation_misses.fetch_add(1, std::memory_order_relaxed);
         }
         set.key = key;
         set.stage = &stage;

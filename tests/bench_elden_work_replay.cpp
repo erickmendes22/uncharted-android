@@ -14,8 +14,8 @@ struct Window { unsigned line, draws, breaks; double texture_ms, hot_ps_ms, othe
 // Turnip V39, 0.1.46, 1024x576, 20261211-130512 log. CPU/GPU windows
 // are nearby, not frame-aligned. Graphics bind counts are rounded proxies;
 // some pipeline compiles remain. Hot PS totals use only listed G-buffer labels.
-constexpr Window windows[] = {{1014,1535,334,2.023,4.427,1.275},
-    {1120,1551,308,2.434,5.341,1.125},{1217,1515,295,2.626,5.627,1.120}};
+constexpr Window windows[] = {{1014,1535,334,2.023,5.238,1.275},
+    {1120,1551,308,2.434,5.609,1.125},{1217,1515,295,2.626,6.001,1.120}};
 struct Scenario { unsigned repeat_pct, covered_pixels; double bind_us, texture_fraction, fragment_fraction, depth_fraction; };
 // All fractions/latencies are sensitivity assumptions, NOT device measurements.
 constexpr Scenario scenarios[] = {{20,2,0.25,0.15,0.40,0.0},
