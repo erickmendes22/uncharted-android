@@ -128,7 +128,7 @@ GraphicsPipeline::GraphicsPipeline(
         static const bool no_sample_shading = std::getenv("BB_NO_SAMPLE_SHADING") != nullptr;
         const bool sample_shading =
             (fs_info.addr_flags.persp_sample_ena || fs_info.addr_flags.linear_sample_ena) &&
-            !no_sample_shading && !sdata.uses_elden_vrs;
+            !no_sample_shading && !sdata.uses_elden_vrs && !sdata.omit_elden_fragment;
         sdata.multisampling = {
             .rasterizationSamples = LiverpoolToVK::NumSamples(
                 key.num_samples, instance.GetColorSampleCounts() & instance.GetDepthSampleCounts()),
@@ -254,11 +254,18 @@ GraphicsPipeline::GraphicsPipeline(
     }
     stage = u32(Shader::SwStage::Fragment);
     if (infos[stage]) {
-        shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
-            .stage = vk::ShaderStageFlagBits::eFragment,
-            .module = modules[stage],
-            .pName = "main",
-        });
+        // Keep descriptor layout and binding numbers of later stages unchanged.
+        if (!sdata.omit_elden_fragment) {
+            shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
+                .stage = vk::ShaderStageFlagBits::eFragment,
+                .module = modules[stage],
+                .pName = "main",
+            });
+        } else {
+            static std::atomic<unsigned> reports{};
+            if (reports.fetch_add(1, std::memory_order_relaxed) < 32)
+                std::printf("Elden depth: elided PS %08x (compiled module proof)\n", u32(infos[stage]->pgm_hash));
+        }
     } else if (runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs.clip_distance_emulation) {
         if (!preloading) {
             const auto& vs = runtime_infos[static_cast<u32>(Shader::SwStage::Vertex)].hw.vs;

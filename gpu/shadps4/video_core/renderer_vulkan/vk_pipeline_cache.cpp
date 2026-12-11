@@ -10,6 +10,7 @@
 #include <string>
 #include <unordered_set>
 
+#include "bbport_settings.h"
 #include "common/hash.h"
 #include "common/io_file.h"
 #include "common/path_util.h"
@@ -193,6 +194,8 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
                 : 1;
         info.hw.fs.z_export_format = regs.z_export_format;
         info.hw.fs.allow_coarse_fragment_rate = sel.allow_coarse_fragment_rate;
+        info.hw.fs.allow_early_fragment_tests = BbSettings::Get().elden_ring &&
+            !EmulatorSettings.IsPatchShaders();
         info.hw.fs.motion_vectors = sel.motion;
         u8 stencil_ref_export_enable = regs.depth_shader_control.stencil_op_val_export_enable |
                                        regs.depth_shader_control.stencil_test_val_export_enable;
@@ -453,6 +456,9 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
 
         GraphicsPipeline::SerializationSupport sdata{};
         sdata.uses_elden_vrs = sel.elden_coarse_fragment;
+        sdata.omit_elden_fragment = sel.elden_omit_fragment &&
+            sel.graphics_key.num_color_attachments == 0 && sel.graphics_key.depth_samples == 1 &&
+            sel.graphics_key.z_format != AmdGpu::DepthBuffer::ZFormat::Invalid;
         it.value() = std::make_unique<GraphicsPipeline>(
             instance, scheduler, desc_heap, profile, sel.graphics_key, *pipeline_cache, sel.infos,
             sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, false);
@@ -580,6 +586,7 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     }
     sel.motion = false;
     sel.elden_coarse_fragment = false;
+    sel.elden_omit_fragment = false;
     bool allow_coarse = instance.IsEldenVrsEnabled() && instance.GetLimits().standardSampleLocations &&
         !EmulatorSettings.IsPatchShaders() && key.depth_samples == 1 &&
         key.logic_op == AmdGpu::ColorControl::LogicOp::Copy &&
@@ -603,8 +610,6 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
         color_buffer.swizzle = col_buf.Swizzle();
 
         const auto& bc = regs.blend_control[cb];
-        allow_coarse = allow_coarse && col_buf.NumSamples() == 1 &&
-                       (!bc.enable || col_buf.info.blend_bypass);
         color_buffer.blend_self_scale =
             bc.enable && !col_buf.info.blend_bypass &&
             (bc.color_func == AmdGpu::BlendControl::BlendFunc::Min ||
@@ -868,15 +873,35 @@ bool PipelineCache::RefreshComputeKey() {
     return true;
 }
 
-std::pair<vk::ShaderModule, bool> PipelineCache::CompileModule(
+static void ResolveCoarseAttachments(Shader::RuntimeInfo& runtime,
+                                     const PipelineSelection& selection, u32 exports) {
+    if (!selection.allow_coarse_fragment_rate) {
+        runtime.hw.fs.allow_coarse_fragment_rate = false;
+        return;
+    }
+    const auto& regs = *selection.regs;
+    std::array<Shader::CoarseAttachment, AmdGpu::NUM_COLOR_BUFFERS> attachments{};
+    for (u32 cb = 0; cb < attachments.size(); ++cb) {
+        if (!(exports & (1u << cb))) continue;
+        const auto& buffer = regs.color_buffers[cb];
+        if (!buffer || !regs.color_target_mask.GetMask(cb)) continue;
+        attachments[cb] = {true, buffer.NumSamples() == 1,
+                           !regs.blend_control[cb].enable || buffer.info.blend_bypass};
+    }
+    runtime.hw.fs.allow_coarse_fragment_rate =
+        Shader::CoarseAttachmentsCompatible(true, exports, attachments);
+}
+
+std::tuple<vk::ShaderModule, bool, bool> PipelineCache::CompileModule(
     Shader::Info& info, Shader::RuntimeInfo& runtime_info, const std::span<const u32>& code,
-    size_t perm_idx, Shader::Backend::Bindings& binding) {
+    size_t perm_idx, Shader::Backend::Bindings& binding, const PipelineSelection& selection) {
     LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
              perm_idx != 0 ? "(permutation)" : "");
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
     CompileTimer timer;
 
     const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
+    if (info.hw_stage == HwStage::Fragment) ResolveCoarseAttachments(runtime_info, selection, info.mrt_mask);
     auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
 
@@ -901,9 +926,25 @@ std::pair<vk::ShaderModule, bool> PipelineCache::CompileModule(
         DebugState.CollectShader(name, info.sw_stage, module, spv, code,
                                  patch ? *patch : std::span<const u32>{}, is_patched);
     }
-    const bool coarse = info.hw_stage == HwStage::Fragment && !is_patched &&
-                        Shader::AllowsEldenCoarseShading(info, runtime_info.hw.fs);
-    return {module, coarse};
+    const bool original = info.hw_stage == HwStage::Fragment && !is_patched &&
+                          !Shader::Backend::SPIRV::IsForcedShader(info.pgm_hash);
+    const bool coarse = original && Shader::AllowsEldenCoarseShading(info, runtime_info.hw.fs);
+    const bool omit = original && Shader::AllowsEldenDepthFragmentElision(info, runtime_info.hw.fs);
+    if (original && BbSettings::Get().elden_ring) {
+        const u32 hash = u32(info.pgm_hash);
+        if (hash == 0x9c0e8998 || hash == 0xb572822e || hash == 0x455f6cb8 ||
+            hash == 0x8fb80459 || hash == 0x4e76b84d || hash == 0x8822fc3b ||
+            hash == 0x9b4c8ae2) {
+            using Shader::IR::Attribute;
+            std::printf("Elden translated PS %08x: coarse=%d blockers=%#x sampleBary=%d/%d early=%d omit=%d mrt=%#x mrtz=%#x\n",
+                        hash, int(coarse), Shader::EldenCoarseBlockers(info, runtime_info.hw.fs),
+                        int(info.loads.GetAny(Attribute::BaryCoordSmoothSample)),
+                        int(info.loads.GetAny(Attribute::BaryCoordNoPerspSample)),
+                        int(Shader::AllowsEldenEarlyTests(info, runtime_info.hw.fs)), int(omit),
+                        unsigned(info.mrt_mask), unsigned(runtime_info.hw.fs.mrtz_mask));
+        }
+    }
+    return {module, coarse, omit};
 }
 
 PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage hw_stage,
@@ -921,6 +962,8 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             return {};
         }
         const Program* program = found_program->second.get();
+        if (hw_stage == HwStage::Fragment)
+            ResolveCoarseAttachments(runtime_info, sel, program->info_template->mrt_mask);
         auto [it_info, new_info] = worker.infos.try_emplace(program, *program->info_template);
         auto& info = it_info->second;
         info.pgm_base = params.Base();
@@ -945,6 +988,10 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         }
         info.AddBindings(binding);
         const size_t perm_idx = std::distance(program->modules.begin(), it);
+        if (hw_stage == HwStage::Fragment) {
+            sel.elden_coarse_fragment = it->spec.elden_coarse_fragment;
+            sel.elden_omit_fragment = it->spec.elden_omit_fragment;
+        }
         worker.stages.push_back(
             {program, params.hash, hw_stage, info.pgm_base, &info.flattened_ud_buf});
         return std::make_tuple(&info, it->module, it->spec.fetch_shader_data,
@@ -955,12 +1002,14 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     if (it_pgm == program_cache.end()) {
         auto new_program = std::make_unique<Program>(hw_stage, sw_stage, params);
         auto start = binding;
-        const auto [module, coarse] =
-            CompileModule(new_program->info, runtime_info, params.code, 0, binding);
+        const auto [module, coarse, omit] =
+            CompileModule(new_program->info, runtime_info, params.code, 0, binding, sel);
         auto spec = Shader::StageSpecialization(new_program->info, runtime_info, profile, start);
         spec.elden_coarse_fragment = coarse;
+        spec.elden_omit_fragment = omit;
         if (hw_stage == HwStage::Fragment) {
             sel.elden_coarse_fragment = coarse;
+            sel.elden_omit_fragment = omit;
         }
         const auto perm_hash = HashCombine(params.hash, 0);
 
@@ -983,6 +1032,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         program->info_template = std::make_unique<Shader::Info>(program->info);
     }
     auto& info = program->info;
+    if (hw_stage == HwStage::Fragment) ResolveCoarseAttachments(runtime_info, sel, info.mrt_mask);
     info.pgm_base = params.Base(); // Needs to be actualized for inline cbuffer address fixup
     info.user_data = params.user_data;
     info.RefreshFlatBuf();
@@ -1003,9 +1053,12 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     }
     if (it == program->modules.end()) {
         auto new_info = Shader::Info(hw_stage, sw_stage, params);
-        const auto [compiled, coarse] = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
+        const auto [compiled, coarse, omit] =
+            CompileModule(new_info, runtime_info, params.code, perm_idx, binding, sel);
         module = compiled;
+        spec.runtime_info = runtime_info;
         spec.elden_coarse_fragment = coarse;
+        spec.elden_omit_fragment = omit;
 
         RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
         std::unique_lock lk{programs_mutex};
@@ -1019,6 +1072,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     const auto& selected = program->modules[perm_idx].spec;
     if (hw_stage == HwStage::Fragment) {
         sel.elden_coarse_fragment = selected.elden_coarse_fragment;
+        sel.elden_omit_fragment = selected.elden_omit_fragment;
     }
     return std::make_tuple(&program->info, module, selected.fetch_shader_data, perm_hash);
 }

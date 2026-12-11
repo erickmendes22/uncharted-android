@@ -79,6 +79,7 @@ public:
         VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT> divisors{};
         vk::PipelineMultisampleStateCreateInfo multisampling{};
         bool uses_elden_vrs{};
+        bool omit_elden_fragment{};
         std::vector<u32> tcs{};
         std::vector<u32> tes{};
         std::vector<u32> fragment{};

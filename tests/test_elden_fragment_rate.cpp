@@ -27,11 +27,22 @@ int main() {
     assert(unmodified != runtime);
 
     for (const auto attribute : {Attribute::SampleIndex, Attribute::SampleMask,
-                                 Attribute::BaryCoordSmoothSample, Attribute::BaryCoordNoPerspSample}) {
+                                 Attribute::PackedAncillary, Attribute::IsHelperInvocation}) {
         shader.loads = {};
         shader.loads.Set(attribute, 1);
         assert(!AllowsEldenCoarseShading(shader, runtime));
     }
+    shader.loads = {};
+    for (const auto attribute : {Attribute::BaryCoordSmoothSample, Attribute::BaryCoordNoPerspSample}) {
+        shader.loads.Set(attribute, 1);
+        assert(AllowsEldenCoarseShading(shader, runtime));
+        assert(!AllowsEldenCoarseShading(shader, multisampled));
+        const auto center = attribute == Attribute::BaryCoordSmoothSample
+            ? Attribute::BaryCoordSmooth : Attribute::BaryCoordNoPersp;
+        assert(FragmentSampleAlias(attribute, true) == center);
+        assert(FragmentSampleAlias(attribute, false) == attribute);
+    }
+    assert(FragmentSampleAlias(Attribute::SampleIndex, true) == Attribute::SampleIndex);
     shader.loads = {};
     for (const auto attribute : {Attribute::Depth, Attribute::StencilRef, Attribute::SampleMask}) {
         shader.stores = {};
@@ -59,5 +70,43 @@ int main() {
     shader.images.back().is_written = true;
     assert(!AllowsEldenCoarseShading(shader, runtime));
 
-    std::puts("PASS: standard sample interpolation, distinct runtime variants, sample input and export exclusions, and shader side-effect exclusions");
+    shader.images.back().is_written = false;
+    assert(!AllowsEldenEarlyTests(shader, runtime));
+    runtime.allow_early_fragment_tests = true;
+    assert(AllowsEldenEarlyTests(shader, runtime));
+    assert(AllowsEldenDepthFragmentElision(shader, runtime));
+    shader.mrt_mask = 1;
+    assert(!AllowsEldenDepthFragmentElision(shader, runtime));
+    shader.mrt_mask = 0;
+    runtime.mrtz_mask = 1;
+    assert(!AllowsEldenEarlyTests(shader, runtime));
+    runtime.mrtz_mask = 0;
+    runtime.clip_distance_emulation = true;
+    assert(!AllowsEldenEarlyTests(shader, runtime));
+    assert(!AllowsEldenCoarseShading(shader, runtime));
+    runtime.clip_distance_emulation = false;
+    shader.uses_group_quad = true;
+    assert(!AllowsEldenEarlyTests(shader, runtime));
+    shader.uses_group_quad = false;
+    shader.has_discard = true;
+    assert(!AllowsEldenDepthFragmentElision(shader, runtime));
+    shader.has_discard = false;
+    shader.buffers.back().is_written = true;
+    assert(!AllowsEldenEarlyTests(shader, runtime));
+    shader.buffers.back().is_written = false;
+    shader.uses_shader_clock = true;
+    assert(!AllowsEldenEarlyTests(shader, runtime));
+    shader.uses_shader_clock = false;
+    std::array<CoarseAttachment,8> a{};
+    for (u32 i = 0; i < 3; ++i) a[i] = {true,true,true};
+    a[3] = {true,false,false};
+    assert(CoarseAttachmentsCompatible(true,7,a));
+    assert(!CoarseAttachmentsCompatible(true,15,a));
+    assert(!CoarseAttachmentsCompatible(false,7,a));
+    assert(!CoarseAttachmentsCompatible(true,3,a));
+    a[3] = {true,true,true};
+    assert(CoarseAttachmentsCompatible(true,15,a));
+    a[0].bound = false;
+    assert(!CoarseAttachmentsCompatible(true,15,a));
+    std::puts("PASS: single-sample barycentric aliases, actual attachment mask, guarded early tests and depth-only module elision");
 }
