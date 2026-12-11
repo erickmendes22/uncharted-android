@@ -687,6 +687,15 @@ void VideoOutDriver::Flip(const Request& req) {
                         double(stream_hits-prev_stream_hits)/frames,
                         double(stream_bytes-prev_stream_bytes)/frames/1024);
             prev_stream_hits=stream_hits;prev_stream_bytes=stream_bytes;
+            static u64 prev_depth_candidates=0, prev_depth_elided=0, prev_graphics_binds_elided=0;
+            const u64 depth_candidates=BbStats::elden_depth_test_draw_candidates.load(std::memory_order_relaxed),
+                depth_elided=BbStats::elden_depth_test_draws_skipped.load(std::memory_order_relaxed),
+                graphics_binds_elided=BbStats::elden_graphics_binds_skipped.load(std::memory_order_relaxed);
+            std::printf("Elden draw work: %.1f depth-test candidates/frame, %.1f depth-test draws/frame elided, %.1f graphics pipeline binds/frame elided\n",
+                        double(depth_candidates-prev_depth_candidates)/frames,
+                        double(depth_elided-prev_depth_elided)/frames,
+                        double(graphics_binds_elided-prev_graphics_binds_elided)/frames);
+            prev_depth_candidates=depth_candidates;prev_depth_elided=depth_elided;prev_graphics_binds_elided=graphics_binds_elided;
             std::printf("Elden sampled fault pages (1/8; collisions %llu):",
                 static_cast<unsigned long long>(BbStats::fault_samples_dropped.exchange(0)));
             for(auto [n,page]:top_faults) if(n)

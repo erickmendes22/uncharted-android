@@ -28,6 +28,7 @@
 #include "common/unique_function.h"
 #include "video_core/amdgpu/regs_color.h"
 #include "video_core/amdgpu/regs_primitive.h"
+#include "video_core/renderer_vulkan/elden_draw_work.h"
 #include "video_core/renderer_vulkan/elden_work_reduction.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
@@ -775,6 +776,7 @@ public:
     /// KickRecording() or submission.
     [[gnu::noinline]] vk::CommandBuffer CommandBuffer() {
         FrontCheck check{this, "CommandBuffer"};
+        guest_graphics_bind.Invalidate();
         if (check.on && recording_threaded) {
             CheckDirectOwner("CommandBuffer");
         }
@@ -986,6 +988,12 @@ public:
         return base == state;
     }
 
+    // Only used by guest graphics draws. This decision belongs to the recording front end,
+    // not the asynchronous worker. A new rendering scope starts with an invalid memo.
+    bool ShouldBindGuestGraphics(vk::Pipeline handle, bool enabled) noexcept {
+        return guest_graphics_bind.ShouldBind(handle, enabled && is_rendering);
+    }
+
     /// Whether BeginRendering(state) would start a new render pass.
     [[nodiscard]] bool WillBeginRendering(const RenderState& state) const {
         return !(is_rendering && render_state == state);
@@ -1078,6 +1086,7 @@ private:
     std::jthread priority_pending_ops_thread;
     RenderState render_state;
     bool is_rendering = false;
+    EldenWork::GraphicsBindMemo<vk::Pipeline> guest_graphics_bind;
     // bbport: threaded recording
     std::unique_ptr<RecordChunk> record_chunk;
     std::vector<std::unique_ptr<RecordChunk>> full_chunks;

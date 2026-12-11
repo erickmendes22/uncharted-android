@@ -13,6 +13,7 @@
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/memory.h"
+#include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/amdgpu/pm4_cmds.h"
@@ -2018,6 +2019,95 @@ bool Rasterizer::HandleEldenEffects(const GraphicsPipeline* pipeline) {
     return true;
 }
 
+// A/B only. Never remove attachment writes, clears, memory side effects or a transition.
+bool Rasterizer::TryElideEldenDepthTestDraw(const GraphicsPipeline* pipeline) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_ELDEN_DEPTH_TEST_DRAW_AB");
+        return env && env[0] == '1';
+    }();
+    static const bool profile = [] {
+        const char* env = std::getenv("BB_ELDEN_DRAW_WORK_PROFILE");
+        return env && env[0] == '1';
+    }();
+    if ((!enabled && !profile) || !BbSettings::Get().elden_ring ||
+        !pipeline->OmitsEldenFragment() || !db_desc.first ||
+        upscaler->Enabled() || camera_motion->Enabled() ||
+        camera_motion->VelocityMode() || scene_targets->Reduced() ||
+        FrameCapture::Active() || g_gpu_checkpoints || EmulatorSettings.IsPatchShaders()) {
+        return false;
+    }
+    const auto& regs = Regs();
+    const auto& key = pipeline->GetGraphicsKey();
+    const auto& dc = regs.depth_control;
+    const auto& dr = regs.depth_render_control;
+    const auto& ro = regs.depth_render_override;
+    const bool read_only_depth = regs.depth_buffer.DepthValid() && dc.depth_enable &&
+        !dc.depth_write_enable && !dc.stencil_enable &&
+        regs.depth_view.slice_start == regs.depth_view.slice_max;
+    const bool no_attachment_effects = key.num_color_attachments == 0 && !key.motion_vectors &&
+        regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Disable &&
+        !dr.depth_clear_enable && !dr.stencil_clear_enable && !dr.depth_copy &&
+        !dr.stencil_copy && !dr.resummarize_enable && !dr.decompress_enable &&
+        !dr.copy_centroid && !dr.copy_sample && !ro.force_z_dirty &&
+        !ro.force_stencil_dirty && !ro.noop_cull_disable;
+    if (!read_only_depth || !no_attachment_effects) return false;
+
+    const auto stages = pipeline->GetStages();
+    const auto* vs = stages[u32(Shader::SwStage::Vertex)];
+    if (!vs || Shader::Backend::SPIRV::IsForcedShader(vs->pgm_hash)) return false;
+    // The fragment elision bit comes from the compiled specialization. For the
+    // vertex stage require no memory effects using serialized resource metadata.
+    // Tessellation/geometry and diagnostic shader replacements are excluded.
+    const bool pure_vertex = std::ranges::all_of(stages, [&](const Shader::Info* stage) {
+        if (!stage || stage->sw_stage == Shader::SwStage::Fragment) return true;
+        return stage == vs && !stage->uses_dma && !stage->translation_failed &&
+            std::ranges::none_of(stage->buffers, &Shader::BufferResource::is_written) &&
+            std::ranges::none_of(stage->images, &Shader::ImageResource::is_written);
+    });
+    if (!pure_vertex) return false;
+
+    const auto& depth = texture_cache.GetImage(db_desc.first);
+    const auto htile = regs.depth_htile_data_base.GetAddress();
+    const bool known_clean_metadata = (!htile || bool(texture_cache.IsMeta(htile))) &&
+        !texture_cache.IsMetaCleared(htile, regs.depth_view.slice_start);
+    const bool continuing_rendering = begin_memo.valid &&
+        scheduler.IsRenderingWithAttachments(begin_memo.state) &&
+        begin_memo.state.num_color_attachments == 0 &&
+        begin_memo.state.depth_stencil_attachment.has_depth &&
+        !begin_memo.state.depth_stencil_attachment.has_stencil &&
+        begin_memo.state.depth_store_op == vk::AttachmentStoreOp::eNone &&
+        !begin_memo.state.depth_stencil_attachment.depth_clear &&
+        !begin_memo.state.depth_stencil_attachment.stencil_clear &&
+        !depth.binding.is_bound && !depth.binding.needs_rebind && !depth.binding.force_general &&
+        !needs_barrier && !needs_image_barrier && !runtime.HasImageBarriers() &&
+        !fault_process_pending && MakeBeginSignature(pipeline) == begin_memo.signature;
+    const EldenWork::DepthTestDrawProof proof{true, read_only_depth, no_attachment_effects,
+        pure_vertex, continuing_rendering, known_clean_metadata, true};
+    if (!proof.CanElide()) return false;
+    if (BbStats::enabled) {
+        BbStats::elden_depth_test_draw_candidates.fetch_add(1, std::memory_order_relaxed);
+        if (enabled) {
+            BbStats::elden_depth_test_draws_skipped.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    return enabled;
+}
+
+bool Rasterizer::ShouldBindEldenGraphics(vk::Pipeline handle) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_ELDEN_GRAPHICS_BIND_AB");
+        return env && env[0] == '1';
+    }();
+    const bool use_memo = enabled && BbSettings::Get().elden_ring &&
+        !upscaler->Enabled() && !scene_targets->Reduced() &&
+        !FrameCapture::Active() && !g_gpu_checkpoints;
+    const bool bind = scheduler.ShouldBindGuestGraphics(handle, use_memo);
+    if (!bind && BbStats::enabled) {
+        BbStats::elden_graphics_binds_skipped.fetch_add(1, std::memory_order_relaxed);
+    }
+    return bind;
+}
+
 void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                             bool is_indexed, u32 index_offset) {
     if (DrawPipe::OnStageB()) {
@@ -2088,6 +2178,13 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     motion_geometry = 0;
 
     PrepareRenderState(pipeline);
+    if (TryElideEldenDepthTestDraw(pipeline)) {
+        bind_prepared = nullptr;
+        ResetBindings(false);
+        DebugState.IncDrawCall();
+        scheduler.KickRecording();
+        return;
+    }
     if (upscaler->Enabled() && std::popcount(pipeline->GetGraphicsKey().mrt_mask) == 1) {
         const auto& viewport = Regs().viewports[0];
         upscaler->OnDraw(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
@@ -2526,11 +2623,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const auto* draw_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     const bool no_fragments = no_fragments_ps && draw_ps && u32(draw_ps->pgm_hash) == no_fragments_ps;
     const bool no_draw = no_draw_ps && draw_ps && u32(draw_ps->pgm_hash) == no_draw_ps;
+    const bool bind_graphics = ShouldBindEldenGraphics(handle);
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         if (checkpoint) {
             cmdbuf.setCheckpointNV(checkpoint);
         }
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+        if (bind_graphics) {
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+        }
         if (no_fragments) {
             const vk::Rect2D empty{};
             cmdbuf.setScissorWithCount(1, &empty);
@@ -2704,11 +2804,14 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
                                     ps ? ps->pgm_hash : 0, max_count, stride,
                                     count_address != 0, indirect.args);
     }
+    const bool bind_graphics = ShouldBindEldenGraphics(handle);
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         if (checkpoint) {
             cmdbuf.setCheckpointNV(checkpoint);
         }
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+        if (bind_graphics) {
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+        }
         if (is_indexed) {
             if (counts) {
                 cmdbuf.drawIndexedIndirectCount(args, args_offset, counts, counts_offset, max_count,
