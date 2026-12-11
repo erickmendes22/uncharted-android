@@ -973,7 +973,7 @@ std::tuple<vk::ShaderModule, bool, bool> PipelineCache::CompileModule(
     }
 
     if (!is_patched && !Shader::Backend::SPIRV::IsForcedShader(info.pgm_hash)) {
-        RememberStartupWords(module, info.pgm_hash, spv);
+        RememberStartupWords(module, info.hw_stage, spv);
     }
     if (!Shader::Backend::SPIRV::IsForcedShader(info.pgm_hash)) {
         RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
@@ -1136,9 +1136,10 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     return std::make_tuple(&program->info, module, selected.fetch_shader_data, perm_hash);
 }
 
-void PipelineCache::RememberStartupWords(vk::ShaderModule module, u64 hash, std::span<const u32> words) {
-    if (hash != Shader::EldenStartupCompute || !BbSettings::Get().elden_ring ||
-        instance.GetDriverID() != vk::DriverId::eQualcommProprietary) return;
+void PipelineCache::RememberStartupWords(vk::ShaderModule module, Shader::HwStage stage,
+                                         std::span<const u32> words) {
+    if (stage != Shader::HwStage::Compute || !BbSettings::Get().elden_ring ||
+        instance.GetDriverID() != vk::DriverId::eQualcommProprietary || words.empty()) return;
     startup_modules.insert_or_assign(module, std::vector<u32>(words.begin(),words.end()));
 }
 

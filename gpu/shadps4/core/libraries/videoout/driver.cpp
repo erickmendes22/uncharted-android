@@ -735,12 +735,26 @@ void VideoOutDriver::Flip(const Request& req) {
             for (unsigned i=0;i<std::size(prev_depth_blockers);++i)
                 std::printf(" %s=%.1f",depth_blocker_names[i],per_frame(BbStats::elden_depth_blockers[i],prev_depth_blockers[i]));
             std::printf("\n");
-            static u64 prev_texture_sets[4]{};
-            std::printf("Elden exact texture sets/frame: hits %.1f misses %.1f (generation %.1f), image bindings reused %.1f\n",
-                per_frame(BbStats::elden_texture_set_hits,prev_texture_sets[0]),
-                per_frame(BbStats::elden_texture_set_misses,prev_texture_sets[1]),
-                per_frame(BbStats::elden_texture_set_generation_misses,prev_texture_sets[2]),
-                per_frame(BbStats::elden_texture_set_images,prev_texture_sets[3]));
+            static u64 prev_texture_sets[7]{},prev_set_samples[2]{},prev_set_ns[2]{};
+            double set_us[2]{};
+            u64 set_samples[2]{};
+            for(unsigned i=0;i<2;++i) {
+                const auto n=BbStats::elden_texture_set_sample_count[i].load(std::memory_order_relaxed);
+                const auto ns=BbStats::elden_texture_set_sample_ns[i].load(std::memory_order_relaxed);
+                set_samples[i]=n-prev_set_samples[i];
+                if(set_samples[i])set_us[i]=double(ns-prev_set_ns[i])/set_samples[i]/1000.0;
+                prev_set_samples[i]=n;prev_set_ns[i]=ns;
+            }
+            const auto set_hits=per_frame(BbStats::elden_texture_set_hits,prev_texture_sets[0]);
+            const auto set_misses=per_frame(BbStats::elden_texture_set_misses,prev_texture_sets[1]);
+            const auto generation_misses=per_frame(BbStats::elden_texture_set_generation_misses,prev_texture_sets[2]);
+            const auto reused=per_frame(BbStats::elden_texture_set_images,prev_texture_sets[3]);
+            const auto regional_checks=per_frame(BbStats::elden_texture_set_regional_checks,prev_texture_sets[4]);
+            const auto regional_hits=per_frame(BbStats::elden_texture_set_regional_hits,prev_texture_sets[5]);
+            const auto regional_ms=per_frame(BbStats::t_elden_texture_set_regional,prev_texture_sets[6])/1e6;
+            std::printf("Elden exact texture sets/frame: hits %.1f misses %.1f (generation %.1f), image bindings reused %.1f; regional %.1f/%.1f rescued, %.3f ms/frame; hit/miss %.3f/%.3f us (%llu/%llu samples)\n",
+                set_hits,set_misses,generation_misses,reused,regional_hits,regional_checks,regional_ms,
+                set_us[1],set_us[0],(unsigned long long)set_samples[1],(unsigned long long)set_samples[0]);
             std::printf("Elden sampled fault pages (1/8; collisions %llu):",
                 static_cast<unsigned long long>(BbStats::fault_samples_dropped.exchange(0)));
             for(auto [n,page]:top_faults) if(n)

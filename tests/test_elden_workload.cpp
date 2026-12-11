@@ -65,5 +65,58 @@ int main(){
     static_assert(Classify("pass 1024x576 [R8G8B8A8Srgb ] depth -")==GpuLoad::Color);
     static_assert(Classify("dispatch cs 0001")==GpuLoad::Compute);
     static_assert(Classify("(between submissions: GPU idle)")==GpuLoad::Gap);
+    // Production epoch predicate used by the exact texture-set fallback.
+    // Replay the warm-cache log's ~1200 recurring sets/frame and ~350 global
+    // invalidations, with independent synthetic address/registration patterns.
+    ImageEpochs sets;
+    constexpr std::uint64_t pool=0x1000000000ull;
+    constexpr unsigned set_count=1200,image_count=6000,frames_count=200;
+    struct Set {std::array<unsigned,4> ids{};std::uint64_t global{},regional{};};
+    std::vector<Set> entries(set_count);
+    std::vector<std::uint64_t> changed(image_count,0);
+    std::uint64_t epoch=0,global_miss=0,regional_miss=0,oracle_miss=0,checks=0;
+    for(auto& entry:entries)for(auto& id:entry.ids)id=rng()%image_count;
+    const auto start=std::chrono::steady_clock::now();
+    for(unsigned frame=0;frame<frames_count;++frame) {
+        for(unsigned i=0;i<set_count;++i) {
+            if(i%300==0) {
+                const auto id=rng()%image_count;
+                sets.Change(pool+std::uint64_t(id)*0x100000,0x40000,++epoch);
+                changed[id]=epoch;
+            }
+            auto& entry=entries[i];
+            const bool old=entry.global==epoch;
+            if(!old)++global_miss;
+            entry.global=epoch;
+            bool hit=entry.regional==epoch;
+            bool oracle=true;
+            for(auto id:entry.ids)if(changed[id]>entry.regional)oracle=false;
+            if(!hit) {
+                ++checks;
+                hit=true;
+                for(auto id:entry.ids)hit &= sets.UnchangedSince(
+                    pool+std::uint64_t(id)*0x100000,0x40000,entry.regional,epoch);
+            }
+            assert(!hit || oracle);
+            regional_miss+=!hit;oracle_miss+=!oracle;
+            entry.regional=epoch;
+        }
+    }
+    const auto check_ms=std::chrono::duration<double,std::milli>(
+        std::chrono::steady_clock::now()-start).count();
+    assert(regional_miss<global_miss && regional_miss>=oracle_miss);
+    assert(!sets.UnchangedSince(pool,4096,UINT64_MAX,epoch));
+    assert(!sets.UnchangedSince(pool,0,epoch,epoch));
+    assert(!sets.UnchangedSince(pool,4096,epoch+1,epoch));
+    const auto recorded=epoch;
+    sets.Change(pool+0x100000,4096,++epoch);
+    assert(!sets.UnchangedSince(pool+0xff000,8192,recorded,epoch));
+    assert(!sets.UnchangedSince(pool,1ull<<25,recorded,epoch));
+    sets.Change(pool,1ull<<34,++epoch);
+    assert(!sets.UnchangedSince(pool,4096,recorded,epoch));
+    std::printf("PASS: texture-set epoch replay %u frames, %llu checks; global misses %llu -> regional %llu, exact oracle %llu; %llu avoided, replay %.3f ms (host, not Adreno)\n",
+        frames_count,(unsigned long long)checks,(unsigned long long)global_miss,
+        (unsigned long long)regional_miss,(unsigned long long)oracle_miss,
+        (unsigned long long)(global_miss-regional_miss),check_ms);
     std::puts("PASS: overlapping/cross-region registrations, hash collisions, wide invalidation, GPU-owned pages and workload classification");
 }
