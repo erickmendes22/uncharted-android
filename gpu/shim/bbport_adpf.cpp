@@ -148,7 +148,9 @@ std::vector<BbAndroidCpu::Core> ReadCores(const cpu_set_t& allowed) {
 bool ReserveRenderCores() {
     static const bool enabled = [] {
         const char* value = std::getenv("BB_SPIDER_RESERVE_PRIMES");
-        return !value || value[0] == '1';
+        // Leave the command thread free to use both primes during the default trial.
+        // The exclusive reservation transferred recorder queue time to GPU command.
+        return value && value[0] == '1';
     }();
     return enabled;
 }
