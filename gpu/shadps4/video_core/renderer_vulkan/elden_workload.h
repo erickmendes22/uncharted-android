@@ -27,6 +27,14 @@ struct ImageEpochs {
         for(auto page=first;page<=last;++page) epoch=std::max(epoch,epochs[page%Limit]);
         return epoch;
     }
+    // A set recorded at a global epoch remains valid only if every constituent
+    // range has not changed since then. Wide or invalid ranges use the global
+    // epoch; an invalidated sentinel or a future epoch can never become a hit.
+    constexpr bool UnchangedSince(std::uint64_t address,std::uint64_t size,
+                                  std::uint64_t recorded,std::uint64_t global) const {
+        return recorded!=UINT64_MAX && recorded<=global && Valid(address,size) &&
+               Get(address,size,global)<=recorded;
+    }
 };
 // Caller holds the buffer region lock. Only buffer-watched, CPU-owned pages
 // are eligible; GPU pages and existing writable pages are left untouched.

@@ -311,7 +311,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
 
     sel.infos[stage] = &it_pgm.value()->info;
     sel.modules[stage] = module;
-    RememberStartupWords(module, sel.infos[stage]->pgm_hash, spv);
+    RememberStartupWords(module, sel.infos[stage]->hw_stage, spv);
 
     return true;
 }

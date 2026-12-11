@@ -122,7 +122,7 @@ inline CleanupResult CleanModule(std::span<const std::uint32_t> input, CleanupOp
     // The old emitter declared these even for unused arithmetic types/images.
     // Try all only after DCE, and retain any still required by the module.
     // 49 (StorageImageExtendedFormats) and float-control modes are not candidates.
-    constexpr std::array<std::uint32_t,8> candidates{11,22,39,43,44,50,4448,4433};
+    constexpr std::array<std::uint32_t,10> candidates{11,22,39,43,44,50,4448,4433,55,56};
     report=false;
     bool changed=true;
     while(changed) {

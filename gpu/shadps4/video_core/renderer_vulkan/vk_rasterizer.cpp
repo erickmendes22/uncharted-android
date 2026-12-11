@@ -4406,6 +4406,23 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                               Shader::Backend::Bindings& binding, u32& write_index,
                               bool& barrier, bool on_helper) {
     BbStats::Timer binding_timer{BbStats::t_bind_textures};
+    // Reuse the existing timer start; sample only one in 64 eligible calls.
+    // Measure the complete binding path, including layout transitions and writes.
+    struct SetTiming {
+        bool sample;
+        int outcome=-1; // 0 = memo miss, 1 = memo hit
+        std::chrono::steady_clock::time_point start;
+        ~SetTiming() {
+            if(!sample || outcome<0)return;
+            const auto ns=std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now()-start).count();
+            BbStats::elden_texture_set_sample_count[outcome].fetch_add(1,std::memory_order_relaxed);
+            BbStats::elden_texture_set_sample_ns[outcome].fetch_add(ns,std::memory_order_relaxed);
+        }
+    };
+    static thread_local u32 set_sample_sequence=0;
+    SetTiming set_timing{BbSettings::Get().elden_ring && BbStats::Enabled() &&
+                         (++set_sample_sequence&63)==0,-1,binding_timer.start};
     // Elden deliberately resolves every T# binding. Its decoded descriptor
     // cache remains active; the separate image-identity memo has no consumers.
     const bool identity_memo_enabled = !BbSettings::Get().elden_ring;
@@ -4510,7 +4527,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         }
     }
     TextureSet* set_slot = nullptr;
-    if (!on_helper && BindTexturesFromSet(stage, prepared, first_image_idx, barrier, set_slot)) {
+    const bool set_hit=!on_helper && BindTexturesFromSet(stage,prepared,first_image_idx,barrier,set_slot);
+    set_timing.outcome=set_hit?1:set_slot?0:-1;
+    if (set_hit) {
         // Descriptor writes: one per image (no mip arrays in a memoized set).
         for (u32 i = 0; i < stage.images.size(); ++i) {
             auto& set_write = set_writes[write_index++];
@@ -5011,15 +5030,26 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
     key |= 1; // 0 marks an empty slot
     auto& set = texture_sets[key % texture_sets.size()];
     slot = &set;
-    const u64 generation = texture_cache.RegistryGeneration();
-    const bool match = set.key == key && set.stage == &stage && set.count == count &&
-                       set.generation == generation &&
-                       set.scene_generation == scene_targets->Generation() &&
-                       std::equal(set.hashes.begin(), set.hashes.begin() + count,
-                                  prepared->image_hashes) &&
-                       (!elden || (set.exact_sharps &&
-                        std::memcmp(set.exact_sharps->data(), prepared->image_sharps,
-                                    count * sizeof(AmdGpu::Image)) == 0));
+    u64 generation = texture_cache.RegistryGeneration();
+    const bool key_match = set.key == key && set.stage == &stage && set.count == count &&
+                           set.scene_generation == scene_targets->Generation() &&
+                           std::equal(set.hashes.begin(), set.hashes.begin() + count,
+                                      prepared->image_hashes) &&
+                           (!elden || (set.exact_sharps &&
+                            std::memcmp(set.exact_sharps->data(), prepared->image_sharps,
+                                        count * sizeof(AmdGpu::Image)) == 0));
+    bool regional=false;
+    static const bool regional_sets=[] {
+        const char* env=std::getenv("BB_ELDEN_TEXTURE_SET_REGIONAL");
+        return !env || env[0]!='0';
+    }();
+    if(elden && regional_sets && key_match && set.generation!=generation && set.generation!=~0ull) {
+        if(BbStats::Enabled())BbStats::elden_texture_set_regional_checks.fetch_add(1,std::memory_order_relaxed);
+        BbStats::Timer regional_timer{BbStats::t_elden_texture_set_regional};
+        regional=texture_cache.ValidateExactTextureSetEpochs(
+            std::span<const TextureSetEntry>{set.entries.data(),count},set.generation,generation);
+    }
+    const bool match=key_match && (set.generation==generation || regional);
     if (!match) {
         ++texture_set_why[set.key != key ? 0 : set.generation != generation ? 1 : 3];
         ++texture_set_misses;
@@ -5062,8 +5092,19 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
             return false;
         }
     }
+    // The same checks as the old fast path have now passed. A registry change
+    // during the regional verification cannot be promoted to a fresh epoch.
+    if(regional && texture_cache.RegistryGeneration()!=generation) {
+        ++texture_set_misses;
+        ++texture_set_why[1];
+        if(BbStats::Enabled())BbStats::elden_texture_set_misses.fetch_add(1,std::memory_order_relaxed);
+        set.generation=~0ull;
+        return false;
+    }
+    if(regional)set.generation=generation;
     ++texture_set_hits;
     if (elden && BbStats::Enabled()) {
+        if(regional)BbStats::elden_texture_set_regional_hits.fetch_add(1,std::memory_order_relaxed);
         BbStats::elden_texture_set_hits.fetch_add(1, std::memory_order_relaxed);
         BbStats::elden_texture_set_images.fetch_add(count, std::memory_order_relaxed);
     }

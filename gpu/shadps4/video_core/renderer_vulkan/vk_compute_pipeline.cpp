@@ -129,8 +129,20 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
                     info->pgm_hash, compute_key.value, vk::to_string(result));
     }
     if (result == vk::Result::eErrorUnknown && !startup_words.empty() &&
-        info->pgm_hash == Shader::EldenStartupCompute &&
         instance.GetDriverID() == vk::DriverId::eQualcommProprietary) {
+        // Recover any original Elden compute, not only the first failing hash.
+        // Original compilation remains the fast path.
+        std::printf("Elden compute recovery: shader=%08x pipeline=%llx words=%zu preload=%u buffers=%zu images=%zu\n",
+                    u32(info->pgm_hash), (unsigned long long)compute_key.value, startup_words.size(),
+                    unsigned(preloading), info->buffers.size(), info->images.size());
+        if (!preloading) {
+            for (const auto& desc : info->images) {
+                const auto sharp=desc.GetSharp(*info);
+                std::printf("Elden compute resource: shader=%08x data=%u number=%u written=%u atomic=%u table=%u\n",
+                            u32(info->pgm_hash), unsigned(sharp.GetDataFmt()), unsigned(sharp.GetNumberFmt()),
+                            unsigned(desc.is_written), unsigned(desc.is_atomic), unsigned(desc.table_count));
+            }
+        }
         // Retry an actually different, validated module rather than just a
         // different layout around the same failing compiler input.
         vk::UniqueShaderModule cleaned_module;
@@ -207,8 +219,11 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
             static std::atomic<bool> captured{false};
             if (!captured.exchange(true,std::memory_order_relaxed)) {
                 const auto encoded=Shader::EldenStartup::EncodeFailureModule(startup_words);
-                std::printf("Elden startup SPV capture: words=%zu base64_chars=%zu buffers=%zu images=%zu\n",
-                            startup_words.size(),encoded.size(),info->buffers.size(),info->images.size());
+                std::printf("Elden startup SPV capture: words=%zu base64_chars=%zu buffers=%zu images=%zu shader=%08x pipeline=%llx\n",
+                            startup_words.size(),encoded.size(),info->buffers.size(),info->images.size(),
+                            u32(info->pgm_hash),(unsigned long long)compute_key.value);
+                if(encoded.empty())
+                    std::printf("Elden compute capture omitted: module exceeds bounded capture or invalid header\n");
                 if (!encoded.empty()) {
                     constexpr size_t chunk=384;
                     const auto parts=(encoded.size()+chunk-1)/chunk;

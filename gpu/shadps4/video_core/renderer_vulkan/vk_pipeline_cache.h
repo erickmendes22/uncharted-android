@@ -176,7 +176,7 @@ private:
     bool RefreshGraphicsStages(PipelineSelection& sel);
     bool RefreshComputeKey();
 
-    void RememberStartupWords(vk::ShaderModule module, u64 hash, std::span<const u32> words);
+    void RememberStartupWords(vk::ShaderModule module, Shader::HwStage stage, std::span<const u32> words);
     std::span<const u32> StartupWords(vk::ShaderModule module) const;
     void DumpShader(std::span<const u32> code, u64 hash, Shader::HwStage stage, size_t perm_idx,
                     std::string_view ext);
@@ -202,7 +202,7 @@ private:
     vk::UniquePipelineCache pipeline_cache;
     vk::UniquePipelineLayout pipeline_layout;
     Shader::Profile profile{};
-    // Only the single targeted compute shader on Qualcomm, including warm cache.
+    // Original translated compute modules, only Elden on Qualcomm (including warm cache).
     std::unordered_map<vk::ShaderModule, std::vector<u32>> startup_modules;
     Shader::Pools pools;
     tsl::robin_map<size_t, std::unique_ptr<Program>> program_cache;

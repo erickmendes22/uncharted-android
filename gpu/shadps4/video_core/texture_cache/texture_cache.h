@@ -99,6 +99,29 @@ public:
         return registry_generation.load(std::memory_order_acquire);
     }
 
+    // Called only for an exact, non-depth sampled-color set with unchanged raw
+    // descriptors, previously resolved during one stable registry generation.
+    // Validate all its live IDs and regional epochs under the same mutex used
+    // by FindImage, RegisterImage and UnregisterImage. No contents are cached.
+    // A recycled ID is rejected by the registration epoch of its new range.
+    template<class Entry>
+    [[nodiscard]] bool ValidateExactTextureSetEpochs(std::span<const Entry> entries,
+                                                     u64 recorded,u64& current) {
+        std::scoped_lock lock{mutex};
+        current=RegistryGeneration();
+        if(recorded==~0ull || recorded>current || entries.empty())return false;
+        for(const auto& entry:entries) {
+            if(!entry.id || !slot_images.is_allocated(entry.id))return false;
+            const auto& image=slot_images[entry.id];
+            if(image.backing!=entry.backing ||
+               False(image.flags & ImageFlagBits::Registered) ||
+               True(image.flags & ImageFlagBits::Picked) ||
+               !image_epochs.UnchangedSince(image.info.guest_address,image.info.guest_size,
+                                           recorded,current))return false;
+        }
+        return true;
+    }
+
     /// bbport: FindImage's access tick for an image found by a memoized lookup. The LRU touch
     /// FindImage also does happens in UpdateImage (FindTexture), which every binding reaches.
     void MarkFound(ImageId image_id) {

@@ -155,6 +155,10 @@ enum class DepthDrawBlocker : unsigned { FragmentOrTarget, RedirectOrDebug, Atta
 inline std::array<std::atomic<std::uint64_t>, static_cast<unsigned>(DepthDrawBlocker::Count)> elden_depth_blockers{};
 inline std::atomic<std::uint64_t> elden_texture_set_hits{0}, elden_texture_set_misses{0},
     elden_texture_set_generation_misses{0}, elden_texture_set_images{0};
+inline std::atomic<std::uint64_t> elden_texture_set_regional_checks{0},
+    elden_texture_set_regional_hits{0}, t_elden_texture_set_regional{0};
+inline std::array<std::atomic<std::uint64_t>,2> elden_texture_set_sample_count{},
+    elden_texture_set_sample_ns{};
 inline std::atomic<std::uint64_t> find_image_target_hits{0}, find_image_target_misses{0};
 inline std::atomic<std::uint64_t> find_image_alias_hits{0}, find_image_target_alias_hits{0};
 inline std::atomic<std::uint64_t> find_image_extended_hits{0},
