@@ -335,12 +335,21 @@ private:
     }
 };
 
-// GCC 13's inlined optional::emplace/reset path can diagnose the inactive
-// vector union member as maybe-uninitialized after several scoped resets.
-// Keep this construction out of the caller's optimizer; do not suppress
-// warnings or weaken the stale-stage oracle.
 [[gnu::noinline]] void PopulateFetchShader(Vulkan::PipelineSelection& selection) {
-    selection.fetch_shader.emplace();
+    selection.fetch_shader.emplace().attributes.emplace_back();
+}
+
+// The production cache holds the selection outside the preload attempt.
+// Keeping this boundary also avoids GCC's false positive on the inactive
+// fetch-shader payload when several scoped resets are inlined into the fixture.
+template <bool Fixed, typename Attempt>
+[[gnu::noinline]] void RunPreloadAttempt(Vulkan::PipelineSelection& selection, Attempt attempt) {
+    if constexpr (Fixed) {
+        Vulkan::ScopedPreloadSelection scope{selection};
+        attempt(selection);
+    } else {
+        attempt(selection);
+    }
 }
 
 template <bool Fixed>
@@ -353,46 +362,48 @@ float Sequence(Driver& driver) {
     fragment.sw_stage = Shader::SwStage::Fragment;
     compute.hw_stage = Shader::HwStage::Compute;
     compute.sw_stage = Shader::SwStage::Compute;
-    const auto clean_after_success = [&] {
+    const auto clean_after_success = [](Vulkan::PipelineSelection& current) {
         if constexpr (!Fixed) {
-            selection.infos.fill(nullptr); selection.modules.fill(nullptr);
-            selection.fetch_shader.reset();
+            current.infos.fill(nullptr); current.modules.fill(nullptr);
+            current.fetch_shader.reset();
         }
     };
     // Valid warm entries, then an entry that resolves FS but fails on a later stage.
     for (int warm = 0; warm < 2; ++warm) {
-        std::optional<Vulkan::ScopedPreloadSelection<Vulkan::PipelineSelection>> scope;
-        if constexpr (Fixed) scope.emplace(selection);
-        selection.infos[FragmentIndex] = &fragment; selection.modules[FragmentIndex] = driver.shaders[1];
-        selection.infos[VertexIndex] = &vertex; selection.modules[VertexIndex] = driver.shaders[0];
-        Check(std::fabs(driver.Draw(selection) - .25f) < .00001f, "valid warm graphics output");
-        clean_after_success();
+        RunPreloadAttempt<Fixed>(selection, [&](auto& current) {
+            current.infos[FragmentIndex] = &fragment;
+            current.modules[FragmentIndex] = driver.shaders[1];
+            current.infos[VertexIndex] = &vertex;
+            current.modules[VertexIndex] = driver.shaders[0];
+            Check(std::fabs(driver.Draw(current) - .25f) < .00001f, "valid warm graphics output");
+            clean_after_success(current);
+        });
     }
-    {
-        std::optional<Vulkan::ScopedPreloadSelection<Vulkan::PipelineSelection>> scope;
-        if constexpr (Fixed) scope.emplace(selection);
-        selection.infos[FragmentIndex] = &fragment; selection.modules[FragmentIndex] = driver.shaders[1];
-        PopulateFetchShader(selection);
-        // A later metadata/binary lookup fails: legacy returned without cleanup.
-    }
+    RunPreloadAttempt<Fixed>(selection, [&](auto& current) {
+        current.infos[FragmentIndex] = &fragment;
+        current.modules[FragmentIndex] = driver.shaders[1];
+        PopulateFetchShader(current);
+        // A later metadata/binary lookup fails and skips the legacy cleanup.
+    });
     float depth = 0;
-    {
-        std::optional<Vulkan::ScopedPreloadSelection<Vulkan::PipelineSelection>> scope;
-        if constexpr (Fixed) scope.emplace(selection);
+    RunPreloadAttempt<Fixed>(selection, [&](auto& current) {
         // This key has no FS hash, exactly the skipped-slot condition in preload.
-        selection.infos[VertexIndex] = &vertex; selection.modules[VertexIndex] = driver.shaders[0];
-        if constexpr (Fixed) Check(!selection.modules[FragmentIndex] && !selection.infos[FragmentIndex] && !selection.fetch_shader,
-                                  "partial preload cannot leak into depth-only selection");
-        depth = driver.Draw(selection);
-        clean_after_success();
-    }
-    {
-        std::optional<Vulkan::ScopedPreloadSelection<Vulkan::PipelineSelection>> scope;
-        if constexpr (Fixed) scope.emplace(selection);
-        selection.infos[ComputeIndex] = &compute; selection.modules[ComputeIndex] = driver.shaders[2];
-        Check(driver.Dispatch(selection) == 0x4291a55au, "compute SSBO output after graphics/failure/depth");
-        clean_after_success();
-    }
+        current.infos[VertexIndex] = &vertex;
+        current.modules[VertexIndex] = driver.shaders[0];
+        if constexpr (Fixed) {
+            Check(!current.modules[FragmentIndex] && !current.infos[FragmentIndex] &&
+                      !current.fetch_shader,
+                  "partial preload cannot leak into depth-only selection");
+        }
+        depth = driver.Draw(current);
+        clean_after_success(current);
+    });
+    RunPreloadAttempt<Fixed>(selection, [&](auto& current) {
+        current.infos[ComputeIndex] = &compute;
+        current.modules[ComputeIndex] = driver.shaders[2];
+        Check(driver.Dispatch(current) == 0x4291a55au, "compute SSBO output after graphics/failure/depth");
+        clean_after_success(current);
+    });
     for (size_t i = 0; i < selection.modules.size(); ++i)
         Check(!selection.modules[i] && !selection.infos[i], "no stages outlive their preload attempt");
     Check(!selection.fetch_shader, "fetch shader reset");
