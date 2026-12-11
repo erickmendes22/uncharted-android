@@ -93,6 +93,8 @@ struct PipelineSelection {
     std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
     GraphicsPipelineKey graphics_key{};
     bool motion = false;
+    bool allow_coarse_fragment_rate = false;
+    bool elden_coarse_fragment = false;
     DrawIndirectParams draw_indirect_params{};
     struct PrepWorker* worker{}; ///< set: read-only selection for a draw-preparation worker
 };
@@ -177,9 +179,9 @@ private:
                     std::string_view ext);
     std::optional<std::vector<u32>> GetShaderPatch(u64 hash, Shader::HwStage stage, size_t perm_idx,
                                                    std::string_view ext);
-    vk::ShaderModule CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
-                                   const std::span<const u32>& code, size_t perm_idx,
-                                   Shader::Backend::Bindings& binding);
+    std::pair<vk::ShaderModule, bool> CompileModule(
+        Shader::Info& info, Shader::RuntimeInfo& runtime_info, const std::span<const u32>& code,
+        size_t perm_idx, Shader::Backend::Bindings& binding);
     const Shader::RuntimeInfo& BuildRuntimeInfo(PipelineSelection& sel, Shader::HwStage stage,
                                                 Shader::SwStage l_stage);
     bool compute_direct = false; // g2-arm64: BB_CS_SPLIT

@@ -125,6 +125,39 @@ Packed Pack(std::span<const vk::WriteDescriptorSet> source, Allocate&& allocate)
     return result;
 }
 
+// Scalar layouts reuse the Vulkan descriptor types and binding numbers stored
+// by the update template. Only the current resources travel through the queue.
+inline constexpr size_t TemplateStride =
+    std::max(sizeof(vk::DescriptorBufferInfo), sizeof(vk::DescriptorImageInfo));
+
+template <class Allocate>
+const void* PackTemplate(std::span<const vk::WriteDescriptorSet> writes,
+                         std::span<const vk::DescriptorType> types, Allocate&& allocate) {
+    if (writes.empty() || writes.size() != types.size()) {
+        return nullptr;
+    }
+    for (size_t i = 0; i < writes.size(); ++i) {
+        const auto& write = writes[i];
+        if (write.pNext || write.dstBinding != i || write.dstArrayElement ||
+            write.descriptorCount != 1 || write.descriptorType != types[i] ||
+            (types[i] == vk::DescriptorType::eStorageBuffer ? !write.pBufferInfo
+                                                          : !write.pImageInfo)) {
+            return nullptr;
+        }
+    }
+    auto* out = static_cast<std::byte*>(allocate(TemplateStride * writes.size(), Alignment));
+    for (size_t i = 0; i < writes.size(); ++i) {
+        if (types[i] == vk::DescriptorType::eStorageBuffer) {
+            std::memcpy(out + i * TemplateStride, writes[i].pBufferInfo,
+                        sizeof(vk::DescriptorBufferInfo));
+        } else {
+            std::memcpy(out + i * TemplateStride, writes[i].pImageInfo,
+                        sizeof(vk::DescriptorImageInfo));
+        }
+    }
+    return out;
+}
+
 // Existing path, also retained as the differential test baseline. pNext chains
 // are unchanged: this optimization does not introduce new extension payloads.
 template <class Recorder>

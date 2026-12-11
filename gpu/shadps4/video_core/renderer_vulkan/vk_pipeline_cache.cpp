@@ -16,6 +16,7 @@
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
+#include "shader_recompiler/elden_fragment_rate.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/recompiler.h"
 #include "shader_recompiler/runtime_info.h"
@@ -191,6 +192,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
                 ? regs.aa_config.NumSamples()
                 : 1;
         info.hw.fs.z_export_format = regs.z_export_format;
+        info.hw.fs.allow_coarse_fragment_rate = sel.allow_coarse_fragment_rate;
         info.hw.fs.motion_vectors = sel.motion;
         u8 stencil_ref_export_enable = regs.depth_shader_control.stencil_op_val_export_enable |
                                        regs.depth_shader_control.stencil_test_val_export_enable;
@@ -450,6 +452,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         CompileTimer timer;
 
         GraphicsPipeline::SerializationSupport sdata{};
+        sdata.uses_elden_vrs = sel.elden_coarse_fragment;
         it.value() = std::make_unique<GraphicsPipeline>(
             instance, scheduler, desc_heap, profile, sel.graphics_key, *pipeline_cache, sel.infos,
             sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, false);
@@ -576,6 +579,12 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
                           regs.stage_enable.raw == AmdGpu::ShaderStageEnable::VgtStages::Vs;
     }
     sel.motion = false;
+    sel.elden_coarse_fragment = false;
+    bool allow_coarse = instance.IsEldenVrsEnabled() && instance.GetLimits().standardSampleLocations &&
+        !EmulatorSettings.IsPatchShaders() && key.depth_samples == 1 &&
+        key.logic_op == AmdGpu::ColorControl::LogicOp::Copy &&
+        key.z_format == AmdGpu::DepthBuffer::ZFormat::Z32Float &&
+        key.stencil_format == AmdGpu::DepthBuffer::StencilFormat::Stencil8;
 
     // First pass to fill render target information needed by shader recompiler
     for (s32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS && !skip_cb_binding; ++cb) {
@@ -594,6 +603,8 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
         color_buffer.swizzle = col_buf.Swizzle();
 
         const auto& bc = regs.blend_control[cb];
+        allow_coarse = allow_coarse && col_buf.NumSamples() == 1 &&
+                       (!bc.enable || col_buf.info.blend_bypass);
         color_buffer.blend_self_scale =
             bc.enable && !col_buf.info.blend_bypass &&
             (bc.color_func == AmdGpu::BlendControl::BlendFunc::Min ||
@@ -601,6 +612,17 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
             bc.color_src_factor == AmdGpu::BlendControl::BlendFactor::SrcColor &&
             bc.color_dst_factor == AmdGpu::BlendControl::BlendFactor::DstColor;
     }
+
+    using AmdGpu::DataFormat;
+    using AmdGpu::NumberFormat;
+    const auto& colors = key.color_buffers;
+    sel.allow_coarse_fragment_rate = allow_coarse &&
+        colors[0].data_format == DataFormat::Format2_10_10_10 &&
+        colors[0].num_format == NumberFormat::Unorm &&
+        colors[1].data_format == DataFormat::Format8_8_8_8 &&
+        colors[1].num_format == NumberFormat::Unorm &&
+        colors[2].data_format == DataFormat::Format8_8_8_8 &&
+        colors[2].num_format == NumberFormat::Srgb;
 
     // Compile and bind shader stages
     if (!RefreshGraphicsStages(sel)) {
@@ -846,9 +868,9 @@ bool PipelineCache::RefreshComputeKey() {
     return true;
 }
 
-vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
-                                              const std::span<const u32>& code, size_t perm_idx,
-                                              Shader::Backend::Bindings& binding) {
+std::pair<vk::ShaderModule, bool> PipelineCache::CompileModule(
+    Shader::Info& info, Shader::RuntimeInfo& runtime_info, const std::span<const u32>& code,
+    size_t perm_idx, Shader::Backend::Bindings& binding) {
     LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
              perm_idx != 0 ? "(permutation)" : "");
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
@@ -879,7 +901,9 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
         DebugState.CollectShader(name, info.sw_stage, module, spv, code,
                                  patch ? *patch : std::span<const u32>{}, is_patched);
     }
-    return module;
+    const bool coarse = info.hw_stage == HwStage::Fragment && !is_patched &&
+                        Shader::AllowsEldenCoarseShading(info, runtime_info.hw.fs);
+    return {module, coarse};
 }
 
 PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage hw_stage,
@@ -931,9 +955,13 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     if (it_pgm == program_cache.end()) {
         auto new_program = std::make_unique<Program>(hw_stage, sw_stage, params);
         auto start = binding;
-        const auto module =
+        const auto [module, coarse] =
             CompileModule(new_program->info, runtime_info, params.code, 0, binding);
         auto spec = Shader::StageSpecialization(new_program->info, runtime_info, profile, start);
+        spec.elden_coarse_fragment = coarse;
+        if (hw_stage == HwStage::Fragment) {
+            sel.elden_coarse_fragment = coarse;
+        }
         const auto perm_hash = HashCombine(params.hash, 0);
 
         RegisterShaderMeta(new_program->info, spec.fetch_shader_data, spec, perm_hash, 0);
@@ -975,7 +1003,9 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     }
     if (it == program->modules.end()) {
         auto new_info = Shader::Info(hw_stage, sw_stage, params);
-        module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
+        const auto [compiled, coarse] = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
+        module = compiled;
+        spec.elden_coarse_fragment = coarse;
 
         RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
         std::unique_lock lk{programs_mutex};
@@ -986,8 +1016,11 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         perm_idx = std::distance(program->modules.begin(), it);
         perm_hash = HashCombine(params.hash, perm_idx);
     }
-    return std::make_tuple(&program->info, module,
-                           program->modules[perm_idx].spec.fetch_shader_data, perm_hash);
+    const auto& selected = program->modules[perm_idx].spec;
+    if (hw_stage == HwStage::Fragment) {
+        sel.elden_coarse_fragment = selected.elden_coarse_fragment;
+    }
+    return std::make_tuple(&program->info, module, selected.fetch_shader_data, perm_hash);
 }
 
 std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule module,

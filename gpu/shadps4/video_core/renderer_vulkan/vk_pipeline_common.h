@@ -85,6 +85,7 @@ public:
 
 protected:
     [[nodiscard]] std::string GetDebugString() const;
+    void CreatePushTemplate(std::span<const vk::DescriptorSetLayoutBinding> bindings);
 
     const Instance& instance;
     Scheduler& scheduler;
@@ -93,6 +94,8 @@ protected:
     vk::UniquePipeline pipeline;
     vk::UniquePipelineLayout pipeline_layout;
     vk::UniqueDescriptorSetLayout desc_layout;
+    vk::UniqueDescriptorUpdateTemplate push_template;
+    std::vector<vk::DescriptorType> push_template_types;
     std::array<const Shader::Info*, Shader::MaxStageTypes> stages{};
     bool uses_push_descriptors{};
     bool is_compute;

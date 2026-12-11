@@ -202,6 +202,7 @@ void GraphicsPipeline::SerializationSupport::Serialize(Serialization::Archive& a
     sdata.Write(&vertex_bindings, sizeof(vertex_bindings));
     sdata.Write(&divisors, sizeof(divisors));
     sdata.Write(multisampling);
+    sdata.Write(uses_elden_vrs);
     sdata.Write(tcs);
     sdata.Write(tes);
 }
@@ -213,6 +214,7 @@ bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive&
     sdata.Read(&vertex_bindings, sizeof(vertex_bindings));
     sdata.Read(&divisors, sizeof(divisors));
     sdata.Read(multisampling);
+    sdata.Read(uses_elden_vrs);
     sdata.Read(tcs);
     sdata.Read(tes);
     return true;
@@ -467,6 +469,7 @@ void StageSpecialization::Serialize(Serialization::Archive& ar) const {
 
     spec.Write(start);
     spec.Write(runtime_info);
+    spec.Write(elden_coarse_fragment);
 
     spec.Write(bitset.to_string());
 
@@ -489,6 +492,7 @@ bool StageSpecialization::Deserialize(Serialization::Archive& ar) {
 
     spec.Read(start);
     spec.Read(runtime_info);
+    spec.Read(elden_coarse_fragment);
 
     std::string bits{};
     spec.Read(bits);
