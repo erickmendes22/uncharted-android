@@ -52,14 +52,19 @@ public:
     }
 
     void Async(std::function<void()> task) {
+        bool wake_waiters;
         {
             std::scoped_lock lk{mutex};
             const u64 epoch = epoch_base + epochs.size() - 1;
             ++epochs.back().pending;
             ++pending;
             async_tasks.push_back({std::move(task), epoch});
+            wake_waiters = progress_waiters != 0;
         }
         cv.notify_one();
+        if (wake_waiters) {
+            progress_cv.notify_one();
+        }
     }
 
     void AfterCopies(std::function<void()> callback) {
@@ -75,24 +80,25 @@ public:
         callback();
     }
 
-    void WaitAll() {
-        // The waiting thread helps instead of only spinning.
-        while (true) {
-            Task task;
-            {
-                std::scoped_lock lk{mutex};
-                if (pending == 0 && epochs.size() == 1 && !draining) {
-                    return;
-                }
-                if (!async_tasks.empty()) {
-                    task = std::move(async_tasks.front());
-                    async_tasks.pop_front();
-                }
-            }
-            if (task.run) {
+    void WaitAll(bool park) {
+        // The waiting thread helps with work that hasn't started. When only
+        // in-flight copies remain it cannot make those copies complete sooner.
+        std::unique_lock lk{mutex};
+        while (!Idle()) {
+            if (!async_tasks.empty()) {
+                Task task = std::move(async_tasks.front());
+                async_tasks.pop_front();
+                lk.unlock();
                 RunAsync(task);
+                lk.lock();
+            } else if (park) {
+                ++progress_waiters;
+                progress_cv.wait(lk, [this] { return Idle() || !async_tasks.empty(); });
+                --progress_waiters;
             } else {
+                lk.unlock();
                 std::this_thread::yield();
+                lk.lock();
             }
         }
     }
@@ -136,6 +142,10 @@ private:
         std::atomic<std::size_t> done{0};
     };
 
+    bool Idle() const {
+        return pending == 0 && epochs.size() == 1 && !draining;
+    }
+
     void RunAsync(Task& task) {
         const bool was = in_copy_thread;
         in_copy_thread = true;
@@ -173,6 +183,9 @@ private:
             lk.lock();
         }
         draining = false;
+        if (progress_waiters && Idle()) {
+            progress_cv.notify_all();
+        }
     }
 
     static void Work(Job& job) {
@@ -216,6 +229,8 @@ private:
     std::vector<std::thread> threads;
     std::mutex mutex;
     std::condition_variable cv;
+    std::condition_variable progress_cv;
+    unsigned progress_waiters = 0;
     std::shared_ptr<Job> current;
     u64 generation = 0;
     bool stop = false;
@@ -284,7 +299,7 @@ void AfterCopies(std::function<void()> callback) {
     GetPool().AfterCopies(std::move(callback));
 }
 
-void WaitAsync() {
+void WaitAsync(bool park) {
     // The caller's own batch runs here: handing it over only to wait for it costs a wakeup.
     if (!batch.items.empty()) {
         for (const auto& item : batch.items) {
@@ -293,7 +308,7 @@ void WaitAsync() {
         batch.items.clear();
         batch.bytes = 0;
     }
-    GetPool().WaitAll();
+    GetPool().WaitAll(park);
 }
 
 void ParallelFor(std::size_t count, const std::function<void(std::size_t)>& task) {

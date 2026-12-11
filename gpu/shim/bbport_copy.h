@@ -34,8 +34,9 @@ void QueueCopy(const Item& item);
 void FlushBatch();
 
 /// Starts the calling thread's batch, then waits until every task passed to Async() so far
-/// has finished.
-void WaitAsync();
+/// has finished. The caller helps with queued work. With park enabled it sleeps when the
+/// outstanding work is already running on other threads.
+void WaitAsync(bool park = false);
 
 /// Starts the calling thread's batch and runs `callback` once every task passed to Async() so
 /// far has finished (at once when none is pending), on whichever thread finishes last.

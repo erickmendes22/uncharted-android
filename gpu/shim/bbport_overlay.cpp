@@ -877,6 +877,8 @@ void NotePresentedFrame(bool original, bool generated) {
             u64 draw_phase_samples = 0;
             u64 draws = 0;
             u64 dispatches = 0;
+            u64 sync_recording_ns = 0;
+            u64 copy_threads_wait_ns = 0;
             u64 expand_copy_bytes_saved = 0;
             u64 barriers_merged = 0;
             u64 staging_freed = 0;
@@ -964,6 +966,10 @@ void NotePresentedFrame(bool original, bool generated) {
                     BbStats::spider_draw_cpu_ns[phase].load(std::memory_order_relaxed);
             }
             current.dispatches = BbStats::dispatches.load(std::memory_order_relaxed);
+            current.sync_recording_ns =
+                BbStats::sync_recording_ns.load(std::memory_order_relaxed);
+            current.copy_threads_wait_ns =
+                BbStats::copy_threads_wait_ns.load(std::memory_order_relaxed);
             current.expand_copy_bytes_saved =
                 BbStats::image_expand_copy_bytes_saved.load(std::memory_order_relaxed);
             current.barriers_merged = BbStats::image_barriers_merged.load(std::memory_order_relaxed);
@@ -1034,6 +1040,12 @@ void NotePresentedFrame(bool original, bool generated) {
                             copy_ms, static_cast<unsigned long long>(copy_samples),
                             double(current.texture_sets_retained - previous.texture_sets_retained) /
                                 frames);
+                std::printf("Spider-Man host waits (all schedulers): recorder %.2f ms/frame; "
+                            "copy pool %.2f ms/frame\n",
+                            (current.sync_recording_ns - previous.sync_recording_ns) *
+                                ns_to_ms_per_frame,
+                            (current.copy_threads_wait_ns - previous.copy_threads_wait_ns) *
+                                ns_to_ms_per_frame);
                 if (current.alias_pages_skipped != previous.alias_pages_skipped ||
                     current.shadow_page_probes_skipped != previous.shadow_page_probes_skipped) {
                     std::printf("Spider-Man buffer scans: %.1f image-alias pages and %.1f GPU "
