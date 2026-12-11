@@ -153,6 +153,14 @@ bool MemoryManager::IsHostMapped(VAddr virtual_addr, u64 size) {
     return runtime_memory_is_mapped(virtual_addr, size) != 0;
 }
 static void CopySparseSerial(VAddr source, u8* dest, u64 size) {
+    // Small buffer uploads usually come from entirely mapped ranges. The
+    // Spider-Man runtime can validate those without looking up each VMA.
+    static const bool spider_man = BbSettings::Get().spider_man;
+    if (spider_man && size && size <= 64 * 1024 &&
+        runtime_memory_clamp(source, size) == size) {
+        std::memcpy(dest, reinterpret_cast<const void*>(source), size);
+        return;
+    }
     const bool merge_mapped_ranges = size >= 512 * 1024;
     while (size) {
         uintptr_t start = 0, end = 0;

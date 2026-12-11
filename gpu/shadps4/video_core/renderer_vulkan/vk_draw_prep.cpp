@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "bbport_settings.h"
 #include "bbport_threads.h"
 #include "bbport_toggles.h"
 #include "common/thread.h"
@@ -197,7 +198,8 @@ void PrepareVertexInputs(const Shader::Info& vs, const Shader::Gcn::FetchShaderD
 } // namespace
 
 DrawPreparation::DrawPreparation(PipelineCache& pipeline_cache_)
-    : pipeline_cache{pipeline_cache_} {
+    : pipeline_cache{pipeline_cache_},
+      prepare_off_submit_thread{BbSettings::Get().spider_man} {
     worker_count = DefaultWorkerCount();
     if (worker_count) {
         scanner = std::jthread([this](std::stop_token stop) { ScannerLoop(stop); });
@@ -217,6 +219,7 @@ DrawPreparation::~DrawPreparation() {
         scanner.request_stop();
     }
     cv.notify_all();
+    scanner_cv.notify_all();
     workers.clear();
     scanner = {};
 }
@@ -228,10 +231,12 @@ std::shared_ptr<DrawPreparation::Submission> DrawPreparation::Build(
     }
     auto submission = std::make_shared<Submission>();
     submission->commands.assign(commands.begin(), commands.end());
-    ForEachPacket(submission->commands, [&](const AmdGpu::PM4Header* header) {
-        submission->num_draws += IsDirectDraw(header->type3.opcode);
-    });
-    submission->draws = std::make_unique<PreparedDraw[]>(submission->num_draws);
+    if (!prepare_off_submit_thread) {
+        ForEachPacket(submission->commands, [&](const AmdGpu::PM4Header* header) {
+            submission->num_draws += IsDirectDraw(header->type3.opcode);
+        });
+        submission->draws = std::make_unique<PreparedDraw[]>(submission->num_draws);
+    }
     return submission;
 }
 
@@ -244,7 +249,11 @@ void DrawPreparation::Enqueue(u64 seq, std::shared_ptr<Submission> submission) {
         std::scoped_lock lk{mutex};
         submissions.push_back(std::move(submission));
     }
-    cv.notify_all();
+    if (prepare_off_submit_thread) {
+        scanner_cv.notify_one();
+    } else {
+        cv.notify_all();
+    }
 }
 
 void DrawPreparation::BeginSubmission(u64 seq, const AmdGpu::Regs& regs, u64 reg_checksum) {
@@ -261,7 +270,11 @@ void DrawPreparation::BeginSubmission(u64 seq, const AmdGpu::Regs& regs, u64 reg
         initial_checksum = tail_checksum = reg_checksum;
         baseline_seq = tail_seq = seq;
         baseline_ready = true;
-        cv.notify_all();
+        if (prepare_off_submit_thread) {
+            scanner_cv.notify_one();
+        } else {
+            cv.notify_all();
+        }
     }
     // Idle helpers can starve on a busy CPU. Rather than queueing without bound, restart
     // them from the GPU thread's own state (one register copy) once the scanner lags.
@@ -275,7 +288,11 @@ void DrawPreparation::BeginSubmission(u64 seq, const AmdGpu::Regs& regs, u64 reg
             submissions.pop_front();
         }
         ++rebases;
-        cv.notify_all();
+        if (prepare_off_submit_thread) {
+            scanner_cv.notify_one();
+        } else {
+            cv.notify_all();
+        }
     }
     if (!submissions.empty() && seq >= submissions.front()->seq &&
         seq - submissions.front()->seq < submissions.size()) {
@@ -294,14 +311,20 @@ void DrawPreparation::EndSubmission() {
 }
 
 const PreparedDraw* DrawPreparation::NextDraw() {
-    if (!current || current_draw >= current->num_draws) {
+    if (!current) {
         return nullptr;
     }
-    const PreparedDraw* draw = &current->draws[current_draw++];
+    // Keep the ordinal when a worker has not prepared this draw yet.
+    const u32 ordinal = current_draw++;
     if (BbToggle::Disabled(BbToggle::DrawPreparation)) {
         return nullptr;
     }
-    return draw;
+    if (prepare_off_submit_thread) {
+        const auto* slots = current->published_slots.load(std::memory_order_acquire);
+        return slots && ordinal < current->num_draws
+            ? slots[ordinal].load(std::memory_order_acquire) : nullptr;
+    }
+    return ordinal < current->num_draws ? &current->draws[ordinal] : nullptr;
 }
 
 void DrawPreparation::Collect() {
@@ -330,9 +353,10 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
     std::unique_ptr<AmdGpu::Regs> regs;
     u64 checksum = 0;
     u64 next_seq = 0;
+    auto& wake = prepare_off_submit_thread ? scanner_cv : cv;
     {
         std::unique_lock lk{mutex};
-        cv.wait(lk, stop, [&] { return baseline_ready; });
+        wake.wait(lk, stop, [&] { return baseline_ready; });
         if (stop.stop_requested()) {
             return;
         }
@@ -345,7 +369,7 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
         std::shared_ptr<Submission> submission;
         {
             std::unique_lock lk{mutex};
-            cv.wait(lk, stop, [&] {
+            wake.wait(lk, stop, [&] {
                 return next_seq < tail_seq ||
                        (!submissions.empty() && submissions.back()->seq >= next_seq);
             });
@@ -366,6 +390,9 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
         dirty.Clear();
         ForEachPacket(submission->commands, [&](const AmdGpu::PM4Header* header) {
             AmdGpu::Liverpool::ApplyGraphicsRegisterPacket(*regs, header, checksum, &dirty);
+            if (prepare_off_submit_thread) {
+                submission->num_draws += IsDirectDraw(header->type3.opcode);
+            }
         });
         submission->delta.Capture(*regs, dirty);
         submission->end_checksum = checksum;
@@ -374,7 +401,13 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
             submission->scanned.store(true, std::memory_order_release);
         }
         ++next_seq;
-        cv.notify_all();
+        if (prepare_off_submit_thread) {
+            if (submission->num_draws != 0) {
+                cv.notify_one();
+            }
+        } else {
+            cv.notify_all();
+        }
     }
 }
 
@@ -397,6 +430,9 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
         for (const auto& submission : submissions) {
             if (submission->seq >= gpu && submission->seq >= tail_seq &&
                 submission->scanned.load(std::memory_order_acquire) &&
+                (!prepare_off_submit_thread ||
+                 (submission->num_draws != 0 &&
+                  !submission->gpu_done.load(std::memory_order_acquire))) &&
                 !submission->claimed.load(std::memory_order_relaxed)) {
                 return submission;
             }
@@ -433,6 +469,11 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
             step->delta.Apply(*regs);
         }
         path.clear();
+        if (prepare_off_submit_thread && target->num_draws &&
+            !target->gpu_done.load(std::memory_order_acquire)) {
+            target->draw_slots = std::make_unique<Submission::DrawSlot[]>(target->num_draws);
+            target->published_slots.store(target->draw_slots.get(), std::memory_order_release);
+        }
         u64 checksum = target->start_checksum;
         u32 ordinal = 0;
         arena = FlatArena{};
@@ -442,13 +483,19 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
                 return;
             }
             // Past the GPU thread the draws are no longer worth preparing.
-            if (ordinal < target->num_draws &&
+            if ((target->draws || target->draw_slots) && ordinal < target->num_draws &&
                 target->seq >= gpu_seq.load(std::memory_order_acquire)) {
-                auto& draw = target->draws[ordinal];
                 prep_worker.stages.clear();
                 prep_worker.failed = false;
                 sel.draw_indirect_params = {};
                 if (pipeline_cache.PrepareGraphicsPipeline(sel)) {
+                    // The worker only allocates a full record when preparation succeeds.
+                    // A deque keeps the addresses handed to the GPU thread stable.
+                    if (prepare_off_submit_thread && !target->ready_draws) {
+                        target->ready_draws = std::make_unique<std::deque<PreparedDraw>>();
+                    }
+                    auto& draw = prepare_off_submit_thread ? target->ready_draws->emplace_back()
+                                                           : target->draws[ordinal];
                     draw.reg_checksum = checksum;
                     draw.key = sel.graphics_key;
                     draw.num_stages = static_cast<u32>(prep_worker.stages.size());
@@ -471,8 +518,12 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
                         PrepareVertexInputs(*vs, *sel.fetch_shader, *regs, draw.vertex, arena);
                     }
                     draw.state.store(PreparedDraw::Ready, std::memory_order_release);
-                } else {
-                    draw.state.store(PreparedDraw::Unavailable, std::memory_order_release);
+                    if (prepare_off_submit_thread) {
+                        target->draw_slots[ordinal].store(&draw, std::memory_order_release);
+                    }
+                } else if (target->draws) {
+                    target->draws[ordinal].state.store(PreparedDraw::Unavailable,
+                                                       std::memory_order_release);
                 }
             }
             ++ordinal;

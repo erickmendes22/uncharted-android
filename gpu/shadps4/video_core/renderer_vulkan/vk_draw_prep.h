@@ -99,8 +99,8 @@ public:
     }
 
     struct Submission;
-    /// Game submit thread, outside the queue lock: copies and scans a top-level graphics
-    /// command buffer. Null when disabled.
+    /// Game submit thread, outside the queue lock: takes a snapshot of the command buffer.
+    /// Null when disabled.
     std::shared_ptr<Submission> Build(std::span<const u32> commands);
     /// Game submit thread, under the queue lock: hands it to the workers in submission order.
     void Enqueue(u64 seq, std::shared_ptr<Submission> submission);
@@ -117,9 +117,13 @@ public:
     void Count(bool used);
 
     struct Submission {
+        using DrawSlot = std::atomic<const PreparedDraw*>;
         u64 seq{};
         std::vector<u32> commands;
         std::unique_ptr<PreparedDraw[]> draws;
+        std::atomic<DrawSlot*> published_slots{nullptr};
+        std::unique_ptr<DrawSlot[]> draw_slots;
+        std::unique_ptr<std::deque<PreparedDraw>> ready_draws;
         u32 num_draws{};
         std::vector<std::unique_ptr<u32[]>> flat_chunks; ///< from the claiming worker
         u64 start_checksum{}, end_checksum{}; ///< set by the scanner
@@ -135,6 +139,7 @@ private:
     void Collect();
 
     PipelineCache& pipeline_cache;
+    const bool prepare_off_submit_thread;
     std::unique_ptr<AmdGpu::Regs> initial_regs; ///< state at the start of `baseline_seq`
     u64 initial_checksum{};
     u64 baseline_seq{};
@@ -147,6 +152,7 @@ private:
     bool baseline_ready{}; ///< guarded by `mutex`
     std::mutex mutex;
     std::condition_variable_any cv;
+    std::condition_variable_any scanner_cv;
     std::deque<std::shared_ptr<Submission>> submissions; ///< ordered by seq
     std::atomic<u64> gpu_seq{0};
     std::shared_ptr<Submission> current;
