@@ -14,12 +14,20 @@ ROOT=$(cd -- "$(dirname -- "$0")/../../.." && pwd)
 [ -f "$ROOT/gpu/CMakeLists.txt" ] || ROOT=$HOME/src/uncharted-android
 SRC=${SRC:-$ROOT}
 OUT=${OUT:-$HOME/src/uncharted-android-build}
+BB_GUEST_BACKEND=${BB_GUEST_BACKEND:-FEX}
+BB_NATIVE_SRT=${BB_NATIVE_SRT:-ON}
+case "$BB_GUEST_BACKEND" in
+    FEX|AOT) ;;
+    *) echo "BB_GUEST_BACKEND must be FEX or AOT for Android" >&2; exit 2 ;;
+esac
 TARGETS=${*:-bbgpu scene-resolution-test}
 # Source paths in the binaries (__FILE__ in shadPS4's log and assert messages) relative to the tree,
 # not this machine's directories. The NDK's toolchain file puts its own flags before these.
 MAP="-ffile-prefix-map=$SRC/="
 DIRS=()
-for v in FEX_SOURCE_DIR FEX_BUILD_DIR ADRENOTOOLS_SOURCE_DIR ADRENOTOOLS_BUILD_DIR; do
+BACKEND_DIRS=()
+if [ "$BB_GUEST_BACKEND" = FEX ]; then BACKEND_DIRS=(FEX_SOURCE_DIR FEX_BUILD_DIR); fi
+for v in "${BACKEND_DIRS[@]}" ADRENOTOOLS_SOURCE_DIR ADRENOTOOLS_BUILD_DIR; do
     if [ -n "${!v:-}" ]; then DIRS+=("-D$v=${!v}"); fi
 done
 export PKG_CONFIG_LIBDIR=$P/lib/pkgconfig PKG_CONFIG_PATH=
@@ -35,7 +43,8 @@ cmake -S "$SRC/gpu" -B "$OUT" -G Ninja \
     -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=$API -DANDROID_STL=c++_shared \
     -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_FIND_ROOT_PATH="$P" -DCMAKE_PREFIX_PATH="$P" \
     -DCMAKE_C_FLAGS="$MAP" -DCMAKE_CXX_FLAGS="$MAP" \
-    -DVulkan_INCLUDE_DIR="$P/include" -DBB_LTO=OFF -DBB_NET=OFF \
+    -DVulkan_INCLUDE_DIR="$P/include" -DBB_LTO=OFF -DBB_NET=OFF -DBB_GUEST_BACKEND="$BB_GUEST_BACKEND" \
+    -DBB_NATIVE_SRT="$BB_NATIVE_SRT" \
     -DANDROID_ALLOW_UNDEFINED_SYMBOLS=ON "${DIRS[@]}"  # runtime_*: from the loader (or test stubs)
-cmake --build "$OUT" -j"$(nproc)" --target $TARGETS
+cmake --build "$OUT" -j"${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}" --target $TARGETS
 ls -la "$OUT"/libbbgpu.so "$OUT"/scene-resolution-test 2>/dev/null || true

@@ -24,6 +24,12 @@ export NDK=${NDK:-$HOME/android/android-ndk-r30}
 SDK=${SDK:-$HOME/android/sdk}
 APP_ID=${APP_ID:-dev.unchartedandroid}
 export ELDEN_RING=${ELDEN_RING:-0}
+export BB_GUEST_BACKEND=${BB_GUEST_BACKEND:-FEX}
+case "$BB_GUEST_BACKEND" in
+    FEX) PORT_BUILD=$WORK/build; APK_BUILD=$WORK/apk; DEPS_STEP=deps ;;
+    AOT) PORT_BUILD=$WORK/build-aot; APK_BUILD=$WORK/apk-aot; DEPS_STEP=deps-aot ;;
+    *) echo "BB_GUEST_BACKEND must be FEX or AOT" >&2; exit 2 ;;
+esac
 PATCHES=$HERE/port-arm64/patches
 
 # The pinned sources (android_deps.sh pins the renderer's dependencies).
@@ -46,9 +52,16 @@ grep -qs 'Pkg.ReleaseName = r30' "$NDK/source.properties" ||
 [ -x "$SDK/build-tools/35.0.1/aapt2" ] && [ -f "$SDK/platforms/android-35/android.jar" ] ||
     { echo "the SDK at $SDK needs build-tools;35.0.1 and platforms;android-35 (sdkmanager; SDK=...)" >&2; exit 1; }
 
-if git -C "$ROOT" submodule status | grep -q '^-'; then
-    echo "== this repository's submodules (imgui, xbyak, miniz, magic_enum, FSR, LibAtrac9)"
-    git -C "$ROOT" submodule update -q --init --depth 1
+SUBMODULE_PATHS=()
+while read -r module_key module_path; do
+    if [ "$BB_GUEST_BACKEND" = AOT ] && [ "$module_path" = gpu/third_party/xbyak ]; then
+        continue
+    fi
+    SUBMODULE_PATHS+=("$module_path")
+done < <(git -C "$ROOT" config --file .gitmodules --get-regexp '\.path$')
+if git -C "$ROOT" submodule status -- "${SUBMODULE_PATHS[@]}" | grep -q '^-'; then
+    echo "== this repository's renderer and audio submodules"
+    git -C "$ROOT" submodule update -q --init --depth 1 -- "${SUBMODULE_PATHS[@]}"
 fi
 
 mkdir -p "$WORK/done"
@@ -66,12 +79,12 @@ apply_patches() { # <dir> <patch>...
     for p in "$@"; do echo "   $(basename "$p")"; git -C "$dir" apply --whitespace=nowarn "$p"; done
 }
 
-if todo deps; then
+if todo "$DEPS_STEP"; then
     echo "== the renderer's dependencies"
     DEPS=$WORK/deps bash "$HERE/port-arm64/android_deps.sh"
-    done_step deps
+    done_step "$DEPS_STEP"
 fi
-if todo fex; then
+if [ "$BB_GUEST_BACKEND" = FEX ] && todo fex; then
     echo "== FEXCore"
     fetch_rev "$WORK/fex" "$FEX_URL" "$FEX_REV"
     # shellcheck disable=SC2086
@@ -108,7 +121,7 @@ if todo adrenotools; then
 fi
 
 echo "== the loader, the renderer, the launcher's library"
-DEPS=$WORK/deps OUT=$WORK/build FEX_SOURCE_DIR=$WORK/fex FEX_BUILD_DIR=$WORK/fex-android \
+DEPS=$WORK/deps OUT=$PORT_BUILD FEX_SOURCE_DIR=$WORK/fex FEX_BUILD_DIR=$WORK/fex-android \
     ADRENOTOOLS_SOURCE_DIR=$WORK/libadrenotools ADRENOTOOLS_BUILD_DIR=$WORK/adrenotools-android \
     bash "$HERE/port-arm64/build_gpu_android.sh" bbgpu main bbprepare > "$WORK/port.log" 2>&1 ||
     { grep -E 'error|FAILED' "$WORK/port.log" | head -20; exit 1; }
@@ -137,15 +150,15 @@ if [ ! -f "$KEYSTORE" ]; then
     KEYSTORE_PASS=pass:android
 fi
 HOOKS=$WORK/adrenotools-android/src/hook
-PUBLIC=1 APP_ID=$APP_ID ASSETS_DIR=$ASSETS GAME_APP_DIR=$WORK/apk BUILD=$WORK/build SDK=$SDK \
+PUBLIC=1 APP_ID=$APP_ID ASSETS_DIR=$ASSETS GAME_APP_DIR=$APK_BUILD BUILD=$PORT_BUILD SDK=$SDK \
     DEPS=$WORK/deps/prefix SDLJAVA=$WORK/deps/src/sdl3/android-project/app/src/main/java \
     KEYSTORE=$KEYSTORE KEYSTORE_PASS=${KEYSTORE_PASS:-pass:android} \
     EXTRA_LIBS="$PKG_LIB $WORK/turnip-android/libvulkan_freedreno.so $HOOKS/libmain_hook.so $HOOKS/libfile_redirect_hook.so
                 $HOOKS/libgsl_alloc_hook.so $HOOKS/libhook_impl.so" \
     bash "$HERE/g2/game_app/build.sh" > "$WORK/apk.log" 2>&1 || { tail -20 "$WORK/apk.log"; exit 1; }
-ls -la "$WORK/apk/$APK"
+ls -la "$APK_BUILD/$APK"
 # What the binaries still say about this machine (should be nothing)
-for lib in "$WORK"/apk/lib/arm64-v8a/*.so; do
+for lib in "$APK_BUILD"/lib/arm64-v8a/*.so; do
     n=$(strings "$lib" | grep -c -e "$HOME" -e "$WORK" -e "$ROOT" || true)
     [ "$n" = 0 ] || echo "   $(basename "$lib"): $n strings with this machine's paths"
 done

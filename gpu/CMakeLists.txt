@@ -2,6 +2,7 @@
 # drivers, adapted to the native_probe runtime through shims in shim/.
 cmake_minimum_required(VERSION 3.24)
 project(bbgpu LANGUAGES C CXX)
+include(cmake/GuestBackend.cmake)
 # Newer libc++ (clang 21+) no longer includes these transitively; the shadPS4, sirit and FFX
 # sources rely on them (std::abort, _countof, swprintf_s, log2, placement new, ...).
 if(WIN32)
@@ -90,7 +91,9 @@ if (NOT miniz_FOUND)
     unset(CMAKE_POLICY_VERSION_MINIMUM)
     add_library(miniz::miniz ALIAS miniz)
 endif()
-find_package(Zydis REQUIRED)
+if(NOT BB_NATIVE_SRT)
+    find_package(Zydis REQUIRED)
+endif()
 find_program(GLSLANG_COMPILER NAMES glslang glslangValidator REQUIRED)
 
 set(SIRIT_USE_SYSTEM_SPIRV_HEADERS OFF CACHE BOOL "" FORCE)
@@ -152,11 +155,14 @@ file(GLOB_RECURSE VIDEO_CORE CONFIGURE_DEPENDS shadps4/video_core/*.cpp)
 file(GLOB_RECURSE RECOMPILER CONFIGURE_DEPENDS shadps4/shader_recompiler/*.cpp)
 list(FILTER VIDEO_CORE EXCLUDE REGEX "renderdoc\\.cpp$")
 set(COMMON
-    shadps4/common/decoder.cpp shadps4/common/error.cpp
+    shadps4/common/error.cpp
     shadps4/common/io_file.cpp shadps4/common/native_clock.cpp shadps4/common/number_utils.cpp
     shadps4/common/path_util.cpp shadps4/common/rdtsc.cpp shadps4/common/spin_lock.cpp shadps4/common/recursive_lock.cpp
     shadps4/common/string_util.cpp shadps4/common/thread.cpp shadps4/common/signal_context.cpp
     shim/common/logging/log.cpp)
+if(NOT BB_NATIVE_SRT)
+    list(APPEND COMMON shadps4/common/decoder.cpp)
+endif()
 file(GLOB AVPLAYER CONFIGURE_DEPENDS shadps4/core/libraries/avplayer/*.cpp)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale libswresample)
 file(GLOB SHIM_SOURCES CONFIGURE_DEPENDS shim/*.cpp shim/*/*.cpp)
@@ -174,6 +180,13 @@ add_library(bbgpu ${BBGPU_KIND} ${VIDEO_CORE} ${RECOMPILER} ${COMMON} ${SHIM_SOU
     shadps4/core/libraries/videodec/video_utils.cpp
     shadps4/core/libraries/videodec/videodec2.cpp shadps4/core/libraries/videodec/videodec2_impl.cpp)
 add_dependencies(bbgpu host_shaders)
+if(BB_GUEST_BACKEND STREQUAL "AOT")
+    # Also reaches consumers of SrtWalker in public renderer headers.
+    target_compile_definitions(bbgpu PUBLIC BB_GUEST_AOT=1)
+endif()
+if(BB_NATIVE_SRT)
+    target_compile_definitions(bbgpu PUBLIC BB_NATIVE_SRT=1)
+endif()
 # bbport co-op: PS4 network and PSN libraries with the shadNet client, from shadp2p
 # (github.com/Wozzardman/shadp2p, GPL-2.0), for private Bloodborne co-op servers.
 if (BB_NET)
@@ -249,13 +262,18 @@ endif()
 target_link_libraries(bbgpu PRIVATE ffx-vulkan::portable ffx-vulkan::fsr4-v07-vulkan
     ffx-vulkan::fsr3-vk-framegeneration-3.1.6)
 target_link_libraries(bbgpu PUBLIC Vulkan::Headers fmt::fmt Boost::headers magic_enum::magic_enum
-    tsl::robin_map GPUOpen::VulkanMemoryAllocator PkgConfig::XXHASH PkgConfig::SDL3 PkgConfig::FFMPEG miniz::miniz Zydis::Zydis sirit)
+    tsl::robin_map GPUOpen::VulkanMemoryAllocator PkgConfig::XXHASH PkgConfig::SDL3 PkgConfig::FFMPEG miniz::miniz sirit)
+if(NOT BB_NATIVE_SRT)
+    target_link_libraries(bbgpu PUBLIC Zydis::Zydis)
+endif()
 if (WIN32)
     # Guest code is entered with the System V ABI; NOMINMAX/WIN32_LEAN_AND_MEAN keep
     # <windows.h> out of the way of std::min/max and the Vulkan/SDL headers.
     target_compile_definitions(bbgpu PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
     target_compile_options(bbgpu PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/shim/bb_win_compat.h)
-    target_include_directories(bbgpu PRIVATE third_party/xbyak)
+    if(NOT BB_NATIVE_SRT)
+        target_include_directories(bbgpu PRIVATE third_party/xbyak)
+    endif()
     target_link_libraries(bbgpu PUBLIC Vulkan::Vulkan ws2_32 bcrypt ntdll synchronization winmm)
 elseif (ANDROID)
     target_link_libraries(bbgpu PUBLIC log android)
@@ -263,8 +281,10 @@ elseif (ANDROID)
     # through the PLT (default visibility made each one an indirect branch via the GOT: ~3% of
     # the draw recording thread). libmain defines none of them.
     target_link_options(bbgpu PRIVATE -Wl,-Bsymbolic-functions)
-    target_include_directories(bbgpu PRIVATE third_party/xbyak) # SRT walker assembler
-    target_compile_definitions(bbgpu PRIVATE XBYAK64_GCC)      # x86-64 code on an ARM64 host
+    if(NOT BB_NATIVE_SRT)
+        target_include_directories(bbgpu PRIVATE third_party/xbyak) # SRT walker assembler
+        target_compile_definitions(bbgpu PRIVATE XBYAK64_GCC)      # x86-64 code on an ARM64 host
+    endif()
     # g2-arm64: libadrenotools (BSD-2) loads a custom Vulkan driver (Turnip) through the system
     # loader in a separate linker namespace (BB_VK_DRIVER, vk_platform.cpp).
     set(ADRENOTOOLS_SOURCE_DIR "$ENV{HOME}/src/libadrenotools" CACHE PATH "libadrenotools sources")
@@ -308,11 +328,16 @@ if (WIN32)
     target_link_options(bb-play PRIVATE -municode)
 endif()
 
-# g2-arm64: the loader for Android arm64 (guest code on an embedded FEXCore, guest_cpu_fex.cpp).
-# FEX_SOURCE_DIR / FEX_BUILD_DIR: a FEXCore build for Android (uncharted-g2 scripts/port-arm64).
+# Android loader. AOT modules are private, separately produced inputs, loaded after
+# the prepared image identity is checked; they are never part of the public APK.
 if (ANDROID)
-    set(FEX_SOURCE_DIR "$ENV{HOME}/src/fex" CACHE PATH "FEX sources")
-    set(FEX_BUILD_DIR "$ENV{HOME}/src/fex-android" CACHE PATH "FEXCore build for Android")
+    if(BB_GUEST_BACKEND STREQUAL "AOT")
+        set(BB_GUEST_CPU_SOURCE ../src/guest_cpu_aot.cpp)
+    else()
+        set(BB_GUEST_CPU_SOURCE ../src/guest_cpu_fex.cpp)
+        set(FEX_SOURCE_DIR "$ENV{HOME}/src/fex" CACHE PATH "FEX sources")
+        set(FEX_BUILD_DIR "$ENV{HOME}/src/fex-android" CACHE PATH "FEXCore build for Android")
+    endif()
     file(GLOB BB_RUNTIME CONFIGURE_DEPENDS ../src/runtime*.c)
     file(GLOB BB_ATRAC9 CONFIGURE_DEPENDS ../third_party/LibAtrac9/C/src/*.c)
     add_library(atrac9 STATIC ${BB_ATRAC9})
@@ -320,8 +345,8 @@ if (ANDROID)
     set_target_properties(atrac9 PROPERTIES C_STANDARD 99)
     # bb-probe: a command-line loader for adb shell (--cpu-only); main: the same as libmain.so,
     # whose SDL_main the APK's SDLActivity calls (uncharted-g2 scripts/g2/game_app).
-    add_executable(bb-probe ../src/probe.c ${BB_RUNTIME} ../src/guest_cpu_fex.cpp ../src/vulkan_smoke.c)
-    add_library(main SHARED ../src/probe.c ${BB_RUNTIME} ../src/guest_cpu_fex.cpp ../src/vulkan_smoke.c)
+    add_executable(bb-probe ../src/probe.c ${BB_RUNTIME} ${BB_GUEST_CPU_SOURCE} ../src/vulkan_smoke.c)
+    add_library(main SHARED ../src/probe.c ${BB_RUNTIME} ${BB_GUEST_CPU_SOURCE} ../src/vulkan_smoke.c)
     target_compile_definitions(main PRIVATE BB_SDL_MAIN)
     # The renderer borrows runtime exports from libmain in Android's load group. Reject missing
     # definitions at the final link, including imports from libbbgpu.so.
@@ -331,6 +356,9 @@ if (ANDROID)
     set_target_properties(${loader} PROPERTIES C_STANDARD 11 C_EXTENSIONS ON CXX_STANDARD 20)
     target_compile_options(${loader} PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wall>)
     target_include_directories(${loader} PRIVATE .. ../src)
+    if(BB_GUEST_BACKEND STREQUAL "AOT")
+        target_compile_definitions(${loader} PRIVATE BB_GUEST_AOT=1)
+    else()
     target_include_directories(${loader} PRIVATE
         ${FEX_BUILD_DIR} ${FEX_SOURCE_DIR} ${FEX_SOURCE_DIR}/Source ${FEX_BUILD_DIR}/Source
         ${FEX_BUILD_DIR}/generated ${FEX_SOURCE_DIR}/Source/Tools/CommonTools ${FEX_BUILD_DIR}/FEXCore/Source
@@ -338,7 +366,9 @@ if (ANDROID)
         ${FEX_SOURCE_DIR}/External/unordered_dense/include ${FEX_SOURCE_DIR}/External/fmt/include
         ${FEX_SOURCE_DIR}/External/xxhash ${FEX_SOURCE_DIR}/FEXHeaderUtils ${FEX_SOURCE_DIR}/CodeEmitter
         ${FEX_SOURCE_DIR}/External/range-v3/include ${FEX_SOURCE_DIR}/External/tiny-json)
+    endif()
     endforeach()
+    if(BB_GUEST_BACKEND STREQUAL "FEX")
     set_source_files_properties(../src/guest_cpu_fex.cpp PROPERTIES COMPILE_DEFINITIONS
         "ARCHITECTURE_arm64=1;FEXCORE_HAS_PRESERVE_ALL_ATTR=1;FEXCORE_PRESERVE_ALL_ATTR=__attribute__((preserve_all));FEX_HAS_PRESERVE_ALL_ATTR=1;FEX_PRESERVE_ALL_ATTR=__attribute__((preserve_all));FEX_DISABLE_TELEMETRY=1")
     set(FEX_LIBS FEXCore/Source/libFEXCore.a Source/Common/libCommon.a Source/Tools/CommonTools/libCommonTools.a
@@ -346,9 +376,13 @@ if (ANDROID)
         FEXCore/Source/libFEXCore_Base.a External/fmt/libfmt.a External/xxhash/cmake_unofficial/libxxhash.a
         External/cephes/libcephes_128bit.a External/SoftFloat-3e/libsoftfloat_3e.a External/rpmalloc/librpmalloc.a)
     list(TRANSFORM FEX_LIBS PREPEND "${FEX_BUILD_DIR}/")
+    endif()
     foreach(loader bb-probe main)
-        target_link_libraries(${loader} PRIVATE bbgpu atrac9 -Wl,--start-group ${FEX_LIBS} -Wl,--end-group
-            Vulkan::Vulkan dl atomic m log)
+        target_link_libraries(${loader} PRIVATE bbgpu atrac9)
+        if(BB_GUEST_BACKEND STREQUAL "FEX")
+            target_link_libraries(${loader} PRIVATE -Wl,--start-group ${FEX_LIBS} -Wl,--end-group)
+        endif()
+        target_link_libraries(${loader} PRIVATE Vulkan::Vulkan dl atomic m log)
     endforeach()
     # runtime_restart: SDL's JNI environment and activity (the app restarts itself)
     target_link_libraries(main PRIVATE PkgConfig::SDL3)

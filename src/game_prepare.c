@@ -3,6 +3,7 @@
  * Android app has no Python. No decryption: encrypted or compressed SELF segments are refused,
  * as there. The Python scripts stay the reference; this follows them step by step. */
 #include "game_prepare.h"
+#include "prepared_aot.h"
 
 #include <setjmp.h>
 #include <stdarg.h>
@@ -430,7 +431,7 @@ static void patch_fs_loads(const Module *m, uint8_t *image, uint64_t image_size,
 }
 
 typedef struct { uint64_t target, kind; int64_t value, addend; } OutReloc; /* '<QQqq' */
-typedef struct { uint64_t vaddr, memsz, flags; } Segment;
+typedef BbPreparedSegment Segment;
 typedef struct { uint64_t address, kind; const char *file; } Export;
 
 static void write_file(Ctx *c, const char *dir, const char *name, const void *data, size_t size) {
@@ -717,8 +718,8 @@ static void prepare_and_link(Ctx *c, const char *game_dir, const char *exe,
     for (size_t i = 0; i < nbindings; ++i)
         for (int k = 0; k < 3; ++k) put64(c, &o, bindings[i][k]);
     for (size_t i = 0; i < nsegments; ++i) {
-        put64(c, &o, segments[i].vaddr);
-        put64(c, &o, segments[i].memsz);
+        put64(c, &o, segments[i].address);
+        put64(c, &o, segments[i].size);
         put64(c, &o, segments[i].flags);
     }
     for (size_t i = 0; i < nrnames; ++i) {
@@ -734,6 +735,23 @@ static void prepare_and_link(Ctx *c, const char *game_dir, const char *exe,
         put64(c, &o, (uint64_t)relocs[i].value);
         put64(c, &o, (uint64_t)relocs[i].addend);
     }
+    /* The packer consumes this exact link layout and hashes the complete file.
+     * Runtime relocations and data patches are deliberately not part of it. */
+    BbPreparedLinkedModule aot_linked[3];
+    for (size_t mi=0;mi<module_count;++mi) {
+        aot_linked[mi]=(BbPreparedLinkedModule){table[mi][0],table[mi][1],table[mi][2],table[mi][3],
+                                              table[mi][4],table[mi][5],table[mi][6]};
+    }
+    BbPreparedAotPlan aot_plan;
+    if (bb_prepared_aot_plan(&aot_plan,image_size,main.entry,segments,nsegments,aot_linked,module_count))
+        fail(c,"prepared image has no unambiguous AOT module layout");
+    BbPreparedSha256 aot_hash;
+    char aot_digest[65];
+    bb_prepared_sha256_init(&aot_hash);
+    bb_prepared_sha256_update(&aot_hash,o.data,o.size);
+    bb_prepared_sha256_update(&aot_hash,image,(size_t)image_size);
+    bb_prepared_sha256_finish(&aot_hash,aot_digest);
+
     /* header + tables, then the image: written in one file without copying the image */
     char final_path[4096], part[4200];
     snprintf(final_path, sizeof(final_path), "%s/boot-linked.bin", out_dir);
@@ -745,6 +763,18 @@ static void prepare_and_link(Ctx *c, const char *game_dir, const char *exe,
     if (!ok) { remove(part); fail(c, "cannot write %s", part); }
     remove(final_path);
     if (rename(part, final_path)) fail(c, "cannot rename %s", part);
+
+    /* Advisory pack input only: the loader derives expectations from the bytes it
+     * actually read, so an old/copied sidecar cannot authorize a different image. */
+    snprintf(final_path,sizeof(final_path),"%s/boot-aot.json",out_dir);
+    snprintf(part,sizeof(part),"%s.part",final_path);
+    f=fopen(part,"wb");
+    if (!f) fail(c,"cannot write %s",part);
+    ok=bb_prepared_aot_write_manifest(f,aot_digest,image_size,&aot_plan,segments,nsegments)==0;
+    ok=fclose(f)==0 && ok;
+    if (!ok) { remove(part); fail(c,"cannot write %s",part); }
+    remove(final_path);
+    if (rename(part,final_path)) fail(c,"cannot rename %s",part);
 }
 
 /* ---- param.sfo (prepare.py sfo) ---- */

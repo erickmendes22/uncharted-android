@@ -21,34 +21,9 @@ namespace Vulkan {
 
 namespace {
 
-bool IsDirectDraw(const AmdGpu::PM4Header* header) {
-    using AmdGpu::PM4ItOpcode;
-    if (header->type != 3) {
-        return false;
-    }
-    const auto opcode = header->type3.opcode;
-    return opcode == PM4ItOpcode::DrawIndex2 || opcode == PM4ItOpcode::DrawIndexOffset2 ||
-           opcode == PM4ItOpcode::DrawIndexAuto;
-}
-
-template <typename Func>
-void ForEachPacket(std::span<const u32> commands, Func&& func) {
-    while (!commands.empty()) {
-        const auto packet = AmdGpu::ReadPm4Packet(commands);
-        if (packet.empty()) {
-            return;
-        }
-        const auto* header = reinterpret_cast<const AmdGpu::PM4Header*>(packet.data());
-        if (header->type != 2) {
-            func(packet, header);
-        }
-        if (AmdGpu::IsPm4IndirectChain(packet)) {
-            // The GPU thread handles the target at execution time, just like a nested IB.
-            return;
-        }
-        commands = commands.subspan(packet.size());
-    }
-}
+using DrawPrep::FlatArena;
+using DrawPrep::ForEachPacket;
+using DrawPrep::IsDirectDraw;
 
 u32 DefaultWorkerCount() {
     if (const char* env = std::getenv("BB_PREP_WORKERS")) {
@@ -58,36 +33,6 @@ u32 DefaultWorkerCount() {
     // cores: half the hardware threads (Steam Deck 4, 16-thread desktop 8).
     return std::clamp<u32>(BbThreads::Available() / 2, 1, 8);
 }
-
-/// Flattened user data of one submission: chunks never move, so the GPU thread can read a
-/// prepared draw's data while the worker keeps appending.
-struct FlatArena {
-    static constexpr size_t ChunkWords = 16 * 1024;
-    std::vector<std::unique_ptr<u32[]>> chunks;
-    size_t used = ChunkWords;
-
-    const u32* Append(const std::vector<u32>& data) {
-        return AppendArray(data.data(), data.size());
-    }
-
-    /// Trivially copyable elements, 8-byte aligned (sharps hold u64 bit fields).
-    template <typename T>
-    const T* AppendArray(const T* data, size_t count) {
-        static_assert(std::is_trivially_copyable_v<T> && alignof(T) <= 8);
-        const size_t words = (count * sizeof(T) + sizeof(u32) - 1) / sizeof(u32);
-        used = (used + 1) & ~size_t(1);
-        if (chunks.empty() || words > ChunkWords - std::min(used, ChunkWords)) {
-            chunks.push_back(std::make_unique<u32[]>(std::max(ChunkWords, words)));
-            used = 0;
-        }
-        u32* dst = chunks.back().get() + used;
-        if (count) {
-            std::memcpy(dst, data, count * sizeof(T));
-        }
-        used += words;
-        return reinterpret_cast<const T*>(dst);
-    }
-};
 
 /// Reads the stage's resource sharps from the worker's flattened user data, so the GPU thread
 /// only binds them (the sharp fetches and texture-description hashing were ~7% of it).
@@ -288,6 +233,7 @@ void DrawPreparation::BeginSubmission(u64 seq, const AmdGpu::Regs& regs, u64 reg
 
 void DrawPreparation::EndSubmission() {
     if (current) {
+        current->progress.ConsumeThrough(current->num_draws);
         current->gpu_done.store(true, std::memory_order_release);
         current.reset();
     }
@@ -302,9 +248,16 @@ const PreparedDraw* DrawPreparation::NextDraw() {
     }
     const PreparedDraw* draw = &current->draws[current_draw++];
     if (BbToggle::Disabled(BbToggle::DrawPreparation)) {
+        current->progress.ConsumeThrough(current_draw);
         return nullptr;
     }
     return draw;
+}
+
+void DrawPreparation::ConsumeCurrentDraw() {
+    if (current) {
+        current->progress.ConsumeThrough(current_draw);
+    }
 }
 
 void DrawPreparation::Collect() {
@@ -367,8 +320,12 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
         }
         submission->start_checksum = checksum;
         dirty.Clear();
-        ForEachPacket(submission->commands, [&](std::span<const u32> packet, auto*) {
+        u32 ordinal = 0;
+        ForEachPacket(submission->commands, [&](std::span<const u32> packet, const auto* header) {
             AmdGpu::Liverpool::ApplyGraphicsRegisterPacket(*regs, packet, checksum, &dirty);
+            if (IsDirectDraw(header) && ordinal < submission->num_draws) {
+                submission->draws[ordinal++].reg_checksum = checksum;
+            }
         });
         submission->delta.Capture(*regs, dirty);
         submission->end_checksum = checksum;
@@ -436,11 +393,12 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
             step->delta.Apply(*regs);
         }
         path.clear();
-        u64 checksum = target->start_checksum;
         u32 ordinal = 0;
         arena = FlatArena{};
         ForEachPacket(target->commands, [&](std::span<const u32> packet, const auto* header) {
-            AmdGpu::Liverpool::ApplyGraphicsRegisterPacket(*regs, packet, checksum);
+            // Even an obsolete draw contributes register effects to the next draw/buffer.
+            // The scanner already hashed this immutable stream and stamped every draw.
+            AmdGpu::Liverpool::ReplayGraphicsRegisterPacket(*regs, packet);
             if (!IsDirectDraw(header)) {
                 return;
             }
@@ -448,14 +406,20 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
             if (ordinal < target->num_draws &&
                 target->seq >= gpu_seq.load(std::memory_order_acquire)) {
                 auto& draw = target->draws[ordinal];
-                prep_worker.stages.clear();
-                prep_worker.failed = false;
-                sel.draw_indirect_params = {};
-                if (pipeline_cache.PrepareGraphicsPipeline(sel)) {
-                    draw.reg_checksum = checksum;
-                    draw.key = sel.graphics_key;
-                    draw.num_stages = static_cast<u32>(prep_worker.stages.size());
-                    for (u32 i = 0; i < draw.num_stages; ++i) {
+                const auto result = DrawPrep::PrepareIfNeeded(
+                    target->progress, ordinal,
+                    [&]() -> std::optional<u32> {
+                        prep_worker.stages.clear();
+                        prep_worker.failed = false;
+                        sel.draw_indirect_params = {};
+                        if (!pipeline_cache.PrepareGraphicsPipeline(sel)) {
+                            return std::nullopt;
+                        }
+                        draw.key = sel.graphics_key;
+                        draw.num_stages = static_cast<u32>(prep_worker.stages.size());
+                        return draw.num_stages;
+                    },
+                    [&](u32 i) {
                         const auto& stage = prep_worker.stages[i];
                         draw.stages[i] = {
                             .program = stage.program,
@@ -467,14 +431,17 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
                         };
                         PrepareResources(prep_worker.infos.at(stage.program), draw.stages[i],
                                          arena);
-                    }
-                    draw.vertex.valid = false;
-                    const auto* vs = sel.infos[static_cast<u32>(Shader::SwStage::Vertex)];
-                    if (vs && sel.fetch_shader) {
-                        PrepareVertexInputs(*vs, *sel.fetch_shader, *regs, draw.vertex, arena);
-                    }
+                    },
+                    [&] {
+                        draw.vertex.valid = false;
+                        const auto* vs = sel.infos[static_cast<u32>(Shader::SwStage::Vertex)];
+                        if (vs && sel.fetch_shader) {
+                            PrepareVertexInputs(*vs, *sel.fetch_shader, *regs, draw.vertex, arena);
+                        }
+                    });
+                if (result == DrawPrep::Result::Ready) {
                     draw.state.store(PreparedDraw::Ready, std::memory_order_release);
-                } else {
+                } else if (result == DrawPrep::Result::Unavailable) {
                     draw.state.store(PreparedDraw::Unavailable, std::memory_order_release);
                 }
             }

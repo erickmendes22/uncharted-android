@@ -97,6 +97,8 @@ struct Liverpool {
     /// `dirty` (draw-preparation scanner) records the register blocks written.
     static bool ApplyGraphicsRegisterPacket(Regs& regs, std::span<const u32> packet, u64& checksum,
                                             RegDirty* dirty = nullptr);
+    /// Replay an immutable, scanner-stamped submission without hashing it again.
+    static bool ReplayGraphicsRegisterPacket(Regs& regs, std::span<const u32> packet);
 
 public:
     explicit Liverpool();

@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -54,7 +55,7 @@ constexpr std::size_t Bytes = 8 * MiB;
 constexpr std::size_t Pages = Bytes / Page;
 constexpr std::size_t Region = VideoCore::TRACKER_HIGHER_PAGE_SIZE;
 static_assert(Page == 4096);
-static_assert(Region >= MiB && Region <= 4 * MiB);
+static_assert(Region == 4 * MiB);
 
 void Require(bool ok, const char* message) {
     if (!ok) {
@@ -82,11 +83,36 @@ struct Mapping {
 };
 
 struct State { unsigned writes{}, reads{}; };
+struct ProtectionCall {
+    std::uint64_t offset{}, bytes{};
+    int permissions{};
+    bool operator==(const ProtectionCall&) const = default;
+};
 struct Boundary {
     Mapping* mapping{};
     std::atomic<std::uint64_t> calls{};
     std::atomic<std::uint64_t> last_address{}, last_bytes{};
+    // Fixed storage also records Protect calls made from the real fault handler.
+    // No allocation, mutex or formatted output is introduced on that path.
+    std::array<ProtectionCall, 8192> trace{};
 } boundary;
+
+void ExpectProtection(std::uint64_t before, std::initializer_list<ProtectionCall> expected) {
+    Require(boundary.calls.load() == before + expected.size(),
+            "protection call count changed");
+    std::size_t index = 0;
+    for (const auto& call : expected) {
+        const auto& actual = boundary.trace[before + index++];
+        if (actual != call) {
+            std::fprintf(stderr, "Protect offset=%llu bytes=%llu perms=%d; expected %llu/%llu/%d\n",
+                         static_cast<unsigned long long>(actual.offset),
+                         static_cast<unsigned long long>(actual.bytes), actual.permissions,
+                         static_cast<unsigned long long>(call.offset),
+                         static_cast<unsigned long long>(call.bytes), call.permissions);
+            Require(false, "protection address, size or permissions changed");
+        }
+    }
+}
 
 // Independent permission specification; it does not reproduce PageManager's
 // range coalescing or lock algorithm. Check reads kernel permissions, not this
@@ -161,7 +187,9 @@ void WatcherCases(VideoCore::PageManager& manager, const Mapping& mapping, Oracl
     // Cross the maximum fault-window and tracker-region boundaries.
     for (const auto boundary_bytes : {MiB, 4 * MiB}) {
         const auto first = boundary_bytes / Page - 2;
+        const auto initial = boundary.calls.load();
         direct.operator()<true>(first, 6);
+        ExpectProtection(initial, {{first * Page, 6 * Page, PROT_READ}});
         const auto calls = boundary.calls.load();
         direct.operator()<true>(first, 6);
         direct.operator()<true>(first + 1, 3);
@@ -170,7 +198,85 @@ void WatcherCases(VideoCore::PageManager& manager, const Mapping& mapping, Oracl
         direct.operator()<false>(first, 6);
         Require(boundary.calls == calls, "non-final watcher removal unprotected memory");
         direct.operator()<false>(first, 6);
+        ExpectProtection(calls, {{first * Page, 6 * Page, PROT_READ | PROT_WRITE}});
+
+        // A contiguous region mask takes the same range implementation. A mask
+        // crossing a tracker-region boundary is necessarily two API calls.
+        std::vector<std::size_t> contiguous;
+        for (std::size_t p = first; p != first + 6; ++p) contiguous.push_back(p);
+        auto start = boundary.calls.load();
+        Mask<true>(manager, mapping, oracle, contiguous);
+        if (boundary_bytes == MiB) {
+            ExpectProtection(start, {{first * Page, 6 * Page, PROT_READ}});
+        } else {
+            ExpectProtection(start, {{first * Page, 2 * Page, PROT_READ},
+                                     {boundary_bytes, 4 * Page, PROT_READ}});
+        }
+        start = boundary.calls.load();
+        Mask<false>(manager, mapping, oracle, contiguous);
+        if (boundary_bytes == MiB) {
+            ExpectProtection(start, {{first * Page, 6 * Page, PROT_READ | PROT_WRITE}});
+        } else {
+            ExpectProtection(start, {{first * Page, 2 * Page, PROT_READ | PROT_WRITE},
+                                     {boundary_bytes, 4 * Page, PROT_READ | PROT_WRITE}});
+        }
+
+        // A protected hole can be included in a single Protect even when it
+        // crosses a lock domain. Splitting at the domain would add syscalls.
+        const std::vector<std::size_t> ends{first, first + 3};
+        direct.operator()<true>(first + 1, 2);
+        start = boundary.calls.load();
+        Mask<true>(manager, mapping, oracle, ends);
+        if (boundary_bytes == MiB) {
+            ExpectProtection(start, {{first * Page, 4 * Page, PROT_READ}});
+        } else {
+            ExpectProtection(start, {{first * Page, Page, PROT_READ},
+                                     {(first + 3) * Page, Page, PROT_READ}});
+        }
+        start = boundary.calls.load();
+        Mask<false>(manager, mapping, oracle, ends);
+        ExpectProtection(start, {{first * Page, Page, PROT_READ | PROT_WRITE},
+                                 {(first + 3) * Page, Page, PROT_READ | PROT_WRITE}});
+        direct.operator()<false>(first + 1, 2);
+
+        // Unprotected gaps must stay writable. Read ownership composes with
+        // two write watchers and must outlive a non-final write-watcher removal.
+        start = boundary.calls.load();
+        Mask<true>(manager, mapping, oracle, ends);
+        ExpectProtection(start, {{first * Page, Page, PROT_READ},
+                                 {(first + 3) * Page, Page, PROT_READ}});
+        start = boundary.calls.load();
+        Mask<true>(manager, mapping, oracle, ends);
+        ExpectProtection(start, {});
+        Mask<true, true>(manager, mapping, oracle, ends);
+        ExpectProtection(start, {{first * Page, Page, PROT_NONE},
+                                 {(first + 3) * Page, Page, PROT_NONE}});
+        start = boundary.calls.load();
+        Mask<false>(manager, mapping, oracle, ends);
+        ExpectProtection(start, {});
+        Mask<false, true>(manager, mapping, oracle, ends);
+        ExpectProtection(start, {{first * Page, Page, PROT_READ},
+                                 {(first + 3) * Page, Page, PROT_READ}});
+        start = boundary.calls.load();
+        Mask<false>(manager, mapping, oracle, ends);
+        if (boundary_bytes == MiB) {
+            ExpectProtection(start, {{first * Page, 4 * Page, PROT_READ | PROT_WRITE}});
+        } else {
+            ExpectProtection(start, {{first * Page, Page, PROT_READ | PROT_WRITE},
+                                     {(first + 3) * Page, Page, PROT_READ | PROT_WRITE}});
+        }
     }
+
+    // A discontinuous mask can start after the first lock domain and still
+    // span several more. Its final writable coalescing includes all gap pages.
+    const std::size_t middle = MiB / Page + 1;
+    const std::size_t far = 3 * MiB / Page + 2;
+    auto start = boundary.calls.load();
+    Mask<true>(manager, mapping, oracle, {middle, far});
+    ExpectProtection(start, {{middle * Page, Page, PROT_READ}, {far * Page, Page, PROT_READ}});
+    start = boundary.calls.load();
+    Mask<false>(manager, mapping, oracle, {middle, far});
+    ExpectProtection(start, {{middle * Page, (far - middle + 1) * Page, PROT_READ | PROT_WRITE}});
     // Unaligned nonempty input touches exactly three pages.
     oracle.Range(7, 3, 1);
     manager.UpdatePageWatchers<true>(mapping.Base() + 7 * Page + 7, 3 * Page - 14);
@@ -218,6 +324,28 @@ void WatcherCases(VideoCore::PageManager& manager, const Mapping& mapping, Oracl
     gate.arrive_and_wait();
     a.join(); b.join();
     oracle.Range(first, 4, -1); oracle.Range(first, 4, -1); oracle.Check(mapping);
+
+    // The same two-owner race through the discontinuous-mask path must cover
+    // both sides of the lock boundary while keeping the hole writable.
+    const std::array<std::size_t, 2> ends{first, first + 3};
+    auto mask_owner = [&] {
+        VideoCore::RegionBits mask;
+        mask.Clear();
+        for (const auto p : ends) mask.SetRange(p, p + 1);
+        manager.UpdatePageWatchersForRegion<true>(mapping.Base(), mask);
+        gate.arrive_and_wait();
+        gate.arrive_and_wait();
+        manager.UpdatePageWatchersForRegion<false>(mapping.Base(), mask);
+        gate.arrive_and_wait();
+    };
+    a = std::thread{mask_owner}; b = std::thread{mask_owner};
+    gate.arrive_and_wait();
+    for (const auto p : ends) { oracle.Range(p, 1, 1); oracle.Range(p, 1, 1); }
+    oracle.Check(mapping);
+    gate.arrive_and_wait(); gate.arrive_and_wait();
+    a.join(); b.join();
+    for (const auto p : ends) { oracle.Range(p, 1, -1); oracle.Range(p, 1, -1); }
+    oracle.Check(mapping);
 }
 
 VideoCore::MemoryTracker* active_tracker{};
@@ -350,11 +478,16 @@ void AddressSpace::Protect(VAddr address, u64 size, MemoryPermission permission)
     if (True(permission & MemoryPermission::Write)) prot |= PROT_WRITE;
     Require(syscall(SYS_mprotect, reinterpret_cast<void*>(address), size, prot) == 0,
             "real mprotect failed");
-    boundary.last_address.store(address); boundary.last_bytes.store(size); ++boundary.calls;
+    const auto index = boundary.calls.fetch_add(1, std::memory_order_relaxed);
+    Require(index < boundary.trace.size(), "protection trace capacity exceeded");
+    boundary.trace[index] = {address - base, size, prot};
+    boundary.last_address.store(address); boundary.last_bytes.store(size);
 }
 } // namespace Core
 
-int main() {
+int main(int argc, char** argv) {
+    const bool trace = argc == 2 && std::strcmp(argv[1], "--trace-protect") == 0;
+    Require(argc == 1 || trace, "usage: test_page_manager_watchers [--trace-protect]");
     Require(setenv("BB_UFFD", "0", 1) == 0 && setenv("BB_READBACKS", "2", 1) == 0 &&
             setenv("BB_HOT_PAGES", "0", 1) == 0, "cannot configure deterministic signal gate");
     Mapping mapping;
@@ -369,4 +502,11 @@ int main() {
     Core::Signals::Instance()->RemoveHandlers();
     std::printf("page manager watchers: PASS region=%zu pages=%zu faults=%u flushes=%u checksum=%llu\n",
                 Region, Pages, faults.load(), flushes.load(), static_cast<unsigned long long>(checksum));
+    if (trace) {
+        for (std::uint64_t i = 0; i != boundary.calls.load(); ++i) {
+            const auto& call = boundary.trace[i];
+            std::printf("Protect %llu %llu %d\n", static_cast<unsigned long long>(call.offset),
+                        static_cast<unsigned long long>(call.bytes), call.permissions);
+        }
+    }
 }

@@ -1,19 +1,22 @@
 // ps4rt: Remill intrinsics for aarch64. Compiled to bitcode and linked with every piece
 // of lifted code before opt (everything gets inlined). Memory: guest address == host address (1:1).
 // TSO emulation by default (LDAPR/STLR): without it lifted multithreaded x86 code breaks
-// (notes/findings.md, 2026-10-18, t_mt on the G2). -DPS4RT_NO_TSO: plain ld/st (only for measurements).
+// (notes/findings.md, 2026-10-18, t_mt on the G2). -DPS4RT_NO_TSO: plain ordinary
+// ld/st. Explicit atomics and fences retain their synchronization semantics.
 #include <stdbool.h>
 #include <stdint.h>
+#include <fenv.h>
 
 #define INL __attribute__((always_inline))
 typedef struct Memory Memory;
 typedef struct State State;
 
 typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
+__attribute__((noreturn)) void ps4rt_escape(int kind, uint64_t pc);
 
 #ifdef PS4RT_NO_TSO
-#define RD(N, T, U) INL T __remill_read_memory_##N(Memory *m, uint64_t a) { (void)m; return *(T *)(uintptr_t)a; }
-#define WR(N, T, U) INL Memory *__remill_write_memory_##N(Memory *m, uint64_t a, T v) { *(T *)(uintptr_t)a = v; return m; }
+#define RD(N, T, U) INL T __remill_read_memory_##N(Memory *m, uint64_t a) { (void)m; T v; __builtin_memcpy(&v, (const void *)(uintptr_t)a, sizeof v); return v; }
+#define WR(N, T, U) INL Memory *__remill_write_memory_##N(Memory *m, uint64_t a, T v) { __builtin_memcpy((void *)(uintptr_t)a, &v, sizeof v); return m; }
 #else
 // LDAPR/STLR need alignment (with LSE2: within 16 bytes), while x86 code reads unaligned
 // all the time (memcpy, string parsing): libc_diff on qemu got SIGBUS and wrong values. An unaligned
@@ -44,7 +47,7 @@ RD(f32, float, u32) RD(f64, double, u64)
 WR(8, uint8_t, u8) WR(16, uint16_t, u16) WR(32, uint32_t, u32) WR(64, uint64_t, u64)
 WR(f32, float, u32) WR(f64, double, u64)
 
-// 80-bit x87 in memory: raw 10 bytes for now (x87 arithmetic is not ported yet, see findings).
+// The pinned Remill memory ABI passes x87 extended values as raw 10-byte objects.
 typedef struct { uint8_t b[10]; } f80_bytes;
 INL Memory *__remill_read_memory_f80(Memory *m, uint64_t a, f80_bytes *out) {
     __builtin_memcpy(out, (void *)(uintptr_t)a, 10); return m;
@@ -52,27 +55,89 @@ INL Memory *__remill_read_memory_f80(Memory *m, uint64_t a, f80_bytes *out) {
 INL Memory *__remill_write_memory_f80(Memory *m, uint64_t a, const f80_bytes *in) {
     __builtin_memcpy((void *)(uintptr_t)a, in, 10); return m;
 }
-INL Memory *__remill_read_memory_f128(Memory *m, uint64_t a, double *out) { *out = *(double *)(uintptr_t)a; return m; }
-INL Memory *__remill_write_memory_f128(Memory *m, uint64_t a, double in) { *(double *)(uintptr_t)a = in; return m; }
+// Remill's pinned float128_t is an 8-byte double. This intrinsic name is not
+// the IEEE-quad type used separately by the x87 arithmetic lowering below.
+RD(f128, double, u64)
+WR(f128, double, u64)
 
-#define CMPXCHG(N, T)                                                                          \
+// ARM atomics require alignment. Within an aligned 16-byte granule, a wider
+// native CAS preserves neighbouring bytes and interoperates with overlapping
+// naturally aligned atomic accesses. Do not turn an unaligned RMW into a
+// memcpy under a private lock: aligned native RMWs would bypass that lock.
+// A split-granule LOCK needs a separate global protocol; fail explicitly until
+// it is implemented, instead of allowing an unnoticed torn update/SIGBUS.
+static INL bool ps4rt_unaligned_compare_exchange(uint64_t a, void *expected,
+                                                const void *desired, unsigned size) {
+    const unsigned offset = (unsigned)(a & 15);
+    if (size > 8 || offset + size > 16) ps4rt_escape(7, a);
+    uint64_t want=0, put=0;
+    __builtin_memcpy(&want, expected, size);
+    __builtin_memcpy(&put, desired, size);
+    if ((a & 7) + size <= 8) {
+        uint64_t *p=(uint64_t *)(uintptr_t)(a & ~UINT64_C(7));
+        const unsigned shift=(unsigned)(a & 7)*8;
+        const uint64_t mask=(size==8 ? UINT64_MAX : (UINT64_C(1) << (size*8))-1) << shift;
+        uint64_t old=__atomic_load_n(p,__ATOMIC_SEQ_CST);
+        for (;;) {
+            const uint64_t part=(old & mask) >> shift;
+            if (part!=want) { __builtin_memcpy(expected,&part,size); return false; }
+            const uint64_t next=(old & ~mask) | ((put << shift) & mask);
+            if (__atomic_compare_exchange_n(p,&old,next,false,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST)) return true;
+        }
+    }
+    typedef unsigned __int128 U128;
+    U128 *p=(U128 *)(uintptr_t)(a & ~UINT64_C(15));
+    const unsigned shift=offset*8;
+    const U128 mask=(((U128)1 << (size*8))-1) << shift;
+    U128 old=__atomic_load_n(p,__ATOMIC_SEQ_CST);
+    for (;;) {
+        const uint64_t part=(uint64_t)((old & mask) >> shift);
+        if (part!=want) { __builtin_memcpy(expected,&part,size); return false; }
+        const U128 next=(old & ~mask) | (((U128)put << shift) & mask);
+        if (__atomic_compare_exchange_n(p,&old,next,false,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST)) return true;
+    }
+}
+
+#define CMPXCHG(N, T) \
     INL Memory *__remill_compare_exchange_memory_##N(Memory *m, uint64_t a, T *expected, T desired) { \
-        __atomic_compare_exchange_n((T *)(uintptr_t)a, expected, desired, false, __ATOMIC_SEQ_CST, \
-                                    __ATOMIC_SEQ_CST);                                         \
-        return m;                                                                              \
+        if (__builtin_expect((a & (sizeof(T)-1))==0,1)) \
+            __atomic_compare_exchange_n((T *)(uintptr_t)a, expected, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); \
+        else ps4rt_unaligned_compare_exchange(a, expected, &desired, sizeof(T)); \
+        return m; \
     }
 CMPXCHG(8, uint8_t) CMPXCHG(16, uint16_t) CMPXCHG(32, uint32_t) CMPXCHG(64, uint64_t)
-CMPXCHG(128, unsigned __int128)  // CASPAL with LSE
+// Remill passes BOTH 128-bit operands by reference, unlike smaller variants.
+INL Memory *__remill_compare_exchange_memory_128(Memory *m, uint64_t a,
+        unsigned __int128 *expected, const unsigned __int128 *desired) {
+    if (a & 15) ps4rt_escape(7, a);
+    unsigned __int128 value;
+    __builtin_memcpy(&value, desired, sizeof(value));
+    __atomic_compare_exchange_n((unsigned __int128 *)(uintptr_t)a, expected,
+                                 value, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return m;
+}
 
-#define FETCH(OP, N, T)                                                                        \
-    INL Memory *__remill_fetch_and_##OP##_##N(Memory *m, uint64_t a, T *v) {                   \
-        *v = __atomic_fetch_##OP((T *)(uintptr_t)a, *v, __ATOMIC_SEQ_CST);                     \
-        return m;                                                                              \
+#define FETCH(OP, EXPR, N, T) \
+    INL Memory *__remill_fetch_and_##OP##_##N(Memory *m, uint64_t a, T *v) { \
+        if (__builtin_expect((a & (sizeof(T)-1))==0,1)) \
+            *v = __atomic_fetch_##OP((T *)(uintptr_t)a, *v, __ATOMIC_SEQ_CST); \
+        else { \
+            T old, operand=*v; __builtin_memcpy(&old,(const void *)(uintptr_t)a,sizeof(T)); \
+            for (;;) { T next=(T)(EXPR), seen=old; \
+                if (ps4rt_unaligned_compare_exchange(a,&seen,&next,sizeof(T))) { *v=old; break; } \
+                old=seen; } \
+        } return m; \
+    } \
+    INL Memory *__remill_##OP##_and_fetch_##N(Memory *m, uint64_t a, T *v) { \
+        const T operand=*v; __remill_fetch_and_##OP##_##N(m,a,v); const T old=*v; *v=(T)(EXPR); return m; \
     }
-#define FETCH_ALL(OP) FETCH(OP, 8, uint8_t) FETCH(OP, 16, uint16_t) FETCH(OP, 32, uint32_t) FETCH(OP, 64, uint64_t)
-FETCH_ALL(add) FETCH_ALL(sub) FETCH_ALL(or) FETCH_ALL(and) FETCH_ALL(xor) FETCH_ALL(nand)
+#define FETCH_ALL(OP, EXPR) FETCH(OP, EXPR, 8, uint8_t) FETCH(OP, EXPR, 16, uint16_t) FETCH(OP, EXPR, 32, uint32_t) FETCH(OP, EXPR, 64, uint64_t)
+FETCH_ALL(add,old+operand) FETCH_ALL(sub,old-operand) FETCH_ALL(or,old|operand)
+FETCH_ALL(and,old&operand) FETCH_ALL(xor,old^operand) FETCH_ALL(nand,~(old&operand))
 
 #ifdef PS4RT_NO_TSO
+// Strict ps4lift first proves/lowers every region into a native RMW or CAS retry.
+// These fences supply ordering only; they never replace the atomic operation.
 INL Memory *__remill_atomic_begin(Memory *m) { __atomic_thread_fence(__ATOMIC_SEQ_CST); return m; }
 INL Memory *__remill_atomic_end(Memory *m) { __atomic_thread_fence(__ATOMIC_SEQ_CST); return m; }
 #else
@@ -93,6 +158,7 @@ INL uint32_t __remill_undefined_32(void) { return 0; }
 INL uint64_t __remill_undefined_64(void) { return 0; }
 INL float __remill_undefined_f32(void) { return 0; }
 INL double __remill_undefined_f64(void) { return 0; }
+INL double __remill_undefined_f128(void) { return 0; }
 
 INL bool __remill_flag_computation_zero(bool r, ...) { return r; }
 INL bool __remill_flag_computation_sign(bool r, ...) { return r; }
@@ -146,30 +212,58 @@ static inline __attribute__((always_inline)) uint64_t f128_to_f80(f128 x, uint16
 INL uint64_t __ps4_f128_to_f80_lo(f128 x) { uint16_t se; return f128_to_f80(x, &se); }
 INL uint16_t __ps4_f128_to_f80_hi(f128 x) { uint16_t se; f128_to_f80(x, &se); return se; }
 
-// FPU exceptions (MXCSR): not modelled, the exception flags stay zero.
-INL int __remill_fpu_exception_test(int mask) { (void)mask; return 0; }
-INL int __remill_fpu_exception_test_and_clear(int read_mask, int clear_mask) { (void)read_mask; (void)clear_mask; return 0; }
-INL int __remill_fpu_exception_clear(int mask) { (void)mask; return 0; }
+// Remill's x86 exception bits differ from ARM's FPSR layout.
+INL int __remill_fpu_exception_test(int mask) {
+#if defined(__aarch64__)
+    uint64_t fpsr; __asm__ volatile("mrs %0, fpsr" : "=r"(fpsr));
+    const int x86=(int)(fpsr&1) | (int)((fpsr>>6)&2) | (int)((fpsr&0x1e)<<1);
+    return x86 & mask;
+#else
+    return fetestexcept(mask & FE_ALL_EXCEPT);
+#endif
+}
+INL void __remill_fpu_exception_clear(int mask) {
+#if defined(__aarch64__)
+    const uint64_t arm=(uint64_t)(mask&1) | (uint64_t)((mask&2)<<6) | (uint64_t)((mask&0x3c)>>1);
+    uint64_t fpsr; __asm__ volatile("mrs %0, fpsr" : "=r"(fpsr));
+    fpsr &= ~arm; __asm__ volatile("msr fpsr, %0" : : "r"(fpsr));
+#else
+    (void)feclearexcept(mask & FE_ALL_EXCEPT);
+#endif
+}
+INL void __remill_fpu_exception_raise(int mask) {
+#if defined(__aarch64__)
+    const uint64_t arm=(uint64_t)(mask&1) | (uint64_t)((mask&2)<<6) | (uint64_t)((mask&0x3c)>>1);
+    uint64_t fpsr; __asm__ volatile("mrs %0, fpsr" : "=r"(fpsr));
+    fpsr |= arm; __asm__ volatile("msr fpsr, %0" : : "r"(fpsr));
+#else
+    (void)feraiseexcept(mask & FE_ALL_EXCEPT);
+#endif
+}
+INL int __remill_fpu_exception_test_and_clear(int read_mask, int clear_mask) {
+    const int old=__remill_fpu_exception_test(read_mask);
+    __remill_fpu_exception_clear(clear_mask); return old;
+}
 
-// Rounding: the semantics pass x86 <fenv.h> constants (0 / 0x400 down / 0x800 up /
-// 0xc00 toward zero). The host FPU gets the same mode: the lifted arithmetic runs on it.
-int fesetround(int);
-int fegetround(void);
+// The pinned Remill passes FPURoundingControl (0..3), not host FE_* values.
+// Returning host constants here silently made STMXCSR fall back to nearest.
 INL int __remill_fpu_get_rounding(void) {
     switch (fegetround()) {
-    case 0x800000: return 0x400;
-    case 0x400000: return 0x800;
-    case 0xc00000: return 0xc00;
+    case FE_DOWNWARD: return 1;
+    case FE_UPWARD: return 2;
+    case FE_TOWARDZERO: return 3;
     default: return 0;
     }
 }
-INL int __remill_fpu_set_rounding(int mode) {
-    switch (mode & 0xc00) {
-    case 0x400: return fesetround(0x800000);
-    case 0x800: return fesetround(0x400000);
-    case 0xc00: return fesetround(0xc00000);
-    default: return fesetround(0);
+INL void __remill_fpu_set_rounding(int mode) {
+    int rounding;
+    switch (mode) {
+    case 1: rounding=FE_DOWNWARD; break;
+    case 2: rounding=FE_UPWARD; break;
+    case 3: rounding=FE_TOWARDZERO; break;
+    default: rounding=FE_TONEAREST; break;
     }
+    (void)fesetround(rounding);
 }
 
 __attribute__((noreturn)) void ps4rt_escape(int kind, uint64_t pc);

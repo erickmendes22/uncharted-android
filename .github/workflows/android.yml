@@ -51,6 +51,16 @@ jobs:
           "$RUNNER_TEMP/elden-submit-test"
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_elden_workload.cpp -o "$RUNNER_TEMP/elden-workload-test"
           "$RUNNER_TEMP/elden-workload-test"
+      - name: Validate guest dispatch registry and native runtime
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -Isrc \
+            tests/test_guest_host_registry.cpp -o "$RUNNER_TEMP/guest-host-registry-test"
+          timeout 20s "$RUNNER_TEMP/guest-host-registry-test"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -Isrc \
+            src/guest_cpu_aot.cpp tests/test_guest_cpu_aot.cpp -ldl \
+            -o "$RUNNER_TEMP/guest-aot-runtime-test"
+          timeout 20s "$RUNNER_TEMP/guest-aot-runtime-test"
       - name: Validate copy completion and owner handoff
         shell: bash
         run: |
@@ -108,6 +118,62 @@ jobs:
             -Igpu/third_party/magic_enum/include -Igpu/third_party/half/include \
             tests/test_texture_binding_memo.cpp -o "$RUNNER_TEMP/texture-binding-memo-test"
           "$RUNNER_TEMP/texture-binding-memo-test"
+      - name: Validate page watcher masks and PM4 register updates
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-sign-compare -DFMT_HEADER_ONLY \
+            -Igpu/shim -Igpu/shadps4 -isystem "$WORK/deps/prefix/include" \
+            tests/test_page_watcher_update.cpp -o "$RUNNER_TEMP/page-watcher-update-test"
+          timeout 20s "$RUNNER_TEMP/page-watcher-update-test"
+          g++ -std=c++20 -O2 -DFMT_HEADER_ONLY -Igpu/shim -Igpu/shadps4 \
+            -isystem "$WORK/deps/prefix/include" \
+            tests/test_pm4_registers.cpp gpu/shadps4/video_core/amdgpu/regs.cpp \
+            -o "$RUNNER_TEMP/pm4-registers-test"
+          timeout 20s "$RUNNER_TEMP/pm4-registers-test"
+      - name: Validate draw preparation and binding CPU work
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unknown-pragmas \
+            -Wno-unused-parameter -Wno-unused-variable -Wno-sign-compare \
+            -Wno-strict-aliasing -Wno-missing-field-initializers -Wno-class-memaccess \
+            -Wno-reorder -Wno-invalid-constexpr -DFMT_HEADER_ONLY -pthread \
+            -Igpu/shim -Igpu/shadps4 -Igpu/third_party/sirit/include \
+            -Igpu/third_party/sirit/externals/SPIRV-Headers/include \
+            -Igpu/third_party/magic_enum/include -Igpu/third_party/half/include \
+            -isystem "$WORK/deps/prefix/include" \
+            tests/test_draw_prep_state.cpp gpu/shadps4/video_core/amdgpu/regs.cpp \
+            -o "$RUNNER_TEMP/draw-prep-state-test"
+          timeout 20s "$RUNNER_TEMP/draw-prep-state-test"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unknown-pragmas -Wno-unused-value \
+            -Igpu/shim -Igpu/shadps4 -Igpu/third_party/magic_enum/include \
+            -Igpu/third_party/half/include -isystem "$WORK/deps/prefix/include" \
+            tests/test_binding_cpu_work.cpp -o "$RUNNER_TEMP/binding-cpu-work-test"
+          timeout 20s "$RUNNER_TEMP/binding-cpu-work-test"
+      - name: Validate portable SRT production lowering and execution
+        shell: bash
+        run: |
+          for srt_mode in BB_NATIVE_SRT BB_GUEST_AOT; do
+            g++ -std=c++23 -O2 -g1 -DFMT_HEADER_ONLY -D"$srt_mode" \
+              -ffunction-sections -fdata-sections -pthread \
+              -Igpu/shim -Igpu/shadps4 -Igpu/third_party/magic_enum/include \
+              -Igpu/third_party/sirit/include -Igpu/third_party/sirit/externals/SPIRV-Headers/include \
+              -isystem "$WORK/deps/prefix/include" \
+              tests/test_srt_native.cpp \
+              gpu/shadps4/shader_recompiler/ir/passes/flatten_extended_userdata_pass.cpp \
+              gpu/shadps4/shader_recompiler/ir/passes/srt_native.cpp \
+              gpu/shadps4/shader_recompiler/ir/basic_block.cpp \
+              gpu/shadps4/shader_recompiler/ir/ir_emitter.cpp \
+              gpu/shadps4/shader_recompiler/ir/microinstruction.cpp \
+              gpu/shadps4/shader_recompiler/ir/opcodes.cpp \
+              gpu/shadps4/shader_recompiler/ir/value.cpp \
+              gpu/shadps4/shader_recompiler/ir/type.cpp \
+              gpu/shadps4/shader_recompiler/ir/attribute.cpp \
+              gpu/shadps4/shader_recompiler/ir/patch.cpp \
+              gpu/shadps4/common/io_file.cpp gpu/shadps4/common/path_util.cpp \
+              -Wl,--gc-sections -o "$RUNNER_TEMP/test-srt-$srt_mode"
+            BB_FRAME_STATS=0 BB_SRT_STATS=0 timeout 20s "$RUNNER_TEMP/test-srt-$srt_mode"
+            BB_FRAME_STATS=1 BB_SRT_STATS=1 timeout 20s "$RUNNER_TEMP/test-srt-$srt_mode"
+          done
       - name: Validate tracker protection faults and lock diagnostics
         shell: bash
         run: |

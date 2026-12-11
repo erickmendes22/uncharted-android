@@ -2,6 +2,8 @@
  * x86-64 hosts run guest code natively (guest_cpu_native.c): host functions are called
  * directly and guest pointers are called as functions. ARM64 hosts run it on FEXCore
  * (guest_cpu_fex.cpp): host functions get x86 veneers, guest calls go through the JIT.
+ * The AOT backend (guest_cpu_aot.cpp) executes validated native modules and uses
+ * non-executable host-call tokens; no x86 decoder, interpreter or JIT is linked.
  * Design: docs/design-guest-cpu.md in the uncharted-g2 repository. */
 #ifndef BB_GUEST_CPU_H
 #define BB_GUEST_CPU_H
