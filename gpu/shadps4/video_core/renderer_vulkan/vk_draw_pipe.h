@@ -37,7 +37,8 @@ public:
     /// Runs a packet on stage B.
     using Handler = void (*)(void* context, const u8* packet, u32 size);
 
-    DrawPipe(Handler handler_, void* context_) : handler{handler_}, context{context_} {
+    DrawPipe(Handler handler_, void* context_, bool sleep_on_backlog_ = false)
+        : handler{handler_}, context{context_}, sleep_on_backlog{sleep_on_backlog_} {
         ring = std::make_unique<u8[]>(Capacity);
         thread = std::jthread([this](std::stop_token stop) { Run(stop); });
     }
@@ -124,13 +125,16 @@ public:
             const char* env = std::getenv("BB_DRAIN_SPIN_US");
             return env ? static_cast<u64>(std::max(0, std::atoi(env))) : u64{50};
         }();
-        const BbSpinDeadline spin_until{spin_us};
+        // On a deep queue, the producer burning CPU cannot complete the drain.
+        // Give the draw recorder that time and keep spinning on small handoffs.
+        const bool backlog = sleep_on_backlog && PendingPackets() >= 16;
+        const BbSpinDeadline spin_until{backlog ? 0 : spin_us};
         for (u32 spins = 0;; ++spins) {
             const u64 at = consumed.load(std::memory_order_seq_cst);
             if (at == head && !held_work.load(std::memory_order_seq_cst)) {
                 break;
             }
-            if ((bb_wfe_enabled() || !(spins & 255)) && spin_until.Passed()) {
+            if (backlog || ((bb_wfe_enabled() || !(spins & 255)) && spin_until.Passed())) {
                 // Seen, then the flag, then the condition again (seq_cst): stage B either sees
                 // the flag after its last store or this check sees that store.
                 const u32 seen = drain_wake.load(std::memory_order_seq_cst);
@@ -311,6 +315,7 @@ private:
     // stage B reads for every packet.
     alignas(64) Handler handler; ///< read-only while packets flow
     void* context;
+    const bool sleep_on_backlog;
     std::unique_ptr<u8[]> ring;
     IdleHandler idle_handler = nullptr;
     alignas(64) u64 head = 0; ///< stage A's write position

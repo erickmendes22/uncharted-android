@@ -6,10 +6,26 @@
 #include <string.h>
 #include <pthread.h>
 #include <errno.h>
+#include <stdatomic.h>
 #include <time.h>
 typedef struct { int type; } GuestAttr;
 typedef struct { pthread_mutex_t native; } GuestMutex;
-static size_t created, locks, unlocks;
+static _Atomic size_t created, locks, unlocks;
+#ifdef BB_SPIDER_AOT
+static int track_mutex_ops;
+void runtime_mutex_init_stats(void) {
+    const char *value=getenv("BB_MUTEX_STATS");
+    track_mutex_ops=value && !strcmp(value,"1");
+}
+#else
+static const int track_mutex_ops=1;
+#endif
+
+static void count_mutex_op(_Atomic size_t *count) {
+    // Locking distinct guest mutexes should not require cores to hand over
+    // ownership of the same diagnostic counter.
+    if (track_mutex_ops) atomic_fetch_add_explicit(count,1,memory_order_relaxed);
+}
 static int32_t orbis_error(int e) {
     if (!e) return 0;
     unsigned code;
@@ -58,7 +74,9 @@ static ABI int32_t mutex_init(GuestMutex **out, GuestAttr **attr, const char *na
     if (!e) e = pthread_mutex_init(&mutex->native, &native_attr);
     pthread_mutexattr_destroy(&native_attr);
     if (e) { free(mutex); return orbis_error(e); }
-    *out = mutex; ++created; return 0;
+    *out = mutex;
+    atomic_fetch_add_explicit(&created,1,memory_order_relaxed);
+    return 0;
 }
 static pthread_mutex_t static_init = PTHREAD_MUTEX_INITIALIZER;
 /* Statically initialized handles (0/1) are created once, even under contention. */
@@ -81,21 +99,21 @@ static ABI int32_t mutex_lock(GuestMutex **mutex) {
     int32_t e = ensure_mutex(mutex);
     if (e) return e;
     e = orbis_error(pthread_mutex_lock(&(*mutex)->native));
-    if (!e) ++locks;
+    if (!e) count_mutex_op(&locks);
     return e;
 }
 static ABI int32_t mutex_trylock(GuestMutex **mutex) {
     int32_t e = ensure_mutex(mutex);
     if (e) return e;
     e = orbis_error(pthread_mutex_trylock(&(*mutex)->native));
-    if (!e) ++locks;
+    if (!e) count_mutex_op(&locks);
     return e;
 }
 static ABI int32_t mutex_unlock(GuestMutex **mutex) {
     if (!mutex || (uintptr_t)*mutex == 2) return orbis_error(EINVAL);
     if ((uintptr_t)*mutex < 2) return orbis_error(EPERM);
     int32_t e = orbis_error(pthread_mutex_unlock(&(*mutex)->native));
-    if (!e) ++unlocks;
+    if (!e) count_mutex_op(&unlocks);
     return e;
 }
 static ABI int32_t mutex_destroy(GuestMutex **mutex) {
@@ -119,13 +137,13 @@ static ABI int32_t mutex_timedlock(GuestMutex **mutex, uint32_t usec) {
     struct timespec end;
     if (deadline_after(&end, usec)) return orbis_error(EINVAL);
     e = timed_error(pthread_mutex_timedlock(&(*mutex)->native, &end));
-    if (!e) ++locks;
+    if (!e) count_mutex_op(&locks);
     return e;
 }
 /* Condition variables: opaque handles over host pthread_cond (CLOCK_REALTIME,
  * like FreeBSD's default), sharing the host mutex behind GuestMutex. */
 typedef struct { pthread_cond_t native; } GuestCond;
-static size_t conds, waits, wakeups;
+static _Atomic size_t conds, waits, wakeups;
 static ABI int32_t cond_init(GuestCond **out, void **attr, const char *name) {
     (void)attr; (void)name;
     if (!out) return orbis_error(EINVAL);
@@ -133,7 +151,9 @@ static ABI int32_t cond_init(GuestCond **out, void **attr, const char *name) {
     if (!c) return orbis_error(ENOMEM);
     int e = pthread_cond_init(&c->native, NULL);
     if (e) { free(c); return orbis_error(e); }
-    *out = c; ++conds; return 0;
+    *out = c;
+    atomic_fetch_add_explicit(&conds,1,memory_order_relaxed);
+    return 0;
 }
 static int32_t ensure_cond(GuestCond **cond) {
     if (!cond) return orbis_error(EINVAL);
@@ -159,14 +179,14 @@ static ABI int32_t cond_wait(GuestCond **cond, GuestMutex **mutex) {
     int32_t e = ensure_cond(cond);
     if (e) return e;
     if (!mutex || (uintptr_t)*mutex < 3) return orbis_error(EINVAL);
-    ++waits;
+    count_mutex_op(&waits);
     return orbis_error(pthread_cond_wait(&(*cond)->native, &(*mutex)->native));
 }
 static int32_t cond_wait_until(GuestCond **cond, GuestMutex **mutex, const struct timespec *end) {
     int32_t e = ensure_cond(cond);
     if (e) return e;
     if (!mutex || (uintptr_t)*mutex < 3 || !end) return orbis_error(EINVAL);
-    ++waits;
+    count_mutex_op(&waits);
     return timed_error(pthread_cond_timedwait(&(*cond)->native, &(*mutex)->native, end));
 }
 static ABI int32_t cond_timedwait(GuestCond **cond, GuestMutex **mutex, uint32_t usec) {
@@ -177,12 +197,14 @@ static ABI int32_t cond_timedwait(GuestCond **cond, GuestMutex **mutex, uint32_t
 static ABI int32_t cond_signal(GuestCond **cond) {
     int32_t e = ensure_cond(cond);
     if (e) return e;
-    ++wakeups; return orbis_error(pthread_cond_signal(&(*cond)->native));
+    count_mutex_op(&wakeups);
+    return orbis_error(pthread_cond_signal(&(*cond)->native));
 }
 static ABI int32_t cond_broadcast(GuestCond **cond) {
     int32_t e = ensure_cond(cond);
     if (e) return e;
-    ++wakeups; return orbis_error(pthread_cond_broadcast(&(*cond)->native));
+    count_mutex_op(&wakeups);
+    return orbis_error(pthread_cond_broadcast(&(*cond)->native));
 }
 /* PS4 struct timespec is {int64 sec, int64 nsec}, identical to Linux x86-64. */
 typedef struct { int64_t sec, nsec; } GuestTimespec;
@@ -266,7 +288,19 @@ uintptr_t runtime_mutex_resolve(const char *name) {
     return 0;
 }
 void runtime_mutex_report(void) {
-    printf("Runtime: mutexes created=%zu, locks=%zu, unlocks=%zu\n", created, locks, unlocks);
-    printf("Runtime: condition variables created=%zu, waits=%zu, wakeups=%zu\n", conds, waits, wakeups);
+    if (track_mutex_ops) {
+        printf("Runtime: mutexes created=%zu, locks=%zu, unlocks=%zu\n",
+               atomic_load_explicit(&created,memory_order_relaxed),
+               atomic_load_explicit(&locks,memory_order_relaxed),
+               atomic_load_explicit(&unlocks,memory_order_relaxed));
+        printf("Runtime: condition variables created=%zu, waits=%zu, wakeups=%zu\n",
+               atomic_load_explicit(&conds,memory_order_relaxed),
+               atomic_load_explicit(&waits,memory_order_relaxed),
+               atomic_load_explicit(&wakeups,memory_order_relaxed));
+    } else {
+        printf("Runtime: mutexes created=%zu, condition variables created=%zu\n",
+               atomic_load_explicit(&created,memory_order_relaxed),
+               atomic_load_explicit(&conds,memory_order_relaxed));
+    }
 }
 

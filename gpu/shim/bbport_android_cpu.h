@@ -16,6 +16,53 @@ struct Core {
     std::uint64_t max_khz;
 };
 
+struct RenderLanes {
+    cpu_set_t guest{}, recorder{};
+};
+
+inline RenderLanes SplitRenderLanes(std::span<Core> cores) {
+    if (cores.size() < 6 ||
+        std::ranges::any_of(cores, [](Core core) { return core.id >= CPU_SETSIZE; })) {
+        return {};
+    }
+    const auto [min, max] = std::ranges::minmax(cores, {}, &Core::capacity);
+    const bool use_capacity = min.capacity && min.capacity < max.capacity;
+    const auto speed = [use_capacity](Core core) {
+        return use_capacity ? core.capacity : core.max_khz;
+    };
+    if (std::ranges::any_of(cores, [&](Core core) { return speed(core) == 0; })) {
+        return {};
+    }
+    std::ranges::sort(cores, [&](Core a, Core b) {
+        if (speed(a) != speed(b)) return speed(a) > speed(b);
+        return a.id < b.id;
+    });
+    if (speed(cores[0]) != speed(cores[1]) || speed(cores[1]) <= speed(cores[2])) {
+        return {};
+    }
+    RenderLanes lanes;
+    for (std::size_t i = 0; i < cores.size(); ++i) {
+        CPU_SET(cores[i].id, i % 2 == 0 ? &lanes.guest : &lanes.recorder);
+    }
+    return lanes;
+}
+
+struct RenderLoad {
+    std::uint64_t frame_ns{}, guest_run{}, guest_wait{}, draw_run{}, draw_wait{};
+    std::uint64_t draws{}, dispatches{};
+};
+
+inline bool SplitImproved(const RenderLoad& base, const RenderLoad& trial) {
+    const auto comparable = [](std::uint64_t old, std::uint64_t now) {
+        return now >= old - old / 6 && now <= old + old / 6 + 1;
+    };
+    return comparable(base.draws, trial.draws) && comparable(base.dispatches, trial.dispatches) &&
+           trial.draw_wait + 750'000 <= base.draw_wait &&
+           trial.guest_run + trial.guest_wait <= base.guest_run + base.guest_wait + 750'000 &&
+           trial.draw_run + trial.draw_wait + 500'000 <= base.draw_run + base.draw_wait &&
+           trial.frame_ns <= base.frame_ns + 250'000;
+}
+
 // Give the GPU command thread room to migrate, while leaving other cores available
 // to the CPU-intensive guest and draw recorder.
 inline cpu_set_t RenderMask(std::span<const Core> cores) {

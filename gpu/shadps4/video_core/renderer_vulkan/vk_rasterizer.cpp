@@ -305,7 +305,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     }
     if (DrawPipeWanted()) {
         constant_ring = std::make_unique<ConstantRing>(instance, scheduler);
-        draw_pipe = std::make_unique<DrawPipe>(&RunDrawPacket, this);
+        draw_pipe = std::make_unique<DrawPipe>(&RunDrawPacket, this, BbSettings::Get().spider_man);
         InitSkinBatch();
     }
     const char* overlap = std::getenv("BB_SPIDERMAN_READBACK_OVERLAP");
