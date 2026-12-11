@@ -1136,7 +1136,7 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, Vi
             download_images.emplace(image_id);
             if (image.info.pixel_format == vk::Format::eR16Unorm && IsSpiderFenceImage(image) &&
                 BbSettings::Get().spider_man) {
-                spider_readback_storage_writes.fetch_add(1, std::memory_order_relaxed);
+                spider_readback_writes.fetch_add(1, std::memory_order_relaxed);
             }
         } else if (TinyReadback(image)) {
             std::unique_lock lk{download_images_mutex};
@@ -1169,6 +1169,10 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
     if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8)) {
         std::unique_lock lk{download_images_mutex};
         download_images.emplace(image_id);
+        if (image.info.pixel_format == vk::Format::eR16Unorm && IsSpiderFenceImage(image) &&
+            BbSettings::Get().spider_man) {
+            spider_readback_writes.fetch_add(1, std::memory_order_relaxed);
+        }
     } else if (TinyReadback(image)) {
         std::unique_lock lk{download_images_mutex};
         tiny_download_images.emplace(image_id);
