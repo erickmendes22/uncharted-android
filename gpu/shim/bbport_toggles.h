@@ -144,6 +144,7 @@ inline std::atomic<std::uint64_t> arena_requests{0}, arena_bound_bytes{0}, t_spa
     t_bind_resources{0}, t_bind_buffers{0}, t_bind_textures{0},
     find_image_hits{0}, find_image_misses{0}, scatter_ranges{0}, scatter_saved{0},
     scatter_candidates{0}, scatter_eligible{0}, scene_stream_count{0}, scene_stream_size{0}, midframe_flushes{0};
+inline std::atomic<std::uint64_t> scene_stream_reused{0}, scene_stream_reused_bytes{0};
 inline std::atomic<std::uint64_t> find_image_target_hits{0}, find_image_target_misses{0};
 inline std::atomic<std::uint64_t> find_image_alias_hits{0}, find_image_target_alias_hits{0};
 inline std::atomic<std::uint64_t> find_image_extended_hits{0},

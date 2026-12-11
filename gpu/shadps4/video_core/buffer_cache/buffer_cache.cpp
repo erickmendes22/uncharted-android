@@ -878,6 +878,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         if (scene_stream_frame != frame) {
             scene_stream_frame = frame;
             scene_stream_bytes = 0;
+            scene_stream_cache.NewFrame();
         }
     }
     const bool scene_candidate = stream_scene_data && !is_written &&
@@ -898,6 +899,27 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         }
         return budget;
     }();
+    static const bool reuse_scene_stream = [] {
+        const char* env = std::getenv("BB_ELDEN_STREAM_REUSE");
+        return !env || env[0] != '0';
+    }();
+    // Do not change the original budget or create a stream allocation for a
+    // clean/GPU-owned/texel range. Repeated dirty bindings can use the exact
+    // previous immutable snapshot even when the budget is exhausted.
+    const bool recurrent = reuse_scene_stream && scene_candidate && !is_texel_buffer &&
+        scene_stream_cache.Observe(device_addr, size);
+    const bool snapshot_eligible = recurrent && !stream_buffer.mapped_data.empty() &&
+        IsRegionCpuModified(device_addr, size) && !IsRegionGpuModified(device_addr, size) &&
+        memory->IsHostMapped(device_addr, size);
+    const auto guest_bytes = std::span<const u8>{reinterpret_cast<const u8*>(device_addr), size};
+    if (snapshot_eligible) {
+        if (const auto offset = scene_stream_cache.Find(
+                device_addr, guest_bytes, scheduler.CurrentTick(), stream_buffer.WrapGeneration())) {
+            BbStats::scene_stream_reused.fetch_add(1, std::memory_order_relaxed);
+            BbStats::scene_stream_reused_bytes.fetch_add(size, std::memory_order_relaxed);
+            return {&stream_buffer, *offset};
+        }
+    }
     const bool budget_ok = EldenPerf::FitsSceneStream(scene_stream_bytes, size,
                                                     scene_stream_budget);
     const bool large_scene_stream = scene_candidate && budget_ok &&
@@ -932,6 +954,15 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         const u64 alignment = large_scene_stream
             ? std::max(instance.UniformMinAlignment(), instance.StorageMinAlignment())
             : instance.UniformMinAlignment();
+        if (large_scene_stream && snapshot_eligible && scene_stream_cache.CanRemember(size)) {
+            const auto [data, offset] = stream_buffer.Map(size, alignment, false);
+            if (data) {
+                scene_stream_cache.Remember(device_addr, guest_bytes, data, offset,
+                                            scheduler.CurrentTick(), stream_buffer.WrapGeneration());
+                stream_buffer.Commit();
+                return {&stream_buffer, offset};
+            }
+        }
         // bbport: the guest data is copied on a copy thread, started now; submission and
         // guest-visible fences wait for it (Scheduler::WaitHostCopies).
         if (!stream_buffer.mapped_data.empty() &&
