@@ -256,12 +256,14 @@ jobs:
           mkdir -p "$preload_output"
           preload_icd=$(rg --files /usr/share/vulkan/icd.d | rg '/lvp[^/]*\.json$' | head -n 1)
           test -n "$preload_icd"
-          for shader in preload_depth.vert preload_stale.frag preload_compute.comp; do
+          for shader in preload_stale.frag preload_compute.comp; do
             target=vulkan1.3
             if [ "$shader" = preload_compute.comp ]; then target=vulkan1.1; fi
             glslangValidator -V --target-env "$target" "tests/shaders/$shader" -o "$preload_output/$shader.spv"
             spirv-val --target-env "$target" "$preload_output/$shader.spv"
           done
+          spirv-as --target-env vulkan1.3 tests/shaders/preload_depth.vert.spvasm -o "$preload_output/preload_depth.vert.spv"
+          spirv-val --target-env vulkan1.3 "$preload_output/preload_depth.vert.spv"
           spirv-as --target-env vulkan1.3 tests/shaders/elden_graphics_integer.frag.spvasm -o "$preload_output/elden-graphics-integer.spv"
           spirv-val --target-env vulkan1.3 "$preload_output/elden-graphics-integer.spv"
           g++ -std=c++23 -O2 -DFMT_HEADER_ONLY -DBB_NATIVE_SRT -Wall -Wextra -Werror \
