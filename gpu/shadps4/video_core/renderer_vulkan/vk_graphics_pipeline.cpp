@@ -41,7 +41,7 @@ GraphicsPipeline::GraphicsPipeline(
       fetch_shader{std::move(fetch_shader_)} {
     const vk::Device device = instance.GetDevice();
     std::ranges::copy(infos, stages.begin());
-    BuildDescSetLayout(preloading);
+    const auto descriptor_bindings = BuildDescSetLayout(preloading);
     const auto debug_str = GetDebugString();
 
     const vk::PushConstantRange push_constants = {
@@ -61,6 +61,7 @@ GraphicsPipeline::GraphicsPipeline(
     ASSERT_MSG(layout_result == vk::Result::eSuccess,
                "Failed to create graphics pipeline layout: {}", vk::to_string(layout_result));
     pipeline_layout = std::move(layout);
+    CreatePushTemplate(descriptor_bindings);
     SetObjectName(device, *pipeline_layout, "Graphics PipelineLayout {}", debug_str);
 
     if (!preloading) {
@@ -127,7 +128,7 @@ GraphicsPipeline::GraphicsPipeline(
         static const bool no_sample_shading = std::getenv("BB_NO_SAMPLE_SHADING") != nullptr;
         const bool sample_shading =
             (fs_info.addr_flags.persp_sample_ena || fs_info.addr_flags.linear_sample_ena) &&
-            !no_sample_shading;
+            !no_sample_shading && !sdata.uses_elden_vrs;
         sdata.multisampling = {
             .rasterizationSamples = LiverpoolToVK::NumSamples(
                 key.num_samples, instance.GetColorSampleCounts() & instance.GetDepthSampleCounts()),
@@ -443,14 +444,7 @@ GraphicsPipeline::GraphicsPipeline(
         instance.IsEldenVrsEnabled() && elden_gbuffer && fragment &&
         sdata.multisampling.rasterizationSamples == vk::SampleCountFlagBits::e1 &&
         !sdata.multisampling.sampleShadingEnable && !sdata.multisampling.alphaToCoverageEnable &&
-        !color_blending.logicOpEnable && !fragment->has_discard &&
-        !fragment->loads.GetAny(Attribute::SampleIndex) &&
-        !fragment->loads.GetAny(Attribute::SampleMask) &&
-        !fragment->stores.GetAny(Attribute::Depth) &&
-        !fragment->stores.GetAny(Attribute::StencilRef) &&
-        !fragment->stores.GetAny(Attribute::SampleMask) &&
-        !std::ranges::any_of(fragment->buffers, &Shader::BufferResource::is_written) &&
-        !std::ranges::any_of(fragment->images, &Shader::ImageResource::is_written) &&
+        !color_blending.logicOpEnable && sdata.uses_elden_vrs &&
         std::ranges::none_of(std::span{attachments}.first(key.num_color_attachments),
                             &vk::PipelineColorBlendAttachmentState::blendEnable);
     const vk::PipelineFragmentShadingRateStateCreateInfoKHR vrs_state = {
@@ -510,7 +504,7 @@ GraphicsPipeline::GraphicsPipeline(
     }
     if (use_vrs) {
         static std::atomic<unsigned> reports{};
-        if (reports.fetch_add(1, std::memory_order_relaxed) < 4) {
+        if (reports.fetch_add(1, std::memory_order_relaxed) < 24) {
             std::printf("Elden VRS 2x2: opaque G-buffer ps %08x\n", u32(fragment->pgm_hash));
         }
     }
@@ -571,7 +565,8 @@ template void GraphicsPipeline::GetVertexInputs(
     VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT>& divisors,
     VertexInputs<AmdGpu::Buffer>& guest_buffers, u32 step_rate_0, u32 step_rate_1) const;
 
-void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
+boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32>
+GraphicsPipeline::BuildDescSetLayout(bool preloading) {
     boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32> bindings;
     u32 binding{};
 
@@ -627,6 +622,7 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
     ASSERT_MSG(layout_result == vk::Result::eSuccess,
                "Failed to create graphics descriptor set layout: {}", vk::to_string(layout_result));
     desc_layout = std::move(layout);
+    return bindings;
 }
 
 } // namespace Vulkan

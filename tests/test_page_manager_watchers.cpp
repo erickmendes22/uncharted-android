@@ -55,7 +55,7 @@ constexpr std::size_t Bytes = 8 * MiB;
 constexpr std::size_t Pages = Bytes / Page;
 constexpr std::size_t Region = VideoCore::TRACKER_HIGHER_PAGE_SIZE;
 static_assert(Page == 4096);
-static_assert(Region == 4 * MiB);
+static_assert(Region >= MiB);
 
 void Require(bool ok, const char* message) {
     if (!ok) {
@@ -185,7 +185,7 @@ void WatcherCases(VideoCore::PageManager& manager, const Mapping& mapping, Oracl
         oracle.Check(mapping);
     };
     // Cross the maximum fault-window and tracker-region boundaries.
-    for (const auto boundary_bytes : {MiB, 4 * MiB}) {
+    for (const auto boundary_bytes : {Region / 2, Region}) {
         const auto first = boundary_bytes / Page - 2;
         const auto initial = boundary.calls.load();
         direct.operator()<true>(first, 6);
@@ -206,7 +206,7 @@ void WatcherCases(VideoCore::PageManager& manager, const Mapping& mapping, Oracl
         for (std::size_t p = first; p != first + 6; ++p) contiguous.push_back(p);
         auto start = boundary.calls.load();
         Mask<true>(manager, mapping, oracle, contiguous);
-        if (boundary_bytes == MiB) {
+        if (boundary_bytes < Region) {
             ExpectProtection(start, {{first * Page, 6 * Page, PROT_READ}});
         } else {
             ExpectProtection(start, {{first * Page, 2 * Page, PROT_READ},
@@ -214,7 +214,7 @@ void WatcherCases(VideoCore::PageManager& manager, const Mapping& mapping, Oracl
         }
         start = boundary.calls.load();
         Mask<false>(manager, mapping, oracle, contiguous);
-        if (boundary_bytes == MiB) {
+        if (boundary_bytes < Region) {
             ExpectProtection(start, {{first * Page, 6 * Page, PROT_READ | PROT_WRITE}});
         } else {
             ExpectProtection(start, {{first * Page, 2 * Page, PROT_READ | PROT_WRITE},
@@ -227,7 +227,7 @@ void WatcherCases(VideoCore::PageManager& manager, const Mapping& mapping, Oracl
         direct.operator()<true>(first + 1, 2);
         start = boundary.calls.load();
         Mask<true>(manager, mapping, oracle, ends);
-        if (boundary_bytes == MiB) {
+        if (boundary_bytes < Region) {
             ExpectProtection(start, {{first * Page, 4 * Page, PROT_READ}});
         } else {
             ExpectProtection(start, {{first * Page, Page, PROT_READ},
@@ -259,7 +259,7 @@ void WatcherCases(VideoCore::PageManager& manager, const Mapping& mapping, Oracl
                                  {(first + 3) * Page, Page, PROT_READ}});
         start = boundary.calls.load();
         Mask<false>(manager, mapping, oracle, ends);
-        if (boundary_bytes == MiB) {
+        if (boundary_bytes < Region) {
             ExpectProtection(start, {{first * Page, 4 * Page, PROT_READ | PROT_WRITE}});
         } else {
             ExpectProtection(start, {{first * Page, Page, PROT_READ | PROT_WRITE},
@@ -267,10 +267,10 @@ void WatcherCases(VideoCore::PageManager& manager, const Mapping& mapping, Oracl
         }
     }
 
-    // A discontinuous mask can start after the first lock domain and still
-    // span several more. Its final writable coalescing includes all gap pages.
-    const std::size_t middle = MiB / Page + 1;
-    const std::size_t far = 3 * MiB / Page + 2;
+    // A discontinuous mask inside one region can span several words.
+    // Its final writable coalescing includes all gap pages.
+    const std::size_t middle = Region / (4 * Page) + 1;
+    const std::size_t far = 3 * Region / (4 * Page) + 2;
     auto start = boundary.calls.load();
     Mask<true>(manager, mapping, oracle, {middle, far});
     ExpectProtection(start, {{middle * Page, Page, PROT_READ}, {far * Page, Page, PROT_READ}});
@@ -308,7 +308,7 @@ void WatcherCases(VideoCore::PageManager& manager, const Mapping& mapping, Oracl
 
     // Two independent owners overlap a boundary. Real production range locks
     // must retain protection until both owners retire. This is correctness only.
-    const std::size_t first = MiB / Page - 2;
+    const std::size_t first = Region / Page - 2;
     std::barrier gate{3};
     auto owner = [&] {
         manager.UpdatePageWatchers<true>(mapping.Base() + first * Page, 4 * Page);
@@ -325,9 +325,8 @@ void WatcherCases(VideoCore::PageManager& manager, const Mapping& mapping, Oracl
     a.join(); b.join();
     oracle.Range(first, 4, -1); oracle.Range(first, 4, -1); oracle.Check(mapping);
 
-    // The same two-owner race through the discontinuous-mask path must cover
-    // both sides of the lock boundary while keeping the hole writable.
-    const std::array<std::size_t, 2> ends{first, first + 3};
+    // The discontinuous-mask path holds one region lock for both ranges.
+    const std::array<std::size_t, 2> ends{first - 3, first + 1};
     auto mask_owner = [&] {
         VideoCore::RegionBits mask;
         mask.Clear();

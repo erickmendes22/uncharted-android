@@ -12,6 +12,7 @@
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
+#include "shader_recompiler/elden_fragment_rate.h"
 #include "shader_recompiler/frontend/translate/translate.h"
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/program.h"
@@ -332,9 +333,10 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
             ctx.AddCapability(spv::Capability::FragmentBarycentricKHR);
             ctx.AddCapability(spv::Capability::InterpolationFunction);
         }
+        const bool coarse = AllowsEldenCoarseShading(info, runtime_info.hw.fs);
         if (info.loads.Get(IR::Attribute::SampleIndex) ||
-            runtime_info.hw.fs.addr_flags.linear_sample_ena ||
-            runtime_info.hw.fs.addr_flags.persp_sample_ena ||
+            (!coarse && (runtime_info.hw.fs.addr_flags.linear_sample_ena ||
+                         runtime_info.hw.fs.addr_flags.persp_sample_ena)) ||
             (!profile.supports_amd_shader_explicit_vertex_parameter &&
              profile.supports_fragment_shader_barycentric &&
              info.loads.Get(IR::Attribute::BaryCoordSmoothSample))) {

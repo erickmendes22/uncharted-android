@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <boost/container/small_vector.hpp>
+
 #include <boost/container/static_vector.hpp>
 #include <xxhash.h>
 
@@ -76,6 +78,7 @@ public:
         VertexInputs<vk::VertexInputBindingDescription> vertex_bindings{};
         VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT> divisors{};
         vk::PipelineMultisampleStateCreateInfo multisampling{};
+        bool uses_elden_vrs{};
         std::vector<u32> tcs{};
         std::vector<u32> tes{};
         std::vector<u32> fragment{};
@@ -114,7 +117,7 @@ public:
                          u32 step_rate_1) const;
 
 private:
-    void BuildDescSetLayout(bool preloading);
+    boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32> BuildDescSetLayout(bool preloading);
 
 private:
     GraphicsPipelineKey key;

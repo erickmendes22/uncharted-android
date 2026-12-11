@@ -223,6 +223,13 @@ jobs:
           fi
           rg -q 'Insert.*instance layer.*VK_LAYER_KHRONOS_validation' "$preload_output/driver.log"
           rg 'Vulkan device:|^PASS:' "$preload_output/driver.log"
+      - name: Validate single-sample Elden Ring VRS policy
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -Wno-unknown-pragmas -Igpu/shim -Igpu/shadps4 \
+            -Igpu/third_party/magic_enum/include -isystem "$WORK/deps/prefix/include" \
+            tests/test_elden_fragment_rate.cpp -o "$RUNNER_TEMP/elden-fragment-rate-test"
+          "$RUNNER_TEMP/elden-fragment-rate-test"
       - name: Validate tracker protection faults and lock diagnostics
         shell: bash
         run: |

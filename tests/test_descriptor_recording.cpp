@@ -228,6 +228,34 @@ void Correctness() {
         Equal(input.writes, legacy); Equal(legacy, packed);
         ++cases;
     }
+    Input scalar;
+    scalar.Add(vk::DescriptorType::eStorageBuffer, 1, 12);
+    scalar.Add(vk::DescriptorType::eSampledImage, 1, 13);
+    scalar.Finish();
+    for (auto& write : scalar.writes) write.dstArrayElement = 0;
+    constexpr std::array scalar_types{
+        vk::DescriptorType::eStorageBuffer, vk::DescriptorType::eSampledImage};
+    Recorder<> templates;
+    const auto allocate = [&](size_t bytes, size_t align) {
+        return templates.AllocateRecordData(bytes, align);
+    };
+    const auto* payload = static_cast<const std::byte*>(
+        Packing::PackTemplate(scalar.writes, scalar_types, allocate));
+    assert(payload);
+    vk::DescriptorBufferInfo result_buffer{};
+    vk::DescriptorImageInfo result_image{};
+    std::memcpy(&result_buffer, payload, sizeof(result_buffer));
+    std::memcpy(&result_image, payload + Packing::TemplateStride, sizeof(result_image));
+    assert(result_buffer == *scalar.writes[0].pBufferInfo);
+    assert(result_image == *scalar.writes[1].pImageInfo);
+    const auto size_before_fallback = templates.Chunk().Size();
+    scalar.writes[1].descriptorCount = 2;
+    assert(!Packing::PackTemplate(scalar.writes, scalar_types, allocate));
+    scalar.writes[1].descriptorCount = 1;
+    scalar.writes[1].dstBinding = 8;
+    assert(!Packing::PackTemplate(scalar.writes, scalar_types, allocate));
+    assert(templates.Chunk().Size() == size_before_fallback);
+
     // Mixed descriptors, count arrays, null pointers and even multiple ordinary
     // pointer fields are preserved, without relying on padding-byte equality.
     Input mixed;

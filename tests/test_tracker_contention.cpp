@@ -78,7 +78,7 @@ void Write(std::string_view, Level, const char*, int, const char*, std::string&&
 } // namespace Log
 } // namespace Common
 #endif
-static_assert(std::is_same_v<VideoCore::LockType, Common::SpinLock>);
+static_assert(std::is_same_v<VideoCore::LockType, VideoCore::RegionLock>);
 constexpr const char* TrackerLockName = VideoCore::RegionLockName;
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
 

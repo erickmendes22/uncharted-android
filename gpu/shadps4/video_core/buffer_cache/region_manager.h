@@ -21,12 +21,16 @@
 #include "common/spin_lock.h"
 #include "common/types.h"
 #include "video_core/buffer_cache/region_definitions.h"
+#include "video_core/buffer_cache/region_lock.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/elden_workload.h"
 
 namespace VideoCore {
 
-#ifdef PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP
+#if defined(__linux__)
+using LockType = RegionLock;
+inline constexpr const char* RegionLockName = "futex";
+#elif defined(PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP)
 using LockType = Common::AdaptiveMutex;
 inline constexpr const char* RegionLockName = "adaptive";
 #else

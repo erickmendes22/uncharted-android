@@ -224,6 +224,7 @@ struct HwFragmentRuntimeInfo {
     AmdGpu::ShaderExportFormat z_export_format;
     u8 num_samples{1};
     u8 mrtz_mask{};
+    bool allow_coarse_fragment_rate{false};
     bool front_face_all_bits{false};
     bool dual_source_blending{false};
     bool clip_distance_emulation{false};
@@ -235,6 +236,7 @@ struct HwFragmentRuntimeInfo {
                en_flags == other.en_flags && addr_flags == other.addr_flags &&
                num_inputs == other.num_inputs && z_export_format == other.z_export_format &&
                num_samples == other.num_samples && mrtz_mask == other.mrtz_mask &&
+               allow_coarse_fragment_rate == other.allow_coarse_fragment_rate &&
                front_face_all_bits == other.front_face_all_bits &&
                dual_source_blending == other.dual_source_blending &&
                clip_distance_emulation == other.clip_distance_emulation &&
