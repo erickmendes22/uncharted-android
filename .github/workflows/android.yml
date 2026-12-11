@@ -11,7 +11,8 @@ permissions:
 
 concurrency:
   group: android-${{ github.ref }}
-  cancel-in-progress: true
+  # Preserve a compiled Elden validation APK while a newer test build queues.
+  cancel-in-progress: ${{ github.ref_name != 'elden-ring-daedalus-android' }}
 
 jobs:
   build:
