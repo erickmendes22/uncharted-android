@@ -152,6 +152,9 @@ jobs:
       - name: Validate portable SRT production lowering and execution
         shell: bash
         run: |
+          # The linked filesystem initializer runs before main and needs an existing parent.
+          export BB_GPU_USER_DIR="$RUNNER_TEMP/srt-gpu-user"
+          mkdir -p "$BB_GPU_USER_DIR"
           for srt_mode in BB_NATIVE_SRT BB_GUEST_AOT; do
             g++ -std=c++23 -O2 -g1 -DFMT_HEADER_ONLY -D"$srt_mode" \
               -ffunction-sections -fdata-sections -pthread \
