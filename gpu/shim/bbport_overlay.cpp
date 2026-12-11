@@ -857,6 +857,7 @@ void NotePresentedFrame(bool original, bool generated) {
             u64 readback_gpu_copy_ns = 0;
             u64 readback_gpu_copy_samples = 0;
             u64 overlap_submits = 0;
+            u64 scene_pass_submits = 0;
             u64 overlap_submit_ns = 0;
             u64 overlap_backlog_skips = 0;
             u64 overlap_queued_behind = 0;
@@ -925,6 +926,8 @@ void NotePresentedFrame(bool original, bool generated) {
             current.readback_gpu_copy_samples =
                 BbStats::linear_readback_gpu_copy_samples.load(std::memory_order_relaxed);
             current.overlap_submits = BbStats::spider_overlap_submits.load(std::memory_order_relaxed);
+            current.scene_pass_submits =
+                BbStats::spider_scene_pass_submits.load(std::memory_order_relaxed);
             current.overlap_submit_ns =
                 BbStats::spider_overlap_submit_ns.load(std::memory_order_relaxed);
             current.overlap_backlog_skips =
@@ -1057,10 +1060,13 @@ void NotePresentedFrame(bool original, bool generated) {
                 }
                 if (current.overlap_submits != previous.overlap_submits ||
                     current.overlap_backlog_skips != previous.overlap_backlog_skips) {
-                    std::printf("Spider-Man readback overlap: %.2f early GPU submissions/frame, "
-                                "%.2f ms/frame CPU submit; %.2f queued behind one tick/frame, "
+                    std::printf("Spider-Man readback overlap: %.2f early GPU submissions/frame "
+                                "(%.2f progressive); %.2f ms/frame CPU submit; "
+                                "%.2f queued behind one tick/frame, "
                                 "%.2f backlog skips/frame\n",
                                 double(current.overlap_submits - previous.overlap_submits) / frames,
+                                double(current.scene_pass_submits - previous.scene_pass_submits) /
+                                    frames,
                                 (current.overlap_submit_ns - previous.overlap_submit_ns) *
                                     ns_to_ms_per_frame,
                                 double(current.overlap_queued_behind -
