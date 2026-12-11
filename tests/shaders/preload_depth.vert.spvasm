@@ -1,0 +1,44 @@
+; A fullscreen triangle, with the standalone Position export used by the guest
+; vertex translator. glslang's default gl_PerVertex block also declares point
+; size and clip/cull distances, which this depth rectangle never exports.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %main "main" %vertex_index %position %token
+OpDecorate %vertex_index BuiltIn VertexIndex
+OpDecorate %position BuiltIn Position
+OpDecorate %token Flat
+OpDecorate %token Location 0
+
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%vec4 = OpTypeVector %float 4
+%bool = OpTypeBool
+%int = OpTypeInt 32 1
+%uint = OpTypeInt 32 0
+%input_int = OpTypePointer Input %int
+%output_vec4 = OpTypePointer Output %vec4
+%output_uint = OpTypePointer Output %uint
+%vertex_index = OpVariable %input_int Input
+%position = OpVariable %output_vec4 Output
+%token = OpVariable %output_uint Output
+%one = OpConstant %int 1
+%two = OpConstant %int 2
+%seven = OpConstant %uint 7
+%neg = OpConstant %float -1
+%edge = OpConstant %float 3
+%depth = OpConstant %float 0.75
+%w = OpConstant %float 1
+
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%index = OpLoad %int %vertex_index
+%right = OpIEqual %bool %index %one
+%top = OpIEqual %bool %index %two
+%x = OpSelect %float %right %edge %neg
+%y = OpSelect %float %top %edge %neg
+%xyzw = OpCompositeConstruct %vec4 %x %y %depth %w
+OpStore %position %xyzw
+OpStore %token %seven
+OpReturn
+OpFunctionEnd
