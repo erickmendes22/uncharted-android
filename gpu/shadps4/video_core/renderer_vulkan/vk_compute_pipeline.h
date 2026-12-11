@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <span>
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/renderer_vulkan/vk_pipeline_common.h"
 
@@ -47,7 +48,8 @@ public:
     ComputePipeline(const Instance& instance, Scheduler& scheduler, DescriptorHeap& desc_heap,
                     const Shader::Profile& profile, vk::PipelineCache pipeline_cache,
                     ComputePipelineKey compute_key, const Shader::Info& info,
-                    vk::ShaderModule module, SerializationSupport& sdata, bool preloading);
+                    vk::ShaderModule module, SerializationSupport& sdata, bool preloading,
+                    std::span<const u32> startup_words = {});
     ~ComputePipeline();
 
     bool IsValid() const noexcept {

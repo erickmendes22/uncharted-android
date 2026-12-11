@@ -1,7 +1,15 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <boost/container/small_vector.hpp>
+#include "shader_recompiler/elden_compute_format.h"
+#include "shader_recompiler/elden_startup_capture.h"
+#ifdef BB_ELDEN_SPIRV_TOOLS
+#include "shader_recompiler/elden_startup_optimizer.h"
+#endif
 
 #include "shader_recompiler/info.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
@@ -14,7 +22,8 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
                                  DescriptorHeap& desc_heap, const Shader::Profile& profile,
                                  vk::PipelineCache pipeline_cache, ComputePipelineKey compute_key_,
                                  const Shader::Info& info_, vk::ShaderModule module,
-                                 SerializationSupport& sdata, bool preloading /*=false*/)
+                                 SerializationSupport& sdata, bool preloading,
+                                 std::span<const u32> startup_words)
     : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache, true},
       compute_key{compute_key_} {
     auto& info = stages[int(Shader::SwStage::Compute)];
@@ -70,7 +79,7 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
     };
 
     const auto device = instance.GetDevice();
-    const auto create = [&](bool push, vk::PipelineCache cache) {
+    const auto create = [&](bool push, vk::PipelineCache cache, vk::PipelineCreateFlags flags = {}) {
         const vk::DescriptorSetLayoutCreateInfo desc_layout_ci = {
             .flags = push ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
                           : vk::DescriptorSetLayoutCreateFlags{},
@@ -92,7 +101,7 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
         if (layout_result != vk::Result::eSuccess) {
             return layout_result;
         }
-        const vk::ComputePipelineCreateInfo compute_ci = {.stage = shader_ci, .layout = *layout};
+        const vk::ComputePipelineCreateInfo compute_ci = {.flags = flags, .stage = shader_ci, .layout = *layout};
         auto [result, compiled] = device.createComputePipelineUnique(cache, compute_ci);
         if (result == vk::Result::eSuccess) {
             desc_layout = std::move(descriptor_set);
@@ -117,6 +126,67 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
         LOG_WARNING(Render_Vulkan,
                     "Qualcomm compute retry: shader {:#x}, pipeline {:#x}, regular sets, result {}",
                     info->pgm_hash, compute_key.value, vk::to_string(result));
+    }
+    if (result == vk::Result::eErrorUnknown && !startup_words.empty() &&
+        info->pgm_hash == Shader::EldenStartupCompute &&
+        instance.GetDriverID() == vk::DriverId::eQualcommProprietary) {
+        // Retry an actually different, validated module rather than just a
+        // different layout around the same failing compiler input.
+        vk::UniqueShaderModule cleaned_module;
+#ifdef BB_ELDEN_SPIRV_TOOLS
+        const auto cleanup = Shader::EldenStartup::CleanModule(startup_words, {
+            instance.IsScalarBlockLayoutEnabled(), instance.IsUniformBufferStandardLayoutEnabled(),
+            instance.IsMaintenance4Enabled()});
+        std::printf("Elden startup cleanup: valid input=%u output=%u words=%zu->%zu capabilities removed=%u %s\n",
+                    unsigned(cleanup.input_valid), unsigned(cleanup.output_valid),
+                    startup_words.size(), cleanup.words.size(), cleanup.removed_caps,
+                    cleanup.error.c_str());
+        if (cleanup.output_valid && !cleanup.words.empty() &&
+            !std::ranges::equal(startup_words, cleanup.words)) {
+            const vk::ShaderModuleCreateInfo ci{.codeSize=cleanup.words.size()*sizeof(u32),
+                                               .pCode=cleanup.words.data()};
+            auto [module_result, candidate] = device.createShaderModuleUnique(ci);
+            if (module_result == vk::Result::eSuccess) {
+                cleaned_module=std::move(candidate);
+                shader_ci.module=*cleaned_module;
+                result=create(false,{});
+                std::printf("Elden startup retry: cleaned module, regular sets, result %s\n",
+                            vk::to_string(result).c_str());
+                if (result == vk::Result::eErrorUnknown) {
+                    result=create(false,{},vk::PipelineCreateFlagBits::eDisableOptimization);
+                    std::printf("Elden startup retry: cleaned module, driver optimization disabled, result %s\n",
+                                vk::to_string(result).c_str());
+                }
+            } else {
+                std::printf("Elden startup cleaned shader module rejected: %s\n",
+                            vk::to_string(module_result).c_str());
+            }
+        }
+#endif
+        if (result == vk::Result::eErrorUnknown) {
+            shader_ci.module=module;
+            result=create(false,{},vk::PipelineCreateFlagBits::eDisableOptimization);
+            std::printf("Elden startup retry: original module, driver optimization disabled, result %s\n",
+                        vk::to_string(result).c_str());
+        }
+        if (result != vk::Result::eSuccess && !preloading) {
+            // One bounded capture only on final failure; no per-dispatch log growth.
+            static std::atomic<bool> captured{false};
+            if (!captured.exchange(true,std::memory_order_relaxed)) {
+                const auto encoded=Shader::EldenStartup::EncodeFailureModule(startup_words);
+                std::printf("Elden startup SPV capture: words=%zu base64_chars=%zu buffers=%zu images=%zu\n",
+                            startup_words.size(),encoded.size(),info->buffers.size(),info->images.size());
+                if (!encoded.empty()) {
+                    constexpr size_t chunk=384;
+                    const auto parts=(encoded.size()+chunk-1)/chunk;
+                    for (size_t i=0;i<parts;++i) {
+                        const auto n=std::min(chunk,encoded.size()-i*chunk);
+                        std::printf("Elden startup SPV %zu/%zu %.*s\n",i+1,parts,int(n),encoded.data()+i*chunk);
+                    }
+                }
+                std::fflush(stdout);
+            }
+        }
     }
     if (result != vk::Result::eSuccess) {
         LOG_ERROR(Render_Vulkan,

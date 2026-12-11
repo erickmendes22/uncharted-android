@@ -11,6 +11,8 @@
 #include <fstream>
 #include <vector>
 #include "shader_recompiler/elden_startup_spirv.h"
+#include "shader_recompiler/elden_startup_optimizer.h"
+#include "shader_recompiler/elden_startup_capture.h"
 
 static void Check(VkResult r) {
     if (r != VK_SUCCESS) { std::fprintf(stderr,"Vulkan error %d\n",int(r)); std::abort(); }
@@ -28,12 +30,92 @@ int main(int argc,char** argv) {
     words.insert(words.begin()+5,{(2u<<16)|17u,55,(2u<<16)|17u,56});
     assert(Shader::EldenStartup::TrimImageCapabilities(words));
     assert(words==original); // all executable instructions and required caps unchanged
+    // Mimic the production emitter's unconditional integer/image capabilities and
+    // dead arithmetic declarations. The R16 image and two buffers remain live.
+    for (uint32_t cap : {11u,22u,39u,43u,44u,50u,4448u,4433u})
+        words.insert(words.begin()+5,{(2u<<16)|17u,cap});
+    size_t first_func=5;
+    while(first_func<words.size() && (words[first_func]&0xffffu)!=54) first_func+=words[first_func]>>16;
+    assert(first_func<words.size());
+    for(uint32_t width : {8u,16u,64u}) {
+        const uint32_t type=words[3]++, constant=words[3]++;
+        std::vector<uint32_t> dead{(4u<<16)|21u,type,width,0,
+            ((width==64?5u:4u)<<16)|43u,type,constant,1};
+        if(width==64) dead.push_back(0);
+        words.insert(words.begin()+first_func,dead.begin(),dead.end());
+        first_func+=dead.size();
+    }
+    const auto polluted_words=words.size();
+    const auto cleaned=Shader::EldenStartup::CleanModule(words,{false,false,true});
+    if(!cleaned.output_valid)std::fprintf(stderr,"cleanup failed: %s\n",cleaned.error.c_str());
+    assert(cleaned.input_valid && cleaned.output_valid && cleaned.words.size()<polluted_words);
+    assert(cleaned.removed_caps==8);
+    for(size_t i=5;i<cleaned.words.size();) {
+        if((cleaned.words[i]&0xffffu)==17) {
+            const auto cap=cleaned.words[i+1];
+            assert(cap!=11&&cap!=22&&cap!=39&&cap!=43&&cap!=44&&cap!=50&&cap!=4448&&cap!=4433);
+        }
+        i+=cleaned.words[i]>>16;
+    }
+    // A live 64-bit storage write must keep Int64. Validate this separate
+    // case, not just the removal case. All live interface data is preserved.
+    const char* live_assembly=R"spv(
+OpCapability Shader
+OpCapability Int64
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %buf
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %buf DescriptorSet 0
+OpDecorate %buf Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%u32 = OpTypeInt 32 0
+%u64 = OpTypeInt 64 0
+%zero = OpConstant %u32 0
+%value = OpConstant %u64 1234567890123
+%block = OpTypeStruct %u64
+%ptr = OpTypePointer StorageBuffer %block
+%element = OpTypePointer StorageBuffer %u64
+%buf = OpVariable %ptr StorageBuffer
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%address = OpAccessChain %element %buf %zero
+OpStore %address %value
+OpReturn
+OpFunctionEnd
+)spv";
+    spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
+    std::vector<uint32_t> live;
+    assert(tools.Assemble(live_assembly,&live));
+    const auto live_clean=Shader::EldenStartup::CleanModule(live);
+    assert(live_clean.input_valid && live_clean.output_valid);
+    auto without_int64=live_clean.words;
+    assert(Shader::EldenStartup::RemoveCapability(without_int64,11));
+    assert(!tools.Validate(without_int64));
+    auto invalid=words; invalid[0]=0;
+    assert(!Shader::EldenStartup::CleanModule(invalid).input_valid);
+    const auto encoded=Shader::EldenStartup::EncodeFailureModule(words);
+    assert(encoded.size()==((words.size()*4+2)/3)*4);
+    assert(Shader::EldenStartup::EncodeFailureModule(invalid).empty());
+    std::ofstream capture(std::string(argv[2])+".capture");
+    constexpr size_t chunk=384;
+    const auto parts=(encoded.size()+chunk-1)/chunk;
+    capture<<"Elden startup SPV capture: words="<<words.size()<<" base64_chars="<<encoded.size()<<" buffers=2 images=1\n";
+    for(size_t i=0;i<parts;++i) capture<<"Elden startup SPV "<<i+1<<"/"<<parts<<" "<<encoded.substr(i*chunk,chunk)<<"\n";
+    capture.close();
+    std::ofstream raw(std::string(argv[2])+".original",std::ios::binary);
+    raw.write(reinterpret_cast<const char*>(words.data()),std::streamsize(words.size()*4));raw.close();
+    std::printf("PASS: Vulkan-valid startup cleanup %zu -> %zu words, %u optional capabilities removed, live Int64 retained\n",
+        polluted_words,cleaned.words.size(),cleaned.removed_caps);
+    words=cleaned.words;
     std::ofstream out(argv[2],std::ios::binary);
     out.write(reinterpret_cast<const char*>(words.data()),std::streamsize(words.size()*4));
     out.close(); assert(out.good());
 
     constexpr uint32_t W=64,N=W*W;
-    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO}; app.apiVersion=VK_API_VERSION_1_1;
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO}; app.apiVersion=VK_API_VERSION_1_3;
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}; ici.pApplicationInfo=&app;
     VkInstance inst{}; Check(vkCreateInstance(&ici,nullptr,&inst));
     uint32_t count=0; Check(vkEnumeratePhysicalDevices(inst,&count,nullptr)); assert(count);
@@ -53,8 +135,10 @@ int main(int argc,char** argv) {
     qi.queueCount=1; qi.pQueuePriorities=&priority;
     VkPhysicalDeviceFeatures enabled{}; enabled.shaderStorageImageExtendedFormats=VK_TRUE;
     // Formatless read/write deliberately NOT enabled.
+    VkPhysicalDeviceVulkan13Features vk13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    vk13.maintenance4=VK_TRUE;
     VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO}; dc.queueCreateInfoCount=1;
-    dc.pQueueCreateInfos=&qi; dc.pEnabledFeatures=&enabled;
+    dc.pNext=&vk13; dc.pQueueCreateInfos=&qi; dc.pEnabledFeatures=&enabled;
     VkDevice dev{}; Check(vkCreateDevice(pd,&dc,nullptr,&dev));
     VkQueue queue{}; vkGetDeviceQueue(dev,family,0,&queue);
     VkPhysicalDeviceMemoryProperties mp{}; vkGetPhysicalDeviceMemoryProperties(pd,&mp);
