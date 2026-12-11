@@ -7,6 +7,7 @@
 #include "common/shared_first_mutex.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
+#include "video_core/renderer_vulkan/ring_binding_lookup.h"
 #include "video_core/renderer_vulkan/vk_bind_helper.h"
 #include "video_core/renderer_vulkan/vk_camera_motion.h"
 #include "video_core/renderer_vulkan/vk_constant_ring.h"
@@ -264,7 +265,7 @@ private:
     /// The compute registers of the dispatch being recorded.
     const AmdGpu::ComputeProgram& CsRegs() const;
     static void RunDrawPacket(void* rasterizer, const u8* packet, u32 size);
-    struct RingBinding;
+    using RingBinding = RingBindings::Binding;
     /// g2-arm64: the factor for the step of the collection's blur drawn now, 0 for none.
     float PostBlurScale(const Shader::Info& stage) const;
     /// g2-arm64: the factor for the profile of the depth of field blur dispatched now, 0 for none.
@@ -518,13 +519,6 @@ private:
     bool pipe_synced = false;
     std::array<AmdGpu::CbDbExtent, AmdGpu::NUM_COLOR_BUFFERS> pipe_cb_extent{};
     AmdGpu::CbDbExtent pipe_db_extent{};
-    /// Stage A: small read-only guest buffers copied into the constant ring for a packet.
-    struct RingBinding {
-        u32 index;  ///< buffer resource of the stage
-        u32 size;
-        u64 offset; ///< in the ring
-        VAddr address;
-    };
     struct PendingWrite {
         VAddr begin;
         VAddr end;
@@ -539,25 +533,11 @@ private:
     bool PendingWriteOverlaps(VAddr address, u64 size);
     void NotePendingGpuWrite(VAddr address, u64 size, u64 packet_serial);
     /// Stage B: the ring bindings of the stages of the packet being recorded.
-    struct RingStage {
-        const Shader::Info* info;
-        const RingBinding* bindings;
-        u32 count;
-    };
+    using RingStage = RingBindings::Stage;
     std::array<RingStage, Shader::MaxStageTypes> ring_stages{};
     u32 num_ring_stages = 0;
     const RingBinding* FindRingBinding(const Shader::Info& stage, u32 index) const {
-        for (u32 i = 0; i < num_ring_stages; ++i) {
-            if (ring_stages[i].info == &stage) {
-                for (u32 j = 0; j < ring_stages[i].count; ++j) {
-                    if (ring_stages[i].bindings[j].index == index) {
-                        return &ring_stages[i].bindings[j];
-                    }
-                }
-                return nullptr;
-            }
-        }
-        return nullptr;
+        return RingBindings::Find({ring_stages.data(), num_ring_stages}, &stage, index);
     }
     std::unique_ptr<ConstantRing> constant_ring;
     /// Before draw_pipe: its destructor drains, which records a held batch.

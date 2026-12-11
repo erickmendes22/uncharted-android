@@ -35,6 +35,7 @@ section() { # <title> <file> [lines]
             [ ! -f "$license" ] || section "orbis PKG utility (videobitva/orbis)" "$license"
         done
     fi
+    if [ "${BB_GUEST_BACKEND:-FEX}" = FEX ]; then
     section "FEXCore - MIT" "$FEX/LICENSE"
     section "fmt (FEX) - MIT" "$FEX/External/fmt/LICENSE"
     section "xxHash - BSD-2-Clause" "$FEX/External/xxhash/LICENSE"
@@ -46,6 +47,7 @@ section() { # <title> <file> [lines]
     section "range-v3 (FEX) - Boost Software License 1.0" "$FEX/External/range-v3/LICENSE.txt"
     section "jemalloc (FEX) - BSD-2-Clause" "$FEX/External/jemalloc_glibc/COPYING"
     section "cpp-optparse (FEX) - MIT" "$FEX/Source/Common/cpp-optparse/LICENSE"
+    fi
     if [ -f "$MESA/docs/license.rst" ]; then
         section "Mesa (Turnip) - MIT and others" "$MESA/docs/license.rst"
     fi
@@ -55,7 +57,9 @@ section() { # <title> <file> [lines]
     section "Vulkan Memory Allocator - MIT" "$DEPS/vma/LICENSE.txt"
     section "Vulkan headers" "$DEPS/vulkan-headers/LICENSE.md"
     section "Boost - Boost Software License 1.0" "$DEPS/boost_1_92_0/LICENSE_1_0.txt"
-    section "Zydis - MIT" "$DEPS/zydis/LICENSE"
+    if [ "${BB_GUEST_BACKEND:-FEX}" != AOT ]; then
+        section "Zydis - MIT" "$DEPS/zydis/LICENSE"
+    fi
     section "robin-map - MIT" "$DEPS/robin-map/LICENSE"
     section "LibAtrac9 - MIT" "$PORT/third_party/LibAtrac9/LICENSE"
     section "sirit - BSD-3-Clause" "$GT/sirit/LICENSE.txt"
@@ -64,7 +68,9 @@ section() { # <title> <file> [lines]
     section "half - MIT" "$GT/half/LICENSE.txt"
     section "Dear ImGui - MIT" "$GT/imgui/LICENSE.txt"
     section "FSR for Vulkan - MIT" "$GT/fsr-vulkan/LICENSE.txt"
-    section "xbyak - BSD-3-Clause" "$GT/xbyak/COPYRIGHT"
+    if [ "${BB_GUEST_BACKEND:-FEX}" != AOT ]; then
+        section "xbyak - BSD-3-Clause" "$GT/xbyak/COPYRIGHT"
+    fi
     section "DejaVu fonts" "$GT/fonts/LICENSE-DejaVu.txt"
     # LLVM's license from the NDK's toolchain notices (the whole file is ~0.8 MB of other projects)
     awk '/The LLVM Project is under the Apache License/ {on = 1}

@@ -49,13 +49,16 @@ if want xxhash; then
     cmake_dep xxhash "$DEPS/src/xxhash/build/cmake" -DBUILD_SHARED_LIBS=OFF -DXXHASH_BUILD_XXHSUM=OFF
     done_mark xxhash
 fi
-if want zycore; then
+# Strict AOT emits portable SRT programs and has no runtime x86 decoder.
+# Keep these packages for a legacy-SRT/FEX build in the shared dependency cache,
+# but do not fetch or compile them for an AOT-only checkout.
+if [ "${BB_GUEST_BACKEND:-FEX}" != AOT ] && want zycore; then
     fetch zydis https://github.com/zyantific/zydis.git v4.1.1
     # Zydis installs Zycore only inside itself; zydis-config.cmake needs its package.
     cmake_dep zycore "$DEPS/src/zydis/dependencies/zycore" -DZYCORE_BUILD_SHARED_LIB=OFF
     done_mark zycore
 fi
-if want zydis; then
+if [ "${BB_GUEST_BACKEND:-FEX}" != AOT ] && want zydis; then
     fetch zydis https://github.com/zyantific/zydis.git v4.1.1
     cmake_dep zydis "$DEPS/src/zydis" -DZYDIS_BUILD_TOOLS=OFF -DZYDIS_BUILD_EXAMPLES=OFF -DZYDIS_BUILD_DOXYGEN=OFF
     done_mark zydis

@@ -11,18 +11,20 @@
 #include <boost/container/flat_map.hpp>
 #include <queue>
 #include "common/arch.h"
-// g2-arm64: Xbyak only assembles x86-64 bytes; ARM64 hosts run them on FEXCore (RunSrtWalker).
+#if !defined(BB_NATIVE_SRT) && !defined(BB_GUEST_AOT)
+// The legacy backend retains x86 generation/interpreting. AOT excludes it entirely.
 #include <xbyak/xbyak.h>
 #ifdef ARCH_X86_64
 #include <xbyak/xbyak_util.h>
 #endif
 #include "common/decoder.h"
+#include "common/signal_context.h"
+#include "core/signals.h"
+#endif
 #include "common/io_file.h"
 #include "common/logging/log.h"
 #include "common/path_util.h"
-#include "common/signal_context.h"
 #include "core/emulator_settings.h"
-#include "core/signals.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/opcodes.h"
@@ -165,8 +167,9 @@ void NoteFlatBuf(u64 pgm_hash, const u32* flat, std::size_t dwords) {
 
 } // namespace Shader
 
-#if defined(ARCH_X86_64) || defined(ARCH_ARM64)
+#if defined(BB_NATIVE_SRT) || defined(BB_GUEST_AOT) || defined(ARCH_X86_64) || defined(ARCH_ARM64)
 
+#if !defined(BB_NATIVE_SRT) && !defined(BB_GUEST_AOT)
 using namespace Xbyak::util;
 
 static Xbyak::CodeGenerator g_srt_codegen(32_MB);
@@ -182,9 +185,11 @@ PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size) {
 }
 
 } // namespace Shader
+#endif
 
 namespace {
 
+#if !defined(BB_NATIVE_SRT) && !defined(BB_GUEST_AOT)
 static void DumpSrtProgram(const Shader::Info& info, const u8* code, size_t codesize) {
     using namespace Common::FS;
 
@@ -261,6 +266,8 @@ static bool SrtWalkerSignalHandler(void* context, void* fault_address) {
 
     return true;
 }
+
+#endif // legacy SRT backend
 
 using namespace Shader;
 
@@ -362,6 +369,58 @@ static inline void SetFlatbufOffset(IR::Inst* inst, u16 offset) {
     UNREACHABLE_MSG("Instruction not supported");
 }
 
+static bool IsAllowedOffsetInstruction(const IR::Inst* inst) {
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::GetUserData:
+    case IR::Opcode::ReadConst:
+    case IR::Opcode::ReadConstBuffer:
+    case IR::Opcode::IAdd32:
+    case IR::Opcode::ISub32:
+    case IR::Opcode::IMul32:
+    case IR::Opcode::ShiftLeftLogical32:
+    case IR::Opcode::ShiftRightLogical32:
+    case IR::Opcode::BitwiseAnd32:
+    case IR::Opcode::BitwiseOr32:
+    case IR::Opcode::BitwiseXor32:
+    case IR::Opcode::BitwiseNot32:
+    case IR::Opcode::UMin32:
+    case IR::Opcode::UMax32:
+    case IR::Opcode::BitFieldUExtract:
+    case IR::Opcode::ReadFirstLane: // bbport: see ComputeOffset
+        return true;
+    default:
+        return false;
+    }
+}
+
+// bbport: whether an offset is known when the walker runs (user data, constants and arithmetic on
+// them), checked before ComputeOffset (which logs an error for values that vary per lane).
+static bool IsBindTimeOffset(const IR::Value& value) {
+    if (value.IsImmediate()) {
+        return true;
+    }
+    const IR::Inst* inst = value.Inst();
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::GetUserData:
+    case IR::Opcode::ReadConstBuffer:
+        return true;
+    case IR::Opcode::ReadConst:
+        return !(inst->Flags<u32>() & ReadConstWindowFlag);
+    default:
+        break;
+    }
+    if (!IsAllowedOffsetInstruction(inst)) {
+        return false;
+    }
+    for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
+        if (!IsBindTimeOffset(inst->Arg(arg))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+#if !defined(BB_NATIVE_SRT) && !defined(BB_GUEST_AOT)
 static bool ComputeOffset(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg, PassInfo& pass_info,
                           const IR::Value& off_dw);
 
@@ -630,57 +689,6 @@ static bool EmitComputeOffsetBitFieldUExtract(Xbyak::CodeGenerator& c, Xbyak::Re
     return true;
 }
 
-static bool IsAllowedOffsetInstruction(const IR::Inst* inst) {
-    switch (inst->GetOpcode()) {
-    case IR::Opcode::GetUserData:
-    case IR::Opcode::ReadConst:
-    case IR::Opcode::ReadConstBuffer:
-    case IR::Opcode::IAdd32:
-    case IR::Opcode::ISub32:
-    case IR::Opcode::IMul32:
-    case IR::Opcode::ShiftLeftLogical32:
-    case IR::Opcode::ShiftRightLogical32:
-    case IR::Opcode::BitwiseAnd32:
-    case IR::Opcode::BitwiseOr32:
-    case IR::Opcode::BitwiseXor32:
-    case IR::Opcode::BitwiseNot32:
-    case IR::Opcode::UMin32:
-    case IR::Opcode::UMax32:
-    case IR::Opcode::BitFieldUExtract:
-    case IR::Opcode::ReadFirstLane: // bbport: see ComputeOffset
-        return true;
-    default:
-        return false;
-    }
-}
-
-// bbport: whether an offset is known when the walker runs (user data, constants and arithmetic on
-// them), checked before ComputeOffset (which logs an error for values that vary per lane).
-static bool IsBindTimeOffset(const IR::Value& value) {
-    if (value.IsImmediate()) {
-        return true;
-    }
-    const IR::Inst* inst = value.Inst();
-    switch (inst->GetOpcode()) {
-    case IR::Opcode::GetUserData:
-    case IR::Opcode::ReadConstBuffer:
-        return true;
-    case IR::Opcode::ReadConst:
-        return !(inst->Flags<u32>() & ReadConstWindowFlag);
-    default:
-        break;
-    }
-    if (!IsAllowedOffsetInstruction(inst)) {
-        return false;
-    }
-    for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
-        if (!IsBindTimeOffset(inst->Arg(arg))) {
-            return false;
-        }
-    }
-    return true;
-}
-
 static bool ComputeOffset(Xbyak::CodeGenerator& c, Xbyak::Reg32 reg, PassInfo& pass_info,
                           const IR::Value& off_dw) {
     ASSERT(reg != ecx && reg != edx);
@@ -766,15 +774,167 @@ static inline void PopPtr(Xbyak::CodeGenerator& c) {
     c.pop(rdi);
 }
 
+class SrtEmitter {
+public:
+    explicit SrtEmitter(Xbyak::CodeGenerator& code_) : code{code_} {}
+    bool EnterPointer(PassInfo& pass_info, const IR::Value& offset) {
+        return PushPtr(code, pass_info, offset);
+    }
+    void LeavePointer() { PopPtr(code); }
+    bool CopyDword(PassInfo& pass_info, const IR::Value& offset, u32 destination) {
+        if (offset.IsImmediate()) {
+            code.mov(r10d, ptr[rdi + (offset.U32() << 2)]);
+        } else {
+            if (!ComputeOffset(code, r10d, pass_info, offset)) return false;
+            code.shl(r10d, 2);
+            code.mov(r10d, r10d);
+            code.mov(r10d, dword[rdi + r10]);
+        }
+        code.mov(ptr[rsi + (destination << 2)], r10d);
+        return true;
+    }
+    void CopyWindow(u32 destination, u32 count) {
+        for (u32 i = 0; i < count; ++i) {
+            code.mov(r10d, ptr[rdi + (i << 2)]);
+            code.mov(ptr[rsi + ((destination + i) << 2)], r10d);
+        }
+    }
+private:
+    Xbyak::CodeGenerator& code;
+};
+#else
+
+// Lower directly from shader IR to typed walker operations. Failed lowering is
+// rolled back; unresolved/per-lane offsets keep the existing window path.
+static bool EmitNativeOffset(Srt::Builder& builder, PassInfo& pass_info,
+                             const IR::Value& value) {
+    using Op = Srt::Opcode;
+    if (value.IsImmediate()) {
+        builder.Emit(Op::Constant, value.U32());
+        return true;
+    }
+    IR::Inst* inst = value.Inst();
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::GetUserData:
+        builder.Emit(Op::ReadFlat, static_cast<u32>(inst->Arg(0).ScalarReg()));
+        return true;
+    case IR::Opcode::ReadConst:
+    case IR::Opcode::ReadConstBuffer: {
+        const auto* source = pass_info.DeduplicateInstruction(inst);
+        if (source->GetOpcode() == IR::Opcode::ReadConst &&
+            (source->Flags<u32>() & ReadConstWindowFlag)) return false;
+        const u16 offset = GetFlatbufOffset(source);
+        if (!offset) return false;
+        builder.Emit(Op::ReadFlat, offset);
+        return true;
+    }
+    case IR::Opcode::ReadFirstLane:
+        return EmitNativeOffset(builder, pass_info, inst->Arg(0));
+    default:
+        break;
+    }
+    Op opcode;
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::IAdd32: opcode = Op::Add; break;
+    case IR::Opcode::ISub32: opcode = Op::Subtract; break;
+    case IR::Opcode::IMul32: opcode = Op::Multiply; break;
+    case IR::Opcode::ShiftLeftLogical32: opcode = Op::ShiftLeft; break;
+    case IR::Opcode::ShiftRightLogical32: opcode = Op::ShiftRight; break;
+    case IR::Opcode::BitwiseAnd32: opcode = Op::And; break;
+    case IR::Opcode::BitwiseOr32: opcode = Op::Or; break;
+    case IR::Opcode::BitwiseXor32: opcode = Op::Xor; break;
+    case IR::Opcode::BitwiseNot32: opcode = Op::Not; break;
+    case IR::Opcode::UMin32: opcode = Op::Minimum; break;
+    case IR::Opcode::UMax32: opcode = Op::Maximum; break;
+    case IR::Opcode::BitFieldUExtract: opcode = Op::Extract; break;
+    default:
+        return false;
+    }
+    // Preserve the legacy emitter's immediate-base left-shift sequence. It
+    // first shifts the count by that base, then shifts the base by the count.
+    // Changing that existing behavior is separate from replacing its backend.
+    if (opcode == Op::ShiftLeft && inst->Arg(0).IsImmediate()) {
+        if (!EmitNativeOffset(builder, pass_info, inst->Arg(1))) return false;
+        builder.Emit(Op::ShiftLeftImmediate, inst->Arg(0).U32());
+        builder.Emit(Op::ShiftLeftFromImmediate, inst->Arg(0).U32());
+        return true;
+    }
+    if (inst->NumArgs() == 2 &&
+        (inst->Arg(0).IsImmediate() || inst->Arg(1).IsImmediate())) {
+        const bool immediate_left = !inst->Arg(1).IsImmediate();
+        const u32 immediate = inst->Arg(immediate_left ? 0 : 1).U32();
+        if (!EmitNativeOffset(builder, pass_info, inst->Arg(immediate_left ? 1 : 0)))
+            return false;
+        switch (opcode) {
+        case Op::Add: opcode = Op::AddImmediate; break;
+        case Op::Subtract:
+            opcode = immediate_left ? Op::SubtractFromImmediate : Op::SubtractImmediate;
+            break;
+        case Op::Multiply: opcode = Op::MultiplyImmediate; break;
+        case Op::ShiftLeft: opcode = Op::ShiftLeftImmediate; break;
+        case Op::ShiftRight:
+            opcode = immediate_left ? Op::ShiftRightFromImmediate : Op::ShiftRightImmediate;
+            break;
+        case Op::And: opcode = Op::AndImmediate; break;
+        case Op::Or: opcode = Op::OrImmediate; break;
+        case Op::Xor: opcode = Op::XorImmediate; break;
+        case Op::Minimum: opcode = Op::MinimumImmediate; break;
+        case Op::Maximum: opcode = Op::MaximumImmediate; break;
+        default: return false;
+        }
+        builder.Emit(opcode, immediate);
+        return true;
+    }
+    for (size_t i = 0; i < inst->NumArgs(); ++i) {
+        if (!EmitNativeOffset(builder, pass_info, inst->Arg(i))) return false;
+    }
+    builder.Emit(opcode);
+    return true;
+}
+
+class SrtEmitter {
+public:
+    bool EnterPointer(PassInfo& pass_info, const IR::Value& offset) {
+        if (offset.IsImmediate()) {
+            builder.Emit(Srt::Opcode::EnterPointerImmediate, offset.U32());
+        } else {
+            if (!Offset(pass_info, offset)) return false;
+            builder.Emit(Srt::Opcode::EnterPointerDynamic);
+        }
+        return true;
+    }
+    void LeavePointer() { builder.Emit(Srt::Opcode::LeavePointer); }
+    bool CopyDword(PassInfo& pass_info, const IR::Value& offset, u32 destination) {
+        if (offset.IsImmediate()) {
+            builder.Copy(offset.U32(), destination);
+        } else {
+            if (!Offset(pass_info, offset)) return false;
+            builder.Emit(Srt::Opcode::CopyDynamic, destination);
+        }
+        return true;
+    }
+    void CopyWindow(u32 destination, u32 count) { builder.Copy(0, destination, count); }
+    std::shared_ptr<Srt::Program> Finish(u32 flat_dwords) { return builder.Finish(flat_dwords); }
+private:
+    bool Offset(PassInfo& pass_info, const IR::Value& offset) {
+        const size_t mark = builder.Mark();
+        if (EmitNativeOffset(builder, pass_info, offset)) return true;
+        builder.Rewind(mark);
+        return false;
+    }
+    Srt::Builder builder;
+};
+#endif // native SRT backend
+
 static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& pass_info,
-                         Xbyak::CodeGenerator& c) {
+                         SrtEmitter& c) {
     if (subtree->GetOpcode() == IR::Opcode::ReadConst && subtree->Flags<u16>() == 0 ||
         subtree->GetOpcode() == IR::Opcode::ReadConstBuffer &&
             subtree->Flags<IR::BufferInstInfo>().flatbuf_off_dw == 0) {
         return;
     }
 
-    if (!PushPtr(c, pass_info, off_dw)) {
+    if (!c.EnterPointer(pass_info, off_dw)) {
         LOG_ERROR(Render_Recompiler, "Failed to compute offset for SRT walker");
         return;
     }
@@ -788,26 +948,19 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
     // TODO if this subtree is dynamically indexed, don't compact it (keep it sparse)
     boost::container::small_vector<IR::Inst*, 8> windowed;
     for (auto [src_off_dw, use] : *use_list) {
-        if (src_off_dw.IsImmediate()) {
-            c.mov(r10d, ptr[rdi + (src_off_dw.U32() << 2)]);
-        } else {
-            if (use->GetOpcode() == IR::Opcode::ReadConst && !IsBindTimeOffset(src_off_dw)) {
-                windowed.push_back(use); // bbport: an offset that varies per lane
-                continue;
-            }
-            if (!ComputeOffset(c, r10d, pass_info, src_off_dw)) {
-                if (use->GetOpcode() == IR::Opcode::ReadConst) {
-                    windowed.push_back(use);
-                    continue;
-                }
-                LOG_ERROR(Render_Recompiler, "Failed to compute offset for SRT walker");
-                continue;
-            }
-            c.shl(r10d, 2);
-            c.mov(r10d, r10d);
-            c.mov(r10d, dword[rdi + r10]);
+        if (!src_off_dw.IsImmediate() && use->GetOpcode() == IR::Opcode::ReadConst &&
+            !IsBindTimeOffset(src_off_dw)) {
+            windowed.push_back(use);
+            continue;
         }
-        c.mov(ptr[rsi + (pass_info.dst_off_dw << 2)], r10d);
+        if (!c.CopyDword(pass_info, src_off_dw, pass_info.dst_off_dw)) {
+            if (use->GetOpcode() == IR::Opcode::ReadConst) {
+                windowed.push_back(use);
+                continue;
+            }
+            LOG_ERROR(Render_Recompiler, "Failed to compute offset for SRT walker");
+            continue;
+        }
 
         SetFlatbufOffset(use, pass_info.dst_off_dw);
         pass_info.dst_off_dw++;
@@ -835,10 +988,7 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
         if (window != ReadConstWindowDwords) {
             LOG_INFO(Render_Recompiler, "Constant window of {} + {} dwords", window, extra);
         }
-        for (u32 i = 0; i < window + extra; ++i) {
-            c.mov(r10d, ptr[rdi + (i << 2)]);
-            c.mov(ptr[rsi + ((start + i) << 2)], r10d);
-        }
+        c.CopyWindow(start, window + extra);
         pass_info.dst_off_dw += window + extra;
         for (IR::Inst* use : windowed) {
             use->SetFlags<u32>(start | ReadConstWindowFlag |
@@ -853,45 +1003,55 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
         }
     }
 
-    PopPtr(c);
+    c.LeavePointer();
 }
 
 static void GenerateSrtProgram(Info& info, PassInfo& pass_info) {
+    if (pass_info.srt_roots.empty()) return;
+
+#if defined(BB_NATIVE_SRT) || defined(BB_GUEST_AOT)
+    SrtEmitter emitter;
+#else
     Xbyak::CodeGenerator& c = g_srt_codegen;
-
-    if (pass_info.srt_roots.empty()) {
-        return;
-    }
-
-    // Register the signal handler for SRT walker, if not already registered
+    // Legacy executable walkers retain their original patch-on-fault handler.
     if (g_srt_codegen_start == nullptr) {
         g_srt_codegen_start = c.getCurr();
         auto* signals = Core::Signals::Instance();
-        // Call after the memory invalidation handler
         constexpr u32 priority = 1;
         signals->RegisterAccessViolationHandler(SrtWalkerSignalHandler, priority);
     }
-
     info.srt_info.walker_func = c.getCurr<PFN_SrtWalker>();
+    SrtEmitter emitter{c};
+#endif
     pass_info.dst_off_dw = NUM_USER_DATA_REGS;
     ASSERT(pass_info.dst_off_dw == info.srt_info.flattened_bufsize_dw);
-
     for (const auto& [sgpr_base, root] : pass_info.srt_roots) {
-        VisitPointer(IR::Value(static_cast<u32>(sgpr_base)), root, pass_info, c);
+        VisitPointer(IR::Value(static_cast<u32>(sgpr_base)), root, pass_info, emitter);
     }
-
+    info.srt_info.flattened_bufsize_dw = pass_info.dst_off_dw;
+#if defined(BB_NATIVE_SRT) || defined(BB_GUEST_AOT)
+    info.srt_info.walker_func = emitter.Finish(pass_info.dst_off_dw);
+    ASSERT_MSG(info.srt_info.walker_func, "Invalid native SRT program emitted from shader IR");
+    info.srt_info.walker_func_size =
+        Srt::Encode(info.srt_info.walker_func, pass_info.dst_off_dw).size();
+    if (EmulatorSettings.IsDumpShaders()) {
+        using namespace Common::FS;
+        const auto directory = GetUserPath(PathType::ShaderDir) / "dumps";
+        std::filesystem::create_directories(directory);
+        const auto name = fmt::format("{}_{:#018x}.srtir", info.hw_stage, info.pgm_hash);
+        const auto bytes = Srt::Encode(info.srt_info.walker_func, pass_info.dst_off_dw);
+        IOFile{directory / name, FileAccessMode::Create, FileType::BinaryFile}.Write(bytes);
+    }
+#else
     c.ret();
     c.ready();
-
     info.srt_info.walker_func_size =
         c.getCurr() - reinterpret_cast<const u8*>(info.srt_info.walker_func);
-
     if (EmulatorSettings.IsDumpShaders()) {
         DumpSrtProgram(info, reinterpret_cast<const u8*>(info.srt_info.walker_func),
                        info.srt_info.walker_func_size);
     }
-
-    info.srt_info.flattened_bufsize_dw = pass_info.dst_off_dw;
+#endif
 }
 
 static bool IsReadConstSource(const IR::Value base) {

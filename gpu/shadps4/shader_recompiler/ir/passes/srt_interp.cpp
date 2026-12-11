@@ -13,7 +13,8 @@
 // Runs of dword copies (`mov r10d, [rdi + a]; mov [rsi + b], r10d` with consecutive offsets: the
 // sharps of a table level and the bbport constant windows of 256 dwords) are one block copy.
 
-#if defined(__aarch64__)
+#if (defined(__aarch64__) || defined(BB_SRT_INTERPRETER_TEST)) && \
+    !defined(BB_NATIVE_SRT) && !defined(BB_GUEST_AOT)
 
 #include <algorithm>
 #include <array>

@@ -8,11 +8,18 @@
 // Concurrency, placement and operation ordering are sensitivity assumptions;
 // optional input counts can be taken from a private log, never inferred traces.
 // No sleeps, artificial lock holds, GPU emulation or device/FPS estimates.
+// --pipeline-benchmark separates one serial uploader from N guest writers.
+// N is a concurrency sensitivity, not the game's draw-preparation worker count.
 #include <pthread.h>
 // Exercise the Android/bionic tracker lock selection on
 // Linux hosts which would otherwise select PTHREAD_MUTEX_ADAPTIVE_NP.
 #undef PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP
 #include "video_core/buffer_cache/memory_tracker.h"
+#ifdef TRACKER_REAL_PAGE_MANAGER
+#include "video_core/renderer_vulkan/vk_rasterizer.h"
+#include "core/memory.h"
+#include "common/logging/log.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -40,7 +47,37 @@
 #error "This real protection-fault test requires Linux."
 #endif
 
+#ifdef TRACKER_RUNTIME_MEMORY
+#ifndef TRACKER_REAL_PAGE_MANAGER
+#error "The runtime memory backend requires the production PageManager."
+#endif
+extern "C" {
+struct RuntimeExport { const char* name; void* function; };
+std::uintptr_t runtime_memory_resolve(const char* name);
+void runtime_memory_gpu_protect(std::uintptr_t address, std::uint64_t size, int read, int write);
+std::uintptr_t runtime_lookup(const RuntimeExport* table, std::size_t count, const char* name) {
+    for (std::size_t i = 0; i != count; ++i)
+        if (std::strcmp(table[i].name, name) == 0)
+            return reinterpret_cast<std::uintptr_t>(table[i].function);
+    return 0;
+}
+}
+#else
 extern "C" { std::uint64_t runtime_disabled_optimizations = 0; }
+#endif
+#ifdef TRACKER_REAL_PAGE_MANAGER
+void assert_fail_impl() { std::abort(); }
+[[noreturn]] void unreachable_impl() { std::abort(); }
+namespace Common {
+void SetCurrentThreadName(const char*) {}
+namespace Log {
+bool ShouldLog(Level) { return false; }
+void Write(std::string_view, Level, const char*, int, const char*, std::string&&) {
+    std::abort();
+}
+} // namespace Log
+} // namespace Common
+#endif
 static_assert(std::is_same_v<VideoCore::LockType, Common::SpinLock>);
 constexpr const char* TrackerLockName = VideoCore::RegionLockName;
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
@@ -73,6 +110,11 @@ struct Mapping {
     std::uint8_t* data{};
     std::size_t size{};
     explicit Mapping(std::size_t bytes) : size(bytes) {
+#ifdef TRACKER_RUNTIME_MEMORY
+        // Guest mappings have 16 KiB granularity. Reserve a private address
+        // first so the runtime's fixed placement can replace only our pages.
+        size = (size + 16383) & ~std::size_t(16383);
+#endif
         // Tracker addresses are < 1 TiB. Never replace any existing mapping.
         for (std::uintptr_t i = 0; i < 32; ++i) {
             void* desired = reinterpret_cast<void*>(0x2000000000ULL + i * 0x40000000ULL);
@@ -80,14 +122,44 @@ struct Mapping {
                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
             if (result != MAP_FAILED) {
                 Require(result == desired, "kernel did not honor MAP_FIXED_NOREPLACE");
+#ifdef TRACKER_RUNTIME_MEMORY
+                using Map = std::int32_t (*)(void**, std::uint64_t, int, int);
+                auto map = reinterpret_cast<Map>(runtime_memory_resolve("sceKernelMapFlexibleMemory"));
+                Require(map && map(&result, size, 3, 0x90) == 0 && result == desired,
+                        "production runtime could not map the owned reservation");
+#endif
                 data = static_cast<std::uint8_t*>(result);
                 return;
             }
         }
         Require(false, "cannot reserve a bounded tracker test mapping");
     }
-    ~Mapping() { if (data) munmap(data, size); }
+    ~Mapping() {
+        if (!data) return;
+#ifdef TRACKER_RUNTIME_MEMORY
+        using Unmap = std::int32_t (*)(void*, std::uint64_t);
+        auto unmap = reinterpret_cast<Unmap>(runtime_memory_resolve("sceKernelMunmap"));
+        Require(unmap && unmap(data, size) == 0, "production runtime unmap failed");
+#else
+        munmap(data, size);
+#endif
+    }
 };
+
+Vulkan::Rasterizer* TestRasterizer(const Mapping& mapping) {
+#ifdef TRACKER_REAL_PAGE_MANAGER
+    // Production initializes this non-thread-safe singleton before workers run.
+    // Do the same in the fixture, rather than racing its first use in Protect.
+    (void)Core::Memory::Instance();
+    static Vulkan::Rasterizer rasterizer;
+    rasterizer.begin = reinterpret_cast<VAddr>(mapping.data);
+    rasterizer.length = mapping.size;
+    return &rasterizer;
+#else
+    (void)mapping;
+    return nullptr;
+#endif
+}
 
 struct Worker {
     VideoCore::MemoryTracker* tracker{};
@@ -101,6 +173,11 @@ struct Worker {
     std::atomic<std::uint64_t> protects{}, unprotects{}, protected_pages{}, unprotected_pages{}, faults{};
     std::uint64_t uploaded_bytes{}, uploads{}, checksum{}, cpu_ns{}, nonfault_invalidations{};
     std::uint64_t shared_jobs{}, independent_jobs{};
+    // One published job per writer. Producer owns these fields while false;
+    // writer owns them while true. Both handoffs use release/acquire.
+    std::atomic<bool> job_ready{false};
+    std::uint64_t pending_job{}, pending_begin_ns{};
+    std::size_t pending_bytes{};
     std::size_t ordinal{};
     bool benchmark{};
 };
@@ -130,6 +207,7 @@ struct SignalScope {
 };
 } // namespace
 
+#ifndef TRACKER_REAL_PAGE_MANAGER
 namespace VideoCore {
 struct PageManager::Impl {};
 PageManager::PageManager(Vulkan::Rasterizer*) : impl{std::make_unique<Impl>()} {}
@@ -153,6 +231,34 @@ void PageManager::UpdatePageWatchersForRegion(VAddr base, RegionBits& mask) cons
     }
 }
 } // namespace VideoCore
+#else
+namespace Core {
+void AddressSpace::Protect(VAddr address, u64 bytes, MemoryPermission permission) {
+    Require(active_worker != nullptr, "protection without active test worker");
+    const auto begin = reinterpret_cast<VAddr>(active_worker->source);
+    Require(address >= begin && bytes <= active_worker->span &&
+                address - begin <= active_worker->span - bytes && bytes &&
+                address % Page == 0 && bytes % Page == 0,
+            "production PageManager protection exceeds owned worker pages");
+    const bool read = True(permission & MemoryPermission::Read);
+    const bool write = True(permission & MemoryPermission::Write);
+    Require(read, "CPU contention workload unexpectedly revoked reads");
+#ifdef TRACKER_RUNTIME_MEMORY
+    // Real VMA lookup, shared region-table lock, guest permission intersection
+    // and host mprotect. No simulated lock or sleep at the OS boundary.
+    runtime_memory_gpu_protect(address, bytes, read, write);
+#else
+    Require(syscall(SYS_mprotect, reinterpret_cast<void*>(address), bytes,
+                    PROT_READ | (write ? PROT_WRITE : 0)) == 0,
+            "production PageManager mprotect failed");
+#endif
+    auto& calls = write ? active_worker->unprotects : active_worker->protects;
+    auto& pages = write ? active_worker->unprotected_pages : active_worker->protected_pages;
+    calls.fetch_add(1, std::memory_order_relaxed);
+    pages.fetch_add(bytes / Page, std::memory_order_relaxed);
+}
+} // namespace Core
+#endif
 
 namespace {
 struct Input {
@@ -166,6 +272,7 @@ struct Input {
     enum class Placement { Shared, Paired, Spread } placement = Placement::Shared;
     std::vector<std::uint64_t> window_offsets;
     bool benchmark = false;
+    bool pipeline = false;
 };
 
 double Number(const char* text) {
@@ -263,7 +370,7 @@ void CheckTrackerLock() {
 
 void CheckGpuExclusion(std::size_t fault_window) {
     Mapping mapping(ReferenceRegion);
-    VideoCore::PageManager pages{nullptr};
+    VideoCore::PageManager pages{TestRasterizer(mapping)};
     auto tracker = std::make_unique<VideoCore::MemoryTracker>(pages);
     Worker worker;
     worker.tracker = tracker.get(); worker.source = mapping.data;
@@ -288,7 +395,7 @@ void CheckGpuExclusion(std::size_t fault_window) {
 
 void CheckBoundary(std::size_t boundary) {
     Mapping mapping(boundary + Page);
-    VideoCore::PageManager pages{nullptr};
+    VideoCore::PageManager pages{TestRasterizer(mapping)};
     auto tracker = std::make_unique<VideoCore::MemoryTracker>(pages);
     Worker worker;
     worker.tracker = tracker.get(); worker.source = mapping.data + boundary - Page;
@@ -321,7 +428,7 @@ void RunLargeRange(std::uint64_t rounds, std::size_t bytes, std::size_t offset, 
                 bytes % Window == 0 && offset <= ReferenceRegion && offset % Window == 0,
             "large range must fit bounded aligned windows");
     Mapping mapping(offset + bytes);
-    VideoCore::PageManager pages{nullptr};
+    VideoCore::PageManager pages{TestRasterizer(mapping)};
     auto tracker = std::make_unique<VideoCore::MemoryTracker>(pages);
     Worker worker;
     worker.tracker = tracker.get(); worker.source = mapping.data + offset;
@@ -400,7 +507,7 @@ void RunLargeRange(std::uint64_t rounds, std::size_t bytes, std::size_t offset, 
     }
 }
 
-void Run(const Input& input) {
+std::uint64_t Run(const Input& input) {
     const bool observer_enabled = HasLockObserver && BbStats::TrackerLockStatsEnabled();
     const auto faults = std::uint64_t(std::llround(input.frames * input.faults_per_frame));
     const auto calls = std::uint64_t(std::llround(input.frames * input.protect_calls_per_frame));
@@ -411,7 +518,7 @@ void Run(const Input& input) {
     Require(upload_pages >= calls - faults && upload_pages <= faults * (Window / Page),
             "uploaded pages must fit one fault window per operation and its upload splits");
     const auto upload_calls = calls - faults;
-    auto cores = Cores(std::min(input.max_cores, input.workers));
+    auto cores = Cores(std::min(input.max_cores, input.workers + unsigned(input.pipeline)));
     const unsigned windows_per_region = input.placement == Input::Placement::Shared ? 8
         : input.placement == Input::Placement::Paired ? 2 : 1;
     const char* placement = input.placement == Input::Placement::Shared ? "shared"
@@ -438,7 +545,7 @@ void Run(const Input& input) {
         mapping_size = independent_offsets.back() + Window;
     }
     Mapping mapping(mapping_size);
-    VideoCore::PageManager pages{nullptr};
+    VideoCore::PageManager pages{TestRasterizer(mapping)};
     auto tracker = std::make_unique<VideoCore::MemoryTracker>(pages);
     std::vector<std::unique_ptr<Worker>> workers;
     for (unsigned i = 0; i < input.workers; ++i) {
@@ -461,67 +568,131 @@ void Run(const Input& input) {
     BbStats::fault_buffer_lock_calls.store(0);
     BbStats::fault_buffer_lock_waits.store(0);
     BbStats::t_fault_buffer_lock_wait.store(0);
+    // Same bytes, chunks, ordering within each writer and checksum in both
+    // modes. Only which thread uploads and the cross-writer scheduling differ.
+    auto upload_job = [&](Worker& worker, std::uint64_t job) {
+        const auto worker_jobs = (faults + input.workers - 1 - worker.ordinal) / input.workers;
+        const auto target_shared_jobs = worker_jobs * input.shared_percent / 100;
+        const auto local_job = (job - worker.ordinal) / input.workers;
+        const bool shared = Share(target_shared_jobs, worker_jobs, local_job) != 0;
+        worker.source = shared ? worker.shared_source : worker.independent_source;
+        if (shared) ++worker.shared_jobs;
+        else ++worker.independent_jobs;
+        const auto chunks = Share(upload_calls, faults, job);
+        const auto pages_this_job = Share(upload_pages, faults, job);
+        Require(chunks && chunks <= pages_this_job, "invalid upload splitting");
+        std::size_t offset = 0;
+        for (std::uint64_t chunk = 0; chunk < chunks; ++chunk) {
+            const auto bytes = Share(pages_this_job, chunks, chunk) * Page;
+            Upload(worker, offset, bytes);
+            offset += bytes;
+        }
+        worker.checksum += (std::uint64_t(worker.arena[0]) + job * CheckKey) ^ offset;
+        return offset;
+    };
+    auto fault_job = [&](Worker& worker, std::uint64_t job, std::size_t bytes,
+                         std::uint64_t op_begin) {
+        const auto fault_begin = input.benchmark ? Clock(CLOCK_MONOTONIC) : 0;
+        *static_cast<volatile std::uint8_t*>(worker.source) = std::uint8_t(job % 251 + 1);
+        const auto fault_finished = input.benchmark ? Clock(CLOCK_MONOTONIC) : 0;
+        // These optional extra invalidations are a sensitivity assumption,
+        // placed after the fault on dirty bytes without another syscall.
+        for (std::uint64_t extra = 0; extra < Share(nonfault_invalidations, faults, job); ++extra) {
+            worker.tracker->InvalidateRegion(reinterpret_cast<VAddr>(worker.source), 8,
+                [] { _exit(202); }, Window);
+            ++worker.nonfault_invalidations;
+        }
+        const auto finished = input.benchmark ? Clock(CLOCK_MONOTONIC) : 0;
+        Require(worker.tracker->IsRegionCpuModified(reinterpret_cast<VAddr>(worker.source), bytes),
+                "fault did not preserve dirty state");
+        if (input.benchmark) {
+            // Pipeline operation latency includes upload and ready handoff.
+            // Total process/wall timing also includes completion handoff/join.
+            worker.operation_ns.push_back(finished - op_begin);
+            worker.fault_ns.push_back(fault_finished - fault_begin);
+        }
+    };
+    std::atomic<std::uint64_t> completed{0};
     std::barrier start(static_cast<std::ptrdiff_t>(input.workers + 1));
     std::vector<std::thread> threads;
     for (auto& owner : workers) threads.emplace_back([&, worker = owner.get()] {
         active_worker = worker;
         cpu_set_t affinity;
-        CPU_ZERO(&affinity); CPU_SET(cores[worker->ordinal % cores.size()], &affinity);
+        CPU_ZERO(&affinity);
+        CPU_SET(cores[(worker->ordinal + unsigned(input.pipeline)) % cores.size()], &affinity);
         Require(pthread_setaffinity_np(pthread_self(), sizeof(affinity), &affinity) == 0,
                 "cannot pin test worker");
         start.arrive_and_wait();
         const auto cpu_begin = Clock(CLOCK_THREAD_CPUTIME_ID);
-        const auto worker_jobs = (faults + input.workers - 1 - worker->ordinal) / input.workers;
-        const auto target_shared_jobs = worker_jobs * input.shared_percent / 100;
         for (std::uint64_t job = worker->ordinal; job < faults; job += input.workers) {
-            const auto op_begin = input.benchmark ? Clock(CLOCK_MONOTONIC) : 0;
-            // Mix whole jobs between the sampled/shared placement and a second
-            // exclusive region. State persists in both windows across visits.
-            // This deterministic distribution is a sensitivity assumption;
-            // only the resulting real lock-wait count is used for calibration.
-            const auto local_job = (job - worker->ordinal) / input.workers;
-            const bool shared = Share(target_shared_jobs, worker_jobs, local_job) != 0;
-            worker->source = shared ? worker->shared_source : worker->independent_source;
-            if (shared) ++worker->shared_jobs;
-            else ++worker->independent_jobs;
-            const auto chunks = Share(upload_calls, faults, job);
-            const auto pages_this_job = Share(upload_pages, faults, job);
-            Require(chunks && chunks <= pages_this_job, "invalid upload splitting");
-            std::size_t offset = 0;
-            for (std::uint64_t chunk = 0; chunk < chunks; ++chunk) {
-                const auto bytes = Share(pages_this_job, chunks, chunk) * Page;
-                Upload(*worker, offset, bytes);
-                offset += bytes;
-            }
-            worker->checksum += (std::uint64_t(worker->arena[0]) + job * CheckKey) ^ offset;
-            const auto fault_begin = input.benchmark ? Clock(CLOCK_MONOTONIC) : 0;
-            *static_cast<volatile std::uint8_t*>(worker->source) = std::uint8_t(job % 251 + 1);
-            const auto fault_finished = input.benchmark ? Clock(CLOCK_MONOTONIC) : 0;
-            // The trace may count more invalidations than SIGSEGV faults. Their
-            // ordering is not recorded: this optional sensitivity puts them
-            // after the fault, on already dirty bytes, without another syscall.
-            for (std::uint64_t extra = 0; extra < Share(nonfault_invalidations, faults, job); ++extra) {
-                worker->tracker->InvalidateRegion(reinterpret_cast<VAddr>(worker->source), 8,
-                    [] { _exit(202); }, Window);
-                ++worker->nonfault_invalidations;
-            }
-            const auto finished = input.benchmark ? Clock(CLOCK_MONOTONIC) : 0;
-            Require(worker->tracker->IsRegionCpuModified(reinterpret_cast<VAddr>(worker->source), offset),
-                    "fault did not preserve dirty state");
-            if (input.benchmark) {
-                worker->operation_ns.push_back(finished - op_begin);
-                worker->fault_ns.push_back(fault_finished - fault_begin);
+            if (input.pipeline) {
+                worker->job_ready.wait(false, std::memory_order_acquire);
+                Require(worker->pending_job == job, "pipeline lost or reordered a writer job");
+                fault_job(*worker, job, worker->pending_bytes, worker->pending_begin_ns);
+                worker->job_ready.store(false, std::memory_order_release);
+                completed.fetch_add(1, std::memory_order_release);
+                completed.notify_one();
+            } else {
+                const auto op_begin = input.benchmark ? Clock(CLOCK_MONOTONIC) : 0;
+                const auto bytes = upload_job(*worker, job);
+                fault_job(*worker, job, bytes, op_begin);
             }
         }
         worker->cpu_ns = Clock(CLOCK_THREAD_CPUTIME_ID) - cpu_begin;
         active_worker = nullptr;
     });
+    cpu_set_t original_affinity;
+    if (input.pipeline) {
+        Require(pthread_getaffinity_np(pthread_self(), sizeof(original_affinity), &original_affinity) == 0,
+                "cannot save uploader affinity");
+        cpu_set_t affinity;
+        CPU_ZERO(&affinity); CPU_SET(cores.front(), &affinity);
+        Require(pthread_setaffinity_np(pthread_self(), sizeof(affinity), &affinity) == 0,
+                "cannot pin serial uploader");
+    }
+    std::vector<std::uint64_t> next_job(input.workers);
+    for (unsigned i = 0; i < input.workers; ++i) next_job[i] = i;
     const auto wall_begin = Clock(CLOCK_MONOTONIC);
     const auto cpu_begin = Clock(CLOCK_PROCESS_CPUTIME_ID);
+    const auto uploader_cpu_begin = input.pipeline ? Clock(CLOCK_THREAD_CPUTIME_ID) : 0;
     start.arrive_and_wait();
+    if (input.pipeline) {
+        std::uint64_t dispatched = 0;
+        while (dispatched < faults) {
+            // Snapshot before scanning to avoid losing a completion between
+            // the last busy slot and wait(). Advance every available writer;
+            // block only if no slot can accept another job.
+            const auto observed = completed.load(std::memory_order_acquire);
+            bool advanced = false;
+            for (unsigned i = 0; i < input.workers; ++i) {
+                auto& worker = *workers[i];
+                if (next_job[i] >= faults || worker.job_ready.load(std::memory_order_acquire))
+                    continue;
+                active_worker = &worker;
+                worker.pending_job = next_job[i];
+                worker.pending_begin_ns = input.benchmark ? Clock(CLOCK_MONOTONIC) : 0;
+                worker.pending_bytes = upload_job(worker, next_job[i]);
+                next_job[i] += input.workers;
+                ++dispatched;
+                advanced = true;
+                worker.job_ready.store(true, std::memory_order_release);
+                worker.job_ready.notify_one();
+            }
+            if (!advanced && dispatched < faults)
+                completed.wait(observed, std::memory_order_acquire);
+        }
+        active_worker = nullptr;
+    }
     for (auto& thread : threads) thread.join();
+    const auto uploader_cpu = input.pipeline ? Clock(CLOCK_THREAD_CPUTIME_ID) - uploader_cpu_begin : 0;
     const auto cpu_elapsed = Clock(CLOCK_PROCESS_CPUTIME_ID) - cpu_begin;
     const auto wall_elapsed = Clock(CLOCK_MONOTONIC) - wall_begin;
+    if (input.pipeline) {
+        Require(completed.load(std::memory_order_acquire) == faults,
+                "pipeline did not acknowledge every writer job");
+        Require(pthread_setaffinity_np(pthread_self(), sizeof(original_affinity), &original_affinity) == 0,
+                "cannot restore uploader affinity");
+    }
     std::uint64_t seen_faults = 0, protects = 0, unprotects = 0, bytes = 0, thread_cpu = 0,
                   protected_pages = 0, unprotected_pages = 0, seen_uploads = 0, checksum = 0,
                   seen_nonfaults = 0, shared_jobs = 0, independent_jobs = 0;
@@ -549,8 +720,10 @@ void Run(const Input& input) {
     Require(BbStats::fault_buffer_lock_calls.load() == (observer_enabled ? faults + nonfault_invalidations : 0),
             "production lock observer count differs from its opt-in policy");
     if (input.benchmark) {
-        std::printf("{\"frames\":%llu,\"workers\":%u,\"placement\":\"%s\",\"lock_algorithm\":\"%s\",\"mapping_base\":\"%llx\",\"pinned_cores\":[",
-                    (unsigned long long)input.frames, input.workers, placement, TrackerLockName,
+        std::printf("{\"frames\":%llu,\"workers\":%u,\"mode\":\"%s\",\"uploader_core\":%d,\"placement\":\"%s\",\"lock_algorithm\":\"%s\",\"mapping_base\":\"%llx\",\"pinned_cores\":[",
+                    (unsigned long long)input.frames, input.workers,
+                    input.pipeline ? "serial-uploader-writers" : "per-worker-upload-fault",
+                    input.pipeline ? cores.front() : -1, placement, TrackerLockName,
                     (unsigned long long)reinterpret_cast<VAddr>(mapping.data));
         for (std::size_t i = 0; i < cores.size(); ++i) std::printf("%s%d", i ? "," : "", cores[i]);
         std::printf("],\"tracker_region_bytes\":%llu,\"window_offsets\":[",
@@ -563,7 +736,7 @@ void Run(const Input& input) {
         std::printf("],\"stats_enabled\":%s,\"lock_observer\":%s,\"faults\":%llu,\"protect_calls\":%llu,"
                     "\"unprotect_calls\":%llu,\"protected_pages\":%llu,\"unprotected_pages\":%llu,"
                     "\"uploaded_bytes\":%llu,\"checksum\":\"%016llx\",\"process_cpu_ms\":%.6f,"
-                    "\"worker_cpu_ms\":%.6f,\"elapsed_ms\":%.6f,\"operation_median_us\":%.3f,"
+                    "\"worker_cpu_ms\":%.6f,\"uploader_cpu_ms\":%.6f,\"elapsed_ms\":%.6f,\"operation_median_us\":%.3f,"
                     "\"operation_p99_us\":%.3f,\"fault_median_us\":%.3f,\"fault_p99_us\":%.3f,"
                     "\"nonfault_invalidations\":%llu,"
                     "\"shared_percent_requested\":%u,\"shared_jobs\":%llu,\"independent_jobs\":%llu,"
@@ -574,7 +747,7 @@ void Run(const Input& input) {
                     (unsigned long long)protects, (unsigned long long)unprotects,
                     (unsigned long long)protected_pages, (unsigned long long)unprotected_pages,
                     (unsigned long long)bytes, (unsigned long long)checksum,
-                    cpu_elapsed / 1e6, thread_cpu / 1e6, wall_elapsed / 1e6,
+                    cpu_elapsed / 1e6, thread_cpu / 1e6, uploader_cpu / 1e6, wall_elapsed / 1e6,
                     Percentile(operation_ns, 0.5), Percentile(operation_ns, 0.99),
                     Percentile(fault_ns, 0.5), Percentile(fault_ns, 0.99),
                     (unsigned long long)seen_nonfaults,
@@ -583,12 +756,14 @@ void Run(const Input& input) {
                     (unsigned long long)BbStats::fault_buffer_lock_waits.load(),
                     BbStats::t_fault_buffer_lock_wait.load() / 1e6);
     }
+    return checksum;
 }
 } // namespace
 
 int main(int argc, char** argv) {
     Require(sysconf(_SC_PAGESIZE) == long(Page), "test requires 4 KiB host pages");
     unsetenv("BB_HOT_PAGES");
+    setenv("BB_UFFD", "0", 1);
     setenv("BB_READBACKS", "1", 1);
     SignalScope signals;
     if (argc > 1 && std::string_view(argv[1]) == "--range-benchmark") {
@@ -603,8 +778,10 @@ int main(int argc, char** argv) {
     }
     Input input;
     if (argc != 1) {
-        Require((argc >= 9 && argc <= 12) && std::string_view(argv[1]) == "--benchmark",
-            "usage: test_tracker_contention [--benchmark frames faults_per_frame protect_calls_per_frame upload_kib_per_frame workers shared|paired|spread max_cores [window_offsets_kib_csv [nonfault_invalidations_per_frame [shared_percent]]]]");
+        input.pipeline = std::string_view(argv[1]) == "--pipeline-benchmark";
+        Require((argc >= 9 && argc <= 12) &&
+                    (input.pipeline || std::string_view(argv[1]) == "--benchmark"),
+            "usage: test_tracker_contention [--benchmark|--pipeline-benchmark frames faults_per_frame protect_calls_per_frame upload_kib_per_frame workers shared|paired|spread max_cores [window_offsets_kib_csv [nonfault_invalidations_per_frame [shared_percent]]]]");
         input.frames = Integer(argv[2], 10000); input.faults_per_frame = Number(argv[3]);
         input.protect_calls_per_frame = Number(argv[4]); input.upload_kib_per_frame = Number(argv[5]);
         input.workers = unsigned(Integer(argv[6], 8)); input.max_cores = unsigned(Integer(argv[8], 8));
@@ -654,7 +831,9 @@ int main(int argc, char** argv) {
     if (!input.benchmark) {
         Input mixed = input;
         mixed.shared_percent = 35;
-        Run(mixed);
-        std::printf("PASS: production tracker lock (%s) handoff/try_lock/concurrent state; real tracker upload/fault/GPU exclusion, mixed placement, boundaries and exact mprotect counts\n", TrackerLockName);
+        const auto mixed_checksum = Run(mixed);
+        mixed.pipeline = true;
+        Require(Run(mixed) == mixed_checksum, "pipeline changed the stress-mode data checksum");
+        std::printf("PASS: production tracker lock (%s) handoff/try_lock/concurrent state; real tracker upload/fault/GPU exclusion, mixed placement, serial-uploader handoff, boundaries and exact mprotect counts\n", TrackerLockName);
     }
 }

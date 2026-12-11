@@ -3,8 +3,8 @@
 //
 // Every submitted graphics command buffer is copied. A scanner thread replays the register
 // writes of the whole stream in order (ApplyGraphicsRegisterPacket, the same code the GPU
-// thread runs) and records, per buffer, its starting checksum and a delta of the register
-// blocks it wrote. Any number of workers (one per spare hardware thread) claim the nearest
+// thread runs) and records each draw's checksum plus a delta of the register blocks it wrote.
+// Any number of workers (one per spare hardware thread) claim the nearest
 // buffers ahead of the GPU thread, reach their starting state by applying deltas, and select
 // the graphics pipeline and resource sharps of each direct draw. All helpers run as
 // SCHED_IDLE: they only use idle cores. The GPU thread uses a prepared draw only when the
@@ -26,6 +26,7 @@
 
 #include "common/types.h"
 #include "video_core/amdgpu/regs.h"
+#include "video_core/renderer_vulkan/vk_draw_prep_state.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 
 namespace Vulkan {
@@ -79,6 +80,8 @@ struct PreparedVertexInputs {
 struct PreparedDraw {
     enum : u32 { Pending = 0, Ready = 1, Unavailable = 2 };
     std::atomic<u32> state{Pending};
+    // Scanner-only write before scanned-release. The claiming worker acquires scanned and
+    // publishes Ready-release; the consumer reads this stamp only after Ready-acquire.
     u64 reg_checksum{};
     GraphicsPipelineKey key{};
     u32 num_stages{};
@@ -113,6 +116,10 @@ public:
     /// GPU thread: the prepared state for the next direct draw of the current submission.
     const PreparedDraw* NextDraw();
 
+    /// GPU thread: after Draw returns (including filtered draws), no new preparation of
+    /// this ordinal can be accepted. Ready payloads remain immutable and alive as before.
+    void ConsumeCurrentDraw();
+
     /// GPU thread: counts whether a prepared draw was used; prints every 5 s (BB_FRAME_STATS).
     void Count(bool used);
 
@@ -121,6 +128,7 @@ public:
         std::vector<u32> commands;
         std::unique_ptr<PreparedDraw[]> draws;
         u32 num_draws{};
+        DrawPrep::Progress progress; ///< consumed ordinals, published only by the GPU thread
         std::vector<std::unique_ptr<u32[]>> flat_chunks; ///< from the claiming worker
         u64 start_checksum{}, end_checksum{}; ///< set by the scanner
         AmdGpu::RegDelta delta;                ///< registers written, values at the end

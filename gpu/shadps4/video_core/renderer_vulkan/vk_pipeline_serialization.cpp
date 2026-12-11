@@ -16,7 +16,11 @@ namespace Serialization {
 // g2-arm64: 10 BB_CS_SPLIT; 11 constant windows per shader and sharps read through them (0047,
 // 0048: cached shaders with windowed reads kept the old clamp and a null cookie)
 static constexpr u32 ShaderBinaryVersion = 13u; // Elden Ring: rebuild translated shaders.
+#if defined(BB_NATIVE_SRT) || defined(BB_GUEST_AOT)
+static constexpr u32 ShaderMetaVersion = 0xA0700001u; // Portable SRT IR, never legacy ISA bytes.
+#else
 static constexpr u32 ShaderMetaVersion = 9u; // g2-arm64: 8 Info::cs_split_safe, 9 T# tables
+#endif
 static constexpr u32 PipelineKeyVersion = 6u; // g2-arm64: HwComputeRuntimeInfo::split_factor
 } // namespace Serialization
 
@@ -115,8 +119,9 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
     meta.Read(perm_hash_ar);
     meta.Read(perm_idx);
 
-    spec.Deserialize(ar);
-    info.Deserialize(ar);
+    if (!spec.Deserialize(ar) || !info.Deserialize(ar)) {
+        return false;
+    }
 
     // Motion vertex shaders embed session-local buffer device addresses. They must be
     // recompiled for the current allocation, never loaded from a previous process.
@@ -440,6 +445,7 @@ bool Gcn::FetchShaderData::Deserialize(Serialization::Archive& ar) {
     return true;
 }
 
+#if !defined(BB_NATIVE_SRT) && !defined(BB_GUEST_AOT)
 void PersistentSrtInfo::Serialize(Serialization::Archive& ar) const {
     Serialization::Writer srt{ar};
 
@@ -461,6 +467,7 @@ bool PersistentSrtInfo::Deserialize(Serialization::Archive& ar) {
 
     return true;
 }
+#endif
 
 void StageSpecialization::Serialize(Serialization::Archive& ar) const {
     Serialization::Writer spec{ar};

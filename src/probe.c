@@ -8,6 +8,10 @@
 #include <time.h>
 #include "runtime.h"
 #include "guest_cpu.h"
+#include "prepared_aot.h"
+#ifdef BB_GUEST_AOT
+#include "guest_cpu_aot.h"
+#endif
 #include "gpu/bbgpu.h"
 #if defined(__x86_64__)
 #include <cpuid.h>
@@ -49,27 +53,66 @@
 #define UC_FP(uc) ((uintptr_t)(uc)->uc_mcontext.gregs[REG_RBP])
 #define UC_ARG0(uc) ((uint64_t)(uc)->uc_mcontext.gregs[REG_RDI])
 #endif
-typedef struct { uint64_t address, size, flags; } Segment;
+typedef BbPreparedSegment Segment;
 typedef struct { uint64_t target, kind, value, addend; } Reloc;
 static char (*names)[128];
 static uint64_t import_count;
 static unsigned char *image;
 static size_t page_size;
-typedef struct { uint64_t base, size, init, tls_address, tls_memsz, tls_filesz, tls_module; } LinkedModule;
+typedef BbPreparedLinkedModule LinkedModule;
 static LinkedModule modules[16];
 static uint64_t module_count;
 static int entered_game;
 static int gpu_enabled;
 int vulkan_smoke(void);
 
-static void fail(const char *message) { fprintf(stderr, "ERROR: %s\n", message); exit(1); }
+static __attribute__((noreturn)) void fail(const char *message) { fprintf(stderr, "ERROR: %s\n", message); exit(1); }
+#ifdef BB_GUEST_AOT
+static FILE *aot_boot_file;
+static BbPreparedSha256 aot_boot_hash;
+#endif
+static size_t read_input(FILE *f, void *data, size_t size) {
+#ifdef BB_GUEST_AOT
+    return bb_prepared_read(f,data,size,f==aot_boot_file ? &aot_boot_hash : NULL);
+#else
+    return fread(data,1,size,f);
+#endif
+}
 static uint64_t read64(FILE *f) {
     unsigned char b[8];
-    if (fread(b, 1, 8, f) != 8) fail("truncated boot file");
+    if (read_input(f, b, 8) != 8) fail("truncated boot file");
     uint64_t n = 0;
     for (int i = 7; i >= 0; --i) n = (n << 8) | b[i];
     return n;
 }
+#ifdef BB_GUEST_AOT
+static void preload_aot(const char *boot_path, const char *sha256, uint64_t size, uint64_t entry,
+                        const Segment *segments, size_t ns) {
+    BbPreparedAotPlan plan;
+    if (bb_prepared_aot_plan(&plan,size,entry,segments,ns,modules,(size_t)module_count))
+        fail("AOT: ambiguous or unsupported prepared module layout");
+    const uint64_t base=(uint64_t)(uintptr_t)image;
+    if (size>UINT64_MAX-base) fail("AOT: mapped image range overflow");
+    printf("AOT: immutable prepared SHA256 %s; %zu modules at guest base %#" PRIx64 "\n",sha256,plan.count,base);
+    for (size_t i=0;i<plan.count;++i) {
+        const BbPreparedAotModule *m=&plan.modules[i];
+        char path[4096];
+        if (bb_prepared_aot_path(path,sizeof(path),boot_path,m->name)) fail("AOT: plugin path too long");
+        if (guest_aot_load_module(path,m->name,sha256,base+m->offset,m->size)) {
+            fprintf(stderr,"AOT: %s: %s\n",path,guest_aot_last_error());
+            fail("AOT module load failed; guest execution has not started");
+        }
+    }
+    /* No initializer runs until every dependency has been registered and all
+     * startup entry points exist. Later missing blocks also fail in the backend. */
+    for (size_t i=0;i<plan.count;++i)
+        if (!guest_aot_has_entry(base+plan.modules[i].entry)) {
+            fprintf(stderr,"AOT: missing startup entry for %s at %#" PRIx64 "\n",plan.modules[i].name,base+plan.modules[i].entry);
+            fail("AOT coverage incomplete; guest execution has not started");
+        }
+    printf("AOT: all module identities and startup entries verified; %" PRIu64 " traces registered\n",guest_aot_trace_count());
+}
+#endif
 static size_t round_page(size_t size) { return (size + page_size - 1) & ~(page_size - 1); }
 #ifdef _WIN32
 /* BB_WATCH=offset:type,... (diagnosis): guest image variables printed every 5 seconds.
@@ -699,6 +742,10 @@ static void apply_patches(const char *path, Segment *segments, uint64_t ns, cons
         uint64_t offset=read64(f), length=read64(f);
         if (!length || length>sizeof(data) || !mapped(segments,ns,offset,length) || fread(data,1,length,f)!=length)
             fail("bad patch entry");
+#ifdef BB_GUEST_AOT
+        if (bb_prepared_aot_code_overlap(segments,(size_t)ns,offset,length))
+            fail("AOT: executable patches require a matching prepatched AOT bundle");
+#endif
         uint64_t slots[sizeof(data)/8]; size_t nslots=0;
         for (uint64_t r=0;r<nr;++r) {
             if (!(relocs[r].target<offset+length && offset<relocs[r].target+8)) continue;
@@ -1399,6 +1446,11 @@ int main(int argc, char **argv) {
         return 1;
     }
     const int uncharted_fixes = game_profile == BB_PROFILE_UNCHARTED;
+#ifdef BB_GUEST_AOT
+    if (uncharted_fixes) fail("AOT: this backend requires a profile without runtime x86 code hooks");
+    const char *aot_hooks=getenv("BB_GUEST_HOOKS");
+    if (aot_hooks && *aot_hooks) fail("AOT: BB_GUEST_HOOKS generates untranslated x86 code");
+#endif
     const char *profile_title = "Uncharted";
     if (game_profile == BB_PROFILE_SPIDERMAN) profile_title = "Spider-Man";
     if (game_profile == BB_PROFILE_ELDEN_RING) profile_title = "Elden Ring";
@@ -1472,8 +1524,12 @@ int main(int argc, char **argv) {
 #endif
     FILE *f = fopen(argv[1], "rb");
     if (!f) fail("cannot open boot file; run prepare.py first");
+#ifdef BB_GUEST_AOT
+    aot_boot_file=f;
+    bb_prepared_sha256_init(&aot_boot_hash);
+#endif
     char magic[8];
-    if (fread(magic, 1, 8, f) != 8 || (memcmp(magic, "BBPROBE1", 8) && memcmp(magic, "BBPROBE2", 8) && memcmp(magic,"BBPROBE3",8) && memcmp(magic,"BBPROBE4",8) && memcmp(magic,"BBPROBE5",8))) fail("bad boot file signature");
+    if (read_input(f,magic,8) != 8 || (memcmp(magic, "BBPROBE1", 8) && memcmp(magic, "BBPROBE2", 8) && memcmp(magic,"BBPROBE3",8) && memcmp(magic,"BBPROBE4",8) && memcmp(magic,"BBPROBE5",8))) fail("bad boot file signature");
     uint64_t size = read64(f), entry = read64(f), ns = read64(f), nr = read64(f);
     import_count = read64(f);
     uint64_t capabilities = memcmp(magic, "BBPROBE1", 8) ? read64(f) : 0;
@@ -1541,7 +1597,7 @@ int main(int argc, char **argv) {
         if (segments[i].address > size || segments[i].size > size - segments[i].address ||
             segments[i].address % page_size || segments[i].flags > 7) fail("bad segment");
     }
-    if (fread(names, 128, import_count, f) != import_count) fail("truncated import names");
+    if (read_input(f,names,128*(size_t)import_count) != 128*import_count) fail("truncated import names");
     for (uint64_t i = 0; i < import_count; ++i)
         if (!memchr(names[i], 0, 128)) fail("unterminated import name");
     for (uint64_t i = 0; i < nr; ++i) {
@@ -1584,8 +1640,14 @@ int main(int argc, char **argv) {
     }
     image = runtime_image_map(round_page(size), PROT_READ | PROT_WRITE);
     if (!image) image = allocate(round_page(size));
-    if (fread(image, 1, size, f) != size || fgetc(f) != EOF) fail("incorrect memory image size");
+    if (read_input(f,image,(size_t)size) != size || fgetc(f) != EOF) fail("incorrect memory image size");
     fclose(f);
+#ifdef BB_GUEST_AOT
+    aot_boot_file=NULL;
+    char aot_sha256[65];
+    bb_prepared_sha256_finish(&aot_boot_hash,aot_sha256);
+    preload_aot(argv[1],aot_sha256,size,entry,segments,(size_t)ns);
+#endif
     if (!cpu_only) {
         char title[128], serial[16]="UNKNOWN", sfo[4096];
         snprintf(title,sizeof(title),"%s",uncharted_fixes ? "Uncharted Collection" : profile_title);
@@ -1602,10 +1664,19 @@ int main(int argc, char **argv) {
         if (bbgpu_init(&gpu)) fail("GPU initialization failed");
         printf("GPU: window and Vulkan presenter ready; SDK 0x%08x, %u HLE symbols\n",(unsigned)sdk,bbgpu_symbol_count());
     }
+#ifdef BB_GUEST_AOT
+    uintptr_t *function_traps=calloc((size_t)import_count+1,sizeof(*function_traps));
+    if (!function_traps) fail("AOT: import trap allocation failed");
+#else
     unsigned char *traps = allocate(round_page((import_count + 1) * 32));
+#endif
     unsigned char *data_traps = allocate((import_count + 1) * page_size);
     protect(data_traps, (import_count + 1) * page_size, 0);
     for (uint64_t i = 0; i < import_count; ++i) {
+#ifdef BB_GUEST_AOT
+        function_traps[i]=guest_aot_import_trap((uint32_t)i,(const void *)unresolved,names[i]);
+        if (!function_traps[i]) fail("AOT: cannot register unresolved import trap");
+#else
         unsigned char *t = traps + i * 32;
         /* SysV: mov edi, index; movabs rax, handler; jmp rax. No fake return values. */
         uint32_t index = (uint32_t)i;
@@ -1614,10 +1685,15 @@ int main(int argc, char **argv) {
         t[3] = 0xbf; memcpy(t + 4, &index, 4);
         t[8] = 0x48; t[9] = 0xb8; memcpy(t + 10, &handler, 8);
         t[18] = 0xff; t[19] = 0xe0;
+#endif
     }
     for (uint64_t i = 0; i < nr; ++i) {
         uintptr_t value = relocs[i].kind == 2 ? (uintptr_t)(data_traps + page_size * relocs[i].value + relocs[i].addend)
+#ifdef BB_GUEST_AOT
+                        : relocs[i].kind == 1 ? function_traps[relocs[i].value]
+#else
                         : relocs[i].kind == 1 ? (uintptr_t)(traps + 32 * relocs[i].value)
+#endif
                         : (uintptr_t)image + relocs[i].value;
         if (relocs[i].kind) {
             uintptr_t resolved = runtime_resolve(names[relocs[i].value], relocs[i].kind == 2);
@@ -1652,7 +1728,9 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
     printf("Guest TCB loads redirected to the TEB TLS slot: %" PRIu64 "\n", patch_tcb_loads(segments, ns));
 #endif
+#ifndef BB_GUEST_AOT
     protect(traps, round_page((import_count + 1) * 32), 5);
+#endif
     protect(image, round_page(size), 0);
     int executable_entry = 0;
     for (uint64_t i = 0; i < ns; ++i) {
@@ -1684,7 +1762,11 @@ int main(int argc, char **argv) {
             if (result) fail("module initializer failed");
         }
     }
+#ifdef BB_GUEST_AOT
+    printf("Entering verified native AOT code at guest offset 0x%" PRIx64 " (no FEX fallback)\n",entry);
+#else
     printf("Entering original x86-64 code at guest offset 0x%" PRIx64 "\n", entry);
+#endif
     entered_game=1;
 #ifdef _WIN32
     if (getenv("BB_WATCH")) CloseHandle(CreateThread(NULL,0,watch_thread,getenv("BB_WATCH"),0,NULL));

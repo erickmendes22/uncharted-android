@@ -22,6 +22,8 @@
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/raw_ostream.h>
+#include <llvm/Support/JSON.h>
+#include <llvm/Support/FormatVariadic.h>
 #include <llvm/Transforms/Utils/ModuleUtils.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Transforms/Scalar/ADCE.h>
@@ -32,6 +34,8 @@
 #include <algorithm>
 #include <functional>
 #include <remill/Arch/Arch.h>
+#include <remill/Arch/Instruction.h>
+#include <remill/Arch/X86/X86Base.h>
 #include <remill/BC/IntrinsicTable.h>
 #include <remill/BC/Lifter.h>
 #include <remill/BC/Optimizer.h>
@@ -51,6 +55,10 @@ extern "C" {
 #include <set>
 #include <unordered_map>
 #include <vector>
+#include "guest_cpu_aot.h"
+#include "aot_atomic_lowering.h"
+#include "aot_undefined_values.h"
+#include "aot_x87_rounding.h"
 
 DEFINE_string(seg, "", "executable segment bytes");
 DEFINE_uint64(seg_vaddr, 0, "vaddr of the segment in the image");
@@ -63,6 +71,11 @@ DEFINE_string(arch, "amd64_avx", "remill arch");
 DEFINE_string(image, "", "flat image (vaddr 0..size) for data reads: switch tables in .rodata");
 DEFINE_bool(switch_tables, true, "recover clang PIC jump tables and lift their targets as traces");
 DEFINE_string(table_prefix, "ps4", "prefix of the per-chunk trace table symbols");
+DEFINE_bool(strict_aot, false, "emit checked AOT tables, no startup registration or unsupported stubs");
+DEFINE_string(metadata, "", "write machine-readable lift status (private for guest inputs)");
+DEFINE_string(discover_roots, "", "write function/call-continuation roots, then exit without lifting");
+DEFINE_string(function_ranges, "", "original function extents for jump-table recovery when ranges contains roots");
+DEFINE_string(exec_ranges, "", "executable '<vaddr_hex> <size_hex>' ranges within --seg");
 DEFINE_bool(stub_x87, true, "replace traces using x86_fp80 with __remill_error stubs");
 DEFINE_bool(lower_x87, true, "lower x86_fp80 to fp128 (needed for aarch64)");
 DEFINE_bool(abi_dead_state, true, "flags/scratch registers are dead at ret and calls (SysV)");
@@ -75,6 +88,30 @@ DEFINE_string(target_datalayout,
               "");
 
 namespace {
+
+std::vector<std::pair<uint64_t, uint64_t>> executable_ranges;
+
+bool IsExecutable(uint64_t address) {
+  if (executable_ranges.empty()) return true;
+  for (const auto &[begin, size] : executable_ranges)
+    if (address >= begin && address - begin < size) return true;
+  return false;
+}
+
+std::vector<std::pair<uint64_t, uint64_t>> ReadRanges(const std::string &path) {
+  std::ifstream in(path);
+  CHECK(in.good()) << "cannot read ranges: " << path;
+  std::vector<std::pair<uint64_t, uint64_t>> ranges;
+  std::string address, size;
+  while (in >> address >> size) {
+    const auto a = std::stoull(address, nullptr, 16), n = std::stoull(size, nullptr, 16);
+    CHECK(n && n <= UINT64_MAX - FLAGS_load_base && a <= UINT64_MAX - FLAGS_load_base - n)
+        << "invalid range: " << address << " " << size;
+    ranges.emplace_back(a, n);
+  }
+  CHECK(in.eof()) << "malformed ranges: " << path;
+  return ranges;
+}
 
 struct ChunkTraceManager : remill::TraceManager {
   const remill::Arch *arch;
@@ -125,7 +162,7 @@ struct ChunkTraceManager : remill::TraceManager {
   }
 
   bool TryReadExecutableByte(uint64_t addr, uint8_t *byte) override {
-    if (addr < seg_lo || addr >= seg_hi) return false;
+    if (addr < seg_lo || addr >= seg_hi || !IsExecutable(addr)) return false;
     if (byte) *byte = seg[addr - seg_lo];
     return true;
   }
@@ -168,7 +205,7 @@ size_t RecoverSwitchTargets(const std::vector<uint8_t> &seg, uint64_t seg_lo, ui
     xed_decoded_inst_t x;
     xed_decoded_inst_zero(&x);
     xed_decoded_inst_set_mode(&x, XED_MACHINE_MODE_LONG_64, XED_ADDRESS_WIDTH_64b);
-    unsigned avail = static_cast<unsigned>(std::min<uint64_t>(15, fend - pc));
+    unsigned avail = static_cast<unsigned>(std::min<uint64_t>({15, fend - pc, seg_lo + seg.size() - pc}));
     if (xed_decode(&x, &seg[pc - seg_lo], avail) != XED_ERROR_NONE) {
       ++pc;
       continue;
@@ -194,6 +231,105 @@ size_t RecoverSwitchTargets(const std::vector<uint8_t> &seg, uint64_t seg_lo, ui
     pc += len;
   }
   return found;
+}
+
+// Follow decoded control flow, not a linear byte scan: constants/jump tables in
+// executable sections are not instruction boundaries. Calls can unwind through
+// an HLE fiber switch, so every reachable return PC is an independently callable
+// trace root. A dynamic target outside these roots fails closed in the runtime.
+bool DiscoverRoots(const remill::Arch *arch, const std::vector<uint8_t> &seg, uint64_t seg_lo,
+                   const std::vector<std::pair<uint64_t, uint64_t>> &functions) {
+  std::map<uint64_t, std::vector<uint64_t>> switches;
+  if (FLAGS_switch_tables && !FLAGS_image.empty())
+    for (const auto &[begin, size] : functions)
+      RecoverSwitchTargets(seg, seg_lo, FLAGS_load_base + begin, size, switches);
+  std::set<uint64_t> roots, pending, visited, continuations;
+  for (const auto &[begin, size] : functions) {
+    (void)size;
+    roots.insert(FLAGS_load_base + begin);
+    pending.insert(FLAGS_load_base + begin);
+  }
+  size_t invalid = 0, indirect_jumps = 0;
+  const auto in_code = [&](uint64_t pc) {
+    return pc >= seg_lo && pc - seg_lo < seg.size() && IsExecutable(pc);
+  };
+  const auto enqueue = [&](uint64_t pc) {
+    if (in_code(pc) && !visited.count(pc)) pending.insert(pc);
+  };
+  while (!pending.empty()) {
+    const uint64_t pc = *pending.begin();
+    pending.erase(pending.begin());
+    if (!visited.insert(pc).second) continue;
+    if (!in_code(pc)) { ++invalid; continue; }
+    const auto n = std::min<size_t>(15, seg.size() - static_cast<size_t>(pc - seg_lo));
+    remill::Instruction inst;
+    if (!arch->DecodeInstruction(pc,
+          std::string_view(reinterpret_cast<const char *>(seg.data() + pc - seg_lo), n),
+          inst, arch->CreateInitialContext()) || inst.next_pc <= pc) {
+      ++invalid;
+      continue;
+    }
+    using I = remill::Instruction;
+    switch (inst.category) {
+      case I::kCategoryDirectFunctionCall:
+      case I::kCategoryConditionalDirectFunctionCall:
+        if (in_code(inst.branch_taken_pc)) roots.insert(inst.branch_taken_pc);
+        enqueue(inst.branch_taken_pc);
+        [[fallthrough]];
+      case I::kCategoryIndirectFunctionCall:
+      case I::kCategoryConditionalIndirectFunctionCall:
+        if (!in_code(inst.next_pc)) { ++invalid; break; }
+        continuations.insert(inst.next_pc);
+        roots.insert(inst.next_pc);
+        enqueue(inst.next_pc);
+        break;
+      case I::kCategoryDirectJump:
+        enqueue(inst.branch_taken_pc);
+        break;
+      case I::kCategoryConditionalBranch:
+        enqueue(inst.branch_taken_pc);
+        enqueue(inst.branch_not_taken_pc);
+        break;
+      case I::kCategoryIndirectJump:
+      case I::kCategoryConditionalIndirectJump:
+        ++indirect_jumps;
+        if (auto it = switches.find(pc); it != switches.end())
+          for (uint64_t target : it->second) enqueue(target);
+        if (inst.category == I::kCategoryConditionalIndirectJump) enqueue(inst.next_pc);
+        break;
+      case I::kCategoryFunctionReturn:
+        break;
+      case I::kCategoryConditionalFunctionReturn:
+        enqueue(inst.next_pc);
+        break;
+      case I::kCategoryNormal:
+      case I::kCategoryNoOp:
+        enqueue(inst.next_pc);
+        break;
+      default:
+        ++invalid;
+        break;
+    }
+  }
+  if (invalid) {
+    std::cerr << "root discovery rejected " << invalid << " invalid/unsupported paths\n";
+    return false;
+  }
+  std::ofstream out(FLAGS_discover_roots);
+  CHECK(out.good()) << FLAGS_discover_roots;
+  for (uint64_t pc : roots) out << std::hex << (pc - FLAGS_load_base) << " 1\n";
+  if (!FLAGS_metadata.empty()) {
+    llvm::json::Object status{{"strict_aot", FLAGS_strict_aot}, {"roots", roots.size()},
+        {"continuations", continuations.size()}, {"decoded_instructions", visited.size()},
+        {"dynamic_jump_sites", indirect_jumps}, {"invalid", invalid}};
+    std::error_code ec;
+    llvm::raw_fd_ostream os(FLAGS_metadata, ec);
+    CHECK(!ec) << ec.message();
+    os << llvm::formatv("{0:2}\n", llvm::json::Value(std::move(status)));
+  }
+  printf("roots=%zu continuations=%zu decoded=%zu dynamic_jumps=%zu\n", roots.size(),
+         continuations.size(), visited.size(), indirect_jumps);
+  return true;
 }
 
 // SysV x86-64: flags are undefined after `ret` and on entry to a callee; caller-saved registers
@@ -651,14 +787,16 @@ int main(int argc, char **argv) {
   const uint64_t seg_lo = FLAGS_load_base + FLAGS_seg_vaddr;
 
   std::vector<std::pair<uint64_t, uint64_t>> ranges;
-  {
-    std::ifstream rf(FLAGS_ranges);
-    std::string a, b;
-    while (rf >> a >> b) ranges.emplace_back(std::stoull(a, nullptr, 16), std::stoull(b, nullptr, 16));
+  if (FLAGS_state_module.empty()) ranges = ReadRanges(FLAGS_ranges);
+  if (!FLAGS_exec_ranges.empty()) {
+    executable_ranges = ReadRanges(FLAGS_exec_ranges);
+    for (auto &[begin, size] : executable_ranges) begin += FLAGS_load_base;
   }
   std::set<uint64_t> all, chunk;
   for (auto &r : ranges) all.insert(FLAGS_load_base + r.first);
-  for (uint64_t i = FLAGS_first; i < std::min<uint64_t>(ranges.size(), FLAGS_first + FLAGS_count); ++i)
+  CHECK_LE(FLAGS_first, ranges.size());
+  const uint64_t end = FLAGS_first + std::min<uint64_t>(FLAGS_count, ranges.size() - FLAGS_first);
+  for (uint64_t i = FLAGS_first; i < end; ++i)
     chunk.insert(FLAGS_load_base + ranges[i].first);
   if (chunk.empty() && FLAGS_state_module.empty()) {
     std::cerr << "empty chunk\n";
@@ -669,6 +807,12 @@ int main(int argc, char **argv) {
   auto arch = remill::Arch::Get(context, "linux", FLAGS_arch);
   std::unique_ptr<llvm::Module> module(remill::LoadArchSemantics(arch.get()));
   remill::IntrinsicTable intrinsics(module.get());
+  if (!FLAGS_image.empty()) {
+    std::ifstream image(FLAGS_image, std::ios::binary);
+    CHECK(image.good()) << FLAGS_image;
+    g_image.assign((std::istreambuf_iterator<char>(image)), {});
+  }
+  if (!FLAGS_discover_roots.empty()) return DiscoverRoots(arch.get(), seg, seg_lo, ranges) ? 0 : 2;
 
   if (!FLAGS_state_module.empty()) {
     // Host-side access to the lifted State: accessors built from Remill's own register GEPs,
@@ -679,7 +823,8 @@ int main(int argc, char **argv) {
     const char *regs[] = {"RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "RSP", "R8", "R9",
                           "R10", "R11", "R12", "R13", "R14", "R15", "RIP", "FSBASE", "GSBASE",
                           "CF", "PF", "AF", "ZF", "SF", "DF", "OF", "XMM0", "XMM1", "XMM2",
-                          "XMM3", "XMM4", "XMM5", "XMM6", "XMM7"};
+                          "XMM3", "XMM4", "XMM5", "XMM6", "XMM7", "XMM8", "XMM9",
+                          "XMM10", "XMM11", "XMM12", "XMM13", "XMM14", "XMM15"};
     for (auto name : regs) {
       auto *reg = arch->RegisterByName(name);
       CHECK(reg) << name;
@@ -693,9 +838,41 @@ int main(int argc, char **argv) {
     Retarget(sm);
     llvm::DataLayout dl(FLAGS_target_datalayout);
     auto size = dl.getTypeAllocSize(arch->StateStructType()).getFixedValue();
+    CHECK_EQ(size, sizeof(State)) << "Remill C State and target LLVM State differ";
     auto *i64 = llvm::Type::getInt64Ty(context);
     new llvm::GlobalVariable(sm, i64, true, llvm::GlobalValue::ExternalLinkage,
                              llvm::ConstantInt::get(i64, size), "ps4_state_size");
+    // The non-register fields use the pinned State type, whose packing is checked
+    // against the lifted IR above. Register offsets are obtained from Remill GEPs.
+    auto *i32 = llvm::Type::getInt32Ty(context);
+    auto num = [&](uint64_t n) -> llvm::Constant * { return llvm::ConstantInt::get(i32, n); };
+    auto offset = [&](const char *name) -> llvm::Constant * {
+      auto values = StateFields(sm, arch.get(), {name});
+      CHECK_EQ(values.size(), 1u) << name;
+      CHECK_GE(values[0].off, 0);
+      CHECK_LE(values[0].off + values[0].size, size);
+      return num(values[0].off);
+    };
+    std::vector<llvm::Constant *> gpr, xmm;
+    for (const auto *name : {"RAX", "RCX", "RDX", "RBX", "RSP", "RBP", "RSI", "RDI",
+                              "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15"})
+      gpr.push_back(offset(name));
+    for (unsigned i = 0; i < 16; ++i) xmm.push_back(offset(("XMM" + std::to_string(i)).c_str()));
+    auto *sixteen = llvm::ArrayType::get(i32, 16);
+    auto *layout_type = llvm::StructType::get(i32, i32, i32, i32, sixteen, i32, i32, i32,
+                                             sixteen, i32, i32, i32);
+    CHECK_EQ(dl.getTypeAllocSize(layout_type).getFixedValue(), sizeof(GuestAotStateLayout));
+    State layout_probe;
+    const auto mxcsr_offset = reinterpret_cast<const char *>(&layout_probe.x87.fxsave64.mxcsr.flat) -
+                              reinterpret_cast<const char *>(&layout_probe);
+    const auto fcw_offset = reinterpret_cast<const char *>(&layout_probe.x87.fxsave64.cwd.flat) -
+                            reinterpret_cast<const char *>(&layout_probe);
+    auto *layout = llvm::ConstantStruct::get(layout_type, {
+        num(GUEST_AOT_ABI_VERSION), num(sizeof(GuestAotStateLayout)), num(size), num(alignof(State)),
+        llvm::ConstantArray::get(sixteen, gpr), offset("RIP"), offset("FSBASE"), offset("GSBASE"),
+        llvm::ConstantArray::get(sixteen, xmm), num(mxcsr_offset), num(fcw_offset), offset("DF")});
+    new llvm::GlobalVariable(sm, layout_type, true, llvm::GlobalValue::ExternalLinkage,
+                             layout, "guest_aot_state_layout");
     std::error_code sec;
     llvm::raw_fd_ostream sos(FLAGS_state_module, sec);
     CHECK(!sec) << sec.message();
@@ -704,19 +881,32 @@ int main(int argc, char **argv) {
            sizeof(regs) / sizeof(regs[0]), (unsigned long long)size);
     return 0;
   }
+  ps4aot::X87RoundingResult x87_rounding;
+  if (FLAGS_strict_aot) {
+    const auto undefined_error = ps4aot::DefineUndefinedF80(*module);
+    CHECK(undefined_error.empty()) << undefined_error;
+    State layout_probe;
+    const auto* state = reinterpret_cast<const char*>(&layout_probe);
+    const auto fcw = reinterpret_cast<const char*>(&layout_probe.x87.fxsave64.cwd.flat) - state;
+    const auto mxcsr = reinterpret_cast<const char*>(&layout_probe.x87.fxsave64.mxcsr.flat) - state;
+    x87_rounding = ps4aot::ScopeX87Rounding(*module, fcw, mxcsr);
+    for (const auto& error : x87_rounding.errors) std::cerr << error << '\n';
+    CHECK(x87_rounding.errors.empty()) << "cannot preserve independent x87/SSE rounding";
+    CHECK(!llvm::verifyModule(*module, &llvm::errs())) << "invalid x87 rounding wrapper IR";
+  }
   ChunkTraceManager manager(arch.get(), module.get(), seg, seg_lo, all, chunk);
   remill::TraceLifter lifter(arch.get(), manager);
   size_t failed = 0;
   size_t switch_targets = 0;
   if (FLAGS_switch_tables && !FLAGS_image.empty()) {
-    std::ifstream imf(FLAGS_image, std::ios::binary);
-    g_image.assign((std::istreambuf_iterator<char>(imf)), {});
-    for (uint64_t i = FLAGS_first; i < std::min<uint64_t>(ranges.size(), FLAGS_first + FLAGS_count); ++i)
-      switch_targets += RecoverSwitchTargets(seg, seg_lo, FLAGS_load_base + ranges[i].first,
-                                             ranges[i].second, manager.jump_tables);
+    const auto functions = FLAGS_function_ranges.empty() ? ranges : ReadRanges(FLAGS_function_ranges);
+    for (const auto &[begin, size] : functions)
+      switch_targets += RecoverSwitchTargets(seg, seg_lo, FLAGS_load_base + begin,
+                                             size, manager.jump_tables);
   }
   for (auto addr : chunk)
     if (!lifter.Lift(addr)) ++failed;
+  const size_t x87_scoped_instructions = ps4aot::CountX87ScopedInstructions(x87_rounding);
   auto t_lift = std::chrono::steady_clock::now();
 
   // Same clean-up as remill-lift (bin/lift/Lift.cpp).
@@ -754,11 +944,14 @@ int main(int argc, char **argv) {
     if (auto *moved = dest.getFunction(name); moved && !chunk.count(addr) && !all.count(addr))
       moved->setLinkage(llvm::GlobalValue::InternalLinkage);
   size_t x87_lowered = FLAGS_lower_x87 ? LowerX87ToF128(dest) : 0;
-  size_t x87_stubs = FLAGS_stub_x87 ? StubX87Traces(dest) : 0;
+  size_t x87_stubs = (FLAGS_stub_x87 && !FLAGS_strict_aot) ? StubX87Traces(dest) : 0;
   Retarget(dest);
+  ps4aot::AtomicLoweringResult atomic;
 
   // Per-chunk trace table {guest address, lifted function}, registered at startup with the
   // runtime dispatcher (indirect calls/jumps, switch targets).
+  std::string table_symbol;
+  size_t table_count = 0;
   {
     auto *i64 = llvm::Type::getInt64Ty(context);
     auto *ptr_ty = llvm::PointerType::get(context, 0);
@@ -770,8 +963,21 @@ int main(int argc, char **argv) {
         elems.push_back(llvm::ConstantStruct::get(ety, {llvm::ConstantInt::get(i64, addr), fn}));
     auto *aty = llvm::ArrayType::get(ety, elems.size());
     std::string base = FLAGS_table_prefix + "_" + std::to_string(FLAGS_first);
-    auto *table = new llvm::GlobalVariable(dest, aty, true, llvm::GlobalValue::InternalLinkage,
+    table_symbol = base + "_traces";
+    table_count = elems.size();
+    auto *table = new llvm::GlobalVariable(dest, aty, true,
+                                           FLAGS_strict_aot ? llvm::GlobalValue::ExternalLinkage
+                                                            : llvm::GlobalValue::InternalLinkage,
                                            llvm::ConstantArray::get(aty, elems), base + "_traces");
+    if (FLAGS_strict_aot) {
+      // Exported constant tables are consolidated offline. No code runs at dlopen.
+      table->setVisibility(llvm::GlobalValue::HiddenVisibility);
+      auto *get = llvm::Function::Create(llvm::FunctionType::get(ptr_ty, false),
+          llvm::GlobalValue::ExternalLinkage, base + "_get_traces", &dest);
+      llvm::IRBuilder<>(llvm::BasicBlock::Create(context, "", get)).CreateRet(table);
+      new llvm::GlobalVariable(dest, i64, true, llvm::GlobalValue::ExternalLinkage,
+          llvm::ConstantInt::get(i64, elems.size()), base + "_trace_count");
+    } else {
     auto reg = dest.getOrInsertFunction("ps4rt_register_traces",
                                         llvm::FunctionType::get(void_ty, {ptr_ty, i64}, false));
     auto *ctor = llvm::Function::Create(llvm::FunctionType::get(void_ty, false),
@@ -780,6 +986,7 @@ int main(int argc, char **argv) {
     ir.CreateCall(reg, {table, llvm::ConstantInt::get(i64, elems.size())});
     ir.CreateRetVoid();
     llvm::appendToGlobalCtors(dest, ctor, 65535);
+    }
   }
 
   // Optimize here (tables already reference every trace, so nothing is dropped), then remove
@@ -787,6 +994,12 @@ int main(int argc, char **argv) {
   size_t abi_removed = 0, stack_plain = 0;
   {
     RunPipeline(dest, true);
+    if (FLAGS_strict_aot) {
+      // Canonicalize address SSA first. Intrinsics are still declarations here;
+      // native memory operations are linked only after this proof succeeds.
+      atomic = ps4aot::LowerAtomicRegions(dest);
+      if (atomic.cas_loops) RunPipeline(dest, false);
+    }
     if (FLAGS_abi_dead_state) {
       abi_removed = RemoveAbiDeadStores(dest, arch.get());
       if (FLAGS_plain_stack) stack_plain = PlainStackAccesses(dest, arch.get());
@@ -798,6 +1011,38 @@ int main(int argc, char **argv) {
          errors = CountCalls(dest, "__remill_error"), missing = CountCalls(dest, "__remill_missing_block"),
          hyper = CountCalls(dest, "__remill_sync_hyper_call"),
          async_hyper = CountCalls(dest, "__remill_async_hyper_call");
+
+  const bool accepted = !failed && !errors && !missing && !async_hyper && !x87_stubs && !atomic.rejected_regions;
+  if (!FLAGS_metadata.empty()) {
+    llvm::json::Object status{{"strict_aot", FLAGS_strict_aot}, {"accepted", accepted},
+        {"first", FLAGS_first}, {"functions", chunk.size()}, {"traces", table_count},
+        {"table_symbol", table_symbol}, {"failed", failed}, {"error", errors},
+        {"missing", missing}, {"async_hyper", async_hyper}, {"x87_stubs", x87_stubs},
+        {"x87_lowered", x87_lowered}, {"dynamic_jumps", jumps}, {"indirect_calls", icalls},
+        {"x87_rounding_selectors", x87_rounding.selectors},
+        {"x87_scoped_instructions", x87_scoped_instructions},
+        {"atomic_native_regions", atomic.native_regions}, {"atomic_cas_loops", atomic.cas_loops},
+        {"atomic_rejected_regions", atomic.rejected_regions}};
+    llvm::json::Array atomic_errors;
+    for (const auto &error : atomic.errors) atomic_errors.push_back(error);
+    status["atomic_errors"] = std::move(atomic_errors);
+    std::error_code sec;
+    llvm::raw_fd_ostream status_out(FLAGS_metadata, sec);
+    CHECK(!sec) << sec.message();
+    status_out << llvm::formatv("{0:2}\n", llvm::json::Value(std::move(status)));
+  }
+  if (FLAGS_strict_aot && !accepted) {
+    if (!FLAGS_metadata.empty()) {
+      std::error_code diagnostic_error;
+      llvm::raw_fd_ostream diagnostic(FLAGS_metadata + ".rejected.ll", diagnostic_error);
+      if (!diagnostic_error) dest.print(diagnostic, nullptr);
+    }
+    std::cerr << "strict AOT rejected: failed=" << failed << " error=" << errors
+              << " missing=" << missing << " async=" << async_hyper
+              << " atomic_regions=" << atomic.rejected_regions << "\n";
+    return 2;
+  }
+  CHECK(!llvm::verifyModule(dest, &llvm::errs())) << "invalid lifted IR";
 
   std::error_code ec;
   llvm::raw_fd_ostream os(FLAGS_out, ec);

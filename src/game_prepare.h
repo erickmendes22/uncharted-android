@@ -13,7 +13,10 @@ extern "C" {
 
 /* <out_dir>/boot-linked.bin (BBPROBE5: <game_dir>/<exe> linked with the game's bundled
  * sce_module/libc.prx and libSceFios2.prx) and <out_dir>/content.bin (BBCONT01, SKU full, from
- * sce_sys/param.sfo). <out_dir> must exist. 0 on success; otherwise -1 and a message in error. */
+ * sce_sys/param.sfo). Also writes boot-aot.json: the SHA256 of all immutable boot
+ * bytes and the exact main/PRX address ranges for the AOT packer. This sidecar is
+ * advisory; the loader independently hashes and validates the loaded image.
+ * <out_dir> must exist. 0 on success; otherwise -1 and a message in error. */
 int game_prepare(const char *game_dir, const char *exe, const char *out_dir,
                  bool include_web_api, char *error, size_t error_size);
 

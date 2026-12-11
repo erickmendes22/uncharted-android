@@ -9,6 +9,7 @@
 #include "bbport_toggles.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "common/debug.h"
+#include "common/scope_exit.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/memory.h"
@@ -49,7 +50,7 @@ namespace Vulkan {
 namespace {
 struct ConstSnapshot {
     std::vector<u32> user_data, flat;
-    Shader::PFN_SrtWalker walker;
+    Shader::SrtWalker walker;
     std::vector<std::pair<VAddr, std::vector<u8>>> rings;
 };
 std::mutex const_mutex;
@@ -1643,6 +1644,13 @@ bool Rasterizer::FilterDrawPasses() const {
 
 void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* prepared) {
     RENDERER_TRACE;
+    // Preserve the complete Ready-acceptance window, including pipeline selection. Filtered
+    // draws also consume their ordinal, without canceling a payload before the decision.
+    SCOPE_EXIT {
+        if (draw_prep) {
+            draw_prep->ConsumeCurrentDraw();
+        }
+    };
     BbStats::draws.fetch_add(1, std::memory_order_relaxed);
 
     // bbport: with the draw pipeline this thread only selects the pipeline and hands the draw
@@ -1664,9 +1672,9 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline({}, prepared);
     const PreparedDraw* used_prepared = pipeline_cache.UsedPrepared();
     if (prepared) {
-        draw_prep->Count(pipeline != nullptr &&
-                         prepared->state.load(std::memory_order_acquire) == PreparedDraw::Ready &&
-                         prepared->reg_checksum == liverpool->gfx_reg_checksum);
+        // Count actual acceptance after all program/user-data/layout guards.
+        // Ready + matching registers can still fall back to regular selection.
+        draw_prep->Count(used_prepared != nullptr);
     }
     if (!pipeline) {
         return;
@@ -4007,9 +4015,11 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             std::fflush(stdout);
         }
     }
+    RingBindings::Cursor ring_cursor{
+        RingBindings::ForStage({ring_stages.data(), num_ring_stages}, &stage)};
     for (u32 buffer_index = 0; buffer_index < stage.buffers.size(); ++buffer_index) {
         const auto& desc = stage.buffers[buffer_index];
-        const RingBinding* ring = num_ring_stages ? FindRingBinding(stage, buffer_index) : nullptr;
+        const RingBinding* ring = ring_cursor.Find(buffer_index);
         if (ring) {
             // Copied by the GPU command thread into the constant ring (read-only).
             if (!desc.IsSpecial() && FrameCapture::RecordingNow() &&

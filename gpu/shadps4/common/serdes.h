@@ -37,6 +37,10 @@ struct Archive {
         return container.size();
     }
 
+    [[nodiscard]] size_t RemainingBytes() const {
+        return offset <= container.size() ? container.size() - offset : 0;
+    }
+
     u8* CurrPtr() {
         return container.data() + offset;
     }
