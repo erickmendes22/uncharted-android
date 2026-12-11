@@ -17,6 +17,7 @@
 
 #include "video_core/amdgpu/pm4_registers.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
+#include "video_core/renderer_vulkan/elden_work_reduction.h"
 
 void assert_fail_impl() { std::abort(); }
 [[noreturn]] void unreachable_impl() { std::abort(); }
@@ -414,6 +415,54 @@ void PublicationAndLifetime() {
     assert(weak.expired());
     ++checks;
 }
+void SuffixReplayAndPayloadCache() {
+    for (bool reset : {false, true}) {
+        Regs initial{};
+        initial.SetDefaults();
+        auto scan = ScanCommands(Commands(33, 73, reset), initial, 11);
+        for (u32 stop = 0; stop <= 33; ++stop) {
+            auto regs = initial;
+            u64 unhashed = 0;
+            u32 ordinal = 0;
+            const bool full = ForEachPacketWhile(scan.submission->commands,
+                [&](std::span<const u32> packet, const PM4Header* header) {
+                    if (IsDirectDraw(header) && ordinal >= stop) return false;
+                    assert(ApplyGraphicsRegisterPacket<false>(regs, packet, unhashed));
+                    ordinal += IsDirectDraw(header);
+                    return true;
+                });
+            if (!full) scan.submission->delta.Apply(regs);
+            SameRegs(regs, scan.final_regs);
+        }
+    }
+    FlatArena arena;
+    std::array<u32, 4> words{1, 2, 3, 4};
+    PreparedStage key{};
+    // Only an opaque identity: never dereferenced by the payload cache.
+    alignas(Program) std::byte identity{};
+    key.program = reinterpret_cast<const Program*>(&identity);
+    key.hash = 13;
+    key.hw_stage = Shader::HwStage::Vertex;
+    key.pgm_base = 0x1000;
+    key.flat = words.data();
+    key.flat_size = words.size();
+    EldenWork::StagePayloadCache<PreparedStage> cache;
+    assert(!cache.Find(key));
+    auto saved = key;
+    saved.flat = arena.AppendArray(words.data(), words.size());
+    AmdGpu::Buffer buffer{};
+    saved.num_buffers = 1;
+    saved.buffer_sharps = arena.AppendArray(&buffer, 1);
+    cache.Store(saved);
+    assert(cache.Find(key)->buffer_sharps == saved.buffer_sharps);
+    ++words[2];
+    assert(!cache.Find(key));
+    --words[2];
+    assert(cache.Find(key));
+    cache.Clear();
+    assert(!cache.Find(key));
+    ++checks;
+}
 } // namespace
 
 int main() {
@@ -431,6 +480,7 @@ int main() {
     ArenaBounds();
     ConcurrentCancellation();
     PublicationAndLifetime();
+    SuffixReplayAndPayloadCache();
     std::printf("draw preparation state: replay/cancellation/publication/arena PASS (%llu checks)\n",
                 static_cast<unsigned long long>(checks));
 }

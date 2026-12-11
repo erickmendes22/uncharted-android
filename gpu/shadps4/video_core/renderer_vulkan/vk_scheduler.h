@@ -972,6 +972,15 @@ public:
         return is_rendering && render_state == state;
     }
 
+    /// The attachment memo describes the whole image, not the active atlas cell.
+    [[nodiscard]] bool IsRenderingWithAttachments(const RenderState& state) const {
+        if (!is_rendering) return false;
+        if (!render_state.shadow_area.Restricted()) return render_state == state;
+        auto base = render_state;
+        base.shadow_area = {};
+        return base == state;
+    }
+
     /// Whether BeginRendering(state) would start a new render pass.
     [[nodiscard]] bool WillBeginRendering(const RenderState& state) const {
         return !(is_rendering && render_state == state);
