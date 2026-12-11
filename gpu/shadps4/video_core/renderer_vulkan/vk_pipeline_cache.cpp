@@ -195,12 +195,10 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
         info.hw.fs.z_export_format = regs.z_export_format;
         info.hw.fs.allow_coarse_fragment_rate = sel.allow_coarse_fragment_rate;
         // This is independent of the translated export mask. Only specialize SampleID when
-        // the guest depth, rasterization and every bound color attachment are single-sampled.
+        // guest rasterization and every active attachment are single-sampled.
         info.hw.fs.constant_sample_index = sel.allow_coarse_fragment_rate &&
             info.hw.fs.num_samples == 1 && regs.aa_config.NumSamples() == 1 &&
-            std::ranges::none_of(regs.color_buffers, [](const auto& color) {
-                return color && color.NumSamples() != 1;
-            });
+            Shader::ActiveColorTargetsSingleSample(regs.color_buffers, regs.color_target_mask);
         info.hw.fs.allow_early_fragment_tests = BbSettings::Get().elden_ring &&
             !EmulatorSettings.IsPatchShaders();
         info.hw.fs.motion_vectors = sel.motion;

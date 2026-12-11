@@ -36,9 +36,10 @@ void Pipeline::CreatePushTemplate(std::span<const vk::DescriptorSetLayoutBinding
         return;
     }
     boost::container::small_vector<vk::DescriptorUpdateTemplateEntry, 32> entries;
+    const u32 first_binding = bindings.front().binding;
     for (const auto& binding : bindings) {
         const auto type = binding.descriptorType;
-        if (binding.binding != entries.size() || binding.descriptorCount != 1 ||
+        if (binding.binding != first_binding + entries.size() || binding.descriptorCount != 1 ||
             binding.pImmutableSamplers ||
             (type != vk::DescriptorType::eStorageBuffer && type != vk::DescriptorType::eSampledImage &&
              type != vk::DescriptorType::eStorageImage && type != vk::DescriptorType::eSampler)) {
@@ -62,6 +63,7 @@ void Pipeline::CreatePushTemplate(std::span<const vk::DescriptorSetLayoutBinding
     auto [result, update] = instance.GetDevice().createDescriptorUpdateTemplateUnique(info);
     if (result == vk::Result::eSuccess) {
         push_template = std::move(update);
+        push_template_first_binding = first_binding;
         push_template_types.reserve(entries.size());
         std::ranges::transform(entries, std::back_inserter(push_template_types),
                                &vk::DescriptorUpdateTemplateEntry::descriptorType);
@@ -81,7 +83,7 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
             const auto* data = DescriptorRecording::PackTemplate(
                 set_writes, push_template_types, [this](size_t bytes, size_t alignment) {
                     return scheduler.AllocateRecordData(bytes, alignment);
-                });
+                }, push_template_first_binding);
             if (data) {
                 if (BbStats::Enabled()) {
                     BbStats::descriptor_deferred_calls.fetch_add(1, std::memory_order_relaxed);

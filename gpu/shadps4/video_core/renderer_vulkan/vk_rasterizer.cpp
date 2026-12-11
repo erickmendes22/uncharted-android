@@ -1138,6 +1138,8 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     }
     const auto stages =
         pipeline ? pipeline->GetStages() : std::span<const Shader::Info* const>{};
+    const bool omit_fragment = pipeline && !pipeline->IsCompute() &&
+        static_cast<const GraphicsPipeline*>(pipeline)->OmitsEldenFragment();
     // Constants: copied here into the ring, the recording thread only binds them.
     thread_local std::array<boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>,
                             Shader::MaxStageTypes>
@@ -1156,7 +1158,8 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         if (stage) {
             auto& ring = rings[num_stages];
             ring.clear();
-            if (constant_ring && !BbToggle::Disabled(BbToggle::ConstantRing)) {
+            if (constant_ring && !BbToggle::Disabled(BbToggle::ConstantRing) &&
+                !(omit_fragment && stage->sw_stage == Shader::SwStage::Fragment)) {
                 CollectRingBindings(*stage, used_prepared, ring);
             }
             ++num_stages;

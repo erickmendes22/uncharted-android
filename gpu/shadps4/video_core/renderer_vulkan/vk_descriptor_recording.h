@@ -132,13 +132,14 @@ inline constexpr size_t TemplateStride =
 
 template <class Allocate>
 const void* PackTemplate(std::span<const vk::WriteDescriptorSet> writes,
-                         std::span<const vk::DescriptorType> types, Allocate&& allocate) {
+                         std::span<const vk::DescriptorType> types, Allocate&& allocate,
+                         u32 first_binding = 0) {
     if (writes.empty() || writes.size() != types.size()) {
         return nullptr;
     }
     for (size_t i = 0; i < writes.size(); ++i) {
         const auto& write = writes[i];
-        if (write.pNext || write.dstBinding != i || write.dstArrayElement ||
+        if (write.pNext || write.dstBinding != first_binding + i || write.dstArrayElement ||
             write.descriptorCount != 1 || write.descriptorType != types[i] ||
             (types[i] == vk::DescriptorType::eStorageBuffer ? !write.pBufferInfo
                                                           : !write.pImageInfo)) {

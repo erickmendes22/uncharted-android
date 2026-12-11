@@ -29,6 +29,17 @@ int main() {
     constant_sample.constant_sample_index = true;
     assert(constant_sample != runtime);
 
+    AmdGpu::ColorBuffer colors[AmdGpu::NUM_COLOR_BUFFERS]{};
+    AmdGpu::ColorBufferMask mask{};
+    colors[5].base_address = 1;
+    colors[5].info.format = 1;
+    colors[5].attrib.num_fragments_log2 = 2;
+    assert(ActiveColorTargetsSingleSample(colors, mask));
+    mask.SetMask(5, 1);
+    assert(!ActiveColorTargetsSingleSample(colors, mask));
+    colors[5].attrib.num_fragments_log2 = 0;
+    assert(ActiveColorTargetsSingleSample(colors, mask));
+
     for (const auto attribute : {Attribute::SampleIndex, Attribute::SampleMask,
                                  Attribute::PackedAncillary, Attribute::IsHelperInvocation}) {
         shader.loads = {};

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/runtime_info.h"
+#include "video_core/amdgpu/regs_color.h"
 
 namespace Shader {
 
@@ -49,6 +50,17 @@ inline Qualifier FragmentInterpolation(Qualifier auxiliary, bool coarse) {
     return coarse && auxiliary == Qualifier::Sample ? Qualifier::None : auxiliary;
 }
 struct CoarseAttachment { bool bound{}, single_sample{}, opaque{}; };
+inline bool ActiveColorTargetsSingleSample(
+    std::span<const AmdGpu::ColorBuffer, AmdGpu::NUM_COLOR_BUFFERS> colors,
+    AmdGpu::ColorBufferMask mask) {
+    for (u32 i = 0; i < colors.size(); ++i) {
+        if (mask.GetMask(i) && colors[i] && colors[i].NumSamples() != 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
 inline bool CoarseAttachmentsCompatible(bool base, u32 exports,
                                         std::span<const CoarseAttachment> attachments) {
     if (!base || (exports & 7) != 7 || attachments.size() < 3) return false;

@@ -578,9 +578,19 @@ boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32>
 GraphicsPipeline::BuildDescSetLayout(bool preloading) {
     boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32> bindings;
     u32 binding{};
+    u32 omitted_bindings{};
 
     for (const auto* stage : stages) {
         if (!stage) {
+            continue;
+        }
+        if (omit_elden_fragment && stage->sw_stage == Shader::SwStage::Fragment) {
+            // Keep the binding numbers already encoded in the remaining modules.
+            omitted_bindings = stage->buffers.size() + stage->samplers.size();
+            for (const auto& image : stage->images) {
+                omitted_bindings += image.NumBindings(*stage);
+            }
+            binding += omitted_bindings;
             continue;
         }
         const auto stage_bit = LogicalStageToStageBit[u32(stage->sw_stage)];
@@ -617,7 +627,8 @@ GraphicsPipeline::BuildDescSetLayout(bool preloading) {
     }
     // g2-arm64 experiment: BB_NO_PUSH_DESCRIPTORS=1 binds descriptor sets instead.
     static const bool no_push_descriptors = std::getenv("BB_NO_PUSH_DESCRIPTORS") != nullptr;
-    uses_push_descriptors = binding < instance.MaxPushDescriptors() && !no_push_descriptors;
+    uses_push_descriptors = binding - omitted_bindings < instance.MaxPushDescriptors() &&
+                            !no_push_descriptors;
     const auto flags = uses_push_descriptors
                            ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
                            : vk::DescriptorSetLayoutCreateFlagBits{};
