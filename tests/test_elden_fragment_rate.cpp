@@ -12,17 +12,31 @@ int main() {
     image.num_format = static_cast<u64>(AmdGpu::NumberFormat::Float);
     ImageResource storage{};
     storage.is_written = true;
-    assert(UseEldenTypedStorage(true, EldenStartupCompute, storage, image));
-    assert(!UseEldenTypedStorage(false, EldenStartupCompute, storage, image));
-    assert(!UseEldenTypedStorage(true, EldenStartupCompute + 1, storage, image));
+    using Format = EldenStorageFormat;
+    assert(SelectEldenStorageFormat(true, true, EldenStartupCompute, storage, image) == Format::Rgba32f);
+    assert(SelectEldenStorageFormat(false, true, EldenStartupCompute, storage, image) == Format::Unknown);
+    // Exact guest T# from the failing 0.1.49 Qualcomm capture: data=2, number=0.
+    image.data_format = 2;
+    image.num_format = 0;
+    assert(SelectEldenStorageFormat(true, true, EldenStartupCompute, storage, image) == Format::R16);
+    assert(SelectEldenStorageFormat(false, true, EldenStartupCompute, storage, image) == Format::R16);
+    assert(SelectEldenStorageFormat(true, false, EldenStartupCompute, storage, image) == Format::Unknown);
+    assert(SelectEldenStorageFormat(true, true, EldenStartupCompute + 1, storage, image) == Format::Unknown);
     storage.table_count = 2;
-    assert(!UseEldenTypedStorage(true, EldenStartupCompute, storage, image));
+    assert(SelectEldenStorageFormat(true, true, EldenStartupCompute, storage, image) == Format::Unknown);
     storage.table_count = 0;
+    storage.is_depth = true;
+    assert(SelectEldenStorageFormat(true, true, EldenStartupCompute, storage, image) == Format::Unknown);
+    storage.is_depth = false;
+    storage.is_atomic = true;
+    assert(SelectEldenStorageFormat(true, true, EldenStartupCompute, storage, image) == Format::Unknown);
+    storage.is_atomic = false;
     storage.is_written = false;
-    assert(!UseEldenTypedStorage(true, EldenStartupCompute, storage, image));
+    assert(SelectEldenStorageFormat(true, true, EldenStartupCompute, storage, image) == Format::Unknown);
     storage.is_written = true;
     image.num_format = static_cast<u64>(AmdGpu::NumberFormat::Uint);
-    assert(!UseEldenTypedStorage(true, EldenStartupCompute, storage, image));
+    assert(SelectEldenStorageFormat(true, true, EldenStartupCompute, storage, image) == Format::Unknown);
+    std::puts("PASS: exact startup R16_UNORM and RGBA32F format selection with feature and resource guards");
 
     HwFragmentRuntimeInfo runtime{};
     Info shader{};

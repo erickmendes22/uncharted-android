@@ -247,6 +247,21 @@ jobs:
             cat "$preload_output/shadow.log"; exit 1
           fi
           rg '^PASS:' "$preload_output/shadow.log"
+          glslangValidator -V --target-env vulkan1.1 tests/shaders/elden_startup_r16.comp -o "$preload_output/elden-r16.spv"
+          spirv-val --target-env vulkan1.1 "$preload_output/elden-r16.spv"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers \
+            -Igpu/shadps4 -isystem "$WORK/deps/prefix/include" tests/test_elden_startup_r16_vulkan.cpp \
+            -Wl,-l:libvulkan.so.1 -o "$preload_output/test-elden-r16"
+          VK_ICD_FILENAMES="$preload_icd" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+            LP_NUM_THREADS=2 timeout 60s "$preload_output/test-elden-r16" \
+            "$preload_output/elden-r16.spv" "$preload_output/elden-r16-trimmed.spv" > "$preload_output/elden-r16.log" 2>&1 || {
+              cat "$preload_output/elden-r16.log"; exit 1;
+            }
+          if rg -q 'Validation Error|VUID-' "$preload_output/elden-r16.log"; then
+            cat "$preload_output/elden-r16.log"; exit 1
+          fi
+          spirv-val --target-env vulkan1.1 "$preload_output/elden-r16-trimmed.spv"
+          rg '^PASS:' "$preload_output/elden-r16.log"
       - name: Validate single-sample Elden Ring VRS policy
         shell: bash
         run: |

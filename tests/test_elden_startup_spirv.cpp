@@ -23,6 +23,18 @@ int main() {
     expected.erase(expected.begin() + 7, expected.begin() + 13);
     assert(w == expected);
     assert(!TrimImageCapabilities(w));
+    // R16_UNORM is the actual failing guest descriptor. Retain capability 49.
+    auto r16 = Module(2, 14);
+    auto r16_expected = r16;
+    r16_expected.erase(r16_expected.begin() + 9, r16_expected.begin() + 13);
+    assert(TrimImageCapabilities(r16));
+    assert(r16 == r16_expected);
+    assert(!TrimImageCapabilities(r16));
+    auto both = Module();
+    both.insert(both.end(), {(9u << 16) | 25, 3, 1, 1, 0, 0, 0, 2, 14});
+    auto both_expected = both;
+    both_expected.erase(both_expected.begin() + 9, both_expected.begin() + 13);
+    assert(TrimImageCapabilities(both) && both == both_expected);
     // Sampled images may use Unknown, but storage images may not.
     auto mixed = Module();
     mixed.insert(mixed.end(), {(9u << 16) | 25, 3, 1, 1, 0, 0, 0, 1, 0});
@@ -39,5 +51,5 @@ int main() {
     const auto copy = truncated;
     assert(!TrimImageCapabilities(truncated));
     assert(truncated == copy);
-    std::puts("PASS: startup image capability trimming preserves instructions and rejects unknown formats");
+    std::puts("PASS: startup R16 and RGBA32F image capability trimming retains required extended formats and rejects unknown formats");
 }

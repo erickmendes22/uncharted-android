@@ -688,7 +688,7 @@ void VideoOutDriver::Flip(const Request& req) {
                         double(stream_bytes-prev_stream_bytes)/frames/1024);
             prev_stream_hits=stream_hits;prev_stream_bytes=stream_bytes;
             // Fixed-size diagnostics, once per existing five-second CPU window.
-            const auto per_frame = [frames](const auto& counter, u64& previous) {
+            const auto per_frame = [](const auto& counter, u64& previous) {
                 const u64 current = counter.load(std::memory_order_relaxed);
                 const double result = double(current - previous) / frames;
                 previous = current;
