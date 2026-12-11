@@ -166,6 +166,29 @@ bool SetDrawMask(int tid, const cpu_set_t& mask) {
            CPU_EQUAL(&mask, &applied);
 }
 
+int LastCpu(int tid) {
+    char path[64], buffer[1024];
+    std::snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    const ssize_t count = read(fd, buffer, sizeof(buffer) - 1);
+    close(fd);
+    if (count <= 0) return -1;
+    buffer[count] = '\0';
+    // comm is parenthesized and may contain spaces and right parentheses.
+    const char* field = std::strrchr(buffer, ')');
+    if (!field || field[1] != ' ') return -1;
+    field += 2;
+    for (unsigned index = 3; index < 39; ++index) {
+        field = std::strchr(field, ' ');
+        if (!field) return -1;
+        ++field;
+    }
+    char* end = nullptr;
+    const long cpu = std::strtol(field, &end, 10);
+    return end != field && cpu >= 0 && cpu < CPU_SETSIZE ? static_cast<int>(cpu) : -1;
+}
+
 bool RestoreDrawPlacement(State& s, const char* reason) {
     auto& place = s.draw_placement;
     const bool guest = SetDrawMask(s.render_probe.tid, place.guest_original);
@@ -200,18 +223,28 @@ bool TryDrawPlacement(State& s) {
     cpu_set_t shared{};
     CPU_AND(&shared, &place.guest_original, &place.recorder_original);
     auto ranks = ReadCores(shared);
-    place.masks = BbAndroidCpu::SplitRenderLanes(ranks);
+    const int render_cpu = LastCpu(s.render_probe.tid);
+    const int draw_cpu = LastCpu(s.draw_probe.tid);
+    place.masks = BbAndroidCpu::SplitRenderLanes(ranks, render_cpu);
     const auto& masks = place.masks;
     if (CPU_COUNT(&masks.guest) == 0 || CPU_COUNT(&masks.recorder) == 0) {
         std::printf("Spider-Man CPU placement: split unavailable in the %d shared CPUs\n",
                     CPU_COUNT(&shared));
         return false;
     }
+    // Preserve each thread's unshared CPUs as well. The trial only removes
+    // its partner's prime from the original mask.
+    place.masks.guest = place.guest_original;
+    place.masks.recorder = place.recorder_original;
+    CPU_CLR(masks.recorder_prime, &place.masks.guest);
+    CPU_CLR(masks.guest_prime, &place.masks.recorder);
     if (!ApplyDrawPlacement(s)) {
         return false;
     }
-    std::printf("Spider-Man CPU placement: guest render and draw trial, %d + %d disjoint CPUs\n",
-                CPU_COUNT(&masks.guest), CPU_COUNT(&masks.recorder));
+    std::printf("Spider-Man CPU placement: render prime %u, draw prime %u; "
+                "%d + %d available CPUs, last CPUs before trial %d/%d\n",
+                masks.guest_prime, masks.recorder_prime, CPU_COUNT(&masks.guest),
+                CPU_COUNT(&masks.recorder), render_cpu, draw_cpu);
     return true;
 }
 
@@ -311,7 +344,7 @@ void CheckDrawPlacement(State& s, BbAndroidCpu::RenderLoad frame) {
 
     switch (place.phase) {
     case Phase::Observe:
-        if (RecorderContended(mean)) {
+        if (RenderContended(mean)) {
             place.baseline = mean;
             place.phase = TryDrawPlacement(s) ? Phase::Trial : Phase::Disabled;
         }
@@ -345,9 +378,7 @@ void CheckDrawPlacement(State& s, BbAndroidCpu::RenderLoad frame) {
             RestoreDrawPlacement(s, "frame or thread cost regressed");
             return;
         }
-        const bool lost_gain = comparable &&
-                               mean.cpu[Recorder].wait >= place.baseline.cpu[Recorder].wait &&
-                               mean.frame_ns + 350'000 > place.baseline.frame_ns;
+        const bool lost_gain = comparable && !SplitImproved(place.baseline, mean);
         if (comparable && !lost_gain) {
             place.bad_windows = 0;
         } else if (++place.bad_windows >= 3) {
@@ -821,6 +852,10 @@ void FrameSubmitted() {
             report("GPU command", s.gpu_probe);
             report("draw", s.draw_probe);
             std::printf("\n");
+            std::printf("Spider-Man CPU placement sample: last CPUs main %d, guest render %d, "
+                        "GPU command %d, draw %d\n", LastCpu(s.main_probe.tid),
+                        LastCpu(s.render_probe.tid), LastCpu(s.gpu_probe.tid),
+                        LastCpu(s.draw_probe.tid));
             const auto contended = BbStats::spider_cp_contended_yields.exchange(
                 0, std::memory_order_relaxed);
             const auto parks = BbStats::spider_cp_event_parks.exchange(0, std::memory_order_relaxed);

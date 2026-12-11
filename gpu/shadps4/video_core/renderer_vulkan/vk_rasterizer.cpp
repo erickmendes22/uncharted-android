@@ -2614,6 +2614,9 @@ void Rasterizer::DispatchDirect() {
 void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
     const bool overlap_boundary = scheduler.CanOverlapAfterCurrentPass();
+    const bool check_readback = scheduler.ReadbackOverlapEnabled() && DrawPipe::OnStageB() &&
+                                !cs.images.empty();
+    const u64 readback_writes = check_readback ? texture_cache.SpiderReadbackStorageWrites() : 0;
     // g2-arm64: the skinning batch: other dispatches record it first, its own join it.
     const bool skin_job = IsSkinBatchShader(cs.pgm_hash);
     if (!skin_job) {
@@ -2898,12 +2901,15 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     ResetBindings(true);
     const bool scene_dispatch = scheduler.ReadbackOverlapEnabled() &&
         ReadbackOverlap::IsSceneDispatch(cs.pgm_hash, dim_x, dim_y, dim_z);
-    if ((overlap_boundary || scene_dispatch) && DrawPipe::OnStageB() &&
+    const bool readback_producer =
+        check_readback && texture_cache.SpiderReadbackStorageWrites() != readback_writes;
+    if ((overlap_boundary || scene_dispatch || readback_producer) && DrawPipe::OnStageB() &&
         dim_x != 0 && dim_y != 0 && dim_z != 0) {
         const u32 guest_frame = VideoCore::g_guest_frames.load(std::memory_order_relaxed);
         scheduler.TryOverlapBeforeReadback(cs.pgm_hash, guest_frame, overlap_boundary,
-                                          scene_dispatch,
-                                          [this] { texture_cache.PrepareSpiderSceneReadback(); });
+                                          scene_dispatch, readback_producer, [this] {
+                                              return texture_cache.PrepareSpiderSceneReadback();
+                                          });
     }
     scheduler.KickRecording();
     SyncCheckpoint(scheduler);

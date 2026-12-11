@@ -192,9 +192,9 @@ static Vulkan::StagingBufferRef SpiderReadbackStaging(const std::shared_ptr<Buff
     };
 }
 
-void TextureCache::PrepareSpiderSceneReadback() {
+bool TextureCache::PrepareSpiderSceneReadback() {
     if (spider_gameplay_frames < 4 || !SpiderFencedReadbackEnabled()) {
-        return;
+        return false;
     }
     static const bool enabled = [] {
         const char* setting = std::getenv("BB_SPIDERMAN_EARLY_LINEAR_COPY");
@@ -202,24 +202,29 @@ void TextureCache::PrepareSpiderSceneReadback() {
     }();
     const auto* profiler = Vulkan::GpuProfiler::ForReadback(scheduler);
     if (!enabled || (profiler && profiler->ReadbackSamplePending())) {
-        return;
+        return false;
     }
     std::unique_lock lock{download_images_mutex};
     if (download_images.size() != 1 || spider_early_readback.buffer) {
-        return;
+        return false;
     }
     auto& image = slot_images[*download_images.begin()];
     if (!IsSpiderFenceImage(image) || image.scene_proxy ||
         True(image.flags & ImageFlagBits::Dirty) ||
         False(image.flags & ImageFlagBits::GpuModified)) {
-        return;
+        return false;
     }
     if (auto buffer = AcquireSpiderReadbackBuffer()) {
         RecordImageDownload(runtime, image, SpiderReadbackStaging(buffer), 0, true);
         runtime.WatchReadbackImage(image);
+        // A later image write can invalidate publication before the GPU
+        // finishes this transfer. Keep its staging slot leased until the tick.
+        scheduler.DeferOperation([buffer] {});
         spider_early_readback = {std::move(buffer), image.image_uid, scheduler.CurrentTick()};
         BbStats::spider_readback_staged.fetch_add(1, std::memory_order_relaxed);
+        return true;
     }
+    return false;
 }
 
 bool TextureCache::TryDeferSpiderReadback(Image& image) {
@@ -1129,6 +1134,10 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, Vi
             image.info.guest_address != 0) {
             std::unique_lock lk{download_images_mutex};
             download_images.emplace(image_id);
+            if (image.info.pixel_format == vk::Format::eR16Unorm && IsSpiderFenceImage(image) &&
+                BbSettings::Get().spider_man) {
+                spider_readback_storage_writes.fetch_add(1, std::memory_order_relaxed);
+            }
         } else if (TinyReadback(image)) {
             std::unique_lock lk{download_images_mutex};
             tiny_download_images.emplace(image_id);

@@ -951,8 +951,8 @@ public:
     }
 
     void TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame, bool pass_boundary,
-                                  bool scene_dispatch,
-                                  const std::function<void()>& prepare_scene_readback);
+                                  bool scene_dispatch, bool readback_producer,
+                                  const std::function<bool()>& prepare_scene_readback);
 
     /// CommandBuffer() calls that waited for a recording thread (BB_FRAME_STATS).
     static inline std::atomic<u64> direct_recordings{0};

@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 #include "bbport_settings.h"
 #include "bbport_threads.h"
@@ -29,7 +30,7 @@ bool IsDirectDraw(AmdGpu::PM4ItOpcode opcode) {
 
 /// Walks the type-3 packets of a command buffer (type-2 padding skipped).
 template <typename Func>
-void ForEachPacket(std::span<const u32> commands, Func&& func) {
+bool ForEachPacket(std::span<const u32> commands, Func&& func) {
     for (size_t at = 0; at < commands.size();) {
         const auto* header = reinterpret_cast<const AmdGpu::PM4Header*>(commands.data() + at);
         if (header->type == 2) {
@@ -37,15 +38,20 @@ void ForEachPacket(std::span<const u32> commands, Func&& func) {
             continue;
         }
         if (header->type != 3) {
-            return;
+            return true;
         }
         const size_t words = header->type3.NumWords() + 1;
         if (at + words > commands.size()) {
-            return;
+            return true;
         }
-        func(header);
+        if constexpr (std::is_same_v<std::invoke_result_t<Func, const AmdGpu::PM4Header*>, bool>) {
+            if (!func(header)) return false;
+        } else {
+            func(header);
+        }
         at += words;
     }
+    return true;
 }
 
 u32 DefaultWorkerCount() {
@@ -316,6 +322,9 @@ const PreparedDraw* DrawPreparation::NextDraw() {
     }
     // Keep the ordinal when a worker has not prepared this draw yet.
     const u32 ordinal = current_draw++;
+    if (prepare_off_submit_thread && (current_draw & 15) == 0) {
+        current->consumed_draws.store(current_draw, std::memory_order_relaxed);
+    }
     if (BbToggle::Disabled(BbToggle::DrawPreparation)) {
         return nullptr;
     }
@@ -427,10 +436,13 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
     // The nearest scanned buffer the GPU thread has not reached and no worker has claimed.
     const auto claimable = [&]() -> std::shared_ptr<Submission> {
         const u64 gpu = gpu_seq.load(std::memory_order_acquire);
-        for (const auto& submission : submissions) {
-            if (submission->seq >= gpu && submission->seq >= tail_seq &&
-                submission->scanned.load(std::memory_order_acquire) &&
-                (!prepare_off_submit_thread ||
+        if (submissions.empty()) return {};
+        const u64 first = std::max({gpu, tail_seq, submissions.front()->seq});
+        for (std::size_t i = first - submissions.front()->seq; i < submissions.size(); ++i) {
+            const auto& submission = submissions[i];
+            // The scanner publishes in order. Later buffers are not claimable yet.
+            if (!submission->scanned.load(std::memory_order_acquire)) break;
+            if ((!prepare_off_submit_thread ||
                  (submission->num_draws != 0 &&
                   !submission->gpu_done.load(std::memory_order_acquire))) &&
                 !submission->claimed.load(std::memory_order_relaxed)) {
@@ -469,18 +481,37 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
             step->delta.Apply(*regs);
         }
         path.clear();
-        if (prepare_off_submit_thread && target->num_draws &&
-            !target->gpu_done.load(std::memory_order_acquire)) {
+        const auto retired = [&] {
+            return target->gpu_done.load(std::memory_order_acquire) ||
+                   target->seq < gpu_seq.load(std::memory_order_acquire);
+        };
+        if (prepare_off_submit_thread && retired()) {
+            target->delta.Apply(*regs);
+            position = target->seq + 1;
+            continue;
+        }
+        if (prepare_off_submit_thread && target->num_draws) {
             target->draw_slots = std::make_unique<Submission::DrawSlot[]>(target->num_draws);
             target->published_slots.store(target->draw_slots.get(), std::memory_order_release);
         }
         u64 checksum = target->start_checksum;
         u32 ordinal = 0;
+        u32 packet_checks = 0;
         arena = FlatArena{};
-        ForEachPacket(target->commands, [&](const AmdGpu::PM4Header* header) {
+        const bool finished = ForEachPacket(target->commands, [&](const AmdGpu::PM4Header* header) {
+            const bool draw_packet = IsDirectDraw(header->type3.opcode);
+            if (prepare_off_submit_thread && (draw_packet || (++packet_checks & 31) == 0) &&
+                retired()) {
+                return false;
+            }
             AmdGpu::Liverpool::ApplyGraphicsRegisterPacket(*regs, header, checksum);
-            if (!IsDirectDraw(header->type3.opcode)) {
-                return;
+            if (!draw_packet) {
+                return true;
+            }
+            if (prepare_off_submit_thread &&
+                ordinal < target->consumed_draws.load(std::memory_order_relaxed)) {
+                ++ordinal;
+                return true;
             }
             // Past the GPU thread the draws are no longer worth preparing.
             if ((target->draws || target->draw_slots) && ordinal < target->num_draws &&
@@ -527,7 +558,12 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
                 }
             }
             ++ordinal;
+            return true;
         });
+        if (!finished) {
+            // The scanner already captured the final state of this submission.
+            target->delta.Apply(*regs);
+        }
         // The arena's chunks live as long as the submission.
         target->flat_chunks = std::move(arena.chunks);
         position = target->seq + 1;

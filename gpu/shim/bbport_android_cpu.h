@@ -19,9 +19,10 @@ struct Core {
 
 struct RenderLanes {
     cpu_set_t guest{}, recorder{};
+    unsigned guest_prime{}, recorder_prime{};
 };
 
-inline RenderLanes SplitRenderLanes(std::span<Core> cores) {
+inline RenderLanes SplitRenderLanes(std::span<Core> cores, int guest_cpu = -1) {
     if (cores.size() < 6 ||
         std::ranges::any_of(cores, [](Core core) { return core.id >= CPU_SETSIZE; })) {
         return {};
@@ -42,8 +43,14 @@ inline RenderLanes SplitRenderLanes(std::span<Core> cores) {
         return {};
     }
     RenderLanes lanes;
-    for (std::size_t i = 0; i < cores.size(); ++i) {
-        CPU_SET(cores[i].id, i % 2 == 0 ? &lanes.guest : &lanes.recorder);
+    // Keep migration to every shared intermediate core. Only the two equal
+    // prime cores are split, so neither side can displace the other on its prime.
+    const bool swap = guest_cpu >= 0 && static_cast<unsigned>(guest_cpu) == cores[1].id;
+    lanes.guest_prime = cores[swap ? 1 : 0].id;
+    lanes.recorder_prime = cores[swap ? 0 : 1].id;
+    for (const Core core : cores) {
+        if (core.id != lanes.recorder_prime) CPU_SET(core.id, &lanes.guest);
+        if (core.id != lanes.guest_prime) CPU_SET(core.id, &lanes.recorder);
     }
     return lanes;
 }
@@ -73,30 +80,45 @@ inline bool ComparableRenderLoad(const RenderLoad& base, const RenderLoad& trial
            comparable(base.upload_bytes, trial.upload_bytes, 5, 256 * 1024);
 }
 
-inline bool RecorderContended(const RenderLoad& mean) {
+inline bool RenderContended(const RenderLoad& mean) {
     const auto& draw = mean.cpu[Recorder];
-    return mean.draws >= 750 && draw.run >= 4'000'000 && draw.wait >= 1'500'000 &&
-           draw.wait >= draw.run / 8;
+    const auto& render = mean.cpu[GuestRender];
+    const auto& command = mean.cpu[Command];
+    return mean.draws >= 750 && draw.run >= 4'000'000 &&
+           (draw.wait >= 1'500'000 ||
+            (render.run >= mean.frame_ns * 2 / 3 && command.wait >= 1'500'000));
+}
+
+struct PipelineDemand {
+    std::uint64_t longest{}, queued{};
+};
+
+inline PipelineDemand PipelineCost(const RenderLoad& load) {
+    PipelineDemand cost;
+    for (const auto& role : load.cpu) {
+        cost.queued += role.wait;
+        cost.longest = std::max(cost.longest, role.Demand());
+    }
+    return cost;
 }
 
 inline bool SplitRegressed(const RenderLoad& base, const RenderLoad& split) {
-    std::uint64_t base_longest = 0, split_longest = 0;
     for (unsigned role = 0; role < RenderRoleCount; ++role) {
         if (split.cpu[role].wait > base.cpu[role].wait + 1'000'000) {
             return true;
         }
-        base_longest = std::max(base_longest, base.cpu[role].Demand());
-        split_longest = std::max(split_longest, split.cpu[role].Demand());
     }
     return split.frame_ns > base.frame_ns + 750'000 ||
            split.frame_p95_ns > base.frame_p95_ns + 1'500'000 ||
-           split_longest > base_longest + 500'000;
+           PipelineCost(split).longest > PipelineCost(base).longest + 500'000;
 }
 
 inline bool SplitImproved(const RenderLoad& base, const RenderLoad& trial) {
+    const auto before = PipelineCost(base);
+    const auto after = PipelineCost(trial);
     return ComparableRenderLoad(base, trial) && !SplitRegressed(base, trial) &&
-           trial.cpu[Recorder].wait + 500'000 <= base.cpu[Recorder].wait &&
-           trial.cpu[Recorder].Demand() <= base.cpu[Recorder].Demand() &&
+           (after.queued + 500'000 <= before.queued ||
+            after.longest + 500'000 <= before.longest) &&
            trial.frame_ns + 350'000 <= base.frame_ns;
 }
 

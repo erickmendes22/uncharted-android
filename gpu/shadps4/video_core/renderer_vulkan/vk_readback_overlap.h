@@ -40,8 +40,10 @@ public:
 
     void Submitted() noexcept {
         last_submit = draws;
-        if (scene_tail.active && scene_tail.first_submit == Clock::time_point{}) {
-            scene_tail.first_submit = Clock::now();
+        for (auto* tail : {&scene_tail, &producer_tail}) {
+            if (tail->active && tail->first_submit == Clock::time_point{}) {
+                tail->first_submit = Clock::now();
+            }
         }
     }
 
@@ -68,6 +70,21 @@ public:
             scene_tail_frame = guest_frame;
         }
         scene_tail = {};
+        if (producer_tail.active && guest_frame - producer_tail.frame <= 1) {
+            const auto end = producer_tail.first_submit != Clock::time_point{}
+                                 ? producer_tail.first_submit : Clock::now();
+            if (end - producer_tail.start >= MinSceneTail) {
+                const u32 age = guest_frame - producer_frame;
+                producer_streak = producer_streak && age > 0 && age <= 4 &&
+                                          learned_producer == producer_shader
+                                      ? 2 : 1;
+                learned_producer = producer_shader;
+            } else {
+                producer_streak = 0;
+            }
+            producer_frame = guest_frame;
+        }
+        producer_tail = {};
     }
 
     bool CanSubmit(u64 compute_shader, u32 guest_frame) noexcept {
@@ -106,6 +123,24 @@ public:
         scene_tail = {.start = Clock::now(), .frame = guest_frame, .active = true};
     }
 
+    bool PrefersProducer(u32 frame) const noexcept {
+        const u32 age = frame - producer_frame;
+        return producer_streak >= 2 && age > 0 && age <= 4;
+    }
+
+    // Called after recording a dispatch with a binding to the actual readback image.
+    // If it is rewritten, start measuring from that later write instead.
+    bool CanSubmitProducer(u64 shader, u32 frame) noexcept {
+        const bool learned = PrefersProducer(frame) && learned_producer == shader;
+        producer_shader = shader;
+        producer_tail = {.start = Clock::now(), .frame = frame, .active = true};
+        return learned && frame != last_split_frame && draws - last_submit >= MinSceneDraws;
+    }
+
+    void RestartProducerTail(u32 guest_frame) noexcept {
+        producer_tail = {.start = Clock::now(), .frame = guest_frame, .active = true};
+    }
+
 private:
     bool HasRecentSceneTail(u32 guest_frame) const noexcept {
         const u32 age = guest_frame - scene_tail_frame;
@@ -131,15 +166,21 @@ private:
     u64 last_submit = 0;
     u32 candidate_frame = 0;
     u32 last_split_frame = std::numeric_limits<u32>::max();
-    struct {
+    struct Tail {
         Clock::time_point start{};
         Clock::time_point first_submit{};
         u32 frame = 0;
         bool active = false;
-    } scene_tail;
+    };
+    Tail scene_tail;
+    Tail producer_tail;
     u64 scene_boundary_draw = 0;
     u32 scene_tail_frame = 0;
     u32 scene_tail_streak = 0;
+    u64 producer_shader = 0;
+    u64 learned_producer = 0;
+    u32 producer_frame = 0;
+    u32 producer_streak = 0;
 };
 
 } // namespace Vulkan

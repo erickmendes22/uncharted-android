@@ -340,14 +340,18 @@ std::string SampleLocation(uintptr_t pc) {
 }
 
 void ReportCpuSamples(SpiderCpuSamples::Role role, const char* name) {
-    std::array<uintptr_t, SpiderCpuSamples::Capacity> pcs;
-    const size_t count = SpiderCpuSamples::Drain(role, pcs);
+    std::array<SpiderCpuSamples::Sample, SpiderCpuSamples::Capacity> samples;
+    const size_t count = SpiderCpuSamples::Drain(role, samples);
     if (count == 0) {
         return;
     }
     std::unordered_map<std::string, unsigned> hits;
+    std::array<unsigned, CPU_SETSIZE> cores{};
     for (size_t i = 0; i < count; ++i) {
-        ++hits[SampleLocation(pcs[i])];
+        ++hits[SampleLocation(samples[i].pc)];
+        if (samples[i].cpu >= 0 && samples[i].cpu < CPU_SETSIZE) {
+            ++cores[samples[i].cpu];
+        }
     }
     std::vector<std::pair<unsigned, std::string>> ranked;
     ranked.reserve(hits.size());
@@ -364,6 +368,15 @@ void ReportCpuSamples(SpiderCpuSamples::Role role, const char* name) {
         top += location;
     }
     std::printf("Spider-Man CPU samples %s: %zu samples%s\n", name, count, top.c_str());
+    std::string placement;
+    for (size_t cpu = 0; cpu < cores.size(); ++cpu) {
+        if (cores[cpu]) {
+            placement += " cpu" + std::to_string(cpu) + '=' + std::to_string(cores[cpu]);
+        }
+    }
+    if (!placement.empty()) {
+        std::printf("Spider-Man CPU residency samples %s:%s\n", name, placement.c_str());
+    }
 }
 
 std::mutex sample_mutex;
