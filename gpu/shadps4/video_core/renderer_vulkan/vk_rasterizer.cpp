@@ -3315,11 +3315,23 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, bool direct_compute) {
     Shader::Backend::Bindings binding{};
     push_data = MakeUserData(Regs());
     if (!HelperEligible(pipeline)) {
-        const bool stream_scene_data =
-            !pipeline->IsCompute() && IsEldenGbufferDraw(static_cast<const GraphicsPipeline*>(pipeline));
+        const auto* graphics = pipeline->IsCompute() ? nullptr
+                                                     : static_cast<const GraphicsPipeline*>(pipeline);
+        const bool stream_scene_data = graphics && IsEldenGbufferDraw(graphics);
         ++helper_serial;
         for (const auto* stage : pipeline->GetStages()) {
             if (!stage) {
+                continue;
+            }
+            if (graphics && graphics->OmitsEldenFragment() &&
+                stage->sw_stage == Shader::SwStage::Fragment) {
+                // Leave the binding/push-data slots of the other stages intact.
+                binding.buffer += stage->buffers.size();
+                binding.user_data += stage->ud_mask.NumRegs();
+                binding.unified += stage->buffers.size() + stage->samplers.size();
+                for (const auto& image : stage->images) {
+                    binding.unified += image.NumBindings(*stage);
+                }
                 continue;
             }
             set_writes.resize(set_writes.size() + stage->buffers.size() + stage->images.size() +
@@ -4802,11 +4814,11 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
                                      u32 first_image_idx, bool& barrier, TextureSet*& slot) {
     const u32 count = static_cast<u32>(stage.images.size());
     const bool elden = BbSettings::Get().elden_ring;
-    static const bool elden_ab = [] {
+    static const bool elden_exact_sets = [] {
         const char* env = std::getenv("BB_ELDEN_TEXTURE_SET_AB");
-        return env && env[0] == '1';
+        return !env || env[0] != '0';
     }();
-    if ((elden && (!elden_ab || upscaler->Enabled() || scene_targets->Reduced() ||
+    if ((elden && (!elden_exact_sets || upscaler->Enabled() || scene_targets->Reduced() ||
                    stage.sw_stage == Shader::SwStage::Compute)) ||
         !prepared || count == 0 || count > TextureSet::MaxImages ||
         BbToggle::Disabled(BbToggle::TextureSetMemo) || FrameCapture::Active()) {

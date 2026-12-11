@@ -1,11 +1,29 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <cassert>
 #include <cstdio>
+#include "shader_recompiler/elden_compute_format.h"
 #include "shader_recompiler/elden_fragment_rate.h"
 
 int main() {
     using namespace Shader;
     using IR::Attribute;
+    AmdGpu::Image image{};
+    image.data_format = static_cast<u64>(AmdGpu::DataFormat::Format32_32_32_32);
+    image.num_format = static_cast<u64>(AmdGpu::NumberFormat::Float);
+    ImageResource storage{};
+    storage.is_written = true;
+    assert(UseEldenTypedStorage(true, EldenStartupCompute, storage, image));
+    assert(!UseEldenTypedStorage(false, EldenStartupCompute, storage, image));
+    assert(!UseEldenTypedStorage(true, EldenStartupCompute + 1, storage, image));
+    storage.table_count = 2;
+    assert(!UseEldenTypedStorage(true, EldenStartupCompute, storage, image));
+    storage.table_count = 0;
+    storage.is_written = false;
+    assert(!UseEldenTypedStorage(true, EldenStartupCompute, storage, image));
+    storage.is_written = true;
+    image.num_format = static_cast<u64>(AmdGpu::NumberFormat::Uint);
+    assert(!UseEldenTypedStorage(true, EldenStartupCompute, storage, image));
+
     HwFragmentRuntimeInfo runtime{};
     Info shader{};
 
@@ -79,11 +97,19 @@ int main() {
     assert(AllowsEldenEarlyTests(shader, runtime));
     assert(AllowsEldenDepthFragmentElision(shader, runtime));
     shader.mrt_mask = 1;
-    assert(!AllowsEldenDepthFragmentElision(shader, runtime));
+    assert(AllowsEldenDepthFragmentElision(shader, runtime));
     shader.mrt_mask = 0;
     runtime.mrtz_mask = 1;
+    assert(AllowsEldenEarlyTests(shader, runtime));
+    shader.stores.Set(Attribute::Depth);
+    assert(!AllowsEldenEarlyTests(shader, runtime));
+    shader.stores = {};
+    runtime.mrtz_mask = 8;
     assert(!AllowsEldenEarlyTests(shader, runtime));
     runtime.mrtz_mask = 0;
+    shader.loads.Set(Attribute::SampleMask);
+    assert(!AllowsEldenEarlyTests(shader, runtime));
+    shader.loads = {};
     runtime.clip_distance_emulation = true;
     assert(!AllowsEldenEarlyTests(shader, runtime));
     assert(!AllowsEldenCoarseShading(shader, runtime));

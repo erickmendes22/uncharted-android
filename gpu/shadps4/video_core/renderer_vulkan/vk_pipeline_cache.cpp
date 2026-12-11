@@ -375,6 +375,10 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .needs_unorm_fixup = instance.GetDriverID() == vk::DriverId::eMesaKosmickrisp,
         .needs_clip_distance_emulation = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary,
         .supports_shader_stencil_export = instance_.IsShaderStencilExportSupported(),
+        .needs_elden_typed_storage = BbSettings::Get().elden_ring &&
+            instance.GetDriverID() == vk::DriverId::eQualcommProprietary &&
+            instance.IsFormatSupported(vk::Format::eR32G32B32A32Sfloat,
+                                       vk::FormatFeatureFlagBits2::eStorageImage),
     };
     // Warm-up creates pipelines and therefore needs a valid Vulkan pipeline cache first.
     auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
@@ -733,6 +737,20 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
         key.write_masks[mv] = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
                               vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA;
         key.color_samples[mv] = 1;
+    }
+
+    if (sel.elden_omit_fragment && key.depth_samples == 1 && !sel.motion &&
+        key.z_format != AmdGpu::DepthBuffer::ZFormat::Invalid) {
+        // Color exports from a shader are inert when every guest color target
+        // is disabled. Keep any enabled target that may still need a clear.
+        bool color_enabled = false;
+        for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS && !skip_cb_binding; ++cb) {
+            color_enabled |= bool(regs.color_buffers[cb]) && regs.color_target_mask.GetMask(cb) != 0;
+        }
+        if (!color_enabled) {
+            key.mrt_mask = 0;
+            key.num_color_attachments = 0;
+        }
     }
 
     // Force all color samples to match depth samples to avoid unsupported MSAA configuration
