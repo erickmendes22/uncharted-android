@@ -13,7 +13,14 @@ static void TestRenderCpuPlacement() {
                                 Core{5,800,3500},Core{6,800,3500},Core{7,800,3500},
                                 Core{8,1024,4300},Core{10,1024,4300}};
  auto mask=RenderMask(dual_prime);
- assert(CPU_COUNT(&mask)==2 && CPU_ISSET(8,&mask) && CPU_ISSET(10,&mask));
+ assert(CPU_COUNT(&mask)==0); // A narrow command mask must leave two CPUs outside it.
+ auto ranked=dual_prime;
+ const auto split=BbAndroidCpu::SplitRenderLanes(ranked);
+ cpu_set_t overlap{};
+ CPU_AND(&overlap,&split.guest,&split.recorder);
+ assert(CPU_COUNT(&overlap)==0 && CPU_COUNT(&split.guest)==4 &&
+        CPU_COUNT(&split.recorder)==4 && CPU_ISSET(8,&split.guest) &&
+        CPU_ISSET(10,&split.recorder));
  auto single_prime=dual_prime;
  for (unsigned i=0;i<4;++i) single_prime[i].capacity=420;
  single_prime[6].capacity=800;
@@ -23,7 +30,11 @@ static void TestRenderCpuPlacement() {
  auto fallback=dual_prime;
  for (auto& core : fallback) core.capacity=0;
  mask=RenderMask(fallback);
- assert(CPU_COUNT(&mask)==2 && CPU_ISSET(8,&mask) && CPU_ISSET(10,&mask));
+ assert(CPU_COUNT(&mask)==0);
+ auto no_capacity=fallback;
+ const auto fallback_split=BbAndroidCpu::SplitRenderLanes(no_capacity);
+ assert(CPU_EQUAL(&split.guest,&fallback_split.guest) &&
+        CPU_EQUAL(&split.recorder,&fallback_split.recorder));
  fallback[1].max_khz=0;
  mask=RenderMask(fallback);
  assert(CPU_COUNT(&mask)==0);
@@ -38,8 +49,56 @@ static void TestRenderCpuPlacement() {
  std::puts("CPU placement: PASS (dual-prime, single-prime, offline gaps and fallback)");
 }
 
+static void TestRecorderQueueTrial() {
+    using namespace BbAndroidCpu;
+    RenderLoad before{
+        .frame_ns = 30'010'000,
+        .frame_p95_ns = 40'000'000,
+        .cpu = {{
+            {12'000'000, 1'000'000},
+            {5'000'000, 850'000},
+            {22'000'000, 1'250'000},
+            {9'000'000, 2'500'000},
+        }},
+        .draws = 1505,
+        .dispatches = 49,
+        .upload_bytes = 17'000'000,
+    };
+    auto split = before;
+    split.frame_ns = 28'660'000;
+    split.frame_p95_ns = 39'000'000;
+    split.cpu[Recorder].wait = 1'840'000;
+    split.draws = 1675;
+    split.dispatches = 50;
+    auto after = before;
+    after.frame_ns = 30'100'000;
+    after.cpu[Recorder].wait = 2'520'000;
+
+    assert(RecorderContended(before));
+    assert(ConfirmRenderSplit(before, split, after));
+    assert(!ConfirmRenderSplit(before, split, split)); // Scene became cheaper on its own.
+
+    auto worse = split;
+    worse.upload_bytes *= 2;
+    assert(!ConfirmRenderSplit(before, worse, after));
+    worse = split;
+    worse.cpu[GuestRender].wait += 1'010'000;
+    assert(!ConfirmRenderSplit(before, worse, after));
+    worse = split;
+    worse.cpu[Recorder].run += 800'000;
+    assert(!ConfirmRenderSplit(before, worse, after));
+    worse = split;
+    worse.frame_p95_ns += 5'000'000;
+    assert(!ConfirmRenderSplit(before, worse, after));
+    worse = split;
+    worse.frame_ns = before.frame_ns;
+    assert(!ConfirmRenderSplit(before, worse, after));
+    std::puts("Recorder queue: PASS (repeatable gain, workload changes, cost transfers and tail)");
+}
+
 int main(){
  TestRenderCpuPlacement();
+ TestRecorderQueueTrial();
  using namespace BbGcBudgetPolicy;
  int relaxed=0;
  auto d=Step(4096*MiB,4096*MiB,0,800*MiB,0,0,-1,relaxed);

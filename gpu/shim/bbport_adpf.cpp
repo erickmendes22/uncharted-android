@@ -74,11 +74,15 @@ struct Probe {
 };
 
 struct DrawPlacement {
-    enum class Phase { Observe, Trial, Keep, Done };
+    static constexpr unsigned WindowFrames = 90;
+    enum class Phase { Observe, Trial, Verify, Keep, Disabled };
     Phase phase = Phase::Observe;
-    BbAndroidCpu::RenderLoad baseline{}, sum{};
+    BbAndroidCpu::RenderLoad baseline{}, trial{}, sum{};
     cpu_set_t guest_original{}, recorder_original{};
-    u64 previous_draws = 0, previous_dispatches = 0;
+    BbAndroidCpu::RenderLanes masks{};
+    std::array<u64, WindowFrames> frame_times{};
+    u64 previous_draws = 0, previous_dispatches = 0, previous_upload_bytes = 0;
+    unsigned cooldown = 0, settle = 0, bad_windows = 0;
     unsigned frames = 0;
 };
 
@@ -166,10 +170,25 @@ bool RestoreDrawPlacement(State& s, const char* reason) {
     auto& place = s.draw_placement;
     const bool guest = SetDrawMask(s.render_probe.tid, place.guest_original);
     const bool recorder = SetDrawMask(s.draw_probe.tid, place.recorder_original);
-    place.phase = DrawPlacement::Phase::Done;
+    place.phase = guest && recorder ? DrawPlacement::Phase::Observe
+                                   : DrawPlacement::Phase::Disabled;
+    place.settle = 12;
+    place.cooldown = 4 * DrawPlacement::WindowFrames;
     std::printf("Spider-Man CPU placement: guest render and draw %s (%s)\n",
                 guest && recorder ? "restored" : "restore incomplete", reason);
     return guest && recorder;
+}
+
+bool ApplyDrawPlacement(State& s) {
+    auto& place = s.draw_placement;
+    if (!SetDrawMask(s.render_probe.tid, place.masks.guest) ||
+        !SetDrawMask(s.draw_probe.tid, place.masks.recorder)) {
+        RestoreDrawPlacement(s, "split mask unavailable");
+        place.phase = DrawPlacement::Phase::Disabled;
+        return false;
+    }
+    place.settle = 12;
+    return true;
 }
 
 bool TryDrawPlacement(State& s) {
@@ -181,15 +200,14 @@ bool TryDrawPlacement(State& s) {
     cpu_set_t shared{};
     CPU_AND(&shared, &place.guest_original, &place.recorder_original);
     auto ranks = ReadCores(shared);
-    const auto masks = BbAndroidCpu::SplitRenderLanes(ranks);
+    place.masks = BbAndroidCpu::SplitRenderLanes(ranks);
+    const auto& masks = place.masks;
     if (CPU_COUNT(&masks.guest) == 0 || CPU_COUNT(&masks.recorder) == 0) {
         std::printf("Spider-Man CPU placement: split unavailable in the %d shared CPUs\n",
                     CPU_COUNT(&shared));
         return false;
     }
-    if (!SetDrawMask(s.render_probe.tid, masks.guest) ||
-        !SetDrawMask(s.draw_probe.tid, masks.recorder)) {
-        RestoreDrawPlacement(s, "split mask unavailable");
+    if (!ApplyDrawPlacement(s)) {
         return false;
     }
     std::printf("Spider-Man CPU placement: guest render and draw trial, %d + %d disjoint CPUs\n",
@@ -197,10 +215,33 @@ bool TryDrawPlacement(State& s) {
     return true;
 }
 
+void ReportDrawPlacement(const char* label, const BbAndroidCpu::RenderLoad& control,
+                         const BbAndroidCpu::RenderLoad& split) {
+    using namespace BbAndroidCpu;
+    constexpr double ms = 1e-6, mib = 1.0 / (1024 * 1024);
+    std::printf("Spider-Man CPU placement: %s control -> split; "
+                "frame %.2f -> %.2f ms (p95 %.2f -> %.2f); "
+                "draw queue %.2f -> %.2f, other queues main %.2f -> %.2f, "
+                "guest render %.2f -> %.2f, GPU command %.2f -> %.2f ms/frame; "
+                "draws %llu -> %llu, dispatches %llu -> %llu, upload %.2f -> %.2f MiB/frame\n",
+                label, control.frame_ns * ms, split.frame_ns * ms,
+                control.frame_p95_ns * ms, split.frame_p95_ns * ms,
+                control.cpu[Recorder].wait * ms, split.cpu[Recorder].wait * ms,
+                control.cpu[Main].wait * ms, split.cpu[Main].wait * ms,
+                control.cpu[GuestRender].wait * ms, split.cpu[GuestRender].wait * ms,
+                control.cpu[Command].wait * ms, split.cpu[Command].wait * ms,
+                static_cast<unsigned long long>(control.draws),
+                static_cast<unsigned long long>(split.draws),
+                static_cast<unsigned long long>(control.dispatches),
+                static_cast<unsigned long long>(split.dispatches),
+                control.upload_bytes * mib, split.upload_bytes * mib);
+}
+
 void CheckDrawPlacement(State& s, BbAndroidCpu::RenderLoad frame) {
+    using namespace BbAndroidCpu;
     using Phase = DrawPlacement::Phase;
     auto& place = s.draw_placement;
-    if (place.phase == Phase::Done) {
+    if (place.phase == Phase::Disabled) {
         return;
     }
     static const bool enabled = [] {
@@ -209,72 +250,114 @@ void CheckDrawPlacement(State& s, BbAndroidCpu::RenderLoad frame) {
         return setting && std::strcmp(setting, "1") == 0 && !(explicit_mask && *explicit_mask);
     }();
     if (!enabled || CPU_COUNT(&s.gpu_probe.preferred_affinity) != 0) {
-        if (place.phase == Phase::Observe) {
-            place.phase = Phase::Done;
-        } else {
+        if (place.phase == Phase::Trial || place.phase == Phase::Keep) {
             RestoreDrawPlacement(s, "another CPU placement is active");
         }
+        place.phase = Phase::Disabled;
         return;
     }
-    if (s.draw_probe.fd < 0 || s.render_probe.fd < 0) {
-        if (place.phase != Phase::Observe) RestoreDrawPlacement(s, "schedstat unavailable");
+    if (s.draw_probe.fd < 0 || s.render_probe.fd < 0 || s.main_probe.fd < 0 ||
+        s.gpu_probe.fd < 0) {
+        if (place.phase == Phase::Trial || place.phase == Phase::Keep) {
+            RestoreDrawPlacement(s, "schedstat unavailable");
+            place.phase = Phase::Disabled;
+        }
         return;
     }
 
     const u64 draws = BbStats::draws.load(std::memory_order_relaxed);
     const u64 dispatches = BbStats::dispatches.load(std::memory_order_relaxed);
+    const u64 upload_bytes = BbStats::image_upload_bytes.load(std::memory_order_relaxed);
     frame.draws = draws - std::exchange(place.previous_draws, draws);
     frame.dispatches = dispatches - std::exchange(place.previous_dispatches, dispatches);
-    if (frame.frame_ns == 0 || frame.guest_run == 0 || frame.draw_run == 0) {
+    frame.upload_bytes = upload_bytes - std::exchange(place.previous_upload_bytes, upload_bytes);
+    if (frame.frame_ns == 0) {
+        return;
+    }
+    if (place.settle > 0) {
+        --place.settle;
+        return;
+    }
+    if (place.phase == Phase::Observe && place.cooldown > 0) {
+        --place.cooldown;
         return;
     }
     auto& sum = place.sum;
     sum.frame_ns += frame.frame_ns;
-    sum.guest_run += frame.guest_run;
-    sum.guest_wait += frame.guest_wait;
-    sum.draw_run += frame.draw_run;
-    sum.draw_wait += frame.draw_wait;
+    for (unsigned role = 0; role < RenderRoleCount; ++role) {
+        sum.cpu[role].run += frame.cpu[role].run;
+        sum.cpu[role].wait += frame.cpu[role].wait;
+    }
     sum.draws += frame.draws;
     sum.dispatches += frame.dispatches;
-    if (++place.frames != 90) {
+    sum.upload_bytes += frame.upload_bytes;
+    place.frame_times[place.frames] = frame.frame_ns;
+    if (++place.frames != DrawPlacement::WindowFrames) {
         return;
     }
     const auto n = std::exchange(place.frames, 0);
-    const BbAndroidCpu::RenderLoad mean{sum.frame_ns / n, sum.guest_run / n, sum.guest_wait / n,
-                                         sum.draw_run / n, sum.draw_wait / n, sum.draws / n,
-                                         sum.dispatches / n};
-    sum = {};
-    if (place.phase == Phase::Observe) {
-        if (mean.draws < 750 || mean.draw_run < 4'000'000 || mean.draw_wait < 2'500'000) {
+    auto mean = std::exchange(sum, {});
+    mean.frame_ns /= n;
+    mean.draws /= n;
+    mean.dispatches /= n;
+    mean.upload_bytes /= n;
+    for (auto& cpu : mean.cpu) {
+        cpu.run /= n;
+        cpu.wait /= n;
+    }
+    const auto p95 = place.frame_times.begin() + (95 * n + 99) / 100 - 1;
+    std::nth_element(place.frame_times.begin(), p95, place.frame_times.end());
+    mean.frame_p95_ns = *p95;
+
+    switch (place.phase) {
+    case Phase::Observe:
+        if (RecorderContended(mean)) {
+            place.baseline = mean;
+            place.phase = TryDrawPlacement(s) ? Phase::Trial : Phase::Disabled;
+        }
+        return;
+    case Phase::Trial:
+        ReportDrawPlacement("first", place.baseline, mean);
+        if (SplitImproved(place.baseline, mean)) {
+            place.trial = mean;
+            if (RestoreDrawPlacement(s, "checking gain with the original CPU masks")) {
+                place.phase = Phase::Verify;
+            }
+        } else {
+            RestoreDrawPlacement(s, "split did not improve this window; will retry under load");
+        }
+        return;
+    case Phase::Verify:
+        ReportDrawPlacement("second", mean, place.trial);
+        if (ConfirmRenderSplit(place.baseline, place.trial, mean) && ApplyDrawPlacement(s)) {
+            place.baseline = mean;
+            place.bad_windows = 0;
+            place.phase = Phase::Keep;
+            std::puts("Spider-Man CPU placement: split confirmed against both controls");
+        } else if (place.phase != Phase::Disabled) {
+            place.phase = Phase::Observe;
+            std::puts("Spider-Man CPU placement: split did not repeat its gain; will retry under load");
+        }
+        return;
+    case Phase::Keep: {
+        const bool comparable = ComparableRenderLoad(place.baseline, mean);
+        if (comparable && SplitRegressed(place.baseline, mean)) {
+            RestoreDrawPlacement(s, "frame or thread cost regressed");
             return;
         }
-        place.baseline = mean;
-        place.phase = TryDrawPlacement(s) ? Phase::Trial : Phase::Done;
+        const bool lost_gain = comparable &&
+                               mean.cpu[Recorder].wait >= place.baseline.cpu[Recorder].wait &&
+                               mean.frame_ns + 350'000 > place.baseline.frame_ns;
+        if (comparable && !lost_gain) {
+            place.bad_windows = 0;
+        } else if (++place.bad_windows >= 3) {
+            RestoreDrawPlacement(s, comparable ? "lost the frame or queue improvement"
+                                              : "workload changed; will measure a new control");
+        }
         return;
     }
-    if (place.phase == Phase::Trial) {
-        std::printf("Spider-Man CPU placement: draw queue %.2f -> %.2f ms/frame; "
-                    "frame %.2f -> %.2f ms, draws %llu -> %llu, dispatches %llu -> %llu\n",
-                    place.baseline.draw_wait * 1e-6, mean.draw_wait * 1e-6,
-                    place.baseline.frame_ns * 1e-6, mean.frame_ns * 1e-6,
-                    static_cast<unsigned long long>(place.baseline.draws),
-                    static_cast<unsigned long long>(mean.draws),
-                    static_cast<unsigned long long>(place.baseline.dispatches),
-                    static_cast<unsigned long long>(mean.dispatches));
-        if (!BbAndroidCpu::ComparableRenderLoad(place.baseline, mean)) {
-            if (RestoreDrawPlacement(s, "workload changed; measuring Android/ADPF again")) {
-                // Collect a fresh baseline with both original masks before another trial.
-                place.phase = Phase::Observe;
-            }
-        } else if (BbAndroidCpu::SplitImproved(place.baseline, mean)) {
-            place.phase = Phase::Keep;
-            std::puts("Spider-Man CPU placement: split retained at comparable load");
-        } else {
-            RestoreDrawPlacement(s, "no gain at comparable load");
-        }
-    } else if (mean.draw_wait >= place.baseline.draw_wait ||
-               mean.guest_wait > place.baseline.guest_wait + 2'000'000) {
-        RestoreDrawPlacement(s, "run-queue contention returned");
+    case Phase::Disabled:
+        return;
     }
 }
 
@@ -684,14 +767,14 @@ void FrameSubmitted() {
     // The thread times at this frame, whether or not it is reported (the next frame's baseline).
     u64 work = 0;
     bool measured = false;
-    BbAndroidCpu::RenderLoad frame{valid_interval ? interval : 0};
-    const std::array samples{
-        std::pair{&s.main_probe, "main"},
-        std::pair{&s.gpu_probe, "GPU command"},
-        std::pair{&s.draw_probe, "draw"},
-        std::pair{&s.render_probe, "guest render"},
+    using namespace BbAndroidCpu;
+    RenderLoad frame{};
+    unsigned placement_samples = 0;
+    const std::array<Probe*, RenderRoleCount> samples{
+        &s.main_probe, &s.gpu_probe, &s.render_probe, &s.draw_probe,
     };
-    for (const auto& [p, name] : samples) {
+    for (unsigned role = 0; role < samples.size(); ++role) {
+        auto* p = samples[role];
         u64 run, wait;
         if (!Sample(*p, run, wait)) {
             continue;
@@ -704,14 +787,12 @@ void FrameSubmitted() {
                 p->window_run += run_delta;
                 p->window_wait += wait_delta;
                 ++p->window_frames;
-                if (p == &s.gpu_probe) {
+                if (role == Command) {
                     CheckSpiderManAffinity(*p, run_delta, wait_delta);
-                } else if (p == &s.render_probe) {
-                    frame.guest_run = run_delta;
-                    frame.guest_wait = wait_delta;
-                } else if (p == &s.draw_probe) {
-                    frame.draw_run = run_delta;
-                    frame.draw_wait = wait_delta;
+                }
+                if (p->fd >= 0) {
+                    frame.cpu[role] = {run_delta, wait_delta};
+                    ++placement_samples;
                 }
             }
             measured = true;
@@ -721,6 +802,7 @@ void FrameSubmitted() {
         p->valid = true;
     }
     if (spider) {
+        frame.frame_ns = placement_samples == samples.size() ? interval : 0;
         CheckDrawPlacement(s, frame);
         if (s.next_cpu_report == 0) {
             s.next_cpu_report = now + 5000000000ull;

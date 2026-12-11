@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <span>
@@ -47,24 +48,62 @@ inline RenderLanes SplitRenderLanes(std::span<Core> cores) {
     return lanes;
 }
 
+enum RenderRole { Main, Command, GuestRender, Recorder, RenderRoleCount };
+
+struct ThreadCost {
+    std::uint64_t run{}, wait{};
+
+    std::uint64_t Demand() const { return run + wait; }
+};
+
 struct RenderLoad {
-    std::uint64_t frame_ns{}, guest_run{}, guest_wait{}, draw_run{}, draw_wait{};
-    std::uint64_t draws{}, dispatches{};
+    std::uint64_t frame_ns{}, frame_p95_ns{};
+    std::array<ThreadCost, RenderRoleCount> cpu{};
+    std::uint64_t draws{}, dispatches{}, upload_bytes{};
 };
 
 inline bool ComparableRenderLoad(const RenderLoad& base, const RenderLoad& trial) {
-    const auto comparable = [](std::uint64_t old, std::uint64_t now) {
-        return now >= old - old / 6 && now <= old + old / 6 + 1;
+    const auto comparable = [](std::uint64_t a, std::uint64_t b, std::uint64_t divisor,
+                               std::uint64_t slack) {
+        const auto [low, high] = std::minmax(a, b);
+        return high - low <= low / divisor + slack;
     };
-    return comparable(base.draws, trial.draws) && comparable(base.dispatches, trial.dispatches);
+    return comparable(base.draws, trial.draws, 8, 1) &&
+           comparable(base.dispatches, trial.dispatches, 6, 1) &&
+           comparable(base.upload_bytes, trial.upload_bytes, 5, 256 * 1024);
+}
+
+inline bool RecorderContended(const RenderLoad& mean) {
+    const auto& draw = mean.cpu[Recorder];
+    return mean.draws >= 750 && draw.run >= 4'000'000 && draw.wait >= 1'500'000 &&
+           draw.wait >= draw.run / 8;
+}
+
+inline bool SplitRegressed(const RenderLoad& base, const RenderLoad& split) {
+    std::uint64_t base_longest = 0, split_longest = 0;
+    for (unsigned role = 0; role < RenderRoleCount; ++role) {
+        if (split.cpu[role].wait > base.cpu[role].wait + 1'000'000) {
+            return true;
+        }
+        base_longest = std::max(base_longest, base.cpu[role].Demand());
+        split_longest = std::max(split_longest, split.cpu[role].Demand());
+    }
+    return split.frame_ns > base.frame_ns + 750'000 ||
+           split.frame_p95_ns > base.frame_p95_ns + 1'500'000 ||
+           split_longest > base_longest + 500'000;
 }
 
 inline bool SplitImproved(const RenderLoad& base, const RenderLoad& trial) {
-    return ComparableRenderLoad(base, trial) &&
-           trial.draw_wait + 750'000 <= base.draw_wait &&
-           trial.guest_run + trial.guest_wait <= base.guest_run + base.guest_wait + 750'000 &&
-           trial.draw_run + trial.draw_wait + 500'000 <= base.draw_run + base.draw_wait &&
-           trial.frame_ns <= base.frame_ns + 250'000;
+    return ComparableRenderLoad(base, trial) && !SplitRegressed(base, trial) &&
+           trial.cpu[Recorder].wait + 500'000 <= base.cpu[Recorder].wait &&
+           trial.cpu[Recorder].Demand() <= base.cpu[Recorder].Demand() &&
+           trial.frame_ns + 350'000 <= base.frame_ns;
+}
+
+inline bool ConfirmRenderSplit(const RenderLoad& before, const RenderLoad& split,
+                               const RenderLoad& after) {
+    return ComparableRenderLoad(before, after) && SplitImproved(before, split) &&
+           SplitImproved(after, split);
 }
 
 // Give the GPU command thread room to migrate, while leaving other cores available
