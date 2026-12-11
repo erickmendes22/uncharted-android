@@ -120,23 +120,31 @@ inline IntegerRewrite RewriteIntegerPaths(std::span<const std::uint32_t> in,
     result.words.insert(result.words.end(),body.begin()+function_offset,body.end());
     return result;
 }
-// SPIR-V <=1.3 lists only Input/Output globals in OpEntryPoint. Keep all
-// executable code and decorations, and let the Vulkan validator reject any
-// instruction or capability that cannot be represented in that version.
+// SPIR-V <=1.3 lists only Input/Output globals in OpEntryPoint and rejects
+// NonWritable on Function variables. Preserve executable code and resource
+// decorations; the Vulkan validator checks the resulting module.
 inline std::vector<std::uint32_t> TrySpirv13(std::span<const std::uint32_t> in, bool graphics=false) {
     using U=std::uint32_t;
     if(in.size()<5 || in[0]!=0x07230203u || in[1]<=0x00010300u) return {};
-    std::unordered_set<U> io;
+    constexpr U OpVariable=59, OpDecorate=71, FunctionStorage=7, NonWritable=24;
+    std::unordered_set<U> io, function_variables;
     for(std::size_t i=5;i<in.size();) {
         const U n=in[i]>>16,op=in[i]&65535;
         if(!n || n>in.size()-i) return {};
-        if(op==59 && n>=4 && (in[i+3]==1 || in[i+3]==3))io.insert(in[i+2]);
+        if(op==OpVariable && n>=4) {
+            if(in[i+3]==1 || in[i+3]==3)io.insert(in[i+2]);
+            if(in[i+3]==FunctionStorage)function_variables.insert(in[i+2]);
+        }
         i+=n;
     }
     std::vector<U> out(in.begin(),in.begin()+5);out[1]=0x00010300u;
     unsigned entries=0;
     for(std::size_t i=5;i<in.size();) {
         const U n=in[i]>>16,op=in[i]&65535;
+        if(op==OpDecorate && n==3 && in[i+2]==NonWritable && function_variables.contains(in[i+1])) {
+            i+=n;
+            continue;
+        }
         if(op!=15)out.insert(out.end(),in.begin()+i,in.begin()+i+n);
         else {
             if(n<4 || (in[i+1]!=5 && !(graphics && in[i+1]<5)) || ++entries!=1)return {};
