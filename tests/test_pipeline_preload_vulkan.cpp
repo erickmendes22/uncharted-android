@@ -17,6 +17,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_pipeline_preload.h"
+#include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
 #include "shader_recompiler/elden_startup_optimizer.h"
 
 void assert_fail_impl() { std::abort(); }
@@ -25,6 +26,8 @@ void assert_fail_impl() { std::abort(); }
 namespace {
 constexpr size_t FragmentIndex = static_cast<size_t>(Shader::SwStage::Fragment);
 constexpr size_t VertexIndex = static_cast<size_t>(Shader::SwStage::Vertex);
+constexpr size_t TessControlIndex = static_cast<size_t>(Shader::SwStage::TessellationControl);
+constexpr size_t TessEvalIndex = static_cast<size_t>(Shader::SwStage::TessellationEval);
 // LoadComputePipeline explicitly stores its sole stage in slot zero.
 constexpr size_t ComputeIndex = 0;
 void Check(bool condition, const char* message) {
@@ -107,6 +110,11 @@ public:
             nullptr, 0, family, 1, &priority};
         VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
         dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
+        VkPhysicalDeviceFeatures features{};
+        vkGetPhysicalDeviceFeatures(physical, &features);
+        Check(features.tessellationShader, "tessellation support");
+        const VkPhysicalDeviceFeatures enabled{.tessellationShader = VK_TRUE};
+        dci.pEnabledFeatures = &enabled;
         VkCheck(vkCreateDevice(physical, &dci, nullptr, &device), "vkCreateDevice");
         vkGetDeviceQueue(device, family, 0, &queue);
         const VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -199,7 +207,7 @@ public:
                     Check(clean.wide_products==1 && clean.integer_selects==1,"fragment exact integer rewrite");
                     for(size_t j=5;j<clean.words.size();j+=clean.words[j]>>16) {
                         if((clean.words[j]&65535)==17)Check(clean.words[j+1]!=11,"Int64 capability removed");
-                        if((clean.words[j]&65535)==21)Check(clean.words[j+2]!=64,"Int64 type removed");
+                        if((clean.words[j]&65535)==21)Check(clean.words[j+2]==32,"unused narrow and wide integer types removed");
                     }
                 }
                 code=clean.words;
@@ -228,17 +236,22 @@ public:
     }
 
     float Draw(const Vulkan::PipelineSelection& selection, bool disable_optimization=false) {
-        std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
+        std::array<VkPipelineShaderStageCreateInfo, 4> stages{};
         uint32_t count = 0;
         const auto add = [&](VkShaderStageFlagBits stage, VkShaderModule module) {
             if (module) stages[count++] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                 nullptr, 0, stage, module, "main", nullptr};
         };
         add(VK_SHADER_STAGE_VERTEX_BIT, selection.modules[VertexIndex]);
+        add(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, selection.modules[TessControlIndex]);
+        add(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, selection.modules[TessEvalIndex]);
         add(VK_SHADER_STAGE_FRAGMENT_BIT, selection.modules[FragmentIndex]);
+        const bool rect = static_cast<bool>(selection.modules[TessControlIndex]);
         const VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
         const VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-            nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
+            nullptr, 0, rect ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
+        const VkPipelineTessellationStateCreateInfo tess{
+            VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO, nullptr, 0, 3};
         const VkViewport viewport{0, 0, float(Width), float(Height), 0, 1};
         const VkRect2D scissor{{0, 0}, {Width, Height}};
         const VkPipelineViewportStateCreateInfo vs{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
@@ -255,6 +268,7 @@ public:
         pci.flags=disable_optimization?VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT:0;
         pci.stageCount = count; pci.pStages = stages.data(); pci.pVertexInputState = &vi;
         pci.pInputAssemblyState = &ia; pci.pViewportState = &vs; pci.pRasterizationState = &raster;
+        pci.pTessellationState = rect ? &tess : nullptr;
         pci.pMultisampleState = &ms; pci.pDepthStencilState = &depth; pci.pColorBlendState = &blend;
         pci.layout = layout; pci.renderPass = render_pass;
         VkPipeline pipeline{};
@@ -275,6 +289,12 @@ public:
         Submit();
         float result{};
         std::memcpy(&result, static_cast<const char*>(readback_map) + (Width * 4 + 4) * 4, 4);
+        if (rect) {
+            const auto* pixels = static_cast<const float*>(readback_map);
+            for (size_t i = 0; i < Width * Height; ++i) {
+                Check(std::fabs(pixels[i] - .75f) < .00001f, "rectangle depth coverage");
+            }
+        }
         vkDestroyPipeline(device, pipeline, nullptr);
         return result;
     }
@@ -334,6 +354,39 @@ private:
         VkCheck(vkQueueWaitIdle(queue), "queue wait");
     }
 };
+
+void TestDepthRectangle(Driver& driver) {
+    using Shader::Backend::SPIRV::AuxShaderType;
+    using Shader::Backend::SPIRV::EmitAuxilaryTessShader;
+    Shader::HwFragmentRuntimeInfo stale{};
+    stale.num_inputs = 1;
+    stale.inputs[0].param_index = 1;
+    const auto compile = [&](AuxShaderType type) {
+        const auto words = EmitAuxilaryTessShader(type, stale, true);
+        Check(words[1] == 0x00010300u, "position-only module uses SPIR-V 1.3");
+        const spvtools::SpirvTools validator(SPV_ENV_VULKAN_1_1);
+        Check(validator.Validate(words), "position-only tessellation validates at Vulkan 1.1");
+        for (size_t i = 5; i < words.size(); i += words[i] >> 16) {
+            Check((words[i] & 65535) != 71 || (words[i] >> 16) < 4 || words[i + 2] != 30,
+                  "depth tessellation ignores stale fragment locations");
+        }
+        const VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            nullptr, 0, words.size() * sizeof(uint32_t), words.data()};
+        VkShaderModule module{};
+        VkCheck(vkCreateShaderModule(driver.device, &ci, nullptr, &module), "rectangle module");
+        return module;
+    };
+    const auto tcs = compile(AuxShaderType::RectListTCS);
+    const auto tes = compile(AuxShaderType::PassthroughTES);
+    Vulkan::PipelineSelection selection{};
+    selection.modules[VertexIndex] = driver.shaders[0];
+    selection.modules[TessControlIndex] = tcs;
+    selection.modules[TessEvalIndex] = tes;
+    Check(std::fabs(driver.Draw(selection) - .75f) < .00001f, "depth-only tessellation result");
+    vkDestroyShaderModule(driver.device, tes, nullptr);
+    vkDestroyShaderModule(driver.device, tcs, nullptr);
+    std::puts("PASS: production position-only rectangle stages ignore stale varyings and preserve all 64 depth pixels");
+}
 
 [[gnu::noinline]] void PopulateFetchShader(Vulkan::PipelineSelection& selection) {
     selection.fetch_shader.emplace().attributes.emplace_back();
@@ -417,6 +470,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     Driver driver(argv[1], argv[2], argv[3]);
+    TestDepthRectangle(driver);
     const float legacy = Sequence<false>(driver);
     const float fixed = Sequence<true>(driver);
     Check(std::fabs(legacy - .25f) < .00001f, "legacy stale FS must reproduce the incorrect depth");

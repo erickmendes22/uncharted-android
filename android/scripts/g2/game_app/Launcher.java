@@ -482,7 +482,7 @@ public class Launcher extends Activity {
             LinearLayout options = card(patches, "RESOLUTION PATCHES");
             RadioGroup choices = new RadioGroup(this);
             String selectedSize = eldenRingResolution();
-            for (String size : new String[] {"1280x720", "1152x648", "1024x576", "1920x1080"}) {
+            for (String size : PatchRecipe.ELDEN_RESOLUTIONS) {
                 RadioButton choice = new RadioButton(this);
                 choice.setText(size.replace('x', '×'));
                 choice.setId(View.generateViewId());
@@ -1044,14 +1044,7 @@ public class Launcher extends Activity {
 
     private String eldenRingResolution() {
         String selected = prefs.getString("elden_resolution", "1280x720");
-        switch (selected) {
-            case "1024x576":
-            case "1152x648":
-            case "1920x1080":
-                return selected;
-            default:
-                return "1280x720";
-        }
+        return PatchRecipe.ELDEN_RESOLUTIONS.contains(selected) ? selected : "1280x720";
     }
 
     private String spiderManResolution() {
