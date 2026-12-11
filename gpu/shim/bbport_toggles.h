@@ -146,6 +146,15 @@ inline std::atomic<std::uint64_t> arena_requests{0}, arena_bound_bytes{0}, t_spa
     scatter_candidates{0}, scatter_eligible{0}, scene_stream_count{0}, scene_stream_size{0}, midframe_flushes{0};
 inline std::atomic<std::uint64_t> scene_stream_reused{0}, scene_stream_reused_bytes{0};
 inline std::atomic<std::uint64_t> elden_depth_test_draw_candidates{0}, elden_depth_test_draws_skipped{0}, elden_graphics_binds_skipped{0};
+inline std::atomic<std::uint64_t> elden_graphics_bind_attempts{0}, elden_graphics_bind_candidates{0};
+inline std::atomic<std::uint64_t> elden_graphics_bind_cpu_samples{0}, elden_graphics_bind_cpu_ns{0};
+inline std::array<std::atomic<std::uint64_t>, 4> elden_draw_groups{}, elden_hot_shader_draws{}, elden_hot_shader_vrs{};
+inline std::array<std::atomic<std::uint64_t>, 2> elden_depth_fragments_elided{};
+inline std::atomic<std::uint64_t> elden_vrs_draws{0};
+enum class DepthDrawBlocker : unsigned { FragmentOrTarget, RedirectOrDebug, AttachmentEffects, VertexEffects, Metadata, ScopeOrHazard, Count };
+inline std::array<std::atomic<std::uint64_t>, static_cast<unsigned>(DepthDrawBlocker::Count)> elden_depth_blockers{};
+inline std::atomic<std::uint64_t> elden_texture_set_hits{0}, elden_texture_set_misses{0},
+    elden_texture_set_generation_misses{0}, elden_texture_set_images{0};
 inline std::atomic<std::uint64_t> find_image_target_hits{0}, find_image_target_misses{0};
 inline std::atomic<std::uint64_t> find_image_alias_hits{0}, find_image_target_alias_hits{0};
 inline std::atomic<std::uint64_t> find_image_extended_hits{0},

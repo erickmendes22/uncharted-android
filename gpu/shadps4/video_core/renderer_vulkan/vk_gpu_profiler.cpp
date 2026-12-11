@@ -52,7 +52,10 @@ void GpuProfiler::WriteTimestamp(u64 key) {
 void GpuProfiler::Stamp(vk::CommandBuffer cmdbuf, u64 key) {
     std::scoped_lock lock{mutex};
     if (pending[slice] || used[slice] + 1 >= SliceQueries) {
-        return; // the frame's slice is full: the rest of the frame goes to the last label
+        ++dropped_marks;
+        // Do not silently charge the rest of the frame to the final label.
+        if (!pending[slice]) truncated[slice] = true;
+        return;
     }
     const u32 query = slice * SliceQueries + used[slice]++;
     keys[slice].push_back(key);
@@ -96,6 +99,7 @@ void GpuProfiler::NextSlice(vk::CommandBuffer cmdbuf, u64 label) {
     used[slice] = 0;
     keys[slice].clear();
     pending[slice] = false;
+    truncated[slice] = false;
     if (label) {
         Stamp(cmdbuf, label);
     }
@@ -114,12 +118,17 @@ bool GpuProfiler::Collect(u32 which) {
         ++skipped;
         return false;
     }
+    if (truncated[which] || keys[which].size() + 1 != count) {
+        ++discarded_samples;
+        return true;
+    }
+    if (!std::ranges::is_sorted(stamps)) {
+        ++out_of_order;
+        ++discarded_samples;
+        return true;
+    }
     std::vector<Gap> gaps;
     for (u32 i = 0; i + 1 < count; ++i) {
-        if (stamps[i + 1] < stamps[i]) {
-            ++out_of_order;
-            continue;
-        }
         const double ms = double(stamps[i + 1] - stamps[i]) * period_ns / 1e6;
         auto& total = totals[keys[which][i]];
         total.ms += ms;
@@ -142,7 +151,16 @@ bool GpuProfiler::Collect(u32 which) {
 
 void GpuProfiler::Print() {
     const auto now = std::chrono::steady_clock::now();
-    if (now - window < std::chrono::seconds(5) || frames == 0) {
+    if (now - window < std::chrono::seconds(5)) return;
+    if (!frames) {
+        if (discarded_samples || dropped_marks || skipped) {
+            std::printf("GPU profile quality: no valid samples, discarded %llu dropped marks %llu not ready %llu\n",
+                        static_cast<unsigned long long>(discarded_samples),
+                        static_cast<unsigned long long>(dropped_marks),
+                        static_cast<unsigned long long>(skipped));
+            discarded_samples = dropped_marks = skipped = out_of_order = 0;
+            window = window_start = now;
+        }
         return;
     }
     window = now;
@@ -161,7 +179,10 @@ void GpuProfiler::Print() {
                 sum / frames, static_cast<unsigned long long>(frames), sum / secs, sorted.size(),
                 static_cast<unsigned long long>(skipped),
                 static_cast<unsigned long long>(out_of_order));
-    skipped = out_of_order = 0;
+    std::printf("GPU profile quality: stride 1/%u, window %.2f s, valid %llu, discarded %llu, dropped marks %llu (incomplete samples excluded)\n",
+                sample_stride, secs, static_cast<unsigned long long>(frames),
+                static_cast<unsigned long long>(discarded_samples), static_cast<unsigned long long>(dropped_marks));
+    skipped = out_of_order = discarded_samples = dropped_marks = 0;
     std::array<Total, static_cast<unsigned>(EldenWorkload::GpuLoad::Count)> workload{};
     Total shadow_atlas{}, other_depth{};
     for (const auto& [key,total] : sorted) {
@@ -182,11 +203,19 @@ void GpuProfiler::Print() {
                 shadow_atlas.ms/frames,double(shadow_atlas.segments)/frames);
     std::printf("GPU detail other depth: %.3f ms/sample, %.1f segments/sample\n",
                 other_depth.ms/frames,double(other_depth.segments)/frames);
-    for (size_t i = 0; i < std::min<size_t>(sorted.size(), 30); ++i) {
+    static const bool verbose = [] {
+        const char* env = std::getenv("BB_ELDEN_GPU_PROFILE_VERBOSE");
+        return env && env[0] == '1';
+    }();
+    const size_t top = std::min<size_t>(sorted.size(), verbose ? 30 : 10);
+    double shown_ms = 0;
+    for (size_t i = 0; i < top; ++i) {
         const auto& [key, total] = sorted[i];
+        shown_ms += total.ms;
         std::printf("  %6.3f ms/frame %5.1f/frame  %s\n", total.ms / frames,
                     double(total.segments) / frames, described[key].c_str());
     }
+    std::printf("GPU detail remaining labels: %zu, %.3f ms/sample\n", sorted.size()-top, (sum-shown_ms)/frames);
     std::printf("  idle gaps by length (ms: count/frame, ms/frame):");
     for (size_t b = 0; b < idle_lengths.size(); ++b) {
         if (b < IdleBounds.size()) {
@@ -199,7 +228,8 @@ void GpuProfiler::Print() {
     }
     std::printf("  longest idle gaps of the last frame (%u gaps):\n", last_gap_count);
     const auto name = [this](u64 key) { return key ? described[key].c_str() : "(frame edge)"; };
-    for (const auto& gap : last_gaps) {
+    for (size_t i=0;i<std::min<size_t>(last_gaps.size(),verbose ? 6 : 2);++i) {
+        const auto& gap = last_gaps[i];
         std::printf("    %6.3f ms (#%u) after: %s | before: %s\n", gap.ms, gap.index, name(gap.before),
                     name(gap.after));
     }

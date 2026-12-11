@@ -109,6 +109,8 @@ private:
     u64 frames = 0;
     u64 current = 0;
     u64 skipped = 0, out_of_order = 0; // g2-arm64
+    u64 dropped_marks = 0, discarded_samples = 0;
+    std::array<bool, NumSlices> truncated{};
     std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point window_start = std::chrono::steady_clock::now();
 };

@@ -59,6 +59,8 @@ jobs:
           "$RUNNER_TEMP/elden-startup-spirv-test"
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_elden_draw_work.cpp -o "$RUNNER_TEMP/elden-draw-work-test"
           "$RUNNER_TEMP/elden-draw-work-test"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/bench_elden_work_replay.cpp -o "$RUNNER_TEMP/elden-work-replay"
+          "$RUNNER_TEMP/elden-work-replay"
           g++ -std=c++20 -O2 -Igpu/shadps4 tests/test_sparse_copy_hazards.cpp gpu/shadps4/video_core/renderer_vulkan/vk_barrier_tracker.cpp -o "$RUNNER_TEMP/sparse-copy-hazards-test"
           "$RUNNER_TEMP/sparse-copy-hazards-test"
       - name: Validate guest dispatch registry and native runtime

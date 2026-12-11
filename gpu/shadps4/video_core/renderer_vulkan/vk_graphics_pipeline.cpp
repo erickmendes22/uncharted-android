@@ -456,6 +456,7 @@ GraphicsPipeline::GraphicsPipeline(
         !color_blending.logicOpEnable && sdata.uses_elden_vrs &&
         std::ranges::none_of(std::span{attachments}.first(key.num_color_attachments),
                             &vk::PipelineColorBlendAttachmentState::blendEnable);
+    uses_elden_vrs = use_vrs;
     const vk::PipelineFragmentShadingRateStateCreateInfoKHR vrs_state = {
         .pNext = &pipeline_rendering_ci,
         .fragmentSize = {2, 2},

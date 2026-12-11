@@ -154,6 +154,37 @@ class LogComparisonTests(unittest.TestCase):
         self.assertEqual(measured["host_completion_cpu_ms"]["paired_median_delta"], 0)
         self.assertEqual(measured["descriptor_deferred_calls"]["n"], 1)
 
+    def test_compact_coverage_and_quality_are_optional(self):
+        old = self.parse(window(1200))["windows"][0]
+        text = window(1200) + (
+            "Elden draw coverage/frame: shadow 100.0 (FS elided 80.0), other depth 50.0 (FS elided 20.0), G-buffer 600.0 (VRS 400.0), other color 450.0\n"
+            "Elden hot PS draws/frame (VRS/total): 455f6cb8=10.0/20.0 9c0e8998=0.0/10.0 b572822e=5.0/5.0 8fb80459=2.0/2.0\n"
+            "Elden draw work/frame: direct depth candidates 5.0 skipped 0.0; graphics binds attempted 1200.0 redundant 400.0 skipped 400.0\n"
+            "Elden graphics bind CPU sample: 100 calls (1/64), 0.600 us/call inclusive clock overhead\n"
+            "Elden direct depth first blocker/frame: fragment/target=20.0 redirect/debug=0.0 attachment=80.0 vertex=1.0 metadata=2.0 scope/hazard=12.0\n"
+            "Elden exact texture sets/frame: hits 50.0 misses 100.0 (generation 80.0), image bindings reused 200.0\n"
+            "GPU profile: 20.00 ms/sampled display interval over 15 samples (60 sampled ms/s), 100 labels; frames not ready 0, intervals out of order 0\n"
+            "GPU profile quality: stride 1/16, window 5.00 s, valid 15, discarded 2, dropped marks 32 (incomplete samples excluded)\n"
+            "GPU load G-buffer: 8.000 ms/sample, 90.0 segments/sample\n"
+            "GPU detail shadow atlas 4096 D16: 2.500 ms/sample, 60.0 segments/sample\n"
+            "GPU detail other depth: 1.200 ms/sample, 20.0 segments/sample\n"
+            "GPU detail remaining labels: 90, 3.000 ms/sample\n")
+        current = self.parse(text)["windows"][0]
+        self.assertEqual(current["graphics_bind_cpu_us"], .6)
+        self.assertEqual(current["graphics_bind_candidates"], 400)
+        self.assertEqual(current["depth_draw_skipped"], 0)
+        self.assertEqual(current["ps_455f6cb8_vrs_draws"], 10)
+        self.assertEqual(current["depth_block_scope_hazard"], 12)
+        self.assertEqual(current["texture_set_generation_misses"], 80)
+        self.assertEqual(current["gpu_valid_samples"], 15)
+        self.assertEqual(current["gpu_discarded_samples"], 2)
+        self.assertEqual(current["gpu_shadow_atlas_ms"], 2.5)
+        self.assertNotIn("graphics_bind_cpu_us", old)
+        self.assertNotIn("gpu_valid_samples", old)
+        self.assertNotIn("graphics_bind_cpu_us", self.parse(window(1200) +
+            "Elden graphics bind CPU sample: unavailable in this window\n")["windows"][0])
+        self.assertNotIn("graphics_bind_cpu_us", comparison.summarize([{"old": old, "new": current}]))
+
     def test_matching_uses_workload_not_fps(self):
         old = [self.record(1, 1200, fps=30), self.record(2, 1600, fps=60)]
         new = [self.record(3, 1600, fps=30), self.record(4, 1200, fps=60)]

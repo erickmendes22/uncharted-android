@@ -2030,11 +2030,20 @@ bool Rasterizer::TryElideEldenDepthTestDraw(const GraphicsPipeline* pipeline) {
         return env && env[0] == '1';
     }();
     if ((!enabled && !profile) || !BbSettings::Get().elden_ring ||
-        !pipeline->OmitsEldenFragment() || !db_desc.first ||
+        pipeline->GetGraphicsKey().num_color_attachments != 0) return false;
+    const bool stats = BbStats::Enabled();
+    const auto reject = [&](BbStats::DepthDrawBlocker reason) {
+        if (stats) BbStats::elden_depth_blockers[static_cast<unsigned>(reason)].fetch_add(
+            1, std::memory_order_relaxed);
+        return false;
+    };
+    if (!pipeline->OmitsEldenFragment() || !db_desc.first)
+        return reject(BbStats::DepthDrawBlocker::FragmentOrTarget);
+    if (
         upscaler->Enabled() || camera_motion->Enabled() ||
         camera_motion->VelocityMode() || scene_targets->Reduced() ||
         FrameCapture::Active() || g_gpu_checkpoints || EmulatorSettings.IsPatchShaders()) {
-        return false;
+        return reject(BbStats::DepthDrawBlocker::RedirectOrDebug);
     }
     const auto& regs = Regs();
     const auto& key = pipeline->GetGraphicsKey();
@@ -2050,11 +2059,13 @@ bool Rasterizer::TryElideEldenDepthTestDraw(const GraphicsPipeline* pipeline) {
         !dr.stencil_copy && !dr.resummarize_enable && !dr.decompress_enable &&
         !dr.copy_centroid && !dr.copy_sample && !ro.force_z_dirty &&
         !ro.force_stencil_dirty && !ro.noop_cull_disable;
-    if (!read_only_depth || !no_attachment_effects) return false;
+    if (!read_only_depth || !no_attachment_effects)
+        return reject(BbStats::DepthDrawBlocker::AttachmentEffects);
 
     const auto stages = pipeline->GetStages();
     const auto* vs = stages[u32(Shader::SwStage::Vertex)];
-    if (!vs || Shader::Backend::SPIRV::IsForcedShader(vs->pgm_hash)) return false;
+    if (!vs || Shader::Backend::SPIRV::IsForcedShader(vs->pgm_hash))
+        return reject(BbStats::DepthDrawBlocker::VertexEffects);
     // The fragment elision bit comes from the compiled specialization. For the
     // vertex stage require no memory effects using serialized resource metadata.
     // Tessellation/geometry and diagnostic shader replacements are excluded.
@@ -2064,7 +2075,7 @@ bool Rasterizer::TryElideEldenDepthTestDraw(const GraphicsPipeline* pipeline) {
             std::ranges::none_of(stage->buffers, &Shader::BufferResource::is_written) &&
             std::ranges::none_of(stage->images, &Shader::ImageResource::is_written);
     });
-    if (!pure_vertex) return false;
+    if (!pure_vertex) return reject(BbStats::DepthDrawBlocker::VertexEffects);
 
     const auto& depth = texture_cache.GetImage(db_desc.first);
     const auto htile = regs.depth_htile_data_base.GetAddress();
@@ -2083,7 +2094,8 @@ bool Rasterizer::TryElideEldenDepthTestDraw(const GraphicsPipeline* pipeline) {
         !fault_process_pending && MakeBeginSignature(pipeline) == begin_memo.signature;
     const EldenWork::DepthTestDrawProof proof{true, read_only_depth, no_attachment_effects,
         pure_vertex, continuing_rendering, known_clean_metadata, true};
-    if (!proof.CanElide()) return false;
+    if (!known_clean_metadata) return reject(BbStats::DepthDrawBlocker::Metadata);
+    if (!proof.CanElide()) return reject(BbStats::DepthDrawBlocker::ScopeOrHazard);
     if (BbStats::enabled) {
         BbStats::elden_depth_test_draw_candidates.fetch_add(1, std::memory_order_relaxed);
         if (enabled) {
@@ -2093,19 +2105,78 @@ bool Rasterizer::TryElideEldenDepthTestDraw(const GraphicsPipeline* pipeline) {
     return enabled;
 }
 
+void Rasterizer::CountEldenDrawWork(const GraphicsPipeline* pipeline) {
+    if (!BbStats::Enabled() || !BbSettings::Get().elden_ring) return;
+    unsigned group = 3; // other color
+    if (pipeline->GetGraphicsKey().num_color_attachments == 0) {
+        group = 1; // other depth
+        if (db_desc.first) {
+            const auto& info = texture_cache.GetImage(db_desc.first).info;
+            if (info.size.width == 4096 && info.size.height == 4096 &&
+                info.pixel_format == vk::Format::eD16Unorm) group = 0; // shadow atlas
+        }
+        if (pipeline->OmitsEldenFragment()) {
+            BbStats::elden_depth_fragments_elided[group].fetch_add(1, std::memory_order_relaxed);
+        }
+    } else if (pipeline->IsEldenGbuffer()) {
+        group = 2;
+        if (pipeline->UsesEldenVrs()) BbStats::elden_vrs_draws.fetch_add(1, std::memory_order_relaxed);
+        const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        if (ps) {
+            unsigned index = 4;
+            switch (u32(ps->pgm_hash)) {
+            case 0x455f6cb8: index = 0; break;
+            case 0x9c0e8998: index = 1; break;
+            case 0xb572822e: index = 2; break;
+            case 0x8fb80459: index = 3; break;
+            default: break;
+            }
+            if (index < 4) {
+                BbStats::elden_hot_shader_draws[index].fetch_add(1, std::memory_order_relaxed);
+                if (pipeline->UsesEldenVrs())
+                    BbStats::elden_hot_shader_vrs[index].fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+    BbStats::elden_draw_groups[group].fetch_add(1, std::memory_order_relaxed);
+}
+
+// Sample the emitted Vulkan call on the recording thread, not the guest draw
+// preparation thread. Thread CPU clock overhead is included; do not treat it
+// as an exact per-call latency. No logging or extra clock calls on 63/64 binds.
+static void BindEldenGraphicsProfiled(vk::CommandBuffer cmdbuf, vk::Pipeline handle) {
+    static thread_local unsigned sequence = 0;
+    const bool sample = BbStats::Enabled() && BbSettings::Get().elden_ring &&
+        (++sequence & 63u) == 0;
+    if (!sample) {
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+        return;
+    }
+    const auto start = BbStats::CompletionWaitTimer::ThreadCpuNs();
+    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+    const auto end = BbStats::CompletionWaitTimer::ThreadCpuNs();
+    if (start && end >= start) {
+        BbStats::elden_graphics_bind_cpu_samples.fetch_add(1, std::memory_order_relaxed);
+        BbStats::elden_graphics_bind_cpu_ns.fetch_add(end-start, std::memory_order_relaxed);
+    }
+}
+
 bool Rasterizer::ShouldBindEldenGraphics(vk::Pipeline handle) {
     static const bool enabled = [] {
         const char* env = std::getenv("BB_ELDEN_GRAPHICS_BIND_AB");
         return env && env[0] == '1';
     }();
-    const bool use_memo = enabled && BbSettings::Get().elden_ring &&
+    const bool eligible = BbSettings::Get().elden_ring &&
         !upscaler->Enabled() && !scene_targets->Reduced() &&
         !FrameCapture::Active() && !g_gpu_checkpoints;
-    const bool bind = scheduler.ShouldBindGuestGraphics(handle, use_memo);
-    if (!bind && BbStats::enabled) {
-        BbStats::elden_graphics_binds_skipped.fetch_add(1, std::memory_order_relaxed);
+    const bool candidate = !scheduler.ShouldBindGuestGraphics(handle, eligible);
+    const bool skip = enabled && candidate;
+    if (BbStats::Enabled() && BbSettings::Get().elden_ring) {
+        BbStats::elden_graphics_bind_attempts.fetch_add(1, std::memory_order_relaxed);
+        if (candidate) BbStats::elden_graphics_bind_candidates.fetch_add(1, std::memory_order_relaxed);
+        if (skip) BbStats::elden_graphics_binds_skipped.fetch_add(1, std::memory_order_relaxed);
     }
-    return bind;
+    return !skip;
 }
 
 void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
@@ -2178,6 +2249,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     motion_geometry = 0;
 
     PrepareRenderState(pipeline);
+    CountEldenDrawWork(pipeline);
     if (TryElideEldenDepthTestDraw(pipeline)) {
         bind_prepared = nullptr;
         ResetBindings(false);
@@ -2629,7 +2701,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             cmdbuf.setCheckpointNV(checkpoint);
         }
         if (bind_graphics) {
-            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+            BindEldenGraphicsProfiled(cmdbuf, handle);
         }
         if (no_fragments) {
             const vk::Rect2D empty{};
@@ -2743,6 +2815,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     motion_draw = false;
     motion_geometry = 0;
     PrepareRenderState(pipeline);
+    CountEldenDrawWork(pipeline);
     if (upscaler->Enabled() && std::popcount(pipeline->GetGraphicsKey().mrt_mask) == 1) {
         const auto& viewport = Regs().viewports[0];
         upscaler->OnDraw(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
@@ -2810,7 +2883,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
             cmdbuf.setCheckpointNV(checkpoint);
         }
         if (bind_graphics) {
-            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+            BindEldenGraphicsProfiled(cmdbuf, handle);
         }
         if (is_indexed) {
             if (counts) {
@@ -4950,6 +5023,10 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
     if (!match) {
         ++texture_set_why[set.key != key ? 0 : set.generation != generation ? 1 : 3];
         ++texture_set_misses;
+        if (elden && BbStats::Enabled()) {
+            BbStats::elden_texture_set_misses.fetch_add(1, std::memory_order_relaxed);
+            if (set.generation != generation) BbStats::elden_texture_set_generation_misses.fetch_add(1, std::memory_order_relaxed);
+        }
         set.key = key;
         set.stage = &stage;
         set.count = 0;
@@ -4978,11 +5055,16 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
             (upscaler->Enabled() && upscaler->RedirectsSampled(entry.id))) {
             ++texture_set_why[2];
             ++texture_set_misses;
+            if (elden && BbStats::Enabled()) BbStats::elden_texture_set_misses.fetch_add(1, std::memory_order_relaxed);
             set.generation = ~0ull;
             return false;
         }
     }
     ++texture_set_hits;
+    if (elden && BbStats::Enabled()) {
+        BbStats::elden_texture_set_hits.fetch_add(1, std::memory_order_relaxed);
+        BbStats::elden_texture_set_images.fetch_add(count, std::memory_order_relaxed);
+    }
     slot = nullptr;
     for (u32 i = 0; i < count; ++i) {
         const auto& entry = set.entries[i];
