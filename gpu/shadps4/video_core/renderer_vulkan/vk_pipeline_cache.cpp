@@ -17,6 +17,7 @@
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
+#include "shader_recompiler/elden_compute_format.h"
 #include "shader_recompiler/elden_fragment_rate.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/recompiler.h"
@@ -376,7 +377,6 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .needs_clip_distance_emulation = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary,
         .supports_shader_stencil_export = instance_.IsShaderStencilExportSupported(),
         .needs_elden_typed_storage = BbSettings::Get().elden_ring &&
-            instance.GetDriverID() == vk::DriverId::eQualcommProprietary &&
             instance.IsFormatSupported(vk::Format::eR32G32B32A32Sfloat,
                                        vk::FormatFeatureFlagBits2::eStorageImage),
     };
@@ -928,6 +928,29 @@ std::tuple<vk::ShaderModule, bool, bool> PipelineCache::CompileModule(
     const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
     if (info.hw_stage == HwStage::Fragment) ResolveCoarseAttachments(runtime_info, selection, info.mrt_mask);
     auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
+    if (BbSettings::Get().elden_ring && info.hw_stage == HwStage::Compute &&
+        info.pgm_hash == Shader::EldenStartupCompute) {
+        std::printf("Elden startup compute: typed=%u images=%zu SPIR-V words=%zu\n",
+                    unsigned(profile.needs_elden_typed_storage), info.images.size(), spv.size());
+        for (const auto& desc : info.images) {
+            const auto sharp = desc.GetSharp(info);
+            std::printf("Elden startup resource: data=%u number=%u written=%u atomic=%u table=%u\n",
+                        unsigned(sharp.GetDataFmt()), unsigned(sharp.GetNumberFmt()),
+                        unsigned(desc.is_written), unsigned(desc.is_atomic), unsigned(desc.table_count));
+        }
+        for (size_t ix = 5; ix < spv.size();) {
+            const auto wc = spv[ix] >> 16;
+            if (!wc || wc > spv.size() - ix) break;
+            const auto op = spv[ix] & 0xffffu;
+            if (op == 17 && wc == 2) {
+                std::printf("Elden startup SPIR-V capability %u\n", spv[ix + 1]);
+            } else if (op == 25 && wc >= 9) {
+                std::printf("Elden startup SPIR-V image sampled=%u format=%u\n",
+                            spv[ix + 7], spv[ix + 8]);
+            }
+            ix += wc;
+        }
+    }
     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
 
     vk::ShaderModule module;
