@@ -27,6 +27,7 @@
 #include "video_core/amdgpu/regs_color.h"
 #include "video_core/amdgpu/regs_primitive.h"
 #include "video_core/renderer_vulkan/vk_readback_overlap.h"
+#include "video_core/renderer_vulkan/vk_scene_submit.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 
@@ -930,6 +931,14 @@ public:
         readback_overlap_enabled = true;
     }
 
+    void EnableSceneSubmit() noexcept {
+        scene_submit_enabled = true;
+    }
+
+    [[nodiscard]] bool SceneSubmitEnabled() const noexcept {
+        return scene_submit_enabled;
+    }
+
     [[nodiscard]] bool CanOverlapAfterCurrentPass() const noexcept {
         return readback_overlap_enabled && is_rendering;
     }
@@ -942,13 +951,21 @@ public:
         if (readback_overlap_enabled) {
             readback_overlap.DrawRecorded();
         }
+        if (scene_submit_enabled) {
+            scene_submit.DrawRecorded();
+        }
     }
 
     void ReadbackOverlapBoundary(u32 guest_frame, bool scene_image) noexcept {
         if (readback_overlap_enabled) {
             readback_overlap.ReadbackBoundary(guest_frame, scene_image);
         }
+        if (scene_submit_enabled && scene_image) {
+            scene_submit.SceneReadback();
+        }
     }
+
+    void TrySubmitScenePass(const std::function<void()>& prepare_readback);
 
     void TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame, bool pass_boundary,
                                   bool scene_dispatch, bool readback_producer,
@@ -1050,6 +1067,8 @@ private:
     bool is_rendering = false;
     bool readback_overlap_enabled = false;
     ReadbackOverlap readback_overlap;
+    SceneSubmit scene_submit;
+    bool scene_submit_enabled = false;
     // bbport: threaded recording
     std::unique_ptr<RecordChunk> record_chunk;
     std::vector<std::unique_ptr<RecordChunk>> full_chunks;

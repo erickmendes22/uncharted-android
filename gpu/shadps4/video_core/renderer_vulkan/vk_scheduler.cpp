@@ -609,6 +609,31 @@ void Scheduler::Flush() {
     Flush(info);
 }
 
+void Scheduler::TrySubmitScenePass(const std::function<void()>& prepare_readback) {
+    if (!scene_submit.NeedsTimeCheck() || !scene_submit.CanTry(SceneSubmit::Clock::now())) {
+        return;
+    }
+    const u64 current_tick = CurrentTick();
+    u64 completed_tick = work_semaphore.KnownGpuTick();
+    if (!ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, true)) {
+        work_semaphore.Refresh();
+        completed_tick = work_semaphore.KnownGpuTick();
+        if (!ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, true)) {
+            BbStats::spider_overlap_backlog_skips.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    scene_submit.Split();
+    BbStats::WaitTimer timer{BbStats::spider_overlap_submit_ns};
+    prepare_readback();
+    Flush();
+    if (!ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, false)) {
+        BbStats::spider_overlap_queued_behind.fetch_add(1, std::memory_order_relaxed);
+    }
+    BbStats::spider_scene_pass_submits.fetch_add(1, std::memory_order_relaxed);
+    BbStats::spider_overlap_submits.fetch_add(1, std::memory_order_relaxed);
+}
+
 void Scheduler::TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame, bool pass_boundary,
                                          bool scene_dispatch, bool readback_producer,
                                          const std::function<bool()>& prepare_scene_readback) {
@@ -810,6 +835,9 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     }
     if (readback_overlap_enabled) {
         readback_overlap.Submitted();
+    }
+    if (scene_submit_enabled) {
+        scene_submit.Submitted();
     }
 
     EndRendering();

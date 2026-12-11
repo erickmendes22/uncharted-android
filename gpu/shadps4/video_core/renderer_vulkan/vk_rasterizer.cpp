@@ -316,6 +316,10 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         (!midframe_flush || std::strtoul(midframe_flush, nullptr, 10) == 0) &&
         (!deferred_submit || deferred_submit[0] != '1')) {
         scheduler.EnableReadbackOverlap();
+        const char* scene_submit = std::getenv("BB_SPIDER_SCENE_SUBMIT");
+        if (scene_submit && scene_submit[0] == '1') {
+            scheduler.EnableSceneSubmit();
+        }
     }
     // bbport: this thread joins the texture binding helper before it changes image state.
     runtime.SetImageAccessHook(&JoinBindHelper, this);
@@ -2922,6 +2926,12 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                                           scene_dispatch, readback_producer, [this] {
                                               return texture_cache.PrepareSpiderSceneReadback();
                                           });
+    }
+    if (scheduler.SceneSubmitEnabled() && DrawPipe::OnStageB() && dim_x != 0 && dim_y != 0 &&
+        dim_z != 0) {
+        // All resources for this dispatch are recorded and unbound before a submit rotates
+        // the command buffer. The next dispatch or draw will acquire resources on the new tick.
+        scheduler.TrySubmitScenePass([this] { texture_cache.PrepareSpiderSceneReadback(true); });
     }
     scheduler.KickRecording();
     SyncCheckpoint(scheduler);

@@ -192,7 +192,7 @@ static Vulkan::StagingBufferRef SpiderReadbackStaging(const std::shared_ptr<Buff
     };
 }
 
-bool TextureCache::PrepareSpiderSceneReadback() {
+bool TextureCache::PrepareSpiderSceneReadback(bool replace_stale) {
     if (spider_gameplay_frames < 4 || !SpiderFencedReadbackEnabled()) {
         return false;
     }
@@ -205,7 +205,7 @@ bool TextureCache::PrepareSpiderSceneReadback() {
         return false;
     }
     std::unique_lock lock{download_images_mutex};
-    if (download_images.size() != 1 || spider_early_readback.buffer) {
+    if (download_images.size() != 1) {
         return false;
     }
     auto& image = slot_images[*download_images.begin()];
@@ -213,6 +213,15 @@ bool TextureCache::PrepareSpiderSceneReadback() {
         True(image.flags & ImageFlagBits::Dirty) ||
         False(image.flags & ImageFlagBits::GpuModified)) {
         return false;
+    }
+    if (spider_early_readback.buffer) {
+        if (!replace_stale || runtime.ReadbackUnchanged(image)) {
+            return false;
+        }
+        // The original submission still holds its staging slot until its tick completes.
+        // This new pass can capture a later write without publishing stale pixels.
+        spider_early_readback = {};
+        runtime.ClearReadbackWatch();
     }
     if (auto buffer = AcquireSpiderReadbackBuffer()) {
         RecordImageDownload(runtime, image, SpiderReadbackStaging(buffer), 0, true);
