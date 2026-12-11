@@ -31,5 +31,15 @@ int main() {
     assert(removed > 0);
     candidate.Clear();
     assert(candidate.Empty());
+    candidate.InsertRange({2,0,4095},Access::Read);
+    for(unsigned i=0;i<16;++i) {
+        assert(!EldenWork::FlushBufferHistory(true,false,true,false,i));
+        // Image transition does not erase read history.
+        assert(candidate.FindRange({2,64,127},Access::Read));
+        assert(!candidate.FindRange({2,64,127},Access::Write));
+    }
+    assert(EldenWork::FlushBufferHistory(true,true,true,false,0));
+    candidate.Clear();
+    assert(candidate.Empty());
     std::printf("PASS: production tracker preserved all real overlaps; %u false overlaps removed in sparse test\n", removed);
 }

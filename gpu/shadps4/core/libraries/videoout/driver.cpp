@@ -680,6 +680,13 @@ void VideoOutDriver::Flip(const Request& req) {
             std::printf("Elden G-buffer stream budget: %.1f dirty candidates/frame rejected, %.1f KiB/frame (before GPU/alias checks)\n",
                 double(budget_n-prev_budget_n)/frames,double(budget_bytes-prev_budget_bytes)/frames/1024);
             prev_budget_n=budget_n;prev_budget_bytes=budget_bytes;
+            static u64 prev_stream_hits=0, prev_stream_bytes=0;
+            const u64 stream_hits=BbStats::scene_stream_reused.load(),
+                stream_bytes=BbStats::scene_stream_reused_bytes.load();
+            std::printf("Elden G-buffer exact stream reuse: %.1f bindings/frame, %.1f KiB/frame\n",
+                        double(stream_hits-prev_stream_hits)/frames,
+                        double(stream_bytes-prev_stream_bytes)/frames/1024);
+            prev_stream_hits=stream_hits;prev_stream_bytes=stream_bytes;
             std::printf("Elden sampled fault pages (1/8; collisions %llu):",
                 static_cast<unsigned long long>(BbStats::fault_samples_dropped.exchange(0)));
             for(auto [n,page]:top_faults) if(n)

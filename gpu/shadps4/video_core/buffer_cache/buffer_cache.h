@@ -14,6 +14,7 @@
 #include "common/interval_set.h"
 #include "common/types.h"
 #include "video_core/buffer_cache/buffer.h"
+#include "video_core/buffer_cache/elden_scene_stream.h"
 #include "video_core/buffer_cache/fault_manager.h"
 #include "video_core/buffer_cache/range_set.h"
 #include "video_core/buffer_cache/sparse_pool.h"
@@ -209,6 +210,7 @@ private:
     void ShadowGpuData(VAddr page, u64 length);
     u32 scene_stream_frame = ~u32{0};
     u32 scene_stream_bytes = 0;
+    SceneStreamCache scene_stream_cache;
 
     /// bbport: GPU data a guest write lands on, written by GPU work that has completed: read
     /// back on a second queue of the graphics family, which waits for nothing queued since
