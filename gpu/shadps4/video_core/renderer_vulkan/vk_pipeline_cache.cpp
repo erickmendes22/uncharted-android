@@ -18,6 +18,7 @@
 #include "core/emulator_settings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/elden_compute_format.h"
+#include "shader_recompiler/elden_spirv_diagnostics.h"
 #include "shader_recompiler/elden_fragment_rate.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/recompiler.h"
@@ -974,6 +975,9 @@ std::tuple<vk::ShaderModule, bool, bool> PipelineCache::CompileModule(
 
     if (!is_patched && !Shader::Backend::SPIRV::IsForcedShader(info.pgm_hash)) {
         RememberStartupWords(module, info.hw_stage, spv);
+        if(BbSettings::Get().elden_ring && info.hw_stage==HwStage::Fragment)
+            Shader::EldenDiagnostics::Report(u32(info.pgm_hash),spv,
+                Shader::AllowsEldenCoarseShading(info,runtime_info.hw.fs),false);
     }
     if (!Shader::Backend::SPIRV::IsForcedShader(info.pgm_hash)) {
         RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
