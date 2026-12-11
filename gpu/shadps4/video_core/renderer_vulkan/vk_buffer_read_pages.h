@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 
 #include "video_core/renderer_vulkan/vk_barrier_tracker.h"
@@ -17,9 +18,18 @@ public:
         if (range.range_end >> BlockShift != block) {
             return false;
         }
-        auto& entry = table[Index(range.resource, block)];
+        const unsigned index = Index(range.resource, block);
+        auto& entry = table[index];
         if (entry.epoch != epoch) {
-            entry = {range.resource, block, 0, epoch};
+            auto& bucket = read_buckets[ResourceIndex(range.resource)];
+            if (bucket.epoch != epoch) {
+                bucket = {epoch, NoEntry, block, block};
+            } else {
+                bucket.first_block = std::min(bucket.first_block, block);
+                bucket.last_block = std::max(bucket.last_block, block);
+            }
+            entry = {range.resource, block, 0, epoch, bucket.head};
+            bucket.head = static_cast<u16>(index);
         } else if (entry.resource != range.resource || entry.block != block) {
             return false;
         }
@@ -42,8 +52,14 @@ public:
             }
             return false;
         }
-        // Bound the cost of wide write queries independently of their size.
-        for (const auto& entry : table) {
+        // Wide buffers often cover several MiB. Walk only live entries for
+        // this resource's bucket, with a bounds check before visiting any.
+        const auto& bucket = read_buckets[ResourceIndex(range.resource)];
+        if (bucket.epoch != epoch || last < bucket.first_block || first > bucket.last_block) {
+            return false;
+        }
+        for (u16 index = bucket.head; index != NoEntry; index = table[index].next) {
+            const auto& entry = table[index];
             if (Matches(entry, range, first, last)) {
                 return true;
             }
@@ -54,6 +70,7 @@ public:
     void Clear() noexcept {
         if (++epoch == 0) {
             table = {};
+            read_buckets = {};
             epoch = 1;
         }
     }
@@ -62,13 +79,27 @@ private:
     static constexpr unsigned PageShift = 12;
     static constexpr unsigned BlockShift = PageShift + 6;
     static constexpr unsigned TableSize = 256;
+    static constexpr unsigned ResourceBuckets = 64;
+    static constexpr u16 NoEntry = TableSize;
 
     struct Entry {
         u64 resource = 0;
         u64 block = 0;
         u64 pages = 0;
         u32 epoch = 0;
+        u16 next = NoEntry;
     };
+
+    struct Bucket {
+        u32 epoch = 0;
+        u16 head = NoEntry;
+        u64 first_block = 0;
+        u64 last_block = 0;
+    };
+
+    static unsigned ResourceIndex(u64 resource) noexcept {
+        return ((resource ^ (resource >> 15)) * 0x9E3779B97F4A7C15ull) >> 58;
+    }
 
     static unsigned Index(u64 resource, u64 block) noexcept {
         const u64 hash = (resource ^ (resource >> 9) ^ (block * 0x9E3779B97F4A7C15ull)) *
@@ -93,6 +124,7 @@ private:
     }
 
     std::array<Entry, TableSize> table{};
+    std::array<Bucket, ResourceBuckets> read_buckets{};
     u32 epoch = 1;
 };
 

@@ -97,6 +97,8 @@ inline std::atomic<std::uint64_t> spider_alias_pages_skipped{0}, spider_shadow_p
 inline std::atomic<std::uint64_t> spider_fenced_linear_readbacks{0},
     spider_guest_fence_wait_ns{0};
 inline std::atomic<std::uint64_t> spider_readback_tick_wait_ns{0}, spider_readback_publish_ns{0};
+inline std::atomic<std::uint64_t> spider_readback_staged{0}, spider_readback_stage_used{0};
+inline std::atomic<std::uint64_t> spider_cp_contended_yields{0}, spider_cp_event_parks{0};
 inline std::atomic<std::uint64_t> spider_texture_sets_retained{0};
 inline std::array<std::atomic<std::uint64_t>, 2> spider_texture_bind_cpu_ns{};
 inline std::array<std::atomic<std::uint64_t>, 2> spider_texture_bind_samples{};

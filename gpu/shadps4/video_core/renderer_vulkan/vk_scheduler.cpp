@@ -373,14 +373,15 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
     KickRecording(true);
 }
 
-void Scheduler::SubmitGuestReadback(Common::UniqueFunction<void>&& publish) {
+void Scheduler::SubmitGuestReadback(Common::UniqueFunction<void>&& publish, u64 submitted_tick) {
     if (!guest_fence_ops.thread.joinable()) {
         guest_fence_ops.thread = std::jthread([this](std::stop_token stop) {
             PriorityPendingOpsThread(stop, guest_fence_ops, "bb:Readback");
         });
     }
-    const u64 tick = CurrentTick();
-    // Flush reaches the recorder and prior host copies before enqueuing this publication.
+    const u64 tick = submitted_tick ? std::max(submitted_tick, guest_readback_tick) : CurrentTick();
+    // Keep the fence's present submission boundary. A staged publication only waits on
+    // its earlier transfer, after the recorder and memory copies have reached this point.
     Flush();
     QueuePriorityOperation(guest_fence_ops, tick,
                            [this, tick, publish = std::move(publish)]() mutable {
@@ -608,7 +609,8 @@ void Scheduler::Flush() {
 }
 
 void Scheduler::TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame, bool pass_boundary,
-                                         bool scene_dispatch) {
+                                         bool scene_dispatch,
+                                         const std::function<void()>& prepare_scene_readback) {
     const bool learned_scene = scene_dispatch && readback_overlap.CanSubmitScene(guest_frame);
     if (!learned_scene && !(pass_boundary && readback_overlap.CanSubmit(compute_shader, guest_frame))) {
         return;
@@ -623,8 +625,11 @@ void Scheduler::TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame, bo
             return;
         }
     }
-    // The dispatch already closed the render pass. Keep the readback copy and guest publication
-    // at their usual synchronous boundary while the GPU starts this recorded prefix.
+    // The dispatch already closed the render pass. A proven compatible scene image
+    // can travel with this prefix; its guest memory still belongs to the fence.
+    if (learned_scene) {
+        prepare_scene_readback();
+    }
     readback_overlap.Split(guest_frame);
     BbStats::WaitTimer timer{BbStats::spider_overlap_submit_ns};
     Flush();

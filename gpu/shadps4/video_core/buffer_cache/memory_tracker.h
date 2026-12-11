@@ -131,8 +131,11 @@ public:
                                    return;
                                }
                                manager->lock.lock();
-                               manager->template ForEachModifiedRange<Type::CPU, true>(
-                                   manager->GetCpuAddr() + offset, size, func);
+                               if (!is_written ||
+                                   !manager->AlreadySynchronizedForWrite(offset, size)) {
+                                   manager->template ForEachModifiedRange<Type::CPU, true>(
+                                       manager->GetCpuAddr() + offset, size, func);
+                               }
                                if (!is_written) {
                                    manager->lock.unlock();
                                }

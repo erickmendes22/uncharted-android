@@ -739,6 +739,14 @@ void FrameSubmitted() {
             report("GPU command", s.gpu_probe);
             report("draw", s.draw_probe);
             std::printf("\n");
+            const auto contended = BbStats::spider_cp_contended_yields.exchange(
+                0, std::memory_order_relaxed);
+            const auto parks = BbStats::spider_cp_event_parks.exchange(0, std::memory_order_relaxed);
+            if (contended || parks) {
+                std::printf("Spider-Man GPU command backoff: %llu contended yields, "
+                            "%llu event waits\n", static_cast<unsigned long long>(contended),
+                            static_cast<unsigned long long>(parks));
+            }
             s.next_cpu_report = now + 5000000000ull;
         }
     }

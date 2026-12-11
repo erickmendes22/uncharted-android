@@ -2901,7 +2901,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     if ((overlap_boundary || scene_dispatch) && DrawPipe::OnStageB() &&
         dim_x != 0 && dim_y != 0 && dim_z != 0) {
         const u32 guest_frame = VideoCore::g_guest_frames.load(std::memory_order_relaxed);
-        scheduler.TryOverlapBeforeReadback(cs.pgm_hash, guest_frame, overlap_boundary, scene_dispatch);
+        scheduler.TryOverlapBeforeReadback(cs.pgm_hash, guest_frame, overlap_boundary,
+                                          scene_dispatch,
+                                          [this] { texture_cache.PrepareSpiderSceneReadback(); });
     }
     scheduler.KickRecording();
     SyncCheckpoint(scheduler);

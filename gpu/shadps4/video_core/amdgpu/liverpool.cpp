@@ -12,6 +12,10 @@
 #endif
 #include <time.h>
 #include "bbport_copy.h"
+#ifdef __ANDROID__
+#include "bbport_cp_wait.h"
+#include "bbport_settings.h"
+#endif
 #include "bbport_toggles.h"
 #include <cstdio>
 #include <boost/preprocessor/stringize.hpp>
@@ -170,13 +174,29 @@ struct WaitTimer {
 // thread_local (a call to the dynamic TLS resolver per packet: libbbgpu is loaded with dlopen);
 // only the command processor thread decodes, plain loads and stores suffice.
 static std::atomic<u64> g_cp_packets{0};
+namespace {
+u64 g_fence_issued = 0; // GPU command thread only
+std::atomic<u64> g_fence_written{0};
+}
+
+#ifdef __ANDROID__
+static BbCp::Progress cp_progress;
+static BbCp::Backoff cp_backoff;
+static bool CpEventWaitEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("BB_SPIDERMAN_CP_EVENT_WAIT");
+        return BbSettings::Get().spider_man && (!value || value[0] != '0');
+    }();
+    return enabled;
+}
+#endif
 
 // bbport: a round over all queues that decoded no packet and finished no submission is a poll
 // of waits (WaitRegMem on a label the guest CPU writes, CE/DE counters). Spinning on it keeps a
 // big core at full load: on a phone that is heat, and the SoC limits clocks for the guest
 // threads. Spin a little for quick handoffs, then yield the core, then sleep briefly.
 // BB_CP_BACKOFF=0 restores the plain spin.
-static void CpIdleBackoff(u32 idle_rounds) {
+static void CpIdleBackoff(u32 idle_rounds, [[maybe_unused]] u32 observed_progress) {
     static const bool enabled{[] {
         const char* env = std::getenv("BB_CP_BACKOFF");
         return !(env && env[0] == '0');
@@ -184,6 +204,31 @@ static void CpIdleBackoff(u32 idle_rounds) {
     if (!enabled || idle_rounds <= 32) {
         return;
     }
+#ifdef __ANDROID__
+    if (CpEventWaitEnabled()) {
+        // Avoid yielding hundreds of runnable slices while the same label is
+        // pending. Guest stores without a notification still get a timed retry.
+        const bool fenced = g_fence_written.load(std::memory_order_acquire) < g_fence_issued;
+        const auto result =
+            cp_backoff.AfterPoll(cp_progress, observed_progress, idle_rounds, fenced);
+        if (result == BbCp::Backoff::Result::Yielded ||
+            result == BbCp::Backoff::Result::ContendedYield) {
+            ++g_backoff_yields;
+            if (result == BbCp::Backoff::Result::ContendedYield) {
+                BbStats::spider_cp_contended_yields.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else {
+            ++g_backoff_sleeps;
+            if (result == BbCp::Backoff::Result::Parked) {
+                BbStats::spider_cp_event_parks.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        if (result == BbCp::Backoff::Result::Unavailable) {
+            std::this_thread::sleep_for(std::chrono::microseconds{50});
+        }
+        return;
+    }
+#endif
     if (idle_rounds <= 256) {
         ++g_backoff_yields;
         std::this_thread::yield();
@@ -397,6 +442,13 @@ void Liverpool::Process(std::stop_token stoken) {
         u32 submits_since_flush = 0;
         u32 idle_rounds = 0;
         u64 round_packets = g_cp_packets.load(std::memory_order_relaxed);
+        u32 observed_progress = 0;
+#ifdef __ANDROID__
+        const bool event_wait = CpEventWaitEnabled();
+        if (event_wait) {
+            observed_progress = cp_progress.Observe();
+        }
+#endif
         bool round_retired = false;
 
         while (num_submits || num_commands) {
@@ -406,11 +458,16 @@ void Liverpool::Process(std::stop_token stoken) {
             if (curr_qid == 0) {
                 if (g_cp_packets.load(std::memory_order_relaxed) == round_packets &&
                     !round_retired) {
-                    CpIdleBackoff(++idle_rounds);
+                    CpIdleBackoff(++idle_rounds, observed_progress);
                 } else {
                     idle_rounds = 0;
                 }
                 round_packets = g_cp_packets.load(std::memory_order_relaxed);
+#ifdef __ANDROID__
+                if (event_wait) {
+                    observed_progress = cp_progress.Observe();
+                }
+#endif
                 round_retired = false;
             }
 
@@ -581,8 +638,6 @@ namespace {
 // draw recording thread had run its packet, while the write itself still waited on the Vulkan
 // recording thread: a graphics WaitRegMem on it drained the draw pipe and then spun (U1: ~50
 // a second, ~15% of the command thread). BB_FENCE_SEQ=0: as before.
-u64 g_fence_issued = 0; // GPU command thread only
-std::atomic<u64> g_fence_written{0};
 
 bool FenceSeqEnabled() {
     static const bool enabled = [] {
@@ -604,6 +659,11 @@ void FenceWritten(u64 seq) {
     while (current < seq && !g_fence_written.compare_exchange_weak(
                                 current, seq, std::memory_order_release, std::memory_order_relaxed)) {
     }
+#ifdef __ANDROID__
+    if (CpEventWaitEnabled()) {
+        cp_progress.Publish();
+    }
+#endif
 }
 
 struct EopTask {
@@ -2457,6 +2517,11 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
     ++num_submits;
     work_retired = false;
     submit_cv.notify_one();
+#ifdef __ANDROID__
+    if (CpEventWaitEnabled()) {
+        cp_progress.Publish();
+    }
+#endif
 }
 
 void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
@@ -2478,6 +2543,11 @@ void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
     ++num_submits;
     work_retired = false;
     submit_cv.notify_one();
+#ifdef __ANDROID__
+    if (CpEventWaitEnabled()) {
+        cp_progress.Publish();
+    }
+#endif
 }
 
 } // namespace AmdGpu

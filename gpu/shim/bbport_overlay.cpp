@@ -869,6 +869,8 @@ void NotePresentedFrame(bool original, bool generated) {
             u64 guest_fence_wait_ns = 0;
             u64 readback_tick_wait_ns = 0;
             u64 readback_publish_ns = 0;
+            u64 readback_staged = 0;
+            u64 readback_stage_used = 0;
             std::array<u64, 2> texture_bind_cpu_ns{};
             std::array<u64, 2> texture_bind_samples{};
             std::array<u64, BbStats::DrawCpuPhaseCount> draw_phase_cpu_ns{};
@@ -945,6 +947,9 @@ void NotePresentedFrame(bool original, bool generated) {
                 BbStats::spider_readback_tick_wait_ns.load(std::memory_order_relaxed);
             current.readback_publish_ns =
                 BbStats::spider_readback_publish_ns.load(std::memory_order_relaxed);
+            current.readback_staged = BbStats::spider_readback_staged.load(std::memory_order_relaxed);
+            current.readback_stage_used =
+                BbStats::spider_readback_stage_used.load(std::memory_order_relaxed);
             for (size_t kind = 0; kind < current.texture_bind_samples.size(); ++kind) {
                 current.texture_bind_cpu_ns[kind] =
                     BbStats::spider_texture_bind_cpu_ns[kind].load(std::memory_order_relaxed);
@@ -1055,7 +1060,8 @@ void NotePresentedFrame(bool original, bool generated) {
                     current.guest_fence_wait_ns != previous.guest_fence_wait_ns) {
                     std::printf("Spider-Man linear readback: %.2f batches/frame published by "
                                 "the guest fence worker, later guest fence waits %.2f ms/frame; "
-                                "worker timeline wait %.2f ms/frame, publish %.2f ms/frame\n",
+                                "worker timeline wait %.2f ms/frame, publish %.2f ms/frame; "
+                                "early copies %llu, used %llu\n",
                                 double(current.fenced_readbacks - previous.fenced_readbacks) /
                                     frames,
                                 (current.guest_fence_wait_ns - previous.guest_fence_wait_ns) *
@@ -1063,7 +1069,11 @@ void NotePresentedFrame(bool original, bool generated) {
                                 (current.readback_tick_wait_ns - previous.readback_tick_wait_ns) *
                                     ns_to_ms_per_frame,
                                 (current.readback_publish_ns - previous.readback_publish_ns) *
-                                    ns_to_ms_per_frame);
+                                    ns_to_ms_per_frame,
+                                static_cast<unsigned long long>(current.readback_staged -
+                                                                previous.readback_staged),
+                                static_cast<unsigned long long>(current.readback_stage_used -
+                                                                previous.readback_stage_used));
                 }
                 const auto bind_samples = [&](size_t kind) {
                     return current.texture_bind_samples[kind] - previous.texture_bind_samples[kind];
