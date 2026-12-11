@@ -112,7 +112,6 @@ inline std::array<std::atomic<std::uint64_t>, DrawCpuPhaseCount> spider_draw_cpu
 inline std::atomic<std::uint64_t> spider_draw_cpu_samples{0};
 inline std::atomic<std::uint64_t> spider_overlap_submits{0}, spider_overlap_submit_ns{0};
 inline std::atomic<std::uint64_t> spider_scene_pass_submits{0};
-inline std::atomic<bool> spider_heavy_scene{false};
 inline std::atomic<std::uint64_t> spider_overlap_backlog_skips{0}, spider_overlap_queued_behind{0};
 inline std::atomic<std::uint64_t> image_upload_bytes_saved{0}, linear_readback_wait_ns{0},
     game_flips_requested{0}, game_flips_submitted{0}, game_submit_wait_ns{0},

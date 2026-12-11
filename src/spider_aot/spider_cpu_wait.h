@@ -14,6 +14,7 @@ namespace SpiderCpuWait {
 constexpr std::uint64_t SpinNs = 24'000;
 constexpr std::uint64_t ResetGapNs = 250'000;
 constexpr long PollNs = 50'000;
+constexpr long OcclusionRetryNs = 250'000;
 
 inline std::uint64_t MonotonicNs() {
     timespec now{};
@@ -71,9 +72,9 @@ public:
         return __atomic_load_n(&sequence, __ATOMIC_ACQUIRE);
     }
 
-    int ParkAfter(std::uintptr_t key, std::uint32_t observed) {
+    int ParkAfter(std::uintptr_t key, std::uint32_t observed, long timeout_ns = PollNs) {
         waiting.store(key, std::memory_order_seq_cst);
-        const int result = Park(&sequence, observed);
+        const int result = Park(&sequence, observed, timeout_ns);
         waiting.store(0, std::memory_order_release);
         return result;
     }

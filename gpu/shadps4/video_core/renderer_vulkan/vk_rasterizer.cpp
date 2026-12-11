@@ -641,6 +641,7 @@ struct DrawPacket {
     std::array<AmdGpu::CbDbExtent, AmdGpu::NUM_COLOR_BUFFERS> cb_extent;
     AmdGpu::CbDbExtent db_extent;
     u64 ring_end; ///< constant ring position after this packet's copies
+    u64 mapping_epoch;
 };
 struct PacketStage {
     const Shader::Info* info;
@@ -648,7 +649,7 @@ struct PacketStage {
     u32 ud_size;
     u32 flat_size;
     u32 num_ring;
-    u32 pad;
+    u32 num_buffer_sizes;
 };
 constexpr u32 AlignPacket(u32 size) {
     return (size + 7) & ~7u;
@@ -734,50 +735,14 @@ bool Rasterizer::IsGpuSideThreadId(u32 tid) const {
 }
 
 void Rasterizer::NotePendingGpuWrite(VAddr address, u64 size) {
-    if (!draw_pipe || !size) {
-        return;
+    if (draw_pipe) {
+        pending_writes.Add(address, size, draw_pipe->Head());
     }
-    // Draws write the same buffers over and over: an entry for the range only moves on.
-    const u64 position = draw_pipe->Head();
-    const VAddr end = address + size;
-    for (auto& write : pending_writes) {
-        if (address <= write.end && write.begin <= end) {
-            write.begin = std::min(write.begin, address);
-            write.end = std::max(write.end, end);
-            write.position = position;
-            pending_min = std::min(pending_min, address);
-            pending_max = std::max(pending_max, end);
-            return;
-        }
-    }
-    pending_writes.push_back({address, end, position});
-    pending_min = std::min(pending_min, address);
-    pending_max = std::max(pending_max, end);
 }
 
 bool Rasterizer::PendingWriteOverlaps(VAddr address, u64 size) {
-    if (pending_writes.empty() || address >= pending_max || address + size <= pending_min) {
-        return false;
-    }
-    // Now and then drop entries whose writes the recording thread has done: the bounds shrink.
-    if ((++pending_checks & 63) == 0) {
-        std::erase_if(pending_writes, [&](const PendingWrite& write) {
-            return draw_pipe->Reached(write.position);
-        });
-        pending_min = ~VAddr{0};
-        pending_max = 0;
-        for (const auto& write : pending_writes) {
-            pending_min = std::min(pending_min, write.begin);
-            pending_max = std::max(pending_max, write.end);
-        }
-    }
-    const VAddr end = address + size;
-    for (const auto& write : pending_writes) {
-        if (address < write.end && write.begin < end && !draw_pipe->Reached(write.position)) {
-            return true;
-        }
-    }
-    return false;
+    return pending_writes.Overlaps(address, size,
+                                   [this](u64 position) { return draw_pipe->Reached(position); });
 }
 
 // g2-arm64: bytes stage A copies per packet (BB_FRAME_STATS; stage A only).
@@ -944,7 +909,8 @@ float Rasterizer::DofBlurScale(const Shader::Info& stage) const {
 }
 
 void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
-                           boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out) {
+                           boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out,
+                           std::span<u32> mapped_sizes) {
     const PreparedStage* prepared_stage = nullptr;
     if (prepared && !BbToggle::Disabled(BbToggle::PreparedResources)) {
         for (u32 i = 0; i < prepared->num_stages; ++i) {
@@ -1021,6 +987,9 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
     };
     for (u32 index = 0; index < stage.buffers.size(); ++index) {
         const auto& desc = stage.buffers[index];
+        if (!mapped_sizes.empty()) {
+            mapped_sizes[index] = 0;
+        }
         if (desc.IsSpecial()) {
             if (desc.buffer_type == Shader::BufferType::Flatbuf &&
                 !stage.flattened_ud_buf.empty()) {
@@ -1036,6 +1005,9 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             continue;
         }
         const u64 size = memory->ClampRangeSize(address, vsharp.GetSize());
+        if (!mapped_sizes.empty()) {
+            mapped_sizes[index] = static_cast<u32>(size);
+        }
         if (desc.is_written) {
             NotePendingGpuWrite(address, size);
             continue;
@@ -1107,6 +1079,14 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     thread_local std::array<boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>,
                             Shader::MaxStageTypes>
         rings;
+    std::array<std::array<u32, Shader::NUM_BUFFERS>, Shader::MaxStageTypes> buffer_sizes;
+    std::array<u32, Shader::MaxStageTypes> buffer_size_counts{};
+    const bool collect_ring = constant_ring && !BbToggle::Disabled(BbToggle::ConstantRing);
+    static const bool retain_buffer_sizes = [] {
+        const char* value = std::getenv("BB_SPIDER_REUSE_BUFFER_RANGES");
+        return BbSettings::Get().spider_man && (!value || value[0] == '1');
+    }();
+    const u64 mapping_epoch = retain_buffer_sizes && collect_ring ? memory->MappingEpoch() : 1;
     u32 num_stages = 0;
     u32 size = sizeof(DrawPacket) + AlignPacket(num_blocks * sizeof(u16)) +
                num_blocks * AmdGpu::RegDirty::BlockWords * sizeof(u32);
@@ -1121,8 +1101,14 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         if (stage) {
             auto& ring = rings[num_stages];
             ring.clear();
-            if (constant_ring && !BbToggle::Disabled(BbToggle::ConstantRing)) {
-                CollectRingBindings(*stage, used_prepared, ring);
+            if (collect_ring) {
+                const auto count = stage->buffers.size();
+                auto sizes = (mapping_epoch & 1) == 0 && count <= Shader::NUM_BUFFERS
+                                 ? std::span{buffer_sizes[num_stages]}.first(count)
+                                 : std::span<u32>{};
+                CollectRingBindings(*stage, used_prepared, ring, sizes);
+                buffer_size_counts[num_stages] = static_cast<u32>(sizes.size());
+                size += AlignPacket(static_cast<u32>(sizes.size_bytes()));
             }
             ++num_stages;
             size += sizeof(PacketStage) +
@@ -1161,6 +1147,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     packet.cb_extent = liverpool->last_cb_extent;
     packet.db_extent = liverpool->last_db_extent;
     packet.ring_end = constant_ring ? constant_ring->Position() : 0;
+    packet.mapping_epoch = mapping_epoch;
     out += sizeof(DrawPacket);
     std::memcpy(out, blocks.data(), num_blocks * sizeof(u16));
     out += AlignPacket(num_blocks * sizeof(u16));
@@ -1175,17 +1162,24 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         if (!stage) {
             continue;
         }
-        const auto& ring = rings[stage_index++];
+        const auto& ring = rings[stage_index];
+        const u32 num_buffer_sizes = buffer_size_counts[stage_index];
         auto& header = *reinterpret_cast<PacketStage*>(out);
         header = {stage,
                   stage->pgm_base,
                   static_cast<u32>(stage->user_data.size()),
                   static_cast<u32>(stage->flattened_ud_buf.size()),
                   static_cast<u32>(ring.size()),
-                  0};
+                  num_buffer_sizes};
         out += sizeof(PacketStage);
         std::memcpy(out, ring.data(), ring.size() * sizeof(RingBinding));
         out += ring.size() * sizeof(RingBinding);
+        if (num_buffer_sizes != 0) {
+            const u32 bytes = num_buffer_sizes * sizeof(u32);
+            std::memcpy(out, buffer_sizes[stage_index].data(), bytes);
+            out += AlignPacket(bytes);
+        }
+        ++stage_index;
         std::memcpy(out, stage->user_data.data(), stage->user_data.size_bytes());
         std::memcpy(out + stage->user_data.size_bytes(), stage->flattened_ud_buf.data(),
                     stage->flattened_ud_buf.size() * sizeof(u32));
@@ -1398,12 +1392,18 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
     }
     ASSERT(packet.num_stages <= Shader::Info::MaxUdSnapshots);
     Shader::Info::ud_snapshot_thread.SetCurrent();
+    self.ring_mapping_epoch = packet.mapping_epoch;
     for (u32 i = 0; i < packet.num_stages; ++i) {
         const auto& stage = *reinterpret_cast<const PacketStage*>(in);
         in += sizeof(PacketStage);
-        self.ring_stages[i] = {stage.info, reinterpret_cast<const RingBinding*>(in),
-                               stage.num_ring};
+        auto& ring = self.ring_stages[i];
+        ring = {stage.info, reinterpret_cast<const RingBinding*>(in), nullptr, stage.num_ring};
         in += stage.num_ring * sizeof(RingBinding);
+        if (stage.num_buffer_sizes != 0) {
+            ASSERT(stage.num_buffer_sizes == stage.info->buffers.size());
+            ring.buffer_sizes = reinterpret_cast<const u32*>(in);
+            in += AlignPacket(stage.num_buffer_sizes * sizeof(u32));
+        }
         const auto* words = reinterpret_cast<const u32*>(in);
         Shader::Info::ud_snapshots[i] = {stage.info, words, stage.ud_size, words + stage.ud_size,
                                          stage.flat_size, stage.pgm_base};
@@ -1815,7 +1815,14 @@ struct SpiderDrawCpuSample {
 
     ~SpiderDrawCpuSample() {
         Mark(phase);
-        if (!last) {
+        const u64 thread_end = ReadClock(ClockKind::ThreadCpu);
+        if (!last || !thread_begin || thread_end < thread_begin) {
+            return;
+        }
+        // Time the phases with the cheap monotonic clock. The two thread-clock
+        // reads bracket the whole sample and reject draws that were descheduled.
+        constexpr u64 descheduled_tolerance_ns = 2'000;
+        if (last - wall_begin > thread_end - thread_begin + descheduled_tolerance_ns) {
             return;
         }
         for (size_t i = 0; i < elapsed.size(); ++i) {
@@ -1828,7 +1835,7 @@ struct SpiderDrawCpuSample {
         if (!last) {
             return;
         }
-        const u64 now = ThreadCpuNs();
+        const u64 now = ReadClock(ClockKind::Monotonic);
         if (now < last) {
             last = 0;
             return;
@@ -1839,17 +1846,24 @@ struct SpiderDrawCpuSample {
     }
 
 private:
-    static u64 ThreadCpuNs() {
+    enum class ClockKind { ThreadCpu, Monotonic };
+
+    static u64 ReadClock(ClockKind kind) {
 #ifdef __ANDROID__
         timespec time{};
-        if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time) == 0) {
+        const auto clock = kind == ClockKind::ThreadCpu ? CLOCK_THREAD_CPUTIME_ID : CLOCK_MONOTONIC;
+        if (clock_gettime(clock, &time) == 0) {
             return u64(time.tv_sec) * 1'000'000'000 + u64(time.tv_nsec);
         }
+#else
+        (void)kind;
 #endif
         return 0;
     }
 
-    u64 last = ThreadCpuNs();
+    u64 thread_begin = ReadClock(ClockKind::ThreadCpu);
+    u64 wall_begin = ReadClock(ClockKind::Monotonic);
+    u64 last = wall_begin;
     PhaseId phase = PhaseId::Other;
     std::array<u64, BbStats::DrawCpuPhaseCount> elapsed{};
 };
@@ -3773,10 +3787,12 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
         }
     }
     // CollectRingBindings writes one entry per resource, in increasing resource order.
-    auto ring_bindings = FindRingBindings(stage);
-    const auto* mapped_sizes = prepared && prepared->mapped_buffer_sizes &&
-                                       prepared->buffer_mapping_epoch == memory->MappingEpoch()
-                                   ? prepared->mapped_buffer_sizes : nullptr;
+    const auto* ring = FindRingStage(stage);
+    auto ring_bindings = ring ? std::span<const RingBinding>{ring->bindings, ring->count}
+                              : std::span<const RingBinding>{};
+    const auto* mapped_sizes = ring && ring->buffer_sizes &&
+                                       ring_mapping_epoch == memory->MappingEpoch()
+                                   ? ring->buffer_sizes : nullptr;
     for (u32 buffer_index = 0; buffer_index < stage.buffers.size(); ++buffer_index) {
         const auto& desc = stage.buffers[buffer_index];
         if (!ring_bindings.empty() && ring_bindings.front().index == buffer_index) {

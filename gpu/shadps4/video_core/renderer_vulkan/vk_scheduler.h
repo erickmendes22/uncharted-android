@@ -962,7 +962,6 @@ public:
         }
         if (scene_submit_enabled && scene_image) {
             scene_submit.SceneReadback();
-            BbStats::spider_heavy_scene.store(scene_submit.Heavy(), std::memory_order_relaxed);
         }
     }
 

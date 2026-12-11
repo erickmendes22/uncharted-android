@@ -14,6 +14,7 @@
 #include "video_core/renderer_vulkan/vk_object_motion.h"
 #include "video_core/renderer_vulkan/vk_draw_pipe.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
+#include "video_core/renderer_vulkan/vk_pending_gpu_writes.h"
 #include "video_core/renderer_vulkan/vk_temporal_upscaler.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -269,7 +270,8 @@ private:
     /// g2-arm64: the factor for the profile of the depth of field blur dispatched now, 0 for none.
     float DofBlurScale(const Shader::Info& stage) const;
     void CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
-                             boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out);
+                             boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out,
+                             std::span<u32> mapped_sizes);
     void PrintPipeStats();
     /// The registers of the draw being recorded: stage B's copy there, else Liverpool's.
     const AmdGpu::Regs& Regs() const;
@@ -536,14 +538,7 @@ private:
         u64 offset; ///< in the ring
         VAddr address;
     };
-    struct PendingWrite {
-        VAddr begin;
-        VAddr end;
-        u64 position;
-    };
-    std::vector<PendingWrite> pending_writes;
-    VAddr pending_min = ~VAddr{0}, pending_max = 0; ///< bounds of pending_writes
-    u32 pending_checks = 0;
+    PendingGpuWrites pending_writes;
     u64 proxy_samples = 0; ///< texture bindings that read a scene proxy (statistics)
     float sampler_lod_bias = 0.0f; ///< bbport: extra bias of this draw's samplers
     bool scene_debug_frame = false; ///< BB_SCENE_DEBUG: this frame's passes are printed
@@ -552,17 +547,19 @@ private:
     struct RingStage {
         const Shader::Info* info;
         const RingBinding* bindings;
+        const u32* buffer_sizes;
         u32 count;
     };
     std::array<RingStage, Shader::MaxStageTypes> ring_stages{};
     u32 num_ring_stages = 0;
-    std::span<const RingBinding> FindRingBindings(const Shader::Info& stage) const {
+    u64 ring_mapping_epoch = 1;
+    const RingStage* FindRingStage(const Shader::Info& stage) const {
         for (u32 i = 0; i < num_ring_stages; ++i) {
             if (ring_stages[i].info == &stage) {
-                return {ring_stages[i].bindings, ring_stages[i].count};
+                return &ring_stages[i];
             }
         }
-        return {};
+        return nullptr;
     }
     std::unique_ptr<ConstantRing> constant_ring;
     /// Before draw_pipe: its destructor drains, which records a held batch.
