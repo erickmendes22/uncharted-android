@@ -10,6 +10,8 @@
 #include "video_core/cache_storage.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+#include "shader_recompiler/elden_spirv_diagnostics.h"
+#include "bbport_settings.h"
 #include "video_core/renderer_vulkan/vk_pipeline_preload.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
@@ -305,6 +307,10 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
             module = CompileSPV(spv, instance.GetDevice());
         }
     }
+    // Report the actual cached module, not zero-initialized effects metadata.
+    if(BbSettings::Get().elden_ring && it_pgm.value()->info.hw_stage==Shader::HwStage::Fragment)
+        Shader::EldenDiagnostics::Report(u32(it_pgm.value()->info.pgm_hash),spv,
+                                         spec.elden_coarse_fragment,true);
     // On a cache hit the temporary Program is destroyed at the end of this function.
     spec.info = &it_pgm.value()->info;
     it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx);

@@ -70,7 +70,8 @@ int main(){
     // invalidations, with independent synthetic address/registration patterns.
     ImageEpochs sets;
     constexpr std::uint64_t pool=0x1000000000ull;
-    constexpr unsigned set_count=1200,image_count=6000,frames_count=200;
+    constexpr unsigned lookups_per_frame=1200,sets_per_group=88,set_count=sets_per_group*4,
+                       image_count=6000,frames_count=200;
     struct Set {std::array<unsigned,4> ids{};std::uint64_t global{},regional{};};
     std::vector<Set> entries(set_count);
     std::vector<std::uint64_t> changed(image_count,0);
@@ -78,13 +79,13 @@ int main(){
     for(auto& entry:entries)for(auto& id:entry.ids)id=rng()%image_count;
     const auto start=std::chrono::steady_clock::now();
     for(unsigned frame=0;frame<frames_count;++frame) {
-        for(unsigned i=0;i<set_count;++i) {
+        for(unsigned i=0;i<lookups_per_frame;++i) {
             if(i%300==0) {
                 const auto id=rng()%image_count;
                 sets.Change(pool+std::uint64_t(id)*0x100000,0x40000,++epoch);
                 changed[id]=epoch;
             }
-            auto& entry=entries[i];
+            auto& entry=entries[(i/300)*sets_per_group+(i%300)%sets_per_group];
             const bool old=entry.global==epoch;
             if(!old)++global_miss;
             entry.global=epoch;

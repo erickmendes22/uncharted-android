@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <initializer_list>
 #include "shader_recompiler/elden_startup_spirv.h"
+#include "shader_recompiler/elden_spirv_diagnostics.h"
 
 using Words = std::vector<std::uint32_t>;
 static Words Module(std::uint32_t sampled = 2, std::uint32_t format = 1) {
@@ -51,5 +52,16 @@ int main() {
     const auto copy = truncated;
     assert(!TrimImageCapabilities(truncated));
     assert(truncated == copy);
+    // These are structural parser fixtures, not executable Vulkan modules.
+    const Words ps{0x07230203,0x10600,0,10,0,
+        (2u<<16)|17,35,(3u<<16)|71,1,17,(4u<<16)|71,2,11,18,
+        (5u<<16)|72,3,0,11,20,(1u<<16)|252,(1u<<16)|4416,(1u<<16)|5380};
+    const auto diag=Shader::EldenDiagnostics::InspectFragment(ps);
+    assert(diag.valid && diag.sample_rate && diag.kills==2 && diag.demotes==1 &&
+           diag.sample_decorations==1 && diag.sample_builtins==2);
+    auto bad=ps;bad.push_back(0);
+    assert(!Shader::EldenDiagnostics::InspectFragment(bad).valid);
+    assert(!Shader::EldenDiagnostics::InspectFragment(Words{}).valid);
+    std::puts("PASS: bounded hot fragment diagnostics detect actual kill, demote and sample semantics from cached SPIR-V");
     std::puts("PASS: startup R16 and RGBA32F image capability trimming retains required extended formats and rejects unknown formats");
 }
