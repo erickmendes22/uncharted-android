@@ -18,13 +18,16 @@ static void Check(VkResult r) {
     if (r != VK_SUCCESS) { std::fprintf(stderr,"Vulkan error %d\n",int(r)); std::abort(); }
 }
 int main(int argc,char** argv) {
-    assert(argc==3);
+    assert(argc==3 || argc==4);
+    const std::string mode=argc==4?argv[3]:"";
+    const bool integer=!mode.empty();
     std::ifstream file(argv[1],std::ios::binary|std::ios::ate);
     const auto bytes=file.tellg();
     assert(bytes>0 && std::streamoff(bytes)%4==0);
     std::vector<uint32_t> words(size_t(bytes)/4);
     file.seekg(0); file.read(reinterpret_cast<char*>(words.data()),std::streamsize(bytes));
     assert(file.good());
+    if(!integer) {
     const auto original=words;
     // Inject the same unnecessary capabilities declared by the old emitter.
     words.insert(words.begin()+5,{(2u<<16)|17u,55,(2u<<16)|17u,56});
@@ -110,6 +113,34 @@ OpFunctionEnd
     std::printf("PASS: Vulkan-valid startup cleanup %zu -> %zu words, %u optional capabilities removed, live Int64 retained\n",
         polluted_words,cleaned.words.size(),cleaned.removed_caps);
     words=cleaned.words;
+    } else {
+        using Mode=Shader::EldenStartup::CleanupMode;
+        assert(mode=="canonical" || mode=="expanded" || mode=="legacy");
+        const auto selected=mode=="canonical"?Mode::CanonicalInteger:
+                            mode=="expanded"?Mode::ExpandedInteger:Mode::LegacySpirv;
+        const auto clean=Shader::EldenStartup::CleanModule(words,{},selected);
+        if(!clean.output_valid)std::fprintf(stderr,"integer cleanup failed: %s\n",clean.error.c_str());
+        assert(clean.input_valid && clean.output_valid);
+        assert(clean.wide_products==1 && clean.integer_selects==1);
+        assert(clean.expanded_products==(mode=="canonical"?0u:1u));
+        assert(clean.bindings_before==4 && clean.bindings_after==3);
+        assert(clean.words[1]==(mode=="legacy"?0x00010300u:words[1]));
+        unsigned extended_products=0;
+        for(size_t i=5;i<clean.words.size();) {
+            const auto op=clean.words[i]&65535;
+            const auto n=clean.words[i]>>16;
+            assert(n && n<=clean.words.size()-i);
+            if(op==17)assert(clean.words[i+1]!=11); // no Int64 capability
+            if(op==21)assert(clean.words[i+2]!=64); // no 64-bit integer types
+            if(op==151)++extended_products;
+            i+=n;
+        }
+        assert(extended_products==(mode=="canonical"?1u:0u));
+        std::printf("PASS: %s rewrite wide=%u selects=%u expanded=%u bindings=%u->%u words=%zu->%zu; no Int64\n",
+                    mode.c_str(),clean.wide_products,clean.integer_selects,clean.expanded_products,
+                    clean.bindings_before,clean.bindings_after,words.size(),clean.words.size());
+        words=clean.words;
+    }
     std::ofstream out(argv[2],std::ios::binary);
     out.write(reinterpret_cast<const char*>(words.data()),std::streamsize(words.size()*4));
     out.close(); assert(out.good());
@@ -134,11 +165,20 @@ OpFunctionEnd
     VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}; qi.queueFamilyIndex=family;
     qi.queueCount=1; qi.pQueuePriorities=&priority;
     VkPhysicalDeviceFeatures enabled{}; enabled.shaderStorageImageExtendedFormats=VK_TRUE;
+    VkPhysicalDeviceVulkan11Features vk11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    if(integer) {
+        assert(available.shaderInt16);
+        enabled.shaderInt16=VK_TRUE;
+        vk11.storageBuffer16BitAccess=VK_TRUE;
+    }
+    // Int64 deliberately disabled: the transformed integer variant must not need it.
     // Formatless read/write deliberately NOT enabled.
     VkPhysicalDeviceVulkan13Features vk13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     vk13.maintenance4=VK_TRUE;
     VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO}; dc.queueCreateInfoCount=1;
-    dc.pNext=&vk13; dc.pQueueCreateInfos=&qi; dc.pEnabledFeatures=&enabled;
+    vk11.pNext=&vk13;
+    dc.pNext=integer?static_cast<const void*>(&vk11):static_cast<const void*>(&vk13);
+    dc.pQueueCreateInfos=&qi; dc.pEnabledFeatures=&enabled;
     VkDevice dev{}; Check(vkCreateDevice(pd,&dc,nullptr,&dev));
     VkQueue queue{}; vkGetDeviceQueue(dev,family,0,&queue);
     VkPhysicalDeviceMemoryProperties mp{}; vkGetPhysicalDeviceMemoryProperties(pd,&mp);
@@ -159,6 +199,12 @@ OpFunctionEnd
         Check(vkBindBufferMemory(dev,buffers[i],mem[i],0));
     }
     const auto value=[](uint32_t i){return (i*7919u+17u)&65535u;};
+    const auto expected=[&](uint32_t i) {
+        const auto v=value(i);
+        if(!integer)return v;
+        const uint64_t product=uint64_t(v)*0xfffffff1u;
+        return (v&1u)?uint32_t(product):uint32_t(product>>32);
+    };
     void* ptr=nullptr; Check(vkMapMemory(dev,mem[0],0,VK_WHOLE_SIZE,0,&ptr));
     for(uint32_t i=0;i<N;++i) static_cast<uint32_t*>(ptr)[i]=value(i);
     vkUnmapMemory(dev,mem[0]);
@@ -235,10 +281,10 @@ OpFunctionEnd
     si.commandBufferCount=1; si.pCommandBuffers=&cmd; Check(vkQueueSubmit(queue,1,&si,VK_NULL_HANDLE));
     Check(vkQueueWaitIdle(queue));
     Check(vkMapMemory(dev,mem[1],0,VK_WHOLE_SIZE,0,&ptr));
-    for(uint32_t i=0;i<N;++i) assert(static_cast<uint32_t*>(ptr)[i]==value(i));
+    for(uint32_t i=0;i<N;++i) assert(static_cast<uint32_t*>(ptr)[i]==expected(i));
     vkUnmapMemory(dev,mem[1]);
     Check(vkMapMemory(dev,mem[2],0,VK_WHOLE_SIZE,0,&ptr));
-    for(uint32_t i=0;i<N;++i) assert(static_cast<uint16_t*>(ptr)[i]==value(i));
+    for(uint32_t i=0;i<N;++i) assert(static_cast<uint16_t*>(ptr)[i]==(expected(i)&65535u));
     vkUnmapMemory(dev,mem[2]);
     vkDestroyCommandPool(dev,pool,nullptr); vkDestroyDescriptorPool(dev,dp,nullptr);
     vkDestroyPipeline(dev,pipeline,nullptr); vkDestroyShaderModule(dev,sm,nullptr);

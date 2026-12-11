@@ -10,6 +10,7 @@
 #include <vector>
 #include <spirv-tools/libspirv.hpp>
 #include <spirv-tools/optimizer.hpp>
+#include "shader_recompiler/elden_startup_integer.h"
 
 namespace Shader::EldenStartup {
 
@@ -19,12 +20,14 @@ struct CleanupOptions {
     bool local_size_id{};
 };
 
+enum class CleanupMode { Conservative, CanonicalInteger, ExpandedInteger, LegacySpirv };
+
 struct CleanupResult {
     std::vector<std::uint32_t> words;
     std::string error;
     bool input_valid{};
     bool output_valid{};
-    unsigned removed_caps{};
+    unsigned removed_caps{}, wide_products{}, integer_selects{}, expanded_products{}, bindings_before{}, bindings_after{};
 };
 
 // Capabilities are declarations, not executable instructions. Never remove
@@ -43,7 +46,19 @@ inline bool RemoveCapability(std::vector<std::uint32_t>& words, std::uint32_t ca
     return false;
 }
 
-inline CleanupResult CleanModule(std::span<const std::uint32_t> input, CleanupOptions features={}) {
+inline unsigned DescriptorDeclarations(std::span<const std::uint32_t> words) {
+    unsigned count=0;
+    for(std::size_t i=5;i<words.size();) {
+        const auto n=words[i]>>16;
+        if(!n || n>words.size()-i)return 0;
+        if((words[i]&65535)==71 && n==4 && words[i+2]==33)++count;
+        i+=n;
+    }
+    return count;
+}
+
+inline CleanupResult CleanModule(std::span<const std::uint32_t> input, CleanupOptions features={},
+                                 CleanupMode mode=CleanupMode::Conservative) {
     CleanupResult result;
     if (input.size()<5 || input[0]!=0x07230203u) {
         result.error="invalid SPIR-V header";
@@ -66,18 +81,35 @@ inline CleanupResult CleanModule(std::span<const std::uint32_t> input, CleanupOp
     result.input_valid=validator.Validate(input.data(),input.size(),validator_options);
     if (!result.input_valid) return result;
 
+    const bool canonical=mode!=CleanupMode::Conservative;
+    result.bindings_before=DescriptorDeclarations(input);
+    IntegerRewrite rewrite;
+    if(canonical) {
+        rewrite=RewriteIntegerPaths(input,mode!=CleanupMode::CanonicalInteger);
+        if(!rewrite.words.empty()) {
+            if(!validator.Validate(rewrite.words.data(),rewrite.words.size(),validator_options))return result;
+            result.wide_products=rewrite.wide_products;
+            result.integer_selects=rewrite.integer_selects;
+            result.expanded_products=rewrite.expanded_products;
+            input=rewrite.words;
+        }
+    }
     spvtools::Optimizer optimizer(SPV_ENV_VULKAN_1_3);
     optimizer.SetMessageConsumer(diagnostic);
     // Do not change arithmetic precision, floating-point execution modes,
     // descriptor bindings, specialization constants or active interface.
     optimizer.RegisterPass(spvtools::CreateStripDebugInfoPass());
     optimizer.RegisterPass(spvtools::CreateEliminateDeadFunctionsPass());
-    optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass(true));
+    // Interface membership in SPIR-V 1.4+ does not imply a memory access.
+    // For the targeted compute, remove unused aliases even if their binding
+    // numbers coincide with a live resource; leave the host layout unchanged.
+    if(canonical) optimizer.RegisterPass(spvtools::CreateRemoveUnusedInterfaceVariablesPass());
+    optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass(!canonical));
     optimizer.RegisterPass(spvtools::CreateEliminateDeadConstantPass());
     optimizer.RegisterPass(spvtools::CreateCompactIdsPass());
     spvtools::OptimizerOptions options;
     options.set_validator_options(validator_options);
-    options.set_preserve_bindings(true);
+    options.set_preserve_bindings(!canonical);
     options.set_preserve_spec_constants(true);
     if (!optimizer.Run(input.data(),input.size(),&result.words,options)) {
         result.words.clear();
@@ -106,6 +138,15 @@ inline CleanupResult CleanModule(std::span<const std::uint32_t> input, CleanupOp
         }
     }
     report=true;
+    if(mode==CleanupMode::LegacySpirv) {
+        auto legacy=TrySpirv13(result.words);
+        if(legacy.empty() || !validator.Validate(legacy.data(),legacy.size(),validator_options)) {
+            result.words.clear();
+            return result;
+        }
+        result.words=std::move(legacy);
+    }
+    result.bindings_after=DescriptorDeclarations(result.words);
     result.output_valid=validator.Validate(result.words.data(),result.words.size(),validator_options);
     if (!result.output_valid) result.words.clear();
     return result;

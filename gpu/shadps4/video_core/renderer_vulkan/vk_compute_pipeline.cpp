@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <boost/container/small_vector.hpp>
@@ -134,9 +135,40 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
         // different layout around the same failing compiler input.
         vk::UniqueShaderModule cleaned_module;
 #ifdef BB_ELDEN_SPIRV_TOOLS
-        const auto cleanup = Shader::EldenStartup::CleanModule(startup_words, {
+        using Mode=Shader::EldenStartup::CleanupMode;
+        const Shader::EldenStartup::CleanupOptions cleanup_features{
             instance.IsScalarBlockLayoutEnabled(), instance.IsUniformBufferStandardLayoutEnabled(),
-            instance.IsMaintenance4Enabled()});
+            instance.IsMaintenance4Enabled()};
+        const std::array modes{Mode::CanonicalInteger,Mode::ExpandedInteger,Mode::LegacySpirv};
+        const char* names[]={"integer canonical","integer expanded","SPIR-V 1.3"};
+        for (unsigned i=0;i<modes.size() && result==vk::Result::eErrorUnknown;++i) {
+            const auto variant=Shader::EldenStartup::CleanModule(startup_words,cleanup_features,modes[i]);
+            std::printf("Elden startup %s: valid=%u words=%zu bindings=%u->%u wide=%u selects=%u expanded=%u caps removed=%u %s\n",
+                        names[i],unsigned(variant.output_valid),variant.words.size(),variant.bindings_before,
+                        variant.bindings_after,variant.wide_products,variant.integer_selects,
+                        variant.expanded_products,variant.removed_caps,variant.error.c_str());
+            if(!variant.output_valid || variant.words.empty() ||
+               std::ranges::equal(startup_words,variant.words))continue;
+            const vk::ShaderModuleCreateInfo ci{.codeSize=variant.words.size()*sizeof(u32),
+                                               .pCode=variant.words.data()};
+            auto [module_result,candidate]=device.createShaderModuleUnique(ci);
+            if(module_result!=vk::Result::eSuccess) {
+                std::printf("Elden startup %s module rejected: %s\n",names[i],vk::to_string(module_result).c_str());
+                continue;
+            }
+            shader_ci.module=*candidate;
+            result=create(false,{});
+            std::printf("Elden startup %s pipeline: %s\n",names[i],vk::to_string(result).c_str());
+            if(result==vk::Result::eErrorUnknown) {
+                result=create(false,{},vk::PipelineCreateFlagBits::eDisableOptimization);
+                std::printf("Elden startup %s no-opt pipeline: %s\n",names[i],vk::to_string(result).c_str());
+            }
+            shader_ci.module=module;
+        }
+        // Preserve the older conservative retry for other permutations only if
+        // the new exact integer paths do not compile.
+        if(result==vk::Result::eErrorUnknown) {
+        const auto cleanup = Shader::EldenStartup::CleanModule(startup_words,cleanup_features);
         std::printf("Elden startup cleanup: valid input=%u output=%u words=%zu->%zu capabilities removed=%u %s\n",
                     unsigned(cleanup.input_valid), unsigned(cleanup.output_valid),
                     startup_words.size(), cleanup.words.size(), cleanup.removed_caps,
@@ -161,6 +193,7 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
                 std::printf("Elden startup cleaned shader module rejected: %s\n",
                             vk::to_string(module_result).c_str());
             }
+        }
         }
 #endif
         if (result == vk::Result::eErrorUnknown) {
