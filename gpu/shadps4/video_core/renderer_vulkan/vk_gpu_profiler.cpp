@@ -185,12 +185,29 @@ void GpuProfiler::Print() {
     skipped = out_of_order = discarded_samples = dropped_marks = 0;
     std::array<Total, static_cast<unsigned>(EldenWorkload::GpuLoad::Count)> workload{};
     Total shadow_atlas{}, other_depth{};
+    constexpr std::array<std::string_view,4> hot_hashes{"455f6cb8","9c0e8998","b572822e","8fb80459"};
+    std::array<Total,4> hot_ps{};
     for (const auto& [key,total] : sorted) {
         const auto classification = EldenWorkload::Classify(described[key]);
         if (classification == EldenWorkload::GpuLoad::DepthOnly) {
             auto& detail = EldenWorkload::IsShadowAtlas(described[key]) ? shadow_atlas : other_depth;
             detail.ms += total.ms;
             detail.segments += total.segments;
+        }
+        // Sum all segment labels, not just the displayed top ten. A segment
+        // is attributed to its starting pipeline; it can include other draws.
+        if (classification == EldenWorkload::GpuLoad::Gbuffer) {
+            const std::string_view desc = described[key];
+            const auto ps = desc.rfind(" ps ");
+            if (ps != std::string_view::npos && desc.size() == ps + 20) {
+                for (unsigned i=0;i<hot_hashes.size();++i) {
+                    if (desc.ends_with(hot_hashes[i])) {
+                        hot_ps[i].ms += total.ms;
+                        hot_ps[i].segments += total.segments;
+                        break;
+                    }
+                }
+            }
         }
         auto& group=workload[static_cast<unsigned>(classification)];
         group.ms+=total.ms;group.segments+=total.segments;
@@ -203,6 +220,12 @@ void GpuProfiler::Print() {
                 shadow_atlas.ms/frames,double(shadow_atlas.segments)/frames);
     std::printf("GPU detail other depth: %.3f ms/sample, %.1f segments/sample\n",
                 other_depth.ms/frames,double(other_depth.segments)/frames);
+    std::printf("GPU hot PS labels (ms/sample, segments/sample):");
+    for (unsigned i=0;i<hot_hashes.size();++i) {
+        std::printf(" %.*s=%.3f/%.1f", int(hot_hashes[i].size()), hot_hashes[i].data(),
+            hot_ps[i].ms/frames, double(hot_ps[i].segments)/frames);
+    }
+    std::printf("\n");
     static const bool verbose = [] {
         const char* env = std::getenv("BB_ELDEN_GPU_PROFILE_VERBOSE");
         return env && env[0] == '1';

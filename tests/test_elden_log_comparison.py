@@ -168,7 +168,8 @@ class LogComparisonTests(unittest.TestCase):
             "GPU load G-buffer: 8.000 ms/sample, 90.0 segments/sample\n"
             "GPU detail shadow atlas 4096 D16: 2.500 ms/sample, 60.0 segments/sample\n"
             "GPU detail other depth: 1.200 ms/sample, 20.0 segments/sample\n"
-            "GPU detail remaining labels: 90, 3.000 ms/sample\n")
+            "GPU detail remaining labels: 90, 3.000 ms/sample\n"
+            "GPU hot PS labels (ms/sample, segments/sample): 455f6cb8=2.000/20.0 9c0e8998=0.100/1.0\n")
         current = self.parse(text)["windows"][0]
         self.assertEqual(current["graphics_bind_cpu_us"], .6)
         self.assertEqual(current["graphics_bind_candidates"], 400)
@@ -179,6 +180,8 @@ class LogComparisonTests(unittest.TestCase):
         self.assertEqual(current["gpu_valid_samples"], 15)
         self.assertEqual(current["gpu_discarded_samples"], 2)
         self.assertEqual(current["gpu_shadow_atlas_ms"], 2.5)
+        self.assertEqual(current["gpu_ps_455f6cb8_ms"], 2)
+        self.assertEqual(current["gpu_ps_455f6cb8_segments"], 20)
         self.assertNotIn("graphics_bind_cpu_us", old)
         self.assertNotIn("gpu_valid_samples", old)
         self.assertNotIn("graphics_bind_cpu_us", self.parse(window(1200) +

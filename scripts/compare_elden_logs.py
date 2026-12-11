@@ -154,6 +154,10 @@ def parse(path):
             extract(r'^GPU detail remaining labels: (\d+), ([\d.]+) ms/sample',line,['remaining_labels','remaining_ms'],current)
             extract(r'^GPU detail shadow atlas 4096 D16: ([\d.]+) ms/sample, ([\d.]+) segments/sample',line,['shadow_atlas_ms','shadow_atlas_segments'],current)
             extract(r'^GPU detail other depth: ([\d.]+) ms/sample, ([\d.]+) segments/sample',line,['other_depth_ms','other_depth_segments'],current)
+            if line.startswith('GPU hot PS labels (ms/sample, segments/sample):'):
+                for hash_,ms,segments in re.findall(r'([0-9a-f]{8})=([\d.]+)/([\d.]+)',line):
+                    current['ps_'+hash_+'_ms']=float(ms)
+                    current['ps_'+hash_+'_segments']=float(segments)
             m=re.search(r'^GPU load (.*?): ([\d.]+) ms/sample, ([\d.]+) segments/sample',line)
             if m:
                 key=m[1].replace('-','_').replace(' ','_').lower()
@@ -263,6 +267,8 @@ def summarize(pairs):
                 'gpu_dropped_marks','gpu_remaining_ms']
     metrics += ['ps_'+hash_+suffix for hash_ in ['455f6cb8','9c0e8998','b572822e','8fb80459']
                 for suffix in ['_draws','_vrs_draws']]
+    metrics += ['gpu_ps_'+hash_+suffix for hash_ in ['455f6cb8','9c0e8998','b572822e','8fb80459']
+                for suffix in ['_ms','_segments']]
     out={}
     for key in metrics:
         valid=[p for p in pairs if key in p['old'] and key in p['new']]
