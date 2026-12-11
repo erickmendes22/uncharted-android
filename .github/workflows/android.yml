@@ -53,6 +53,8 @@ jobs:
           "$RUNNER_TEMP/elden-workload-test"
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_elden_work_reduction.cpp -o "$RUNNER_TEMP/elden-work-reduction-test"
           "$RUNNER_TEMP/elden-work-reduction-test"
+          g++ -std=c++20 -O2 -Igpu/shadps4 tests/test_sparse_copy_hazards.cpp gpu/shadps4/video_core/renderer_vulkan/vk_barrier_tracker.cpp -o "$RUNNER_TEMP/sparse-copy-hazards-test"
+          "$RUNNER_TEMP/sparse-copy-hazards-test"
       - name: Validate guest dispatch registry and native runtime
         shell: bash
         run: |
@@ -225,6 +227,17 @@ jobs:
           fi
           rg -q 'Insert.*instance layer.*VK_LAYER_KHRONOS_validation' "$preload_output/driver.log"
           rg 'Vulkan device:|^PASS:' "$preload_output/driver.log"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers \
+            -Igpu/shadps4 -isystem "$WORK/deps/prefix/include" tests/test_shadow_area_vulkan.cpp \
+            -Wl,-l:libvulkan.so.1 -o "$preload_output/test-shadow-area"
+          VK_ICD_FILENAMES="$preload_icd" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+            LP_NUM_THREADS=2 timeout 60s "$preload_output/test-shadow-area" > "$preload_output/shadow.log" 2>&1 || {
+              cat "$preload_output/shadow.log"; exit 1;
+            }
+          if rg -q 'Validation Error|VUID-' "$preload_output/shadow.log"; then
+            cat "$preload_output/shadow.log"; exit 1
+          fi
+          rg '^PASS:' "$preload_output/shadow.log"
       - name: Validate single-sample Elden Ring VRS policy
         shell: bash
         run: |
