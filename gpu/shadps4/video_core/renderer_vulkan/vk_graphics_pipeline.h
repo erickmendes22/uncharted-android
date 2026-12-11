@@ -110,6 +110,10 @@ public:
         return elden_gbuffer;
     }
 
+    bool OmitsEldenFragment() const {
+        return omit_elden_fragment;
+    }
+
     /// Gets the attributes and bindings for vertex inputs.
     template <typename Attribute, typename Binding>
     void GetVertexInputs(VertexInputs<Attribute>& attributes, VertexInputs<Binding>& bindings,
@@ -123,6 +127,7 @@ private:
 private:
     GraphicsPipelineKey key;
     bool elden_gbuffer{};
+    bool omit_elden_fragment{};
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader{};
 };
 

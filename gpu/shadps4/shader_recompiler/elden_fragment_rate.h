@@ -61,14 +61,17 @@ inline bool CoarseAttachmentsCompatible(bool base, u32 exports,
     return true;
 }
 inline bool AllowsEldenEarlyTests(const Info& shader, const HwFragmentRuntimeInfo& runtime) {
-    return runtime.allow_early_fragment_tests && runtime.mrtz_mask == 0 &&
+    // The first three MRTZ bits allow exports. Actual depth, stencil and mask
+    // stores are checked in the translated shader. Coverage-to-mask is separate.
+    return runtime.allow_early_fragment_tests && !(runtime.mrtz_mask & 8u) &&
            !runtime.clip_distance_emulation && FragmentEffectsFree(shader) &&
            !shader.uses_lane_id && !shader.uses_group_shuffle &&
            !shader.uses_group_ballot && !shader.uses_group_quad &&
-           !shader.loads.GetAny(IR::Attribute::IsHelperInvocation);
+           !shader.loads.GetAny(IR::Attribute::IsHelperInvocation) &&
+           !shader.loads.GetAny(IR::Attribute::SampleMask);
 }
 inline bool AllowsEldenDepthFragmentElision(const Info& shader, const HwFragmentRuntimeInfo& runtime) {
-    return AllowsEldenEarlyTests(shader, runtime) && shader.mrt_mask == 0 &&
-           runtime.num_samples == 1;
+    // Pipeline selection separately requires all color targets to be disabled.
+    return AllowsEldenEarlyTests(shader, runtime) && runtime.num_samples == 1;
 }
 } // namespace Shader
