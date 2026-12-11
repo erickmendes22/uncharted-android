@@ -174,7 +174,8 @@ bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
 
     auto candidate =
         std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile, *pipeline_cache,
-                                          compute_key, *sel.infos[0], sel.modules[0], sdata, true);
+                                          compute_key, *sel.infos[0], sel.modules[0], sdata, true,
+                                          StartupWords(sel.modules[0]));
     if (!candidate->IsValid()) {
         return false;
     }
@@ -310,6 +311,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
 
     sel.infos[stage] = &it_pgm.value()->info;
     sel.modules[stage] = module;
+    RememberStartupWords(module, sel.infos[stage]->pgm_hash, spv);
 
     return true;
 }

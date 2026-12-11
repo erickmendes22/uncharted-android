@@ -63,6 +63,10 @@ section() { # <title> <file> [lines]
     section "robin-map - MIT" "$DEPS/robin-map/LICENSE"
     section "LibAtrac9 - MIT" "$PORT/third_party/LibAtrac9/LICENSE"
     section "sirit - BSD-3-Clause" "$GT/sirit/LICENSE.txt"
+    if [ "${ELDEN_RING:-0}" = 1 ] && [ -f "$DEPS/spirv-tools/LICENSE" ]; then
+        section "Khronos SPIRV-Tools - Apache-2.0" "$DEPS/spirv-tools/LICENSE"
+        section "Khronos SPIRV-Headers" "$DEPS/spirv-tools/external/spirv-headers/LICENSE"
+    fi
     section "magic_enum - MIT" "$GT/magic_enum/LICENSE"
     section "miniz - MIT" "$GT/miniz/LICENSE"
     section "half - MIT" "$GT/half/LICENSE.txt"

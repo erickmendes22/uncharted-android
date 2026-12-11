@@ -259,6 +259,15 @@ target_compile_options(bbgpu PRIVATE -Wno-deprecated-declarations -Wno-missing-f
 if (NOT WIN32)
     target_link_options(bbgpu PRIVATE -Wl,--allow-shlib-undefined)
 endif()
+option(BB_ELDEN_SPIRV_TOOLS "Khronos validator and cleanup fallback for Elden startup" OFF)
+if(BB_ELDEN_SPIRV_TOOLS)
+    find_path(BB_SPIRV_TOOLS_INCLUDE spirv-tools/optimizer.hpp REQUIRED)
+    find_library(BB_SPIRV_TOOLS_OPT NAMES SPIRV-Tools-opt REQUIRED)
+    find_library(BB_SPIRV_TOOLS_CORE NAMES SPIRV-Tools REQUIRED)
+    target_include_directories(bbgpu PRIVATE "${BB_SPIRV_TOOLS_INCLUDE}")
+    target_compile_definitions(bbgpu PRIVATE BB_ELDEN_SPIRV_TOOLS=1)
+    target_link_libraries(bbgpu PRIVATE "${BB_SPIRV_TOOLS_OPT}" "${BB_SPIRV_TOOLS_CORE}")
+endif()
 target_link_libraries(bbgpu PRIVATE ffx-vulkan::portable ffx-vulkan::fsr4-v07-vulkan
     ffx-vulkan::fsr3-vk-framegeneration-3.1.6)
 target_link_libraries(bbgpu PUBLIC Vulkan::Headers fmt::fmt Boost::headers magic_enum::magic_enum

@@ -120,6 +120,14 @@ if todo adrenotools; then
     done_step adrenotools
 fi
 
+if [ "$ELDEN_RING" = 1 ]; then
+    echo "== pinned Khronos SPIR-V validator and optimizer"
+    DEPS=$WORK/deps bash "$HERE/port-arm64/build_spirv_tools_android.sh" > "$WORK/spirv-tools.log" 2>&1 ||
+        { tail -80 "$WORK/spirv-tools.log"; exit 1; }
+    export BB_ELDEN_SPIRV_TOOLS=ON
+else
+    export BB_ELDEN_SPIRV_TOOLS=OFF
+fi
 echo "== the loader, the renderer, the launcher's library"
 DEPS=$WORK/deps OUT=$PORT_BUILD FEX_SOURCE_DIR=$WORK/fex FEX_BUILD_DIR=$WORK/fex-android \
     ADRENOTOOLS_SOURCE_DIR=$WORK/libadrenotools ADRENOTOOLS_BUILD_DIR=$WORK/adrenotools-android \

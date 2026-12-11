@@ -51,6 +51,9 @@ public:
 
     /// Returns the current physical device
     /// bbport: device features the temporal upscaler reports as enabled.
+    bool IsScalarBlockLayoutEnabled() const { return vk12_features.scalarBlockLayout; }
+    bool IsUniformBufferStandardLayoutEnabled() const { return vk12_features.uniformBufferStandardLayout; }
+    bool IsMaintenance4Enabled() const { return vk13_features.maintenance4; }
     bool IsStorageImageExtendedFormatsEnabled() const {
         return features.shaderStorageImageExtendedFormats;
     }

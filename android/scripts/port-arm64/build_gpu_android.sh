@@ -44,7 +44,7 @@ cmake -S "$SRC/gpu" -B "$OUT" -G Ninja \
     -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_FIND_ROOT_PATH="$P" -DCMAKE_PREFIX_PATH="$P" \
     -DCMAKE_C_FLAGS="$MAP" -DCMAKE_CXX_FLAGS="$MAP" \
     -DVulkan_INCLUDE_DIR="$P/include" -DBB_LTO=OFF -DBB_NET=OFF -DBB_GUEST_BACKEND="$BB_GUEST_BACKEND" \
-    -DBB_NATIVE_SRT="$BB_NATIVE_SRT" \
+    -DBB_NATIVE_SRT="$BB_NATIVE_SRT" -DBB_ELDEN_SPIRV_TOOLS="${BB_ELDEN_SPIRV_TOOLS:-OFF}" \
     -DANDROID_ALLOW_UNDEFINED_SYMBOLS=ON "${DIRS[@]}"  # runtime_*: from the loader (or test stubs)
 cmake --build "$OUT" -j"${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}" --target $TARGETS
 ls -la "$OUT"/libbbgpu.so "$OUT"/scene-resolution-test 2>/dev/null || true

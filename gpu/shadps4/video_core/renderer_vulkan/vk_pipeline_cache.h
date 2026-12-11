@@ -176,6 +176,8 @@ private:
     bool RefreshGraphicsStages(PipelineSelection& sel);
     bool RefreshComputeKey();
 
+    void RememberStartupWords(vk::ShaderModule module, u64 hash, std::span<const u32> words);
+    std::span<const u32> StartupWords(vk::ShaderModule module) const;
     void DumpShader(std::span<const u32> code, u64 hash, Shader::HwStage stage, size_t perm_idx,
                     std::string_view ext);
     std::optional<std::vector<u32>> GetShaderPatch(u64 hash, Shader::HwStage stage, size_t perm_idx,
@@ -200,6 +202,8 @@ private:
     vk::UniquePipelineCache pipeline_cache;
     vk::UniquePipelineLayout pipeline_layout;
     Shader::Profile profile{};
+    // Only the single targeted compute shader on Qualcomm, including warm cache.
+    std::unordered_map<vk::ShaderModule, std::vector<u32>> startup_modules;
     Shader::Pools pools;
     tsl::robin_map<size_t, std::unique_ptr<Program>> program_cache;
     /// bbport: exclusive for program/permutation insertions, shared for worker lookups.

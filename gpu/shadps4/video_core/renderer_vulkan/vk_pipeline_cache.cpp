@@ -545,7 +545,8 @@ const ComputePipeline* PipelineCache::GetComputePipeline(bool direct) {
         ComputePipeline::SerializationSupport sdata{};
         it.value() = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
                                                        *pipeline_cache, compute_key, *sel.infos[0],
-                                                       sel.modules[0], sdata, false);
+                                                       sel.modules[0], sdata, false,
+                                                       StartupWords(sel.modules[0]));
         RegisterPipelineData(compute_key, sdata);
         ++num_new_pipelines;
 
@@ -971,6 +972,9 @@ std::tuple<vk::ShaderModule, bool, bool> PipelineCache::CompileModule(
         module = CompileSPV(spv, instance.GetDevice());
     }
 
+    if (!is_patched && !Shader::Backend::SPIRV::IsForcedShader(info.pgm_hash)) {
+        RememberStartupWords(module, info.pgm_hash, spv);
+    }
     if (!Shader::Backend::SPIRV::IsForcedShader(info.pgm_hash)) {
         RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
     }
@@ -1132,6 +1136,18 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     return std::make_tuple(&program->info, module, selected.fetch_shader_data, perm_hash);
 }
 
+void PipelineCache::RememberStartupWords(vk::ShaderModule module, u64 hash, std::span<const u32> words) {
+    if (hash != Shader::EldenStartupCompute || !BbSettings::Get().elden_ring ||
+        instance.GetDriverID() != vk::DriverId::eQualcommProprietary) return;
+    startup_modules.insert_or_assign(module, std::vector<u32>(words.begin(),words.end()));
+}
+
+std::span<const u32> PipelineCache::StartupWords(vk::ShaderModule module) const {
+    const auto it=startup_modules.find(module);
+    if(it==startup_modules.end()) return {};
+    return {it->second.data(),it->second.size()};
+}
+
 std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule module,
                                                              std::span<const u32> spv_code) {
     std::optional<vk::ShaderModule> new_module{};
@@ -1139,6 +1155,7 @@ std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule mo
         for (auto& m : program->modules) {
             if (m.module == module) {
                 const auto& d = instance.GetDevice();
+                startup_modules.erase(m.module);
                 d.destroyShaderModule(m.module);
                 m.module = CompileSPV(spv_code, d);
                 new_module = m.module;

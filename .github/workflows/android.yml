@@ -86,11 +86,393 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y ninja-build python3-venv bison flex pkg-config curl zip binutils glslang-tools mesa-vulkan-drivers vulkan-validationlayers libvulkan1 ripgrep
+          sudo apt-get install -y ninja-build python3-venv bison flex pkg-config curl zip binutils glslang-tools mesa-vulkan-drivers vulkan-validationlayers libvulkan1 libvulkan-dev ripgrep spirv-tools
           sdkmanager 'ndk;30.0.16248370' 'build-tools;35.0.1' 'platforms;android-35'
           echo "NDK=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
           echo "SDK=$ANDROID_HOME" >> "$GITHUB_ENV"
           echo "KEYSTORE=$RUNNER_TEMP/uncharted-development.p12" >> "$GITHUB_ENV"
+      - name: Validate Qualcomm startup cleanup with Vulkan before Android build
+        shell: bash
+        run: |
+          set -euo pipefail
+          preload_output="$RUNNER_TEMP/elden-startup-vulkan"
+          mkdir -p "$preload_output"
+          preload_icd=$(rg --files /usr/share/vulkan/icd.d | rg '/lvp[^/]*\.json
+        id: native-cache
+        uses: actions/cache@v4
+        with:
+          path: .android-work
+          key: android-native-v1-${{ runner.os }}-${{ hashFiles('android/scripts/build_all.sh', 'android/scripts/port-arm64/**', '.gitmodules') }}
+          restore-keys: |
+            android-native-v1-${{ runner.os }}-
+      - name: Prepare development signing key
+        shell: bash
+        run: base64 --decode .github/android/development-key.base64 > "$KEYSTORE"
+      - name: Build Android APK
+        shell: bash
+        run: |
+          mkdir -p "$WORK"
+          set -o pipefail
+          bash android/scripts/build_all.sh 2>&1 | tee "$WORK/build.log"
+      - name: Validate packed clip and cull shader outputs
+        shell: bash
+        run: |
+          sirit=gpu/third_party/sirit
+          g++ -std=c++20 -Igpu/shadps4 -I"$sirit/include" -I"$sirit/src" \
+            -I"$sirit/externals/SPIRV-Headers/include" tests/test_shader_distance_outputs.cpp \
+            "$sirit"/src/{sirit,stream}.cpp "$sirit"/src/instructions/*.cpp -o "$RUNNER_TEMP/distance-outputs-test"
+          "$RUNNER_TEMP/distance-outputs-test" "$RUNNER_TEMP/distance-outputs.spv"
+          spirv-val --target-env vulkan1.2 "$RUNNER_TEMP/distance-outputs.spv"
+      - name: Validate CPU resource state and texture binding equivalence
+        shell: bash
+        run: |
+          # Exercise production tracker state and descriptor types. Timing reports
+          # remain private; these are correctness gates, not device FPS claims.
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-error=sign-compare -DFMT_HEADER_ONLY \
+            -Igpu/shim -Igpu/shadps4 -I"$WORK/deps/prefix/include" \
+            tests/test_elden_stream_state.cpp -o "$RUNNER_TEMP/elden-stream-state-test"
+          "$RUNNER_TEMP/elden-stream-state-test"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unknown-pragmas -Wno-strict-aliasing \
+            -Igpu/shim -Igpu/shadps4 -isystem "$WORK/deps/prefix/include" \
+            -Igpu/third_party/magic_enum/include -Igpu/third_party/half/include \
+            tests/test_texture_binding_memo.cpp -o "$RUNNER_TEMP/texture-binding-memo-test"
+          "$RUNNER_TEMP/texture-binding-memo-test"
+      - name: Validate page watcher masks and PM4 register updates
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-sign-compare -DFMT_HEADER_ONLY \
+            -Igpu/shim -Igpu/shadps4 -isystem "$WORK/deps/prefix/include" \
+            tests/test_page_watcher_update.cpp -o "$RUNNER_TEMP/page-watcher-update-test"
+          timeout 20s "$RUNNER_TEMP/page-watcher-update-test"
+          g++ -std=c++20 -O2 -DFMT_HEADER_ONLY -Igpu/shim -Igpu/shadps4 \
+            -isystem "$WORK/deps/prefix/include" \
+            tests/test_pm4_registers.cpp gpu/shadps4/video_core/amdgpu/regs.cpp \
+            -o "$RUNNER_TEMP/pm4-registers-test"
+          timeout 20s "$RUNNER_TEMP/pm4-registers-test"
+      - name: Validate draw preparation and binding CPU work
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unknown-pragmas \
+            -Wno-unused-parameter -Wno-unused-variable -Wno-sign-compare \
+            -Wno-strict-aliasing -Wno-missing-field-initializers -Wno-class-memaccess \
+            -Wno-reorder -Wno-invalid-constexpr -DFMT_HEADER_ONLY -pthread \
+            -Igpu/shim -Igpu/shadps4 -Igpu/third_party/sirit/include \
+            -Igpu/third_party/sirit/externals/SPIRV-Headers/include \
+            -Igpu/third_party/magic_enum/include -Igpu/third_party/half/include \
+            -isystem "$WORK/deps/prefix/include" \
+            tests/test_draw_prep_state.cpp gpu/shadps4/video_core/amdgpu/regs.cpp \
+            -o "$RUNNER_TEMP/draw-prep-state-test"
+          timeout 20s "$RUNNER_TEMP/draw-prep-state-test"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unknown-pragmas -Wno-unused-value \
+            -Igpu/shim -Igpu/shadps4 -Igpu/third_party/magic_enum/include \
+            -Igpu/third_party/half/include -isystem "$WORK/deps/prefix/include" \
+            tests/test_binding_cpu_work.cpp -o "$RUNNER_TEMP/binding-cpu-work-test"
+          timeout 20s "$RUNNER_TEMP/binding-cpu-work-test"
+      - name: Validate portable SRT production lowering and execution
+        shell: bash
+        run: |
+          # The linked filesystem initializer runs before main and needs an existing parent.
+          export BB_GPU_USER_DIR="$RUNNER_TEMP/srt-gpu-user"
+          mkdir -p "$BB_GPU_USER_DIR"
+          for srt_mode in BB_NATIVE_SRT BB_GUEST_AOT; do
+            g++ -std=c++23 -O2 -g1 -DFMT_HEADER_ONLY -D"$srt_mode" \
+              -ffunction-sections -fdata-sections -pthread \
+              -Igpu/shim -Igpu/shadps4 -Igpu/third_party/magic_enum/include \
+              -Igpu/third_party/sirit/include -Igpu/third_party/sirit/externals/SPIRV-Headers/include \
+              -isystem "$WORK/deps/prefix/include" \
+              tests/test_srt_native.cpp \
+              gpu/shadps4/shader_recompiler/ir/passes/flatten_extended_userdata_pass.cpp \
+              gpu/shadps4/shader_recompiler/ir/passes/srt_native.cpp \
+              gpu/shadps4/shader_recompiler/ir/basic_block.cpp \
+              gpu/shadps4/shader_recompiler/ir/ir_emitter.cpp \
+              gpu/shadps4/shader_recompiler/ir/microinstruction.cpp \
+              gpu/shadps4/shader_recompiler/ir/opcodes.cpp \
+              gpu/shadps4/shader_recompiler/ir/value.cpp \
+              gpu/shadps4/shader_recompiler/ir/type.cpp \
+              gpu/shadps4/shader_recompiler/ir/attribute.cpp \
+              gpu/shadps4/shader_recompiler/ir/patch.cpp \
+              gpu/shadps4/common/io_file.cpp gpu/shadps4/common/path_util.cpp \
+              -Wl,--gc-sections -o "$RUNNER_TEMP/test-srt-$srt_mode"
+            BB_FRAME_STATS=0 BB_SRT_STATS=0 timeout 20s "$RUNNER_TEMP/test-srt-$srt_mode"
+            BB_FRAME_STATS=1 BB_SRT_STATS=1 timeout 20s "$RUNNER_TEMP/test-srt-$srt_mode"
+          done
+      - name: Validate shader cache generation and persistence
+        shell: bash
+        run: |
+          g++ -std=c++23 -O2 -Wno-unknown-pragmas -DFMT_HEADER_ONLY -DBB_NATIVE_SRT=1 \
+            -Itests/support/cache_generation -Igpu/shim -Igpu/shadps4 \
+            -Igpu/third_party/miniz -Igpu/third_party/half/include \
+            -Igpu/third_party/magic_enum/include -isystem "$WORK/deps/prefix/include" \
+            tests/test_shader_cache_generation.cpp gpu/shadps4/video_core/cache_storage.cpp \
+            gpu/shadps4/common/io_file.cpp -pthread -o "$RUNNER_TEMP/shader-cache-generation-test"
+          timeout 15s "$RUNNER_TEMP/shader-cache-generation-test"
+      - name: Validate pipeline preload recovery with Vulkan
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Additional apt packages: mesa-vulkan-drivers vulkan-validationlayers libvulkan1 ripgrep.
+          # Existing workflow tools: g++, glslangValidator and spirv-val.
+          # Run at the repository root after the renderer dependency headers are installed.
+          : "${WORK:?renderer dependency work directory required}"
+          : "${RUNNER_TEMP:?output directory required}"
+          preload_output="$RUNNER_TEMP/preload-vulkan"
+          mkdir -p "$preload_output"
+          preload_icd=$(rg --files /usr/share/vulkan/icd.d | rg '/lvp[^/]*\.json$' | head -n 1)
+          test -n "$preload_icd"
+          for shader in preload_depth.vert preload_stale.frag preload_compute.comp; do
+            glslangValidator -V --target-env vulkan1.1 "tests/shaders/$shader" -o "$preload_output/$shader.spv"
+            spirv-val --target-env vulkan1.1 "$preload_output/$shader.spv"
+          done
+          g++ -std=c++23 -O2 -DFMT_HEADER_ONLY -DBB_NATIVE_SRT -Wall -Wextra -Werror \
+            -Wno-unknown-pragmas -Wno-missing-field-initializers -Wno-unused-parameter \
+            -Wno-unused-variable -Wno-strict-aliasing -Wno-class-memaccess -Wno-reorder \
+            -Igpu/shim -Igpu/shadps4 -Igpu/third_party/magic_enum/include \
+            -Igpu/third_party/half/include -Igpu/third_party/sirit/include \
+            -Igpu/third_party/sirit/externals/SPIRV-Headers/include \
+            -isystem "$WORK/deps/prefix/include" tests/test_pipeline_preload_vulkan.cpp \
+            -Wl,-l:libvulkan.so.1 -o "$preload_output/test-pipeline-preload"
+          VK_ICD_FILENAMES="$preload_icd" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+            VK_LOADER_DEBUG=layer LP_NUM_THREADS=2 timeout 60s "$preload_output/test-pipeline-preload" \
+            "$preload_output/preload_depth.vert.spv" "$preload_output/preload_stale.frag.spv" \
+            "$preload_output/preload_compute.comp.spv" > "$preload_output/driver.log" 2>&1 || {
+              cat "$preload_output/driver.log"; exit 1;
+            }
+          if rg -q 'Validation Error|VUID-' "$preload_output/driver.log"; then
+            cat "$preload_output/driver.log"; exit 1
+          fi
+          rg -q 'Insert.*instance layer.*VK_LAYER_KHRONOS_validation' "$preload_output/driver.log"
+          rg 'Vulkan device:|^PASS:' "$preload_output/driver.log"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers \
+            -Igpu/shadps4 -isystem "$WORK/deps/prefix/include" tests/test_shadow_area_vulkan.cpp \
+            -Wl,-l:libvulkan.so.1 -o "$preload_output/test-shadow-area"
+          VK_ICD_FILENAMES="$preload_icd" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+            LP_NUM_THREADS=2 timeout 60s "$preload_output/test-shadow-area" > "$preload_output/shadow.log" 2>&1 || {
+              cat "$preload_output/shadow.log"; exit 1;
+            }
+          if rg -q 'Validation Error|VUID-' "$preload_output/shadow.log"; then
+            cat "$preload_output/shadow.log"; exit 1
+          fi
+          rg '^PASS:' "$preload_output/shadow.log"
+      - name: Validate single-sample Elden Ring VRS policy
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -Wno-unknown-pragmas -Igpu/shim -Igpu/shadps4 \
+            -Igpu/third_party/magic_enum/include -isystem "$WORK/deps/prefix/include" \
+            tests/test_elden_fragment_rate.cpp -o "$RUNNER_TEMP/elden-fragment-rate-test"
+          "$RUNNER_TEMP/elden-fragment-rate-test"
+      - name: Validate tracker protection faults and lock diagnostics
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-error=sign-compare \
+            -DFMT_HEADER_ONLY -pthread -Igpu/shim -Igpu/shadps4 \
+            -isystem "$WORK/deps/prefix/include" tests/test_tracker_contention.cpp \
+            gpu/shadps4/common/spin_lock.cpp -o "$RUNNER_TEMP/tracker-contention-test"
+          BB_FRAME_STATS=0 BB_TRACKER_LOCK_STATS=0 "$RUNNER_TEMP/tracker-contention-test"
+          BB_FRAME_STATS=1 BB_TRACKER_LOCK_STATS=0 "$RUNNER_TEMP/tracker-contention-test"
+          BB_FRAME_STATS=1 BB_TRACKER_LOCK_STATS=1 "$RUNNER_TEMP/tracker-contention-test"
+      - name: Validate page protection ownership and region boundaries
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror \
+            -Wno-unknown-pragmas -Wno-unused-parameter -Wno-sign-compare \
+            -DFMT_HEADER_ONLY -pthread \
+            -Itests/page_manager_fixture -Igpu/shim -Igpu/shadps4 \
+            -isystem "$WORK/deps/prefix/include" \
+            tests/test_page_manager_watchers.cpp \
+            gpu/shadps4/video_core/page_manager.cpp \
+            gpu/shadps4/common/spin_lock.cpp \
+            gpu/shadps4/common/error.cpp \
+            gpu/shadps4/common/signal_context.cpp \
+            -o "$RUNNER_TEMP/page-manager-watchers-test"
+          BB_FRAME_STATS=0 "$RUNNER_TEMP/page-manager-watchers-test"
+          BB_FRAME_STATS=1 "$RUNNER_TEMP/page-manager-watchers-test"
+      - name: Validate image lookup order and registry invalidation
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unknown-pragmas \
+            -Igpu/shim -Igpu/shadps4 -isystem "$WORK/deps/prefix/include" \
+            tests/test_image_lookup.cpp \
+            gpu/shadps4/video_core/texture_cache/host_compatibility.cpp \
+            -o "$RUNNER_TEMP/image-lookup-test"
+          BB_FRAME_STATS=0 "$RUNNER_TEMP/image-lookup-test"
+          BB_FRAME_STATS=1 "$RUNNER_TEMP/image-lookup-test"
+      - name: Validate exact image reuse across alias lifecycle changes
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unknown-pragmas \
+            -Igpu/shim -Igpu/shadps4 -isystem "$WORK/deps/prefix/include" \
+            tests/test_image_identity_cache.cpp \
+            gpu/shadps4/video_core/texture_cache/host_compatibility.cpp \
+            -o "$RUNNER_TEMP/image-identity-cache-test"
+          BB_FRAME_STATS=0 "$RUNNER_TEMP/image-identity-cache-test"
+          BB_FRAME_STATS=1 "$RUNNER_TEMP/image-identity-cache-test"
+      - name: Validate exact image identity scope and volume key
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unknown-pragmas \
+            -Igpu/shim -Igpu/shadps4 -isystem "$WORK/deps/prefix/include" \
+            tests/test_image_identity_scope.cpp \
+            gpu/shadps4/video_core/texture_cache/host_compatibility.cpp \
+            -o "$RUNNER_TEMP/image-identity-scope-test"
+          BB_FRAME_STATS=0 timeout 20s "$RUNNER_TEMP/image-identity-scope-test"
+          BB_FRAME_STATS=1 timeout 20s "$RUNNER_TEMP/image-identity-scope-test"
+      - name: Validate immutable image descriptor decoding
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -ffunction-sections -fdata-sections -DFMT_HEADER_ONLY \
+            -Wno-unknown-pragmas -Wno-unused-value -Igpu/shim -Igpu/shadps4 \
+            -Igpu/third_party/magic_enum/include -Igpu/third_party/half/include \
+            -Igpu/third_party/sirit/include -Igpu/third_party/sirit/externals/SPIRV-Headers/include \
+            -isystem "$WORK/deps/prefix/include" tests/test_image_desc_cache.cpp \
+            gpu/shadps4/video_core/texture_cache/image_info.cpp \
+            gpu/shadps4/video_core/texture_cache/image_view.cpp \
+            gpu/shadps4/video_core/renderer_vulkan/liverpool_to_vk.cpp \
+            gpu/shadps4/video_core/amdgpu/pixel_format.cpp \
+            gpu/shadps4/video_core/amdgpu/tiling.cpp gpu/shim/common/logging/log.cpp \
+            -Wl,--gc-sections -o "$RUNNER_TEMP/image-desc-cache-test"
+          BB_FRAME_STATS=0 "$RUNNER_TEMP/image-desc-cache-test"
+          BB_FRAME_STATS=1 "$RUNNER_TEMP/image-desc-cache-test"
+      - name: Validate deferred descriptor recording ownership
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unknown-pragmas \
+            -Igpu/shim -Igpu/shadps4 -isystem "$WORK/deps/prefix/include" \
+            tests/test_descriptor_recording.cpp -o "$RUNNER_TEMP/descriptor-recording-test"
+          BB_FRAME_STATS=0 "$RUNNER_TEMP/descriptor-recording-test"
+          BB_FRAME_STATS=1 "$RUNNER_TEMP/descriptor-recording-test"
+      - name: Validate depth read synchronization and image barrier state
+        shell: bash
+        run: |
+          g++ -std=c++20 -O2 -DFMT_HEADER_ONLY -Wall -Wextra -Werror \
+            -Wno-unknown-pragmas -Wno-unused-value -Igpu/shim -Igpu/shadps4 \
+            -isystem "$WORK/deps/prefix/include" tests/test_image_barrier_state.cpp \
+            -o "$RUNNER_TEMP/image-barrier-state-test"
+          "$RUNNER_TEMP/image-barrier-state-test" > "$RUNNER_TEMP/image-barrier-state-test.log"
+          head -1 "$RUNNER_TEMP/image-barrier-state-test.log"
+      - name: Verify texture aliasing and CMask values
+        shell: bash
+        run: |
+          g++ -std=c++20 -Igpu/shim -Igpu/shadps4 -I"$WORK/deps/src/vulkan-headers/include" \
+            -I"$WORK/deps/src/fmt/include" tests/test_volume_image.cpp -o "$RUNNER_TEMP/volume-image-test"
+          "$RUNNER_TEMP/volume-image-test"
+      - name: Verify shared translations and FSR preset mapping
+        shell: bash
+        run: |
+          python3 android/localization/generate.py
+          git diff --exit-code -- gpu/shim/bbport_locale.h
+          javac -d "$RUNNER_TEMP/preset-test" android/scripts/g2/game_app/UpscalePreset.java tests/TestUpscalePreset.java android/scripts/g2/game_app/GameLanguage.java tests/TestGameLanguage.java
+          java -cp "$RUNNER_TEMP/preset-test" dev.unchartedg2.game.TestUpscalePreset
+          java -cp "$RUNNER_TEMP/preset-test" dev.unchartedg2.game.TestGameLanguage
+          g++ -std=c++20 -Igpu/shim tests/test_android_touch_layout.cpp -o "$RUNNER_TEMP/touch-layout-test"
+          "$RUNNER_TEMP/touch-layout-test"
+          g++ -std=c++20 -D__ANDROID__ -Igpu/shim -Igpu/shadps4 tests/test_android_ui_settings.cpp gpu/shim/bbport_settings.cpp -o "$RUNNER_TEMP/ui-settings-test"
+          BB_CONFIG="$RUNNER_TEMP/ui-settings.ini" "$RUNNER_TEMP/ui-settings-test"
+      - name: Verify mobile memory and frame pacing policies
+        shell: bash
+        run: |
+          g++ -std=c++20 -Igpu/shim tests/test_android_mobile_policy.cpp -o "$RUNNER_TEMP/mobile-policy-test"
+          "$RUNNER_TEMP/mobile-policy-test"
+          g++ -std=c++20 -Igpu/shim tests/test_android_fps_meter.cpp -o "$RUNNER_TEMP/fps-meter-test"
+          "$RUNNER_TEMP/fps-meter-test"
+          g++ -std=c++20 -O0 -Igpu/shim -Igpu/third_party/imgui tests/test_android_hud_text.cpp gpu/third_party/imgui/{imgui,imgui_draw,imgui_widgets,imgui_tables}.cpp -o "$RUNNER_TEMP/hud-text-test"
+          "$RUNNER_TEMP/hud-text-test"
+      - name: Verify Android touch controls and menu
+        shell: bash
+        run: |
+          g++ -std=c++20 -O0 -Igpu/third_party/imgui -I"$WORK/deps/src/sdl3/include" -Igpu/shim -Igpu/shadps4 \
+            tests/test_android_touch_menu.cpp gpu/shim/bbport_touchpad.cpp gpu/shim/bbport_overlay_android.cpp gpu/shim/bbport_settings.cpp \
+            gpu/third_party/imgui/{imgui,imgui_draw,imgui_widgets,imgui_tables}.cpp -o "$RUNNER_TEMP/touch-menu-test"
+          BB_CONFIG="$RUNNER_TEMP/touch-test.ini" "$RUNNER_TEMP/touch-menu-test"
+      - name: Verify font fallback and concurrent audio port lifetime
+        shell: bash
+        run: |
+          g++ -std=c++20 -O0 -Igpu/shim -Igpu/third_party/imgui tests/test_android_font_loader.cpp gpu/shim/bbport_font_loader.cpp gpu/third_party/imgui/{imgui,imgui_draw,imgui_widgets,imgui_tables}.cpp -o "$RUNNER_TEMP/font-loader-test"
+          "$RUNNER_TEMP/font-loader-test"
+          cc -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I"$WORK/deps/src/sdl3/include" -Isrc tests/test_audio_port_lifetime.c -pthread -o "$RUNNER_TEMP/audio-lifetime-test"
+          ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 "$RUNNER_TEMP/audio-lifetime-test" > "$RUNNER_TEMP/audio-lifetime.log"
+          tail -1 "$RUNNER_TEMP/audio-lifetime.log"
+      - name: Verify APK and record source revision
+        id: apk
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [ "$ELDEN_RING" = 1 ]; then
+            apk="$WORK/apk/elden-ring-android.apk"
+            package=com.daedalus.eldenring
+            label='Elden Ring Daedalus'
+            version=$(cat android/ELDEN_RING_VERSION)
+            IFS=. read -r major minor patch <<< "$version"
+            code=$((100000 + 10000 * major + 100 * minor + patch))
+            artifact="Elden-Ring-Daedalus-$version"
+          else
+            apk="$WORK/apk/uncharted-android.apk"
+            package=com.daedalus.uncharted
+            label='Uncharted Daedalus'
+            version=0.2.5
+            code=100205
+            artifact="Uncharted-Daedalus-$version"
+          fi
+          "$SDK/build-tools/35.0.1/apksigner" verify --verbose --print-certs "$apk" > dist/signature.txt
+          "$SDK/build-tools/35.0.1/aapt2" dump badging "$apk" > dist/package.txt
+          "$SDK/build-tools/35.0.1/aapt2" dump xmltree "$apk" --file AndroidManifest.xml > dist/manifest.txt
+          grep -q "appCategory" dist/manifest.txt
+          grep -q "isGame" dist/manifest.txt
+          grep -q "android.game_mode_config" dist/manifest.txt
+          grep -Fq "package: name='$package'" dist/package.txt
+          grep -Fq "application-label:'$label'" dist/package.txt
+          grep -Fq "versionName='$version'" dist/package.txt
+          grep -Fq "versionCode='$code'" dist/package.txt
+          grep -q "native-code: 'arm64-v8a'" dist/package.txt
+          cp "$apk" "dist/$artifact.apk"
+          echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
+          git rev-parse HEAD > dist/source-commit.txt
+          sha256sum dist/*.apk > dist/SHA256SUMS
+      - name: Upload installable APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.apk.outputs.artifact }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload compilation logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-build-logs
+          include-hidden-files: true
+          path: |
+            .android-work/*.log
+            .android-work/deps/build/*.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Keep completed dependency builds after compilation failure
+        if: failure() && steps.native-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .android-work
+          key: android-native-v1-${{ runner.os }}-${{ hashFiles('android/scripts/build_all.sh', 'android/scripts/port-arm64/**', '.gitmodules') }}
+ | head -n 1)
+          test -n "$preload_icd"
+          glslangValidator -V --target-env vulkan1.3 tests/shaders/elden_startup_r16.comp -o "$preload_output/elden-r16.spv"
+          spirv-val --target-env vulkan1.3 "$preload_output/elden-r16.spv"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers \
+            -Igpu/shadps4 tests/test_elden_startup_r16_vulkan.cpp \
+            -Wl,-l:libvulkan.so.1 -lSPIRV-Tools-opt -lSPIRV-Tools -o "$preload_output/test-elden-r16"
+          VK_ICD_FILENAMES="$preload_icd" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+            LP_NUM_THREADS=2 timeout 60s "$preload_output/test-elden-r16" \
+            "$preload_output/elden-r16.spv" "$preload_output/elden-r16-trimmed.spv" > "$preload_output/elden-r16.log" 2>&1 || {
+              cat "$preload_output/elden-r16.log"; exit 1;
+            }
+          if rg -q 'Validation Error|VUID-' "$preload_output/elden-r16.log"; then
+            cat "$preload_output/elden-r16.log"; exit 1
+          fi
+          spirv-val --target-env vulkan1.3 "$preload_output/elden-r16-trimmed.spv"
+          python3 tests/test_elden_startup_capture.py
+          python3 scripts/extract_elden_startup_spirv.py "$preload_output/elden-r16-trimmed.spv.capture" "$preload_output/elden-captured.spv"
+          cmp "$preload_output/elden-captured.spv" "$preload_output/elden-r16-trimmed.spv.original"
+          spirv-val --target-env vulkan1.3 "$preload_output/elden-captured.spv"
+          rg '^PASS:' "$preload_output/elden-r16.log"
       - name: Restore pinned dependency builds
         id: native-cache
         uses: actions/cache@v4
@@ -247,21 +629,6 @@ jobs:
             cat "$preload_output/shadow.log"; exit 1
           fi
           rg '^PASS:' "$preload_output/shadow.log"
-          glslangValidator -V --target-env vulkan1.1 tests/shaders/elden_startup_r16.comp -o "$preload_output/elden-r16.spv"
-          spirv-val --target-env vulkan1.1 "$preload_output/elden-r16.spv"
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers \
-            -Igpu/shadps4 -isystem "$WORK/deps/prefix/include" tests/test_elden_startup_r16_vulkan.cpp \
-            -Wl,-l:libvulkan.so.1 -o "$preload_output/test-elden-r16"
-          VK_ICD_FILENAMES="$preload_icd" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
-            LP_NUM_THREADS=2 timeout 60s "$preload_output/test-elden-r16" \
-            "$preload_output/elden-r16.spv" "$preload_output/elden-r16-trimmed.spv" > "$preload_output/elden-r16.log" 2>&1 || {
-              cat "$preload_output/elden-r16.log"; exit 1;
-            }
-          if rg -q 'Validation Error|VUID-' "$preload_output/elden-r16.log"; then
-            cat "$preload_output/elden-r16.log"; exit 1
-          fi
-          spirv-val --target-env vulkan1.1 "$preload_output/elden-r16-trimmed.spv"
-          rg '^PASS:' "$preload_output/elden-r16.log"
       - name: Validate single-sample Elden Ring VRS policy
         shell: bash
         run: |
