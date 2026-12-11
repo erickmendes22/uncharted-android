@@ -87,7 +87,11 @@ public:
         head += pending_size;
         published.store(head, std::memory_order_seq_cst);
         ++packets;
-        if (sleeping.load(std::memory_order_seq_cst)) {
+        // Claim the wake before notifying. If the recorder is runnable but has not been
+        // scheduled yet, the next commits can publish without repeating its futex wake.
+        // The consumer arms it before rechecking published, both in the same SC order.
+        if (sleeping.load(std::memory_order_seq_cst) &&
+            sleeping.exchange(false, std::memory_order_seq_cst)) {
             wake.fetch_add(1, std::memory_order_seq_cst);
             wake.notify_one();
         }
