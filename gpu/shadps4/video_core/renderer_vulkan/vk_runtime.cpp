@@ -8,6 +8,7 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
+#include "video_core/renderer_vulkan/elden_work_reduction.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "video_core/renderer_vulkan/vk_scene_resolution.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -117,50 +118,32 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
                          std::span<const vk::BufferCopy> copies) {
     scheduler.EndRendering(BbStats::RenderBreak::Transfer);
 
-    // bbport: many regions (HLE copy shaders) are tracked as one bounding range per buffer:
-    // conservative for barriers, and two tree lookups instead of two per region.
-    const bool bounded = copies.size() > 4;
-    u64 src_min = ~0ULL, src_max = 0, dst_min = ~0ULL, dst_max = 0;
-    if (bounded) {
-        for (const auto& copy : copies) {
-            src_min = std::min<u64>(src_min, copy.srcOffset);
-            src_max = std::max<u64>(src_max, copy.srcOffset + copy.size);
-            dst_min = std::min<u64>(dst_min, copy.dstOffset);
-            dst_max = std::max<u64>(dst_max, copy.dstOffset + copy.size);
-        }
-    }
-
-    bool needs_flush{};
-    if (bounded) {
-        needs_flush = IsBufferAccessed(src, src_min, src_max - src_min) ||
-                      IsBufferAccessed(dst, dst_min, dst_max - dst_min, true);
-    } else {
-        for (const auto& copy : copies) {
-            needs_flush |= IsBufferAccessed(src, copy.srcOffset, copy.size);
-            needs_flush |= IsBufferAccessed(dst, copy.dstOffset, copy.size, true);
-        }
-    }
-    if (needs_flush) {
-        FlushBarriers();
-    }
+    const auto plan = EldenWork::PlanCopies(copies);
+    if (copies.empty()) return;
+    bool needs_flush = false;
+    EldenWork::VisitCopySide<false>(copies, plan.source, [&](u64 offset, u64 size) {
+        if (!needs_flush) needs_flush = IsBufferAccessed(src, offset, size);
+    });
+    EldenWork::VisitCopySide<true>(copies, plan.destination, [&](u64 offset, u64 size) {
+        if (!needs_flush) needs_flush = IsBufferAccessed(dst, offset, size, true);
+    });
+    if (needs_flush) FlushBarriers();
 
     scheduler.Record([src_handle = src->Handle(), dst_handle = dst->Handle(),
                       regions = scheduler.RecordData(copies)](vk::CommandBuffer cmdbuf) {
         cmdbuf.copyBuffer(src_handle, dst_handle, regions.size(), regions.data());
     });
 
-    if (bounded) {
-        AccessBuffer(src, src_min, src_max - src_min, vk::PipelineStageFlagBits2::eCopy,
+    EldenWork::VisitCopySide<false>(copies, plan.source, [&](u64 offset, u64 size) {
+        AccessBuffer(src, offset, size, vk::PipelineStageFlagBits2::eCopy,
                      vk::AccessFlagBits2::eTransferRead);
-        AccessBuffer(dst, dst_min, dst_max - dst_min, vk::PipelineStageFlagBits2::eCopy,
+    });
+    EldenWork::VisitCopySide<true>(copies, plan.destination, [&](u64 offset, u64 size) {
+        AccessBuffer(dst, offset, size, vk::PipelineStageFlagBits2::eCopy,
                      vk::AccessFlagBits2::eTransferWrite);
-        return;
-    }
-    for (const auto& copy : copies) {
-        AccessBuffer(src, copy.srcOffset, copy.size, vk::PipelineStageFlagBits2::eCopy,
-                     vk::AccessFlagBits2::eTransferRead);
-        AccessBuffer(dst, copy.dstOffset, copy.size, vk::PipelineStageFlagBits2::eCopy,
-                     vk::AccessFlagBits2::eTransferWrite);
+    });
+    if (copies.size() > 4 && (plan.source.exact || plan.destination.exact) && BbStats::Enabled()) {
+        BbStats::sparse_copy_batches.fetch_add(1, std::memory_order_relaxed);
     }
 }
 

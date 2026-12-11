@@ -28,22 +28,27 @@ inline bool IsDirectDraw(const AmdGpu::PM4Header* header) {
 }
 
 template <typename Func>
-void ForEachPacket(std::span<const u32> commands, Func&& func) {
+bool ForEachPacketWhile(std::span<const u32> commands, Func&& func) {
     while (!commands.empty()) {
         const auto packet = AmdGpu::ReadPm4Packet(commands);
-        if (packet.empty()) {
-            return;
-        }
+        if (packet.empty()) return true;
         const auto* header = reinterpret_cast<const AmdGpu::PM4Header*>(packet.data());
-        if (header->type != 2) {
-            func(packet, header);
-        }
+        if (header->type != 2 && !func(packet, header)) return false;
         if (AmdGpu::IsPm4IndirectChain(packet)) {
             // The GPU thread handles the target at execution time, just like a nested IB.
-            return;
+            return true;
         }
         commands = commands.subspan(packet.size());
     }
+    return true;
+}
+
+template <typename Func>
+void ForEachPacket(std::span<const u32> commands, Func&& func) {
+    ForEachPacketWhile(commands, [&](auto packet, const auto* header) {
+        func(packet, header);
+        return true;
+    });
 }
 
 /// One consumer advances this monotonically within one submission, after deciding whether
@@ -57,6 +62,9 @@ public:
 
     [[nodiscard]] bool IsNeeded(u32 ordinal) const noexcept {
         return ordinal >= consumed.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool AllConsumed(u32 count) const noexcept {
+        return consumed.load(std::memory_order_acquire) >= count;
     }
 
 private:

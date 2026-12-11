@@ -597,6 +597,19 @@ void VideoOutDriver::Flip(const Request& req) {
             std::printf("Elden depth read-only: %.1f STORE_NONE passes/frame, %.1f sampled read-only draws/frame\n",
                 double(depth_none-prev_depth_none)/frames,double(depth_sampled-prev_depth_sampled)/frames);
             prev_depth_none=depth_none;prev_depth_sampled=depth_sampled;
+            static u64 prev_work_reduction[6]{};
+            const u64 work_reduction[] = {
+                BbStats::shadow_area_passes.load(), BbStats::shadow_area_pixels_saved.load(),
+                BbStats::sparse_copy_batches.load(), BbStats::prep_resources_reused.load(),
+                BbStats::prep_resources_generated.load(), BbStats::prep_obsolete_suffixes.load()};
+            double work_delta[6]{};
+            for (u32 i = 0; i < 6; ++i) {
+                work_delta[i] = double(work_reduction[i] - prev_work_reduction[i]) / frames;
+                prev_work_reduction[i] = work_reduction[i];
+            }
+            std::printf("Elden work reduction: %.1f restricted shadow passes/frame, %.2f Mpix render-area reduction/frame; %.1f exact sparse copies/frame; prep %.1f reused / %.1f generated stages/frame, %.1f obsolete suffixes/frame\n",
+                        work_delta[0], work_delta[1] / 1e6, work_delta[2], work_delta[3],
+                        work_delta[4], work_delta[5]);
             static u64 prev_region[5]{};
             const u64 region[] = {BbStats::find_image_region_samples.load(),
                 BbStats::find_image_region_entries.load(), BbStats::find_image_region_overlaps.load(),

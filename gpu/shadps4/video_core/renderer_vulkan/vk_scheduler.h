@@ -28,6 +28,7 @@
 #include "common/unique_function.h"
 #include "video_core/amdgpu/regs_color.h"
 #include "video_core/amdgpu/regs_primitive.h"
+#include "video_core/renderer_vulkan/elden_work_reduction.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 
@@ -66,6 +67,7 @@ struct RenderState {
     // be continued as a NONE-store pass merely because its clear was consumed.
     vk::AttachmentStoreOp depth_store_op = vk::AttachmentStoreOp::eStore;
     vk::AttachmentStoreOp stencil_store_op = vk::AttachmentStoreOp::eStore;
+    EldenWork::ShadowArea shadow_area{};
 
     bool operator==(const RenderState& other) const noexcept {
         return std::memcmp(this, &other, sizeof(RenderState)) == 0;
@@ -739,6 +741,9 @@ public:
 
     /// Continue a pass after its load-op clear, provided every attachment and layout matches.
     bool ContinueClearedRendering(const RenderState& next);
+
+    // Only for validated depth-only, single-sample 4096x4096 atlas draws.
+    void SelectShadowArea(RenderState& next);
 
     /// Ends current rendering scope.
     void EndRendering(BbStats::RenderBreak reason = BbStats::RenderBreak::Other);
