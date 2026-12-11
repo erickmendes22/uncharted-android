@@ -17,6 +17,8 @@ public:
         return virtual_addr + size < 0x100'0000'0000ULL;
     }
     u64 ClampRangeSize(VAddr virtual_addr, u64 size);
+    /// Even while the guest mapping table is stable. An odd value disallows reuse.
+    u64 MappingEpoch() const noexcept;
     /// g2-arm64: the whole range is mapped guest memory (readable at its address).
     bool IsHostMapped(VAddr virtual_addr, u64 size);
     void CopySparseMemory(VAddr source, u8* dest, u64 size);

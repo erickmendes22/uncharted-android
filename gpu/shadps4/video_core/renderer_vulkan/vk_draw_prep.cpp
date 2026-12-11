@@ -12,6 +12,7 @@
 #include "bbport_threads.h"
 #include "bbport_toggles.h"
 #include "common/thread.h"
+#include "core/memory.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
@@ -121,6 +122,28 @@ void PrepareResources(const Shader::Info& info, PreparedStage& stage, FlatArena&
     stage.num_images = static_cast<u32>(images.size());
     stage.num_samplers = static_cast<u32>(samplers.size());
     stage.num_buffers = static_cast<u32>(buffers.size());
+    static const bool prepare_ranges = [] {
+        const char* setting = std::getenv("BB_SPIDER_PREP_BUFFER_RANGES");
+        return BbSettings::Get().spider_man && (!setting || setting[0] == '1');
+    }();
+    if (prepare_ranges && !buffers.empty() &&
+        BbStats::spider_heavy_scene.load(std::memory_order_relaxed)) {
+        auto* memory = Core::Memory::Instance();
+        const u64 epoch = memory->MappingEpoch();
+        if ((epoch & 1) == 0) {
+            thread_local std::vector<u32> mapped_sizes;
+            mapped_sizes.clear();
+            for (const auto& buffer : buffers) {
+                const u64 address = buffer.base_address;
+                const u32 size = buffer.GetSize();
+                mapped_sizes.push_back(address && size ? memory->ClampRangeSize(address, size) : 0);
+            }
+            if (memory->MappingEpoch() == epoch) {
+                stage.mapped_buffer_sizes = arena.AppendArray(mapped_sizes.data(), mapped_sizes.size());
+                stage.buffer_mapping_epoch = epoch;
+            }
+        }
+    }
 }
 
 /// Rasterizer::BindVertexBuffers' pure part (GraphicsPipeline::GetVertexInputs for the dynamic

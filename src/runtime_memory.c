@@ -1000,6 +1000,10 @@ static void cache_region(size_t i) {
     region_cache[region_cache_next++ % 8]=(CachedRegion){generation,vmas[i].start,vmas[i].end,vmas[i].kind};
 }
 /* Mapped length from address, up to size, across adjacent mappings. */
+uint64_t runtime_memory_vma_epoch(void) {
+    return __atomic_load_n(&table_generation, __ATOMIC_ACQUIRE);
+}
+
 uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
     const int cached=!(__atomic_load_n(&runtime_disabled_optimizations,__ATOMIC_RELAXED) & 1);
 #ifdef BB_SPIDER_AOT

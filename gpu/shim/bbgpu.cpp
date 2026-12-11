@@ -40,6 +40,9 @@ extern "C" {
 int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
 int runtime_memory_write_backing(uintptr_t address, const void* data, uint64_t size);
 uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size);
+#if defined(__ANDROID__)
+uint64_t runtime_memory_vma_epoch(void) __attribute__((weak));
+#endif
 int runtime_memory_region(uintptr_t address, uintptr_t* start, uintptr_t* end, int* mapped);
 void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int write);
 typedef void (*RuntimeGpuRange)(uintptr_t address, uint64_t size);
@@ -148,6 +151,14 @@ void MemoryManager::InvalidateMemory(VAddr address, u64 size) {
 }
 u64 MemoryManager::ClampRangeSize(VAddr virtual_addr, u64 size) {
     return runtime_memory_clamp(virtual_addr, size);
+}
+u64 MemoryManager::MappingEpoch() const noexcept {
+#if defined(__ANDROID__)
+    if (runtime_memory_vma_epoch) {
+        return runtime_memory_vma_epoch();
+    }
+#endif
+    return 1; // No valid mapping snapshot is available through this loader.
 }
 bool MemoryManager::IsHostMapped(VAddr virtual_addr, u64 size) {
     return runtime_memory_is_mapped(virtual_addr, size) != 0;
