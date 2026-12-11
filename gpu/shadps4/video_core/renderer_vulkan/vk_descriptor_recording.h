@@ -66,6 +66,37 @@ struct Packed {
 // Empty arrays retain their pointer value, matching RecordData(empty).
 template <class Allocate>
 Packed Pack(std::span<const vk::WriteDescriptorSet> source, Allocate&& allocate) {
+    // Rasterizer bindings generally reference one buffer or image. Both payloads
+    // have the same layout size on ARM64, so one checked stride covers the packet.
+    using Buffer = vk::DescriptorBufferInfo;
+    using Image = vk::DescriptorImageInfo;
+    constexpr size_t stride = sizeof(vk::WriteDescriptorSet) + sizeof(Buffer);
+    if constexpr (sizeof(Buffer) == sizeof(Image) && alignof(Buffer) == alignof(Image) &&
+                  sizeof(vk::WriteDescriptorSet) % alignof(Buffer) == 0) {
+        if (!source.empty() && source.size() <= std::numeric_limits<size_t>::max() / stride &&
+            std::all_of(source.begin(), source.end(), [](const auto& w) {
+                return w.descriptorCount == 1 && !w.pNext && !w.pTexelBufferView &&
+                       (bool(w.pBufferInfo) != bool(w.pImageInfo));
+            })) {
+            const Layout layout{source.size() * stride, source.size()};
+            auto* storage = static_cast<std::byte*>(allocate(layout.bytes, Alignment));
+            ASSERT(storage);
+            auto* writes = reinterpret_cast<vk::WriteDescriptorSet*>(storage);
+            std::memcpy(writes, source.data(), source.size_bytes());
+            auto* payload = storage + source.size_bytes();
+            for (auto& w : std::span{writes, source.size()}) {
+                if (w.pBufferInfo) {
+                    std::memcpy(payload, w.pBufferInfo, sizeof(Buffer));
+                    w.pBufferInfo = reinterpret_cast<const Buffer*>(payload);
+                } else {
+                    std::memcpy(payload, w.pImageInfo, sizeof(Image));
+                    w.pImageInfo = reinterpret_cast<const Image*>(payload);
+                }
+                payload += sizeof(Buffer);
+            }
+            return {{writes, source.size()}, layout};
+        }
+    }
     Packed result{{}, Measure(source)};
     if (result.layout.error != Error::None || source.empty()) return result;
     auto* storage = static_cast<std::byte*>(allocate(result.layout.bytes, Alignment));
