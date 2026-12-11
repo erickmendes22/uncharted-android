@@ -13,7 +13,6 @@
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 #include "shader_recompiler/elden_fragment_rate.h"
-#include "shader_recompiler/elden_compute_format.h"
 #include "shader_recompiler/frontend/translate/translate.h"
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/program.h"
@@ -278,16 +277,8 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
     }
     if (info.has_storage_images) {
         ctx.AddCapability(spv::Capability::StorageImageExtendedFormats);
-        const bool formatless = !profile.needs_elden_typed_storage ||
-            info.pgm_hash != EldenStartupCompute ||
-            std::ranges::any_of(info.images, [&](const ImageResource& desc) {
-                return desc.is_written && !desc.is_atomic &&
-                       !UseEldenTypedStorage(true, info.pgm_hash, desc, desc.GetSharp(info));
-            });
-        if (formatless) {
-            ctx.AddCapability(spv::Capability::StorageImageReadWithoutFormat);
-            ctx.AddCapability(spv::Capability::StorageImageWriteWithoutFormat);
-        }
+        ctx.AddCapability(spv::Capability::StorageImageReadWithoutFormat);
+        ctx.AddCapability(spv::Capability::StorageImageWriteWithoutFormat);
         if (profile.supports_image_load_store_lod) {
             ctx.AddExtension("SPV_AMD_shader_image_load_store_lod");
             ctx.AddCapability(spv::Capability::ImageReadWriteLodAMD);

@@ -375,10 +375,6 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .needs_unorm_fixup = instance.GetDriverID() == vk::DriverId::eMesaKosmickrisp,
         .needs_clip_distance_emulation = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary,
         .supports_shader_stencil_export = instance_.IsShaderStencilExportSupported(),
-        .needs_elden_typed_storage = BbSettings::Get().elden_ring &&
-            instance.GetDriverID() == vk::DriverId::eQualcommProprietary &&
-            instance.IsFormatSupported(vk::Format::eR32G32B32A32Sfloat,
-                                       vk::FormatFeatureFlagBits2::eStorageImage),
     };
     // Warm-up creates pipelines and therefore needs a valid Vulkan pipeline cache first.
     auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
