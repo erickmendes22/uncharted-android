@@ -18,6 +18,7 @@
 
 #include "bbport_copy.h"
 #include "bbport_owner_wait.h"
+#include "bbport_settings.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "bbport_toggles.h"
 #include "common/assert.h"
@@ -420,7 +421,7 @@ void Scheduler::WaitDeferredSignals() {
         return;
     }
     while (deferred_signals_done->load(std::memory_order_acquire) < issued) {
-        BbCopy::WaitAsync();
+        BbCopy::WaitAsync(BbSettings::Get().spider_man);
         std::this_thread::yield();
     }
 }
@@ -437,7 +438,7 @@ void Scheduler::WaitHostCopies() {
         }
     }
     BbStats::WaitTimer timer{BbStats::copy_threads_wait_ns};
-    BbCopy::WaitAsync();
+    BbCopy::WaitAsync(BbSettings::Get().spider_man);
 }
 
 void Scheduler::KickRecording(bool force) {
@@ -836,7 +837,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
 void Scheduler::SubmitRecorded(vk::CommandBuffer cmdbuf, SubmitInfo& info, u64 signal_value) {
     // Guest memory copies into staging read by this submission: this thread ran its own
     // (RecordHostCopy) before; the copy threads' may still run.
-    BbCopy::WaitAsync();
+    BbCopy::WaitAsync(BbSettings::Get().spider_man);
     Check(cmdbuf.end());
     {
         std::scoped_lock lk{submit_mutex};
