@@ -52,11 +52,15 @@ struct RenderLoad {
     std::uint64_t draws{}, dispatches{};
 };
 
-inline bool SplitImproved(const RenderLoad& base, const RenderLoad& trial) {
+inline bool ComparableRenderLoad(const RenderLoad& base, const RenderLoad& trial) {
     const auto comparable = [](std::uint64_t old, std::uint64_t now) {
         return now >= old - old / 6 && now <= old + old / 6 + 1;
     };
-    return comparable(base.draws, trial.draws) && comparable(base.dispatches, trial.dispatches) &&
+    return comparable(base.draws, trial.draws) && comparable(base.dispatches, trial.dispatches);
+}
+
+inline bool SplitImproved(const RenderLoad& base, const RenderLoad& trial) {
+    return ComparableRenderLoad(base, trial) &&
            trial.draw_wait + 750'000 <= base.draw_wait &&
            trial.guest_run + trial.guest_wait <= base.guest_run + base.guest_wait + 750'000 &&
            trial.draw_run + trial.draw_wait + 500'000 <= base.draw_run + base.draw_wait &&

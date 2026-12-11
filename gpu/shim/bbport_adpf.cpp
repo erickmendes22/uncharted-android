@@ -162,13 +162,14 @@ bool SetDrawMask(int tid, const cpu_set_t& mask) {
            CPU_EQUAL(&mask, &applied);
 }
 
-void RestoreDrawPlacement(State& s, const char* reason) {
+bool RestoreDrawPlacement(State& s, const char* reason) {
     auto& place = s.draw_placement;
     const bool guest = SetDrawMask(s.render_probe.tid, place.guest_original);
     const bool recorder = SetDrawMask(s.draw_probe.tid, place.recorder_original);
     place.phase = DrawPlacement::Phase::Done;
     std::printf("Spider-Man CPU placement: guest render and draw %s (%s)\n",
                 guest && recorder ? "restored" : "restore incomplete", reason);
+    return guest && recorder;
 }
 
 bool TryDrawPlacement(State& s) {
@@ -260,7 +261,12 @@ void CheckDrawPlacement(State& s, BbAndroidCpu::RenderLoad frame) {
                     static_cast<unsigned long long>(mean.draws),
                     static_cast<unsigned long long>(place.baseline.dispatches),
                     static_cast<unsigned long long>(mean.dispatches));
-        if (BbAndroidCpu::SplitImproved(place.baseline, mean)) {
+        if (!BbAndroidCpu::ComparableRenderLoad(place.baseline, mean)) {
+            if (RestoreDrawPlacement(s, "workload changed; measuring Android/ADPF again")) {
+                // Collect a fresh baseline with both original masks before another trial.
+                place.phase = Phase::Observe;
+            }
+        } else if (BbAndroidCpu::SplitImproved(place.baseline, mean)) {
             place.phase = Phase::Keep;
             std::puts("Spider-Man CPU placement: split retained at comparable load");
         } else {
