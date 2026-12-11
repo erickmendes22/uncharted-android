@@ -924,9 +924,20 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     }
     const bool budget_ok = EldenPerf::FitsSceneStream(scene_stream_bytes, size,
                                                     scene_stream_budget);
-    const bool large_scene_stream = scene_candidate && budget_ok &&
-        IsRegionCpuModified(device_addr, size);
-    if (scene_candidate && !budget_ok && IsRegionCpuModified(device_addr,size)) {
+    const bool dirty_candidate = scene_candidate && IsRegionCpuModified(device_addr, size);
+    static const bool spill_ab = [] {
+        const char* env = std::getenv("BB_ELDEN_STREAM_SPILL_AB");
+        return env && env[0] == '1';
+    }();
+    // Spend extra stream memory only when a normal upload could interrupt an open pass.
+    // Image aliases and GPU-owned data must go through the coherency path as before.
+    const u64 spill_budget = std::min<u64>(scene_stream_budget + 2_MB, EldenPerf::MaxSceneStreamBudget);
+    const bool spill = dirty_candidate && !budget_ok && spill_ab && scheduler.IsRendering() &&
+        EldenPerf::FitsSceneStream(scene_stream_bytes, size, spill_budget) && !is_texel_buffer &&
+        !IsRegionGpuModified(device_addr, size) && memory->IsHostMapped(device_addr, size) &&
+        !texture_cache.HasImageOrMetadataInRange(device_addr, size);
+    const bool large_scene_stream = dirty_candidate && (budget_ok || spill);
+    if (dirty_candidate && !large_scene_stream) {
         BbStats::scene_stream_budget_denied.fetch_add(1,std::memory_order_relaxed);
         BbStats::scene_stream_budget_bytes.fetch_add(size,std::memory_order_relaxed);
     }
