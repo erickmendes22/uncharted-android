@@ -7,6 +7,7 @@
 #include "bbport_nan_guard.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 #include "shader_recompiler/ir/attribute.h"
+#include "shader_recompiler/elden_fragment_rate.h"
 #include "shader_recompiler/ir/passes/srt_window.h"
 #include "shader_recompiler/ir/microinstruction.h"
 #include "shader_recompiler/ir/patch.h"
@@ -102,6 +103,10 @@ Id EmitReadConstBuffer(EmitContext& ctx, u32 handle, Id index) {
 }
 
 Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp, u32 index) {
+    if (attr == IR::Attribute::BaryCoordSmoothSample || attr == IR::Attribute::BaryCoordNoPerspSample) {
+        attr = FragmentSampleAlias(attr, ctx.hw_stage == HwStage::Fragment &&
+                                        AllowsEldenCoarseShading(ctx.info, ctx.runtime_info.hw.fs));
+    }
     if (IR::IsParam(attr)) {
         const u32 param_index{u32(attr) - u32(IR::Attribute::Param0)};
         const auto& param{ctx.input_params.at(param_index)};

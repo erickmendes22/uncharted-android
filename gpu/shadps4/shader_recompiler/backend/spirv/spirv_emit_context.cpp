@@ -402,7 +402,9 @@ void EmitContext::DefineInputs() {
             sample_mask_in = DefineVariable(TypeArray(U32[1], u32_one_value),
                                             spv::BuiltIn::SampleMask, spv::StorageClass::Input);
         }
-        if (info.loads.GetAny(IR::Attribute::BaryCoordSmooth)) {
+        const bool coarse = AllowsEldenCoarseShading(info, runtime_info.hw.fs);
+        if (info.loads.GetAny(IR::Attribute::BaryCoordSmooth) ||
+            (coarse && info.loads.GetAny(IR::Attribute::BaryCoordSmoothSample))) {
             if (profile.supports_amd_shader_explicit_vertex_parameter) {
                 bary_coord_smooth = DefineVariable(F32[2], spv::BuiltIn::BaryCoordSmoothAMD,
                                                    spv::StorageClass::Input);
@@ -429,14 +431,16 @@ void EmitContext::DefineInputs() {
                     DefineVariable(F32[3], spv::BuiltIn::BaryCoordKHR, spv::StorageClass::Input);
             }
         }
-        if (info.loads.GetAny(IR::Attribute::BaryCoordSmoothSample)) {
+        if (!coarse && info.loads.GetAny(IR::Attribute::BaryCoordSmoothSample)) {
             if (profile.supports_amd_shader_explicit_vertex_parameter) {
                 bary_coord_smooth_sample = DefineVariable(
                     F32[2], spv::BuiltIn::BaryCoordSmoothSampleAMD, spv::StorageClass::Input);
-            } else if (profile.supports_fragment_shader_barycentric && !ValidId(bary_coord)) {
-                bary_coord =
-                    DefineVariable(F32[3], spv::BuiltIn::BaryCoordKHR, spv::StorageClass::Input);
-                // we would need sample_index to interpolate the bary_coord later
+            } else if (profile.supports_fragment_shader_barycentric) {
+                if (!ValidId(bary_coord)) {
+                    bary_coord =
+                        DefineVariable(F32[3], spv::BuiltIn::BaryCoordKHR, spv::StorageClass::Input);
+                }
+                // The noncoarse path needs SampleId even if bary_coord already exists.
                 if (!ValidId(sample_index)) {
                     sample_index =
                         DefineVariable(U32[1], spv::BuiltIn::SampleId, spv::StorageClass::Input);
@@ -444,7 +448,8 @@ void EmitContext::DefineInputs() {
                 }
             }
         }
-        if (info.loads.GetAny(IR::Attribute::BaryCoordNoPersp)) {
+        if (info.loads.GetAny(IR::Attribute::BaryCoordNoPersp) ||
+            (coarse && info.loads.GetAny(IR::Attribute::BaryCoordNoPerspSample))) {
             if (profile.supports_amd_shader_explicit_vertex_parameter) {
                 bary_coord_nopersp = DefineVariable(F32[2], spv::BuiltIn::BaryCoordNoPerspAMD,
                                                     spv::StorageClass::Input);
@@ -453,7 +458,7 @@ void EmitContext::DefineInputs() {
                                                     spv::StorageClass::Input);
             }
         }
-        if (info.loads.GetAny(IR::Attribute::BaryCoordNoPerspSample)) {
+        if (!coarse && info.loads.GetAny(IR::Attribute::BaryCoordNoPerspSample)) {
             if (profile.supports_amd_shader_explicit_vertex_parameter) {
                 bary_coord_nopersp_sample = DefineVariable(
                     F32[2], spv::BuiltIn::BaryCoordNoPerspSampleAMD, spv::StorageClass::Input);
@@ -467,8 +472,6 @@ void EmitContext::DefineInputs() {
         const bool has_clip_distance_inputs = runtime_info.hw.fs.clip_distance_emulation;
         // Clip distances attribute vector is the last in inputs array
         const auto num_inputs = runtime_info.hw.fs.num_inputs - (has_clip_distance_inputs ? 1 : 0);
-        const bool coarse = AllowsEldenCoarseShading(info, runtime_info.hw.fs);
-
         for (s32 i = 0; i < num_inputs; i++) {
             const auto& input = runtime_info.hw.fs.inputs[i];
             if (input.IsDefault()) {

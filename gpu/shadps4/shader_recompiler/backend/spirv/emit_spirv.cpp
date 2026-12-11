@@ -337,9 +337,9 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
         if (info.loads.Get(IR::Attribute::SampleIndex) ||
             (!coarse && (runtime_info.hw.fs.addr_flags.linear_sample_ena ||
                          runtime_info.hw.fs.addr_flags.persp_sample_ena)) ||
-            (!profile.supports_amd_shader_explicit_vertex_parameter &&
+            (!coarse && !profile.supports_amd_shader_explicit_vertex_parameter &&
              profile.supports_fragment_shader_barycentric &&
-             info.loads.Get(IR::Attribute::BaryCoordSmoothSample))) {
+             info.loads.GetAny(IR::Attribute::BaryCoordSmoothSample))) {
             ctx.AddCapability(spv::Capability::SampleRateShading);
         }
         if (info.loads.GetAny(IR::Attribute::RenderTargetIndex)) {
@@ -432,6 +432,9 @@ void DefineEntryPoint(const Info& info, EmitContext& ctx, Id main) {
         }
         if (info.stores.GetAny(IR::Attribute::Depth)) {
             ctx.AddExecutionMode(main, spv::ExecutionMode::DepthReplacing);
+        }
+        if (AllowsEldenEarlyTests(info, ctx.runtime_info.hw.fs)) {
+            ctx.AddExecutionMode(main, spv::ExecutionMode::EarlyFragmentTests);
         }
         break;
     case SwStage::Geometry:
