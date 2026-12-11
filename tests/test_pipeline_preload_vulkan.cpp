@@ -335,6 +335,14 @@ private:
     }
 };
 
+// GCC 13's inlined optional::emplace/reset path can diagnose the inactive
+// vector union member as maybe-uninitialized after several scoped resets.
+// Keep this construction out of the caller's optimizer; do not suppress
+// warnings or weaken the stale-stage oracle.
+[[gnu::noinline]] void PopulateFetchShader(Vulkan::PipelineSelection& selection) {
+    selection.fetch_shader.emplace();
+}
+
 template <bool Fixed>
 float Sequence(Driver& driver) {
     Vulkan::PipelineSelection selection{};
@@ -364,7 +372,7 @@ float Sequence(Driver& driver) {
         std::optional<Vulkan::ScopedPreloadSelection<Vulkan::PipelineSelection>> scope;
         if constexpr (Fixed) scope.emplace(selection);
         selection.infos[FragmentIndex] = &fragment; selection.modules[FragmentIndex] = driver.shaders[1];
-        selection.fetch_shader.emplace();
+        PopulateFetchShader(selection);
         // A later metadata/binary lookup fails: legacy returned without cleanup.
     }
     float depth = 0;
