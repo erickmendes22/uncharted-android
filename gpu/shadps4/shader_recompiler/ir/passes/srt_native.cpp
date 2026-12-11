@@ -4,6 +4,7 @@
 
 #include "shader_recompiler/ir/passes/srt.h"
 #include "common/serdes.h"
+#include "common/shader_cache_version.h"
 
 #include <algorithm>
 #include <array>
@@ -18,7 +19,7 @@ namespace Shader::Srt {
 namespace {
 
 constexpr std::array<u8, 8> Magic{'B', 'B', 'S', 'R', 'T', 'I', 'R', 0};
-constexpr u32 Version = 2;
+constexpr u32 Version = Common::ShaderCacheVersion::NativeSrt;
 constexpr u32 ByteOrder = 0x01020304;
 constexpr size_t HeaderBytes = 24;
 constexpr size_t InstructionBytes = 16;

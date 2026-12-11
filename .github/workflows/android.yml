@@ -73,7 +73,7 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y ninja-build python3-venv bison flex pkg-config curl zip binutils glslang-tools
+          sudo apt-get install -y ninja-build python3-venv bison flex pkg-config curl zip binutils glslang-tools mesa-vulkan-drivers vulkan-validationlayers libvulkan1 ripgrep
           sdkmanager 'ndk;30.0.16248370' 'build-tools;35.0.1' 'platforms;android-35'
           echo "NDK=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
           echo "SDK=$ANDROID_HOME" >> "$GITHUB_ENV"
@@ -177,6 +177,52 @@ jobs:
             BB_FRAME_STATS=0 BB_SRT_STATS=0 timeout 20s "$RUNNER_TEMP/test-srt-$srt_mode"
             BB_FRAME_STATS=1 BB_SRT_STATS=1 timeout 20s "$RUNNER_TEMP/test-srt-$srt_mode"
           done
+      - name: Validate shader cache generation and persistence
+        shell: bash
+        run: |
+          g++ -std=c++23 -O2 -Wno-unknown-pragmas -DFMT_HEADER_ONLY -DBB_NATIVE_SRT=1 \
+            -Itests/support/cache_generation -Igpu/shim -Igpu/shadps4 \
+            -Igpu/third_party/miniz -Igpu/third_party/half/include \
+            -Igpu/third_party/magic_enum/include -isystem "$WORK/deps/prefix/include" \
+            tests/test_shader_cache_generation.cpp gpu/shadps4/video_core/cache_storage.cpp \
+            gpu/shadps4/common/io_file.cpp -pthread -o "$RUNNER_TEMP/shader-cache-generation-test"
+          timeout 15s "$RUNNER_TEMP/shader-cache-generation-test"
+      - name: Validate pipeline preload recovery with Vulkan
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Additional apt packages: mesa-vulkan-drivers vulkan-validationlayers libvulkan1 ripgrep.
+          # Existing workflow tools: g++, glslangValidator and spirv-val.
+          # Run at the repository root after the renderer dependency headers are installed.
+          : "${WORK:?renderer dependency work directory required}"
+          : "${RUNNER_TEMP:?output directory required}"
+          preload_output="$RUNNER_TEMP/preload-vulkan"
+          mkdir -p "$preload_output"
+          preload_icd=$(rg --files /usr/share/vulkan/icd.d | rg '/lvp[^/]*\.json$' | head -n 1)
+          test -n "$preload_icd"
+          for shader in preload_depth.vert preload_stale.frag preload_compute.comp; do
+            glslangValidator -V --target-env vulkan1.1 "tests/shaders/$shader" -o "$preload_output/$shader.spv"
+            spirv-val --target-env vulkan1.1 "$preload_output/$shader.spv"
+          done
+          g++ -std=c++23 -O2 -DFMT_HEADER_ONLY -DBB_NATIVE_SRT -Wall -Wextra -Werror \
+            -Wno-unknown-pragmas -Wno-missing-field-initializers -Wno-unused-parameter \
+            -Wno-unused-variable -Wno-strict-aliasing -Wno-class-memaccess -Wno-reorder \
+            -Igpu/shim -Igpu/shadps4 -Igpu/third_party/magic_enum/include \
+            -Igpu/third_party/half/include -Igpu/third_party/sirit/include \
+            -Igpu/third_party/sirit/externals/SPIRV-Headers/include \
+            -isystem "$WORK/deps/prefix/include" tests/test_pipeline_preload_vulkan.cpp \
+            -Wl,-l:libvulkan.so.1 -o "$preload_output/test-pipeline-preload"
+          VK_ICD_FILENAMES="$preload_icd" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+            VK_LOADER_DEBUG=layer LP_NUM_THREADS=2 timeout 60s "$preload_output/test-pipeline-preload" \
+            "$preload_output/preload_depth.vert.spv" "$preload_output/preload_stale.frag.spv" \
+            "$preload_output/preload_compute.comp.spv" > "$preload_output/driver.log" 2>&1 || {
+              cat "$preload_output/driver.log"; exit 1;
+            }
+          if rg -q 'Validation Error|VUID-' "$preload_output/driver.log"; then
+            cat "$preload_output/driver.log"; exit 1
+          fi
+          rg -q 'Insert.*instance layer.*VK_LAYER_KHRONOS_validation' "$preload_output/driver.log"
+          rg 'Vulkan device:|^PASS:' "$preload_output/driver.log"
       - name: Validate tracker protection faults and lock diagnostics
         shell: bash
         run: |

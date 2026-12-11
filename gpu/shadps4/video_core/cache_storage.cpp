@@ -4,16 +4,16 @@
 #include "common/elf_info.h"
 #include "common/io_file.h"
 #include "common/polyfill_thread.h"
+#include "common/shader_cache_version.h"
 #include "common/thread.h"
 #include "core/emulator_settings.h"
 #include "bbport_nan_guard.h"
 
 #include "video_core/cache_storage.h"
-#include "video_core/renderer_vulkan/vk_instance.h"
-#include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 
 #include <miniz.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <future>
@@ -23,7 +23,11 @@
 namespace {
 
 std::mutex submit_mutex{};
-u32 num_requests{};
+// The producer increments under submit_mutex, but the IO worker decrements
+// outside it. Atomic arithmetic prevents lost counts. This is only a count:
+// m_request publishes the queue/payload, and submit_mutex protects the wakeup
+// protocol, so the counter itself does not need acquire/release ordering.
+std::atomic<u32> num_requests{};
 std::condition_variable_any request_cv{};
 std::queue<std::packaged_task<void()>> req_queue{};
 std::mutex m_request{};
@@ -41,14 +45,16 @@ void ProcessIO(const std::stop_token& stoken) {
     while (!stoken.stop_requested()) {
         {
             std::unique_lock lk{submit_mutex};
-            Common::CondvarWait(request_cv, lk, stoken, [&] { return num_requests; });
+            Common::CondvarWait(request_cv, lk, stoken, [&] {
+                return num_requests.load(std::memory_order_relaxed) != 0;
+            });
         }
 
         if (stoken.stop_requested()) {
             break;
         }
 
-        while (num_requests) {
+        while (num_requests.load(std::memory_order_relaxed) != 0) {
             std::packaged_task<void()> request{};
             {
                 std::scoped_lock lock{m_request};
@@ -64,7 +70,7 @@ void ProcessIO(const std::stop_token& stoken) {
                 request.get_future().wait();
             }
 
-            --num_requests;
+            num_requests.fetch_sub(1, std::memory_order_relaxed);
         }
     }
 }
@@ -98,7 +104,8 @@ void DataBase::Open() {
     using namespace Common::FS;
     // Isolate incompatible shader binaries, metadata and pipeline keys as a single generation.
     const auto cache_name = std::string{game_info.GameSerial()} +
-                            BbNanGuard::ShaderCacheSuffix() + "-spv13";
+                            BbNanGuard::ShaderCacheSuffix() +
+                            Common::ShaderCacheVersion::GenerationSuffix();
     if (EmulatorSettings.IsPipelineCacheArchived()) {
         mz_zip_zero_struct(&zip_ar);
 
@@ -177,7 +184,7 @@ bool WriteVector(const BlobType type, std::filesystem::path&& path_, std::vector
     }
 
     std::scoped_lock lk{submit_mutex};
-    ++num_requests;
+    num_requests.fetch_add(1, std::memory_order_relaxed);
     request_cv.notify_one();
     return true;
 }
