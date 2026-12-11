@@ -85,6 +85,20 @@ def parse(path):
         extract(r'Elden G-buffer stream budget: ([\d.]+) dirty candidates/frame rejected, ([\d.]+) KiB/frame',block,['rejected_count','rejected_kib'],w)
         for name in ['state','submit','profile','transfer','barrier','other']:
             extract(r'(?:Render breaks/frame: |\s)'+name+r'=([\d.]+)',block,['break_'+name],w)
+        # Compact 0.1.50 diagnostics. Absent/unavailable data stays absent.
+        extract(r'Elden draw coverage/frame: shadow ([\d.]+) \(FS elided ([\d.]+)\), other depth ([\d.]+) \(FS elided ([\d.]+)\), G-buffer ([\d.]+) \(VRS ([\d.]+)\), other color ([\d.]+)',block,['shadow_draws','shadow_fs_elided','other_depth_draws','other_depth_fs_elided','gbuffer_draws','gbuffer_vrs_draws','other_color_draws'],w)
+        extract(r'Elden draw work/frame: direct depth candidates ([\d.]+) skipped ([\d.]+); graphics binds attempted ([\d.]+) redundant ([\d.]+) skipped ([\d.]+)',block,['depth_draw_candidates','depth_draw_skipped','graphics_bind_attempts','graphics_bind_candidates','graphics_bind_skipped'],w)
+        extract(r'Elden graphics bind CPU sample: (\d+) calls \(1/64\), ([\d.]+) us/call',block,['graphics_bind_cpu_samples','graphics_bind_cpu_us'],w)
+        extract(r'Elden exact texture sets/frame: hits ([\d.]+) misses ([\d.]+) \(generation ([\d.]+)\), image bindings reused ([\d.]+)',block,['texture_set_hits','texture_set_misses','texture_set_generation_misses','texture_set_images'],w)
+        hot=re.search(r'Elden hot PS draws/frame \(VRS/total\):([^\n]*)',block)
+        if hot:
+            for hash_,vrs,total in re.findall(r'([0-9a-f]{8})=([\d.]+)/([\d.]+)',hot[1]):
+                w['ps_'+hash_+'_vrs_draws']=float(vrs)
+                w['ps_'+hash_+'_draws']=float(total)
+        blockers=re.search(r'Elden direct depth first blocker/frame:([^\n]*)',block)
+        if blockers:
+            for name,count in re.findall(r'([\w/]+)=([\d.]+)',blockers[1]):
+                w['depth_block_'+name.replace('/','_')]=float(count)
         w['frame_ms_from_fps']=1000/w['fps']
         w['gpu_thread_est_work_ms']=w['gpu_thread_us_per_draw']*w['draws']/1000
         w['nominal_gpu_thread_single_cpu_pct']=w['gpu_thread_est_work_ms']*w['fps']/10
@@ -136,6 +150,10 @@ def parse(path):
             e={'line':n,'passes':[]}
             if extract(r'GPU profile: ([\d.]+) ms/sampled display interval over (\d+) samples',line,['interval_ms','samples'],e):profiles.append(e);current=e
         if current:
+            extract(r'^GPU profile quality: stride 1/(\d+), window ([\d.]+) s, valid (\d+), discarded (\d+), dropped marks (\d+)',line,['sample_stride','sample_window_s','valid_samples','discarded_samples','dropped_marks'],current)
+            extract(r'^GPU detail remaining labels: (\d+), ([\d.]+) ms/sample',line,['remaining_labels','remaining_ms'],current)
+            extract(r'^GPU detail shadow atlas 4096 D16: ([\d.]+) ms/sample, ([\d.]+) segments/sample',line,['shadow_atlas_ms','shadow_atlas_segments'],current)
+            extract(r'^GPU detail other depth: ([\d.]+) ms/sample, ([\d.]+) segments/sample',line,['other_depth_ms','other_depth_segments'],current)
             m=re.search(r'^GPU load (.*?): ([\d.]+) ms/sample, ([\d.]+) segments/sample',line)
             if m:
                 key=m[1].replace('-','_').replace(' ','_').lower()
@@ -236,6 +254,15 @@ def summarize(pairs):
                 'descriptor_fallbacks','depth_store_none_passes','depth_sampled_readonly_draws']
     metrics += [key+'_'+suffix for key in ['host_completion','signal_completion']
                 for suffix in ['calls','wall_ms','cpu_ms','parks']]
+    metrics += ['shadow_draws','shadow_fs_elided','other_depth_draws','other_depth_fs_elided',
+                'gbuffer_draws','gbuffer_vrs_draws','other_color_draws','depth_draw_candidates',
+                'depth_draw_skipped','graphics_bind_attempts','graphics_bind_candidates',
+                'graphics_bind_skipped','graphics_bind_cpu_samples','graphics_bind_cpu_us',
+                'texture_set_hits','texture_set_misses','texture_set_generation_misses','texture_set_images',
+                'gpu_shadow_atlas_ms','gpu_other_depth_ms','gpu_valid_samples','gpu_discarded_samples',
+                'gpu_dropped_marks','gpu_remaining_ms']
+    metrics += ['ps_'+hash_+suffix for hash_ in ['455f6cb8','9c0e8998','b572822e','8fb80459']
+                for suffix in ['_draws','_vrs_draws']]
     out={}
     for key in metrics:
         valid=[p for p in pairs if key in p['old'] and key in p['new']]

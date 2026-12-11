@@ -106,6 +106,8 @@ public:
         return key;
     }
 
+    bool UsesEldenVrs() const noexcept { return uses_elden_vrs; }
+
     bool IsEldenGbuffer() const {
         return elden_gbuffer;
     }
@@ -127,6 +129,7 @@ private:
 private:
     GraphicsPipelineKey key;
     bool elden_gbuffer{};
+    bool uses_elden_vrs{};
     bool omit_elden_fragment{};
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader{};
 };

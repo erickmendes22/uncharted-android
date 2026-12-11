@@ -687,15 +687,60 @@ void VideoOutDriver::Flip(const Request& req) {
                         double(stream_hits-prev_stream_hits)/frames,
                         double(stream_bytes-prev_stream_bytes)/frames/1024);
             prev_stream_hits=stream_hits;prev_stream_bytes=stream_bytes;
-            static u64 prev_depth_candidates=0, prev_depth_elided=0, prev_graphics_binds_elided=0;
-            const u64 depth_candidates=BbStats::elden_depth_test_draw_candidates.load(std::memory_order_relaxed),
-                depth_elided=BbStats::elden_depth_test_draws_skipped.load(std::memory_order_relaxed),
-                graphics_binds_elided=BbStats::elden_graphics_binds_skipped.load(std::memory_order_relaxed);
-            std::printf("Elden draw work: %.1f depth-test candidates/frame, %.1f depth-test draws/frame elided, %.1f graphics pipeline binds/frame elided\n",
-                        double(depth_candidates-prev_depth_candidates)/frames,
-                        double(depth_elided-prev_depth_elided)/frames,
-                        double(graphics_binds_elided-prev_graphics_binds_elided)/frames);
-            prev_depth_candidates=depth_candidates;prev_depth_elided=depth_elided;prev_graphics_binds_elided=graphics_binds_elided;
+            // Fixed-size diagnostics, once per existing five-second CPU window.
+            const auto per_frame = [frames](const auto& counter, u64& previous) {
+                const u64 current = counter.load(std::memory_order_relaxed);
+                const double result = double(current - previous) / frames;
+                previous = current;
+                return result;
+            };
+            static u64 prev_draw_groups[4]{}, prev_depth_fs[2]{}, prev_vrs_draws{};
+            double group_draws[4]{}, depth_fs[2]{};
+            for (unsigned i=0;i<4;++i) group_draws[i] = per_frame(BbStats::elden_draw_groups[i], prev_draw_groups[i]);
+            for (unsigned i=0;i<2;++i) depth_fs[i] = per_frame(BbStats::elden_depth_fragments_elided[i], prev_depth_fs[i]);
+            std::printf("Elden draw coverage/frame: shadow %.1f (FS elided %.1f), other depth %.1f (FS elided %.1f), G-buffer %.1f (VRS %.1f), other color %.1f\n",
+                group_draws[0], depth_fs[0], group_draws[1], depth_fs[1], group_draws[2],
+                per_frame(BbStats::elden_vrs_draws,prev_vrs_draws), group_draws[3]);
+            static u64 prev_hot_draws[4]{}, prev_hot_vrs[4]{};
+            const char* hot_hashes[] = {"455f6cb8","9c0e8998","b572822e","8fb80459"};
+            std::printf("Elden hot PS draws/frame (VRS/total):");
+            for (unsigned i=0;i<4;++i) {
+                const auto vrs = per_frame(BbStats::elden_hot_shader_vrs[i],prev_hot_vrs[i]);
+                const auto total = per_frame(BbStats::elden_hot_shader_draws[i],prev_hot_draws[i]);
+                std::printf(" %s=%.1f/%.1f",hot_hashes[i],vrs,total);
+            }
+            std::printf("\n");
+            static u64 prev_depth_candidates=0, prev_depth_elided=0, prev_graphics_binds_elided=0,
+                prev_graphics_attempts=0, prev_graphics_candidates=0;
+            std::printf("Elden draw work/frame: direct depth candidates %.1f skipped %.1f; graphics binds attempted %.1f redundant %.1f skipped %.1f\n",
+                per_frame(BbStats::elden_depth_test_draw_candidates,prev_depth_candidates),
+                per_frame(BbStats::elden_depth_test_draws_skipped,prev_depth_elided),
+                per_frame(BbStats::elden_graphics_bind_attempts,prev_graphics_attempts),
+                per_frame(BbStats::elden_graphics_bind_candidates,prev_graphics_candidates),
+                per_frame(BbStats::elden_graphics_binds_skipped,prev_graphics_binds_elided));
+            static u64 prev_bind_samples=0, prev_bind_cpu_ns=0;
+            const u64 bind_samples = BbStats::elden_graphics_bind_cpu_samples.load(std::memory_order_relaxed);
+            const u64 bind_cpu_ns = BbStats::elden_graphics_bind_cpu_ns.load(std::memory_order_relaxed);
+            const auto delta_samples = bind_samples-prev_bind_samples;
+            if (delta_samples) {
+                std::printf("Elden graphics bind CPU sample: %llu calls (1/64), %.3f us/call inclusive clock overhead\n",
+                    static_cast<unsigned long long>(delta_samples), double(bind_cpu_ns-prev_bind_cpu_ns)/delta_samples/1000.0);
+            } else {
+                std::printf("Elden graphics bind CPU sample: unavailable in this window\n");
+            }
+            prev_bind_samples=bind_samples;prev_bind_cpu_ns=bind_cpu_ns;
+            static u64 prev_depth_blockers[static_cast<unsigned>(BbStats::DepthDrawBlocker::Count)]{};
+            const char* depth_blocker_names[]={"fragment/target","redirect/debug","attachment","vertex","metadata","scope/hazard"};
+            std::printf("Elden direct depth first blocker/frame:");
+            for (unsigned i=0;i<std::size(prev_depth_blockers);++i)
+                std::printf(" %s=%.1f",depth_blocker_names[i],per_frame(BbStats::elden_depth_blockers[i],prev_depth_blockers[i]));
+            std::printf("\n");
+            static u64 prev_texture_sets[4]{};
+            std::printf("Elden exact texture sets/frame: hits %.1f misses %.1f (generation %.1f), image bindings reused %.1f\n",
+                per_frame(BbStats::elden_texture_set_hits,prev_texture_sets[0]),
+                per_frame(BbStats::elden_texture_set_misses,prev_texture_sets[1]),
+                per_frame(BbStats::elden_texture_set_generation_misses,prev_texture_sets[2]),
+                per_frame(BbStats::elden_texture_set_images,prev_texture_sets[3]));
             std::printf("Elden sampled fault pages (1/8; collisions %llu):",
                 static_cast<unsigned long long>(BbStats::fault_samples_dropped.exchange(0)));
             for(auto [n,page]:top_faults) if(n)
