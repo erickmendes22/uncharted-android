@@ -392,6 +392,18 @@ private:
     };
     boost::container::static_vector<BoundBuffer, Shader::NUM_BUFFERS> bound_buffers;
 
+    struct ShaderStreamBinding {
+        VAddr address = 0;
+        u64 offset = 0;
+        u64 tick = 0;
+        u64 draw = 0;
+        u32 size = 0;
+    };
+    std::array<ShaderStreamBinding, 16> shader_stream_bindings{};
+    u64 shader_stream_draw = 0;
+    u64 shader_stream_reuses = 0;
+    u64 spider_graphics_readback_tick = 0;
+
     u32 set_write_index{};
     bool use_push_template{};
     Pipeline::DescriptorWrites set_writes;

@@ -1852,6 +1852,8 @@ private:
 
 void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                             bool is_indexed, u32 index_offset) {
+    const bool check_readback = scheduler.ReadbackOverlapEnabled() && DrawPipe::OnStageB();
+    const u64 readback_writes = check_readback ? texture_cache.SpiderReadbackWrites() : 0;
     if (DrawPipe::OnStageB()) {
         FrameCapture::Poll();
         scheduler.PopPendingOperations();
@@ -2444,6 +2446,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
     DebugState.IncDrawCall();
     scheduler.DrawRecorded();
+    if (check_readback && texture_cache.SpiderReadbackWrites() != readback_writes) {
+        spider_graphics_readback_tick = scheduler.CurrentTick();
+    }
 
     sample(BbStats::DrawCpuPhase::Reset);
     ResetBindings(false);
@@ -2484,6 +2489,8 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
 
 void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_indexed,
                                     const IndirectDraw& indirect) {
+    const bool check_readback = scheduler.ReadbackOverlapEnabled() && DrawPipe::OnStageB();
+    const u64 readback_writes = check_readback ? texture_cache.SpiderReadbackWrites() : 0;
     if (DrawPipe::OnStageB()) {
         FrameCapture::Poll();
         scheduler.PopPendingOperations();
@@ -2581,6 +2588,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     });
     DebugState.IncDrawCall();
     scheduler.DrawRecorded();
+    if (check_readback && texture_cache.SpiderReadbackWrites() != readback_writes) {
+        spider_graphics_readback_tick = scheduler.CurrentTick();
+    }
 
     ResetBindings(false);
     scheduler.KickRecording();
@@ -2616,7 +2626,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     const bool overlap_boundary = scheduler.CanOverlapAfterCurrentPass();
     const bool check_readback = scheduler.ReadbackOverlapEnabled() && DrawPipe::OnStageB() &&
                                 !cs.images.empty();
-    const u64 readback_writes = check_readback ? texture_cache.SpiderReadbackStorageWrites() : 0;
+    const u64 readback_writes = check_readback ? texture_cache.SpiderReadbackWrites() : 0;
     // g2-arm64: the skinning batch: other dispatches record it first, its own join it.
     const bool skin_job = IsSkinBatchShader(cs.pgm_hash);
     if (!skin_job) {
@@ -2901,8 +2911,10 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     ResetBindings(true);
     const bool scene_dispatch = scheduler.ReadbackOverlapEnabled() &&
         ReadbackOverlap::IsSceneDispatch(cs.pgm_hash, dim_x, dim_y, dim_z);
-    const bool readback_producer =
-        check_readback && texture_cache.SpiderReadbackStorageWrites() != readback_writes;
+    const bool graphics_readback_producer = scheduler.ReadbackOverlapEnabled() &&
+        std::exchange(spider_graphics_readback_tick, 0) == scheduler.CurrentTick();
+    const bool readback_producer = graphics_readback_producer ||
+        (check_readback && texture_cache.SpiderReadbackWrites() != readback_writes);
     if ((overlap_boundary || scene_dispatch || readback_producer) && DrawPipe::OnStageB() &&
         dim_x != 0 && dim_y != 0 && dim_z != 0) {
         const u32 guest_frame = VideoCore::g_guest_frames.load(std::memory_order_relaxed);
@@ -3123,6 +3135,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, SpiderDrawCpuSample* sa
     set_writes.clear();
     buffer_infos.clear();
     image_infos.clear();
+    ++shader_stream_draw;
     // bbport: G-buffer passes sample material textures for a scene rendered below the output
     // size; the temporal upscaler restores the detail of the output's mip level (FSR guide:
     // log2(render / output)). Shadows, post-processing and UI keep the guest's bias.
@@ -3878,13 +3891,40 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                               vsharp.GetSize(), size, stage.pgm_hash);
                 }
                 static const bool force_upload = std::getenv("BB_FORCE_VB_UPLOAD") != nullptr;
-                if ((force_upload || (ForceUploadVs(false) &&
-                                      ForceUploadVs(false) == u32(stage.pgm_hash))) &&
-                    !desc.is_written) {
+                const u32 force_stage = ForceUploadVs(false);
+                const bool force = !desc.is_written &&
+                                   (force_upload || (force_stage && force_stage == u32(stage.pgm_hash)));
+                if (force) {
                     buffer_cache.ForceUpload(vsharp.base_address, size);
                 }
-                const auto [buffer, offset] = buffer_cache.ObtainBuffer(
-                    vsharp.base_address, size, desc.is_written, desc.is_formatted);
+                const VAddr address = vsharp.base_address;
+                const bool spider = BbSettings::Get().spider_man;
+                static const bool reuse_stream =
+                    std::getenv("BB_SPIDER_DISABLE_SHARED_STREAM_BINDINGS") == nullptr;
+                ShaderStreamBinding* cached = nullptr;
+                if (spider && reuse_stream && !force && !desc.is_written && !desc.is_formatted &&
+                    size != 0 && size <= VideoCore::BufferCache::STREAM_THRESHOLD) {
+                    const u64 hash = (address >> 4) ^ (address >> 12) ^ size;
+                    cached = &shader_stream_bindings[hash & (shader_stream_bindings.size() - 1)];
+                }
+                const auto* stream = &buffer_cache.GetStreamBuffer();
+                const VideoCore::Buffer* buffer;
+                u64 offset;
+                if (cached && cached->draw == shader_stream_draw && cached->address == address &&
+                    cached->size == size && cached->tick == scheduler.CurrentTick() &&
+                    !buffer_cache.IsRegionGpuModified(address, size)) {
+                    // Both shader bindings read the same upload in the same recorded draw.
+                    buffer = stream;
+                    offset = cached->offset;
+                    ++shader_stream_reuses;
+                } else {
+                    std::tie(buffer, offset) = buffer_cache.ObtainBuffer(
+                        address, size, desc.is_written, desc.is_formatted);
+                    if (cached && buffer == stream) {
+                        *cached = {address, offset, scheduler.CurrentTick(), shader_stream_draw,
+                                   static_cast<u32>(size)};
+                    }
+                }
                 if (sample) {
                     sample->Mark(Phase::Buffers);
                 }
@@ -3899,8 +3939,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 // ObtainBuffer reserves a new stream range for these read-only descriptors.
                 // The stream waits for its last use before reusing storage, and submission
                 // waits for the host copy. This reservation cannot overlap an earlier access.
-                const bool track_access = buffer != &buffer_cache.GetStreamBuffer() || size == 0 ||
-                                          desc.is_written || !BbSettings::Get().spider_man;
+                const bool track_access = buffer != stream || size == 0 || desc.is_written || !spider;
                 if (track_access) {
                     bound_buffers.emplace_back(buffer, offset, size, desc.is_written);
                 }
@@ -5155,6 +5194,10 @@ void Rasterizer::OnGuestFlip() {
     const u32 frame = VideoCore::g_guest_frames.fetch_add(1, std::memory_order_relaxed) + 1;
     if (BbSettings::Get().spider_man) {
         texture_cache.NoteGuestFlip(frame, BbStats::draws.load(std::memory_order_relaxed));
+        if (frame % 120 == 0) {
+            std::printf("Spider-Man stream bindings: %.1f duplicate uploads avoided/frame\n",
+                        std::exchange(shader_stream_reuses, 0) / 120.0);
+        }
     }
     if (StaleCheckEnabled()) {
         CheckComputeOutputs();

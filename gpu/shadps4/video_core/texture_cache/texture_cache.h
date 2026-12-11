@@ -125,8 +125,8 @@ public:
     void ProcessDownloadImages(bool before_deferred_fence = false);
     bool PrepareSpiderSceneReadback();
 
-    u64 SpiderReadbackStorageWrites() const {
-        return spider_readback_storage_writes.load(std::memory_order_relaxed);
+    u64 SpiderReadbackWrites() const {
+        return spider_readback_writes.load(std::memory_order_relaxed);
     }
     void NoteGuestFlip(u32 frame, u64 draws);
 
@@ -468,7 +468,7 @@ private:
         u64 tick = 0;
     };
     StagedSpiderReadback spider_early_readback;
-    std::atomic<u64> spider_readback_storage_writes{0};
+    std::atomic<u64> spider_readback_writes{0};
     u64 spider_previous_flip_draws = 0;
     u32 spider_gameplay_frames = 0;
     /// bbport: tiny render results (a few pixels) the game reads on the CPU, copied back to
