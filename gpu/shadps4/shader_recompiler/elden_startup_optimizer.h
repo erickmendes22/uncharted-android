@@ -58,7 +58,7 @@ inline unsigned DescriptorDeclarations(std::span<const std::uint32_t> words) {
 }
 
 inline CleanupResult CleanModule(std::span<const std::uint32_t> input, CleanupOptions features={},
-                                 CleanupMode mode=CleanupMode::Conservative) {
+                                 CleanupMode mode=CleanupMode::Conservative, bool graphics=false) {
     CleanupResult result;
     if (input.size()<5 || input[0]!=0x07230203u) {
         result.error="invalid SPIR-V header";
@@ -82,10 +82,13 @@ inline CleanupResult CleanModule(std::span<const std::uint32_t> input, CleanupOp
     if (!result.input_valid) return result;
 
     const bool canonical=mode!=CleanupMode::Conservative;
+    // Graphics stages are linked: keep all stage IO and descriptor bindings,
+    // even when a particular stage does not locally consume a declaration.
+    const bool remove_interfaces=canonical && !graphics;
     result.bindings_before=DescriptorDeclarations(input);
     IntegerRewrite rewrite;
     if(canonical) {
-        rewrite=RewriteIntegerPaths(input,mode!=CleanupMode::CanonicalInteger);
+        rewrite=RewriteIntegerPaths(input,mode!=CleanupMode::CanonicalInteger,graphics);
         if(!rewrite.words.empty()) {
             if(!validator.Validate(rewrite.words.data(),rewrite.words.size(),validator_options))return result;
             result.wide_products=rewrite.wide_products;
@@ -103,13 +106,13 @@ inline CleanupResult CleanModule(std::span<const std::uint32_t> input, CleanupOp
     // Interface membership in SPIR-V 1.4+ does not imply a memory access.
     // For the targeted compute, remove unused aliases even if their binding
     // numbers coincide with a live resource; leave the host layout unchanged.
-    if(canonical) optimizer.RegisterPass(spvtools::CreateRemoveUnusedInterfaceVariablesPass());
-    optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass(!canonical));
+    if(remove_interfaces) optimizer.RegisterPass(spvtools::CreateRemoveUnusedInterfaceVariablesPass());
+    optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass(!remove_interfaces));
     optimizer.RegisterPass(spvtools::CreateEliminateDeadConstantPass());
     optimizer.RegisterPass(spvtools::CreateCompactIdsPass());
     spvtools::OptimizerOptions options;
     options.set_validator_options(validator_options);
-    options.set_preserve_bindings(!canonical);
+    options.set_preserve_bindings(!remove_interfaces);
     options.set_preserve_spec_constants(true);
     if (!optimizer.Run(input.data(),input.size(),&result.words,options)) {
         result.words.clear();
@@ -139,7 +142,7 @@ inline CleanupResult CleanModule(std::span<const std::uint32_t> input, CleanupOp
     }
     report=true;
     if(mode==CleanupMode::LegacySpirv) {
-        auto legacy=TrySpirv13(result.words);
+        auto legacy=TrySpirv13(result.words,graphics);
         if(legacy.empty() || !validator.Validate(legacy.data(),legacy.size(),validator_options)) {
             result.words.clear();
             return result;

@@ -251,14 +251,14 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
         }
     }
 
-    const auto [it, is_new] = graphics_pipelines.try_emplace(sel.graphics_key);
-    ASSERT(is_new);
-
-    it.value() = std::make_unique<GraphicsPipeline>(
+    if (graphics_pipelines.contains(sel.graphics_key)) return false;
+    auto candidate = std::make_unique<GraphicsPipeline>(
         instance, scheduler, desc_heap, profile, sel.graphics_key, *pipeline_cache, sel.infos,
-        sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, true);
-
-    return true;
+        sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, true, GraphicsRecoveryWords());
+    // A rejected preload is not a usable pipeline. Let the live path retry
+    // with the current guest state, as already done for compute.
+    if (!candidate->IsValid()) return false;
+    return graphics_pipelines.try_emplace(sel.graphics_key, std::move(candidate)).second;
 }
 
 bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) {
@@ -313,11 +313,12 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
                                          spec.elden_coarse_fragment,true);
     // On a cache hit the temporary Program is destroyed at the end of this function.
     spec.info = &it_pgm.value()->info;
+    sel.runtime_infos[stage] = spec.runtime_info;
     it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx);
 
     sel.infos[stage] = &it_pgm.value()->info;
     sel.modules[stage] = module;
-    RememberStartupWords(module, sel.infos[stage]->hw_stage, spv);
+    RememberStartupWords(module, spv);
 
     return true;
 }

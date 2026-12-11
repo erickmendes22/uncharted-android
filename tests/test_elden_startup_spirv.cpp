@@ -4,6 +4,8 @@
 #include <initializer_list>
 #include "shader_recompiler/elden_startup_spirv.h"
 #include "shader_recompiler/elden_spirv_diagnostics.h"
+#include "shader_recompiler/elden_graphics_recovery.h"
+#include "shader_recompiler/elden_startup_capture.h"
 
 using Words = std::vector<std::uint32_t>;
 static Words Module(std::uint32_t sampled = 2, std::uint32_t format = 1) {
@@ -62,6 +64,23 @@ int main() {
     auto bad=ps;bad.push_back(0);
     assert(!Shader::EldenDiagnostics::InspectFragment(bad).valid);
     assert(!Shader::EldenDiagnostics::InspectFragment(Words{}).valid);
+    using Shader::EldenGraphics::MayDropWave64;
+    assert(MayDropWave64(ps,32));
+    assert(!MayDropWave64(bad,32));
+    assert(!MayDropWave64(Words{},32));
+    assert(MayDropWave64(Words{},64));
+    auto wave=ps; wave.insert(wave.end(),{(2u<<16)|17,61});
+    assert(!MayDropWave64(wave,32) && MayDropWave64(wave,64));
+    wave=ps;wave.insert(wave.end(),{(4u<<16)|71,2,11,36});
+    assert(!MayDropWave64(wave,32));
+    wave=ps;wave.insert(wave.end(),{(1u<<16)|345});
+    assert(!MayDropWave64(wave,32));
+    Words large(5000,0);large[0]=0x07230203;
+    assert(Shader::EldenStartup::EncodeFailureModule(large).empty());
+    assert(!Shader::EldenStartup::EncodeFailureModule(large,Shader::EldenStartup::MaxGraphicsCaptureWords).empty());
+    large.resize(Shader::EldenStartup::MaxGraphicsCaptureWords+1);
+    assert(Shader::EldenStartup::EncodeFailureModule(large,Shader::EldenStartup::MaxGraphicsCaptureWords).empty());
+    std::puts("PASS: shader subgroup proof rejects lane-dependent and malformed modules; bounded graphics capture");
     std::puts("PASS: bounded hot fragment diagnostics detect actual kill, demote and sample semantics from cached SPIR-V");
     std::puts("PASS: startup R16 and RGBA32F image capability trimming retains required extended formats and rejects unknown formats");
 }

@@ -88,6 +88,8 @@ public:
         bool Deserialize(Serialization::Archive& ar);
     };
 
+    using RecoveryModules = std::array<std::span<const u32>, MaxShaderStages>;
+
     GraphicsPipeline(const Instance& instance, Scheduler& scheduler, DescriptorHeap& desc_heap,
                      const Shader::Profile& profile, const GraphicsPipelineKey& key,
                      vk::PipelineCache pipeline_cache,
@@ -95,8 +97,10 @@ public:
                      std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
                      std::optional<const Shader::Gcn::FetchShaderData> fetch_shader,
                      std::span<const vk::ShaderModule> modules, SerializationSupport& sdata,
-                     bool preloading);
+                     bool preloading, const RecoveryModules& recovery_words = {});
     ~GraphicsPipeline();
+
+    bool IsValid() const noexcept { return bool(pipeline); }
 
     const std::optional<const Shader::Gcn::FetchShaderData>& GetFetchShader() const noexcept {
         return fetch_shader;
