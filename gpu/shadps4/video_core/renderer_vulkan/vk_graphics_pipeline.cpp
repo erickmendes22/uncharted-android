@@ -99,6 +99,11 @@ GraphicsPipeline::GraphicsPipeline(
 
     const bool is_rect_list = key.prim_type == AmdGpu::PrimitiveType::RectList;
     const bool is_quad_list = key.prim_type == AmdGpu::PrimitiveType::QuadList;
+    // A depth draw can keep PS input registers from a preceding draw. The
+    // synthesized stages must not import locations that the VS never exports.
+    // Regenerate position-only stages even when an old cache contains the pair.
+    const bool position_only_aux = !infos[u32(Shader::SwStage::Fragment)] &&
+                                   !profile.needs_clip_distance_emulation;
     const vk::PipelineTessellationStateCreateInfo tessellation_state = {
         .patchControlPoints = is_rect_list ? 3U : (is_quad_list ? 4U : key.patch_control_points),
     };
@@ -214,9 +219,10 @@ GraphicsPipeline::GraphicsPipeline(
         });
     } else if (is_rect_list || is_quad_list) {
         const auto type = is_quad_list ? AuxShaderType::QuadListTCS : AuxShaderType::RectListTCS;
-        if (!preloading) {
+        if (!preloading || position_only_aux) {
             const auto& fs_info = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
-            sdata.tcs = Shader::Backend::SPIRV::EmitAuxilaryTessShader(type, fs_info);
+            sdata.tcs =
+                Shader::Backend::SPIRV::EmitAuxilaryTessShader(type, fs_info, position_only_aux);
         }
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eTessellationControl,
@@ -232,10 +238,10 @@ GraphicsPipeline::GraphicsPipeline(
             .pName = "main",
         });
     } else if (is_rect_list || is_quad_list) {
-        if (!preloading) {
+        if (!preloading || position_only_aux) {
             const auto& fs_info = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
             sdata.tes = Shader::Backend::SPIRV::EmitAuxilaryTessShader(
-                AuxShaderType::PassthroughTES, fs_info);
+                AuxShaderType::PassthroughTES, fs_info, position_only_aux);
             // g2-arm64 diagnosis: BB_DUMP_AUX=<dir>: the generated quad/rect list TCS and TES
             // of each pipeline, named by its pixel shader.
             if (const char* dir = std::getenv("BB_DUMP_AUX")) {

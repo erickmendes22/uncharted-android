@@ -271,6 +271,9 @@ jobs:
             -Igpu/third_party/half/include -Igpu/third_party/sirit/include \
             -Igpu/third_party/sirit/externals/SPIRV-Headers/include \
             -isystem "$WORK/deps/prefix/include" tests/test_pipeline_preload_vulkan.cpp \
+            gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_quad_rect.cpp \
+            -Igpu/third_party/sirit/src gpu/third_party/sirit/src/sirit.cpp \
+            gpu/third_party/sirit/src/instructions/*.cpp \
             -Wl,-l:libvulkan.so.1 -lSPIRV-Tools-opt -lSPIRV-Tools -o "$preload_output/test-pipeline-preload"
           VK_ICD_FILENAMES="$preload_icd" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
             VK_LOADER_DEBUG=layer LP_NUM_THREADS=2 timeout 60s "$preload_output/test-pipeline-preload" \

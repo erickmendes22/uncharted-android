@@ -19,6 +19,7 @@ enum class AuxShaderType : u32 {
 };
 
 [[nodiscard]] std::vector<u32> EmitAuxilaryTessShader(AuxShaderType type,
-                                                      const HwFragmentRuntimeInfo& fs_info);
+                                                      const HwFragmentRuntimeInfo& fs_info,
+                                                      bool position_only = false);
 
 } // namespace Shader::Backend::SPIRV

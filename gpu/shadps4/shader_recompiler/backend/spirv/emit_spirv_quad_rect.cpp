@@ -9,17 +9,22 @@ namespace Shader::Backend::SPIRV {
 
 using Sirit::Id;
 
+constexpr u32 SPIRV_VERSION_1_3 = 0x00010300;
 constexpr u32 SPIRV_VERSION_1_5 = 0x00010500;
 
 struct QuadRectListEmitter : public Sirit::Module {
-    explicit QuadRectListEmitter(const HwFragmentRuntimeInfo& fs_info_)
-        : Sirit::Module{SPIRV_VERSION_1_5}, fs_info{fs_info_} {
+    explicit QuadRectListEmitter(const HwFragmentRuntimeInfo& fs_info_, bool position_only)
+        : Sirit::Module{position_only ? SPIRV_VERSION_1_3 : SPIRV_VERSION_1_5}, fs_info{fs_info_} {
+        if (position_only) {
+            fs_info.num_inputs = 0;
+        }
         void_id = TypeVoid();
         bool_id = TypeBool();
         float_id = TypeFloat(32);
         uint_id = TypeUInt(32U);
         int_id = TypeInt(32U, true);
         bvec2_id = TypeVector(bool_id, 2);
+        bvec4_id = TypeVector(bool_id, 4);
         vec2_id = TypeVector(float_id, 2);
         vec3_id = TypeVector(float_id, 3);
         vec4_id = TypeVector(float_id, 4);
@@ -99,17 +104,19 @@ struct QuadRectListEmitter : public Sirit::Module {
         // int index = (vertex_index_id + gl_InvocationID) % 3;
         const Id invocation_id{OpLoad(int_id, gl_invocation_id)};
         const Id invocation_3{OpIEqual(bool_id, invocation_id, Int(3))};
+        const Id fourth_vertex{OpCompositeConstruct(bvec4_id, invocation_3, invocation_3,
+                                                    invocation_3, invocation_3)};
         const Id index{OpSMod(int_id, OpIAdd(int_id, vertex_index, invocation_id), Int(3))};
 
         // gl_out[gl_InvocationID].gl_Position = gl_InvocationID == 3 ? pos3 :
         // gl_in[index].gl_Position;
         const Id pos3{interpolate(pos[0], pos[1], pos[2])};
         const Id in_ptr{OpAccessChain(input_vec4, gl_in, index, Int(0))};
-        const Id position{OpSelect(vec4_id, invocation_3, pos3, OpLoad(vec4_id, in_ptr))};
+        const Id position{OpSelect(vec4_id, fourth_vertex, pos3, OpLoad(vec4_id, in_ptr))};
         OpStore(OpAccessChain(output_vec4, gl_out, invocation_id, Int(0)), position);
 
         // Set attributes
-        for (int i = 0; i < inputs.size(); i++) {
+        for (size_t i = 0; i < inputs.size(); ++i) {
             // vec4 in_paramN3 = interpolate(bary_coord, in_paramN[0], in_paramN[1], in_paramN[2]);
             const Id v0{OpLoad(vec4_id, OpAccessChain(input_vec4, inputs[i], Int(0)))};
             const Id v1{OpLoad(vec4_id, OpAccessChain(input_vec4, inputs[i], Int(1)))};
@@ -117,7 +124,7 @@ struct QuadRectListEmitter : public Sirit::Module {
             const Id in_param3{interpolate(v0, v1, v2)};
             // out_paramN[gl_InvocationID] = gl_InvocationID == 3 ? in_paramN3 : in_paramN[index];
             const Id in_param{OpLoad(vec4_id, OpAccessChain(input_vec4, inputs[i], index))};
-            const Id out_param{OpSelect(vec4_id, invocation_3, in_param3, in_param)};
+            const Id out_param{OpSelect(vec4_id, fourth_vertex, in_param3, in_param)};
             OpStore(OpAccessChain(output_vec4, outputs[i], invocation_id), out_param);
         }
 
@@ -154,7 +161,7 @@ struct QuadRectListEmitter : public Sirit::Module {
         const Id in_position{OpLoad(vec4_id, OpAccessChain(input_vec4, gl_in, index, Int(0)))};
         OpStore(OpAccessChain(output_vec4, gl_out, invocation_id, Int(0)), in_position);
 
-        for (int i = 0; i < inputs.size(); i++) {
+        for (size_t i = 0; i < inputs.size(); ++i) {
             // out_paramN[gl_InvocationID] = in_paramN[gl_InvocationID];
             const Id in_param{OpLoad(vec4_id, OpAccessChain(input_vec4, inputs[i], index))};
             OpStore(OpAccessChain(output_vec4, outputs[i], invocation_id), in_param);
@@ -182,7 +189,7 @@ struct QuadRectListEmitter : public Sirit::Module {
         OpStore(OpAccessChain(output_vec4, gl_per_vertex, Int(0)), position);
 
         // out_paramN = in_paramN[index];
-        for (int i = 0; i < inputs.size(); i++) {
+        for (size_t i = 0; i < inputs.size(); ++i) {
             const Id param{OpLoad(vec4_id, OpAccessChain(input_vec4, inputs[i], index))};
             OpStore(outputs[i], param);
         }
@@ -246,7 +253,7 @@ private:
             gl_per_vertex = AddOutput(gl_per_vertex_type);
         }
         outputs.reserve(fs_info.num_inputs);
-        for (int i = 0; i < fs_info.num_inputs; i++) {
+        for (u32 i = 0; i < fs_info.num_inputs; ++i) {
             const auto& input = fs_info.inputs[i];
             if (input.IsDefault()) {
                 continue;
@@ -270,7 +277,7 @@ private:
         gl_in = AddInput(gl_per_vertex_array);
         const Id float_arr{TypeArray(vec4_id, Int(32))};
         inputs.reserve(fs_info.num_inputs);
-        for (int i = 0; i < fs_info.num_inputs; i++) {
+        for (u32 i = 0; i < fs_info.num_inputs; ++i) {
             const auto& input = fs_info.inputs[i];
             if (input.IsDefault()) {
                 continue;
@@ -289,6 +296,7 @@ private:
     Id uint_id;
     Id int_id;
     Id bvec2_id;
+    Id bvec4_id;
     Id vec2_id;
     Id vec3_id;
     Id vec4_id;
@@ -312,8 +320,9 @@ private:
     std::vector<Id> interfaces;
 };
 
-std::vector<u32> EmitAuxilaryTessShader(AuxShaderType type, const HwFragmentRuntimeInfo& fs_info) {
-    QuadRectListEmitter ctx{fs_info};
+std::vector<u32> EmitAuxilaryTessShader(AuxShaderType type, const HwFragmentRuntimeInfo& fs_info,
+                                      bool position_only) {
+    QuadRectListEmitter ctx{fs_info, position_only};
     switch (type) {
     case AuxShaderType::RectListTCS:
         ctx.EmitRectListTCS();

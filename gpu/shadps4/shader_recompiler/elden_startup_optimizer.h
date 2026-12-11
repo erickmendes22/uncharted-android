@@ -57,6 +57,45 @@ inline unsigned DescriptorDeclarations(std::span<const std::uint32_t> words) {
     return count;
 }
 
+// Some emitted modules keep unused 8/16/64-bit declarations after DCE.
+// Use the SPIR-V grammar so a literal with the same word value as a
+// type ID never prevents pruning, and a referenced type is always kept.
+inline void PruneUnusedIntegerTypes(std::vector<std::uint32_t>& words) {
+    if (words.size() < 5 || words[3] > words.size()) return;
+    std::vector<bool> used(words[3]);
+    spvtools::Context context(SPV_ENV_VULKAN_1_3);
+    const auto mark_used = [](void* data, const spv_parsed_instruction_t* inst) {
+        auto& used = *static_cast<std::vector<bool>*>(data);
+        for (const auto& operand : std::span{inst->operands, inst->num_operands}) {
+            switch (operand.type) {
+            case SPV_OPERAND_TYPE_ID:
+            case SPV_OPERAND_TYPE_TYPE_ID:
+            case SPV_OPERAND_TYPE_MEMORY_SEMANTICS_ID:
+            case SPV_OPERAND_TYPE_SCOPE_ID:
+                if (const auto id = inst->words[operand.offset]; id < used.size()) used[id] = true;
+                break;
+            default:
+                break;
+            }
+        }
+        return SPV_SUCCESS;
+    };
+    if (spvBinaryParse(context.CContext(), &used, words.data(), words.size(),
+                       nullptr, mark_used, nullptr) != SPV_SUCCESS) return;
+    size_t output = 5;
+    for (size_t i = 5; i < words.size();) {
+        const auto count = words[i] >> 16;
+        const bool unused_int = (words[i] & 65535) == 21 && count == 4 &&
+                                words[i + 2] != 32 && !used[words[i + 1]];
+        if (!unused_int) {
+            if (output != i) std::copy_n(words.data() + i, count, words.data() + output);
+            output += count;
+        }
+        i += count;
+    }
+    words.resize(output);
+}
+
 inline CleanupResult CleanModule(std::span<const std::uint32_t> input, CleanupOptions features={},
                                  CleanupMode mode=CleanupMode::Conservative, bool graphics=false) {
     CleanupResult result;
@@ -118,6 +157,7 @@ inline CleanupResult CleanModule(std::span<const std::uint32_t> input, CleanupOp
         result.words.clear();
         return result;
     }
+    if (graphics && canonical) PruneUnusedIntegerTypes(result.words);
     if (!validator.Validate(result.words.data(),result.words.size(),validator_options)) {
         result.words.clear();
         return result;

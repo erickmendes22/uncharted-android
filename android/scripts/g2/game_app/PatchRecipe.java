@@ -76,12 +76,26 @@ final class PatchRecipe {
      *  The XML has no Expected bytes: require the known original SELF hash instead.
      *  Apply only to the prepared guest image, never modify the user's game files. */
     static String eldenFailure = "";
+    static final List<String> ELDEN_RESOLUTIONS = List.of(
+        "1920x1080", "1280x720", "1152x648", "1024x576", "896x504", "768x432");
+
+    private static final class EldenWrite {
+        final long address;
+        final String original;
+        final String replacement;
+
+        EldenWrite(long address, String original, String replacement) {
+            this.address = address;
+            this.original = original;
+            this.replacement = replacement;
+        }
+    }
+
     static byte[] eldenRing(File executable, File boot, int width, int height, boolean fps60,
                             List<String> included) {
         eldenFailure = "Invalid prepared guest image";
         final boolean patchResolution = width != 1920 || height != 1080;
-        if (patchResolution && !(width == 1024 && height == 576 ||
-                width == 1152 && height == 648 || width == 1280 && height == 720)) {
+        if (!ELDEN_RESOLUTIONS.contains(width + "x" + height)) {
             eldenFailure = "Unsupported Elden Ring render size: " + width + "x" + height;
             return null;
         }
@@ -100,26 +114,36 @@ final class PatchRecipe {
             final long base = 0x400000L;
             List<long[]> places = new ArrayList<>();
             List<byte[]> contents = new ArrayList<>();
-            String[][] resolution = {
-                {"0x04258d4c", eldenDimension(width)}, {"0x04258d50", eldenDimension(height)},
-                {"0x02014667", "eb14"}
-            };
-            String[][] fps = {
-                {"0x02021e32", "48b90900000009000000"}, {"0x02021e3c", "b805000000"}, {"0x02021e41", "eb06"}
-            };
+            List<EldenWrite> writes = new ArrayList<>();
+            if (patchResolution) {
+                writes.add(new EldenWrite(0x04258d4c, "8007000038040000",
+                    eldenDimension(width) + eldenDimension(height)));
+                writes.add(new EldenWrite(0x02014667, "7514", "eb14"));
+            }
+            if (fps60) {
+                writes.add(new EldenWrite(0x02021e32, "4183ff08b80800000048", "48b90900000009000000"));
+                writes.add(new EldenWrite(0x02021e3c, "b909000000", "b805000000"));
+                writes.add(new EldenWrite(0x02021e41, "0900", "eb06"));
+            }
             try (RandomAccessFile f = new RandomAccessFile(boot, "r")) {
                 byte[] head = new byte[16]; f.readFully(head);
                 long imageSize = ByteBuffer.wrap(head, 8, 8).order(ByteOrder.LITTLE_ENDIAN).getLong();
-                if (imageSize <= 0 || f.length() - imageSize < 16) return null;
-                for (String[][] group : new String[][][]{patchResolution ? resolution : new String[0][], fps60 ? fps : new String[0][]}) {
-                    for (String[] write : group) {
-                        long offset = Long.decode(write[0]) - base;
-                        byte[] bytes = unhex(write[1]);
-                        if (offset < 0 || offset > imageSize - bytes.length) return null;
-                        for (long[] r : places)
-                            if (offset < r[0]+r[1] && r[0] < offset+bytes.length) return null;
-                        places.add(new long[]{offset, bytes.length}); contents.add(bytes);
+                long imageAt = f.length() - imageSize;
+                if (imageSize <= 0 || imageAt < 16) return null;
+                for (EldenWrite write : writes) {
+                    long offset = write.address - base;
+                    byte[] bytes = unhex(write.replacement);
+                    if (offset < 0 || offset > imageSize - bytes.length) return null;
+                    byte[] original = new byte[bytes.length];
+                    f.seek(imageAt + offset);
+                    f.readFully(original);
+                    if (!hex(original).equals(write.original)) {
+                        eldenFailure = String.format(Locale.ROOT,
+                            "Unexpected bytes in the prepared 01.00 executable at 0x%x", write.address);
+                        return null;
                     }
+                    places.add(new long[]{offset, bytes.length});
+                    contents.add(bytes);
                 }
             }
             int total = 24;
