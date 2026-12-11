@@ -1,21 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
-
 #include <algorithm>
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/runtime_info.h"
 
 namespace Shader {
 
-inline bool AllowsEldenCoarseShading(const Info& shader, const HwFragmentRuntimeInfo& runtime) {
+inline bool FragmentEffectsFree(const Info& shader) {
     using IR::Attribute;
-    return runtime.allow_coarse_fragment_rate && runtime.num_samples == 1 &&
-           !shader.has_discard && !shader.uses_dma && !shader.uses_lane_id &&
-           !shader.uses_group_shuffle && !shader.uses_group_ballot &&
-           !shader.loads.GetAny(Attribute::SampleIndex) &&
-           !shader.loads.GetAny(Attribute::SampleMask) &&
-           !shader.loads.GetAny(Attribute::BaryCoordSmoothSample) &&
-           !shader.loads.GetAny(Attribute::BaryCoordNoPerspSample) &&
+    return !shader.translation_failed && !shader.has_discard &&
+           !shader.uses_dma && !shader.uses_shader_clock &&
            !shader.stores.GetAny(Attribute::Depth) &&
            !shader.stores.GetAny(Attribute::StencilRef) &&
            !shader.stores.GetAny(Attribute::SampleMask) &&
@@ -23,10 +17,58 @@ inline bool AllowsEldenCoarseShading(const Info& shader, const HwFragmentRuntime
            std::ranges::none_of(shader.images, &ImageResource::is_written);
 }
 
-inline Qualifier FragmentInterpolation(Qualifier auxiliary, bool coarse) {
-    // A single standard sample is at the pixel center. Drop only the Sample
-    // decoration so it no longer forces per-sample shading in Vulkan.
-    return coarse && auxiliary == Qualifier::Sample ? Qualifier::None : auxiliary;
+// Evaluate translated IR, not incomplete Info restored from resource metadata.
+inline u32 EldenCoarseBlockers(const Info& shader, const HwFragmentRuntimeInfo& runtime) {
+    using IR::Attribute;
+    u32 bits = 0;
+    if (!runtime.allow_coarse_fragment_rate) bits |= 1;
+    if (runtime.num_samples != 1) bits |= 2;
+    if (!FragmentEffectsFree(shader)) bits |= 4;
+    if (shader.uses_lane_id || shader.uses_group_shuffle || shader.uses_group_ballot) bits |= 8;
+    if (shader.loads.GetAny(Attribute::SampleIndex) || shader.loads.GetAny(Attribute::SampleMask) ||
+        shader.loads.GetAny(Attribute::PackedAncillary) ||
+        shader.loads.GetAny(Attribute::IsHelperInvocation)) bits |= 16;
+    if (runtime.clip_distance_emulation) bits |= 32;
+    return bits;
+}
+inline bool AllowsEldenCoarseShading(const Info& shader, const HwFragmentRuntimeInfo& runtime) {
+    return EldenCoarseBlockers(shader, runtime) == 0;
 }
 
+// The attachment gate establishes standard single-sample rasterization.
+// At 1x1 the sample is the pixel center. At the existing coarse rate these
+// inputs use ordinary coarse interpolation, as for Sample varyings.
+constexpr IR::Attribute FragmentSampleAlias(IR::Attribute attr, bool coarse) {
+    using IR::Attribute;
+    if (!coarse) return attr;
+    if (attr == Attribute::BaryCoordSmoothSample) return Attribute::BaryCoordSmooth;
+    if (attr == Attribute::BaryCoordNoPerspSample) return Attribute::BaryCoordNoPersp;
+    return attr;
+}
+inline Qualifier FragmentInterpolation(Qualifier auxiliary, bool coarse) {
+    return coarse && auxiliary == Qualifier::Sample ? Qualifier::None : auxiliary;
+}
+struct CoarseAttachment { bool bound{}, single_sample{}, opaque{}; };
+inline bool CoarseAttachmentsCompatible(bool base, u32 exports,
+                                        std::span<const CoarseAttachment> attachments) {
+    if (!base || (exports & 7) != 7 || attachments.size() < 3) return false;
+    for (u32 i = 0; i < attachments.size(); ++i) {
+        if (!(exports & (1u << i))) continue;
+        const auto& a = attachments[i];
+        if (i < 3 && !a.bound) return false;
+        if (a.bound && (!a.single_sample || !a.opaque)) return false;
+    }
+    return true;
+}
+inline bool AllowsEldenEarlyTests(const Info& shader, const HwFragmentRuntimeInfo& runtime) {
+    return runtime.allow_early_fragment_tests && runtime.mrtz_mask == 0 &&
+           !runtime.clip_distance_emulation && FragmentEffectsFree(shader) &&
+           !shader.uses_lane_id && !shader.uses_group_shuffle &&
+           !shader.uses_group_ballot && !shader.uses_group_quad &&
+           !shader.loads.GetAny(IR::Attribute::IsHelperInvocation);
+}
+inline bool AllowsEldenDepthFragmentElision(const Info& shader, const HwFragmentRuntimeInfo& runtime) {
+    return AllowsEldenEarlyTests(shader, runtime) && shader.mrt_mask == 0 &&
+           runtime.num_samples == 1;
+}
 } // namespace Shader

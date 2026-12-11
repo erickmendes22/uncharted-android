@@ -225,6 +225,7 @@ struct HwFragmentRuntimeInfo {
     u8 num_samples{1};
     u8 mrtz_mask{};
     bool allow_coarse_fragment_rate{false};
+    bool allow_early_fragment_tests{false};
     bool front_face_all_bits{false};
     bool dual_source_blending{false};
     bool clip_distance_emulation{false};
@@ -237,6 +238,7 @@ struct HwFragmentRuntimeInfo {
                num_inputs == other.num_inputs && z_export_format == other.z_export_format &&
                num_samples == other.num_samples && mrtz_mask == other.mrtz_mask &&
                allow_coarse_fragment_rate == other.allow_coarse_fragment_rate &&
+               allow_early_fragment_tests == other.allow_early_fragment_tests &&
                front_face_all_bits == other.front_face_all_bits &&
                dual_source_blending == other.dual_source_blending &&
                clip_distance_emulation == other.clip_distance_emulation &&
