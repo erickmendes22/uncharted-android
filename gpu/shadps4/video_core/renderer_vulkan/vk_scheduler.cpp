@@ -626,11 +626,9 @@ void Scheduler::TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame, bo
             return;
         }
     }
-    // The dispatch already closed the render pass. A proven compatible scene image
-    // can travel with this prefix; its guest memory still belongs to the fence.
-    if (learned_scene) {
-        prepare_scene_readback();
-    }
+    // Both policies already decided to submit this prefix. A compatible linear
+    // image can ride on it, with guest publication still ordered by the fence.
+    prepare_scene_readback();
     readback_overlap.Split(guest_frame);
     BbStats::WaitTimer timer{BbStats::spider_overlap_submit_ns};
     Flush();
