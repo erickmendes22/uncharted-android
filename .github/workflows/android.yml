@@ -118,6 +118,21 @@ jobs:
           cmp "$preload_output/elden-captured.spv" "$preload_output/elden-r16-trimmed.spv.original"
           spirv-val --target-env vulkan1.3 "$preload_output/elden-captured.spv"
           rg '^PASS:' "$preload_output/elden-r16.log"
+          spirv-as --target-env vulkan1.3 tests/shaders/elden_startup_integer.spvasm -o "$preload_output/elden-integer.spv"
+          spirv-val --target-env vulkan1.3 "$preload_output/elden-integer.spv"
+          for mode in canonical expanded legacy; do
+            VK_ICD_FILENAMES="$preload_icd" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+              LP_NUM_THREADS=2 timeout 60s "$preload_output/test-elden-r16" \
+              "$preload_output/elden-integer.spv" "$preload_output/elden-$mode.spv" "$mode" \
+              > "$preload_output/elden-$mode.log" 2>&1 || {
+                cat "$preload_output/elden-$mode.log"; exit 1;
+              }
+            if rg -q 'Validation Error|VUID-' "$preload_output/elden-$mode.log"; then
+              cat "$preload_output/elden-$mode.log"; exit 1
+            fi
+            spirv-val --target-env vulkan1.3 "$preload_output/elden-$mode.spv"
+            rg '^PASS:' "$preload_output/elden-$mode.log"
+          done
       - name: Restore pinned dependency builds
         id: native-cache
         uses: actions/cache@v4

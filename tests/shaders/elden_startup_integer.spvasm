@@ -1,0 +1,102 @@
+; Independent synthetic fixture for the observed compiler structures:
+; two declarations for binding 0 (one dead), live u16 input, wide product,
+; integer selection through float bitcasts, and typed R16 output.
+OpCapability Shader
+OpCapability Int64
+OpCapability Int16
+OpCapability StorageBuffer16BitAccess
+OpCapability StorageImageExtendedFormats
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %gid %input16 %unused32 %output %image
+OpExecutionMode %main LocalSize 8 8 1
+OpDecorate %gid BuiltIn GlobalInvocationId
+OpDecorate %arr16 ArrayStride 2
+OpDecorate %arr32 ArrayStride 4
+OpDecorate %block16 Block
+OpMemberDecorate %block16 0 Offset 0
+OpDecorate %block32 Block
+OpMemberDecorate %block32 0 Offset 0
+OpDecorate %input16 DescriptorSet 0
+OpDecorate %input16 Binding 0
+OpDecorate %input16 NonWritable
+OpDecorate %unused32 DescriptorSet 0
+OpDecorate %unused32 Binding 0
+OpDecorate %unused32 NonWritable
+OpDecorate %output DescriptorSet 0
+OpDecorate %output Binding 1
+OpDecorate %output NonReadable
+OpDecorate %image DescriptorSet 0
+OpDecorate %image Binding 2
+OpDecorate %image NonReadable
+%void = OpTypeVoid
+%bool = OpTypeBool
+%u16 = OpTypeInt 16 0
+%u32 = OpTypeInt 32 0
+%u64 = OpTypeInt 64 0
+%f32 = OpTypeFloat 32
+%v2u = OpTypeVector %u32 2
+%v3u = OpTypeVector %u32 3
+%v4f = OpTypeVector %f32 4
+%pair = OpTypeStruct %u32 %u32
+%fn = OpTypeFunction %void
+%arr16 = OpTypeRuntimeArray %u16
+%arr32 = OpTypeRuntimeArray %u32
+%block16 = OpTypeStruct %arr16
+%block32 = OpTypeStruct %arr32
+%p16 = OpTypePointer StorageBuffer %block16
+%p32 = OpTypePointer StorageBuffer %block32
+%elem16 = OpTypePointer StorageBuffer %u16
+%elem32 = OpTypePointer StorageBuffer %u32
+%p_gid = OpTypePointer Input %v3u
+%img = OpTypeImage %f32 2D 0 0 0 2 R16
+%p_img = OpTypePointer UniformConstant %img
+%zero = OpConstant %u32 0
+%one = OpConstant %u32 1
+%two = OpConstant %u32 2
+%w = OpConstant %u32 64
+%mask = OpConstant %u32 65535
+%multiplier = OpConstant %u32 4294967281
+%zero64 = OpConstant %u64 0
+%fzero = OpConstant %f32 0
+%fone = OpConstant %f32 1
+%fscale = OpConstant %f32 65535
+%gid = OpVariable %p_gid Input
+%input16 = OpVariable %p16 StorageBuffer
+%unused32 = OpVariable %p32 StorageBuffer
+%output = OpVariable %p32 StorageBuffer
+%image = OpVariable %p_img UniformConstant
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%g = OpLoad %v3u %gid
+%x = OpCompositeExtract %u32 %g 0
+%y = OpCompositeExtract %u32 %g 1
+%row = OpIMul %u32 %y %w
+%i = OpIAdd %u32 %row %x
+%j = OpIMul %u32 %i %two
+%addr = OpAccessChain %elem16 %input16 %zero %j
+%h = OpLoad %u16 %addr
+%v = OpUConvert %u32 %h
+%a = OpUConvert %u64 %v
+%b = OpUConvert %u64 %multiplier
+%p = OpIMul %u64 %a %b
+%p0 = OpIAdd %u64 %p %zero64
+%parts = OpBitcast %v2u %p0
+%lo = OpCompositeExtract %u32 %parts 0
+%hi = OpCompositeExtract %u32 %parts 1
+%bit = OpBitwiseAnd %u32 %v %one
+%odd = OpINotEqual %bool %bit %zero
+%lof = OpBitcast %f32 %lo
+%hif = OpBitcast %f32 %hi
+%sel = OpSelect %f32 %odd %lof %hif
+%selected = OpBitcast %u32 %sel
+%dst = OpAccessChain %elem32 %output %zero %i
+OpStore %dst %selected
+%pixel = OpBitwiseAnd %u32 %selected %mask
+%float = OpConvertUToF %f32 %pixel
+%normalized = OpFDiv %f32 %float %fscale
+%color = OpCompositeConstruct %v4f %normalized %fzero %fzero %fone
+%coord = OpCompositeConstruct %v2u %x %y
+%target = OpLoad %img %image
+OpImageWrite %target %coord %color
+OpReturn
+OpFunctionEnd
