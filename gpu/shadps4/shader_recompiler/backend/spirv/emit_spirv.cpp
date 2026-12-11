@@ -14,6 +14,7 @@
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 #include "shader_recompiler/elden_fragment_rate.h"
 #include "shader_recompiler/elden_compute_format.h"
+#include "shader_recompiler/elden_startup_spirv.h"
 #include "shader_recompiler/frontend/translate/translate.h"
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/program.h"
@@ -678,7 +679,12 @@ std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_in
     SetupFloatMode(ctx, profile, runtime_info, main);
     PatchPhiNodes(program, ctx);
     binding.user_data += program.info.ud_mask.NumRegs();
-    return ctx.Assemble();
+    auto words = ctx.Assemble();
+    if (profile.needs_elden_typed_storage && program.info.hw_stage == HwStage::Compute &&
+        program.info.pgm_hash == EldenStartupCompute) {
+        EldenStartup::TrimImageCapabilities(words);
+    }
+    return words;
 }
 
 Id EmitPhi(EmitContext& ctx, IR::Inst* inst) {
