@@ -80,6 +80,12 @@ struct DrawPlacement {
     BbAndroidCpu::RenderLoad baseline{}, trial{}, sum{};
     cpu_set_t guest_original{}, recorder_original{};
     BbAndroidCpu::RenderLanes masks{};
+    struct SupportAffinity {
+        int tid;
+        cpu_set_t original, narrowed;
+    };
+    std::vector<SupportAffinity> support;
+    size_t support_applied = 0;
     std::array<u64, WindowFrames> frame_times{};
     u64 previous_draws = 0, previous_dispatches = 0, previous_upload_bytes = 0;
     unsigned cooldown = 0, settle = 0, bad_windows = 0;
@@ -95,6 +101,7 @@ struct State {
     HintManager* manager = nullptr;
     HintSession* session = nullptr;
     std::vector<std::int32_t> tids;
+    std::vector<int> copy_tids;
     std::size_t session_threads = 0; ///< threads the session has now
     std::atomic<bool> dirty{false};  ///< a thread joined since the session was made
     Probe main_probe, gpu_probe, draw_probe, render_probe;
@@ -138,6 +145,14 @@ std::vector<BbAndroidCpu::Core> ReadCores(const cpu_set_t& allowed) {
     return ranks;
 }
 
+bool ReserveRenderCores() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("BB_SPIDER_RESERVE_PRIMES");
+        return !value || value[0] == '1';
+    }();
+    return enabled;
+}
+
 void PrepareSpiderManAffinity(Probe& probe) {
     const char* placement = std::getenv("BB_SPIDERMAN_CPU_AFFINITY");
     const char* explicit_mask = std::getenv("BB_RENDER_CPUS");
@@ -150,6 +165,13 @@ void PrepareSpiderManAffinity(Probe& probe) {
         return;
     }
     auto ranks = ReadCores(allowed);
+    if (ReserveRenderCores()) {
+        const auto lanes = BbAndroidCpu::SplitRenderLanes(ranks);
+        if (CPU_COUNT(&lanes.guest) != 0) {
+            // The paired render trial measures the command thread in the same window.
+            return;
+        }
+    }
     probe.preferred_affinity = BbAndroidCpu::RenderMask(ranks);
     if (CPU_COUNT(&probe.preferred_affinity) == 0) {
         std::printf("Spider-Man CPU placement: Android/ADPF on %d available cores; "
@@ -193,13 +215,17 @@ bool RestoreDrawPlacement(State& s, const char* reason) {
     auto& place = s.draw_placement;
     const bool guest = SetDrawMask(s.render_probe.tid, place.guest_original);
     const bool recorder = SetDrawMask(s.draw_probe.tid, place.recorder_original);
-    place.phase = guest && recorder ? DrawPlacement::Phase::Observe
-                                   : DrawPlacement::Phase::Disabled;
+    bool restored = guest && recorder;
+    while (place.support_applied != 0) {
+        const auto& lane = place.support[--place.support_applied];
+        restored = SetDrawMask(lane.tid, lane.original) && restored;
+    }
+    place.phase = restored ? DrawPlacement::Phase::Observe : DrawPlacement::Phase::Disabled;
     place.settle = 12;
     place.cooldown = 4 * DrawPlacement::WindowFrames;
     std::printf("Spider-Man CPU placement: guest render and draw %s (%s)\n",
-                guest && recorder ? "restored" : "restore incomplete", reason);
-    return guest && recorder;
+                restored ? "restored" : "restore incomplete", reason);
+    return restored;
 }
 
 bool ApplyDrawPlacement(State& s) {
@@ -209,6 +235,14 @@ bool ApplyDrawPlacement(State& s) {
         RestoreDrawPlacement(s, "split mask unavailable");
         place.phase = DrawPlacement::Phase::Disabled;
         return false;
+    }
+    for (const auto& lane : place.support) {
+        ++place.support_applied;
+        if (!SetDrawMask(lane.tid, lane.narrowed)) {
+            RestoreDrawPlacement(s, "support mask unavailable");
+            place.phase = DrawPlacement::Phase::Disabled;
+            return false;
+        }
     }
     place.settle = 12;
     return true;
@@ -238,6 +272,31 @@ bool TryDrawPlacement(State& s) {
     place.masks.recorder = place.recorder_original;
     CPU_CLR(masks.recorder_prime, &place.masks.guest);
     CPU_CLR(masks.guest_prime, &place.masks.recorder);
+    place.support.clear();
+    if (ReserveRenderCores()) {
+        const bool reserve_guest = place.baseline.draws >= 2600;
+        if (reserve_guest) {
+            CPU_ZERO(&place.masks.guest);
+            CPU_SET(masks.guest_prime, &place.masks.guest);
+        }
+        CPU_ZERO(&place.masks.recorder);
+        CPU_SET(masks.recorder_prime, &place.masks.recorder);
+        const auto reserve = [&](int tid) {
+            DrawPlacement::SupportAffinity lane{.tid = tid};
+            if (sched_getaffinity(tid, sizeof(lane.original), &lane.original) != 0) return;
+            lane.narrowed = lane.original;
+            if (reserve_guest) {
+                CPU_CLR(masks.guest_prime, &lane.narrowed);
+            }
+            CPU_CLR(masks.recorder_prime, &lane.narrowed);
+            if (CPU_COUNT(&lane.narrowed) >= 2 && !CPU_EQUAL(&lane.narrowed, &lane.original)) {
+                place.support.push_back(lane);
+            }
+        };
+        reserve(s.main_probe.tid);
+        reserve(s.gpu_probe.tid);
+        for (const int tid : s.copy_tids) reserve(tid);
+    }
     if (!ApplyDrawPlacement(s)) {
         return false;
     }
@@ -727,15 +786,17 @@ void NoteThreadName(const char* name) {
     const bool draw = !std::strcmp(name, "bb:DrawRec");
     const bool scan = !std::strcmp(name, "bb:DrawScan");
     const bool prep = !std::strncmp(name, "bb:DrawPrep", 11);
+    const bool copy = !std::strncmp(name, "bb:Copy", 7);
     const bool recorder = !std::strncmp(name, "bb:VkRecorder", 13);
     const bool spider_render = !std::strcmp(name, "Render Thread");
-    const bool match = gpu || draw || scan || prep || recorder || spider_render ||
+    const bool match = gpu || draw || scan || prep || copy || recorder || spider_render ||
                        !std::strncmp(name, "GXRender", 8);
     if (!match) {
         return;
     }
     const bool spider = BbSettings::Get().spider_man;
-    if ((spider && (scan || prep)) || (!spider && spider_render)) {
+    if ((spider && (scan || prep)) || (!spider && spider_render) ||
+        (copy && (!spider || !ReserveRenderCores()))) {
         return;
     }
     Init();
@@ -745,6 +806,12 @@ void NoteThreadName(const char* name) {
     }
     const int tid = int(gettid());
     std::scoped_lock lk{s.lock};
+    if (copy) {
+        if (std::ranges::find(s.copy_tids, tid) == s.copy_tids.end()) {
+            s.copy_tids.push_back(tid);
+        }
+        return;
+    }
     if (gpu) {
         if (!s.have_gpu) {
             s.have_gpu = true;

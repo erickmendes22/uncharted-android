@@ -626,7 +626,12 @@ void Scheduler::TrySubmitScenePass(const std::function<void()>& prepare_readback
     scene_submit.Split();
     BbStats::WaitTimer timer{BbStats::spider_overlap_submit_ns};
     prepare_readback();
-    Flush();
+    static const bool defer_prefix = [] {
+        const char* setting = std::getenv("BB_SPIDER_ASYNC_PREFIX");
+        return !setting || setting[0] == '1';
+    }();
+    SubmitInfo info{};
+    SubmitExecution(info, defer_prefix);
     if (!ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, false)) {
         BbStats::spider_overlap_queued_behind.fetch_add(1, std::memory_order_relaxed);
     }
@@ -640,8 +645,16 @@ void Scheduler::TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame, bo
     const bool learned_producer =
         readback_producer && readback_overlap.CanSubmitProducer(compute_shader, guest_frame);
     const bool learned_scene = scene_dispatch && readback_overlap.CanSubmitScene(guest_frame);
-    const bool regular_prefix = learned_scene ||
+    const bool legacy_prefix = learned_scene ||
         (pass_boundary && readback_overlap.CanSubmit(compute_shader, guest_frame));
+    // Once the progressive cadence has learned the workload, producer-specific
+    // copies can still submit early but ordinary prefixes share one policy.
+    static const bool exclusive_cadence = [] {
+        const char* setting = std::getenv("BB_SPIDER_EXCLUSIVE_CADENCE");
+        return !setting || setting[0] == '1';
+    }();
+    const bool regular_prefix = legacy_prefix &&
+        !(exclusive_cadence && scene_submit_enabled && scene_submit.Learned());
     if (!learned_producer && !regular_prefix) {
         return;
     }
@@ -767,13 +780,17 @@ bool DeferredSubmitWanted() {
 }
 } // namespace
 
-void Scheduler::SubmitExecution(SubmitInfo& info) {
+void Scheduler::SubmitExecution(SubmitInfo& info, bool defer_prefix) {
     // g2-arm64: a deferred submission takes submit_mutex on the recording thread: none may be
-    // pending while this thread holds it and waits for that thread. Direct recording (or
-    // deferral off) means the recording thread has nothing queued.
+    // pending while this thread holds it and waits for that thread. A synchronous
+    // submission may follow an asynchronous Spider-Man prefix.
     FrontCheck check{this, "SubmitExecution"};
-    const bool defer = DeferredSubmitWanted() && IsRecordingDeferred();
-    if (defer && DeferredSubmitsPending() && queue_work_pending && queue_work_pending()) {
+    const bool submitted_later = DeferredSubmitsPending();
+    const bool has_sparse_binds = (defer_prefix || submitted_later) &&
+                                  queue_work_pending && queue_work_pending();
+    const bool safe_prefix = defer_prefix && !submitted_later && !has_sparse_binds && !TRACY_GPU_ENABLED;
+    const bool defer = (DeferredSubmitWanted() || safe_prefix) && IsRecordingDeferred();
+    if (submitted_later && (!defer || has_sparse_binds)) {
         // The submit callback's sparse binds go to the queue now: earlier deferred
         // submissions reach it first, as before.
         SyncRecording();

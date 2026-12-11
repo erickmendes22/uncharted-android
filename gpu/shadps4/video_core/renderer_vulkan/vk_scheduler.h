@@ -962,6 +962,7 @@ public:
         }
         if (scene_submit_enabled && scene_image) {
             scene_submit.SceneReadback();
+            BbStats::spider_heavy_scene.store(scene_submit.Heavy(), std::memory_order_relaxed);
         }
     }
 
@@ -1016,7 +1017,7 @@ private:
 
     void RecorderThread(std::stop_token stoken);
 
-    void SubmitExecution(SubmitInfo& info);
+    void SubmitExecution(SubmitInfo& info, bool defer_prefix = false);
 
     /// g2-arm64: the queue submission of the recorded command buffer (submit_mutex held).
     void QueueSubmit(vk::CommandBuffer cmdbuf, SubmitInfo& info, u64 signal_value);

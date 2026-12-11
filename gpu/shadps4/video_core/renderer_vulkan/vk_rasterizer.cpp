@@ -317,7 +317,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         (!deferred_submit || deferred_submit[0] != '1')) {
         scheduler.EnableReadbackOverlap();
         const char* scene_submit = std::getenv("BB_SPIDER_SCENE_SUBMIT");
-        if (scene_submit && scene_submit[0] == '1') {
+        if (!scene_submit || scene_submit[0] == '1') {
             scheduler.EnableSceneSubmit();
         }
     }
@@ -3774,6 +3774,9 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
     }
     // CollectRingBindings writes one entry per resource, in increasing resource order.
     auto ring_bindings = FindRingBindings(stage);
+    const auto* mapped_sizes = prepared && prepared->mapped_buffer_sizes &&
+                                       prepared->buffer_mapping_epoch == memory->MappingEpoch()
+                                   ? prepared->mapped_buffer_sizes : nullptr;
     for (u32 buffer_index = 0; buffer_index < stage.buffers.size(); ++buffer_index) {
         const auto& desc = stage.buffers[buffer_index];
         if (!ring_bindings.empty() && ring_bindings.front().index == buffer_index) {
@@ -3892,7 +3895,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 if (sample) {
                     sample->Mark(Phase::BufferRange);
                 }
-                const u64 size = memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
+                const u64 size = mapped_sizes ? mapped_sizes[buffer_index]
+                                             : memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
                 if (sample) {
                     sample->Mark(Phase::BufferResolve);
                 }
