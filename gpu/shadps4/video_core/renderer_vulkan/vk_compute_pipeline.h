@@ -50,6 +50,10 @@ public:
                     vk::ShaderModule module, SerializationSupport& sdata, bool preloading);
     ~ComputePipeline();
 
+    bool IsValid() const noexcept {
+        return bool(pipeline);
+    }
+
 private:
     ComputePipelineKey compute_key;
 };

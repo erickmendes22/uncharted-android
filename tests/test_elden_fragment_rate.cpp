@@ -25,6 +25,9 @@ int main() {
     auto unmodified = runtime;
     unmodified.allow_coarse_fragment_rate = false;
     assert(unmodified != runtime);
+    auto constant_sample = runtime;
+    constant_sample.constant_sample_index = true;
+    assert(constant_sample != runtime);
 
     for (const auto attribute : {Attribute::SampleIndex, Attribute::SampleMask,
                                  Attribute::PackedAncillary, Attribute::IsHelperInvocation}) {

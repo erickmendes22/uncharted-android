@@ -282,9 +282,10 @@ GraphicsPipeline::GraphicsPipeline(
     const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size_ci = {
         .requiredSubgroupSize = 64,
     };
-    const bool wave64 = instance.IsSubgroupSize64Supported() && NeedsWave64(stages);
+    const bool wave64 = NeedsWave64(stages);
     for (auto& stage : shader_stages) {
-        stage.pNext = wave64 ? &subgroup_size_ci : nullptr;
+        stage.pNext = wave64 && instance.IsSubgroupSize64Supported(stage.stage)
+                          ? &subgroup_size_ci : nullptr;
     }
 
     const auto depth_format =

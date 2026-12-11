@@ -24,7 +24,7 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
     const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size_ci = {
         .requiredSubgroupSize = 64,
     };
-    const vk::PipelineShaderStageCreateInfo shader_ci = {
+    vk::PipelineShaderStageCreateInfo shader_ci = {
         .pNext = instance.IsSubgroupSize64Supported() && NeedsWave64(stages) ? &subgroup_size_ci
                                                                              : nullptr,
         .stage = vk::ShaderStageFlagBits::eCompute,
@@ -34,12 +34,8 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
 
     u32 binding{};
     boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32> bindings;
-    for (const auto& buffer : info->buffers) {
-        // During deserialization, we don't have access to the UD to fetch sharp data. To address
-        // this properly we need to track shaprs or portion of them in `sdata`, but since we're
-        // interested only in "is storage" flag (which is not even effective atm), we can take a
-        // shortcut there.
-        const auto sharp = preloading ? AmdGpu::Buffer{} : buffer.GetSharp(*info);
+    for (size_t i = 0; i < info->buffers.size(); ++i) {
+        // All buffer bindings use storage descriptors. No live guest sharp is needed here.
         bindings.push_back({
             .binding = binding++,
             .descriptorType = vk::DescriptorType::eStorageBuffer,
@@ -73,45 +69,65 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
         .size = sizeof(Shader::PushData),
     };
 
-    uses_push_descriptors = binding < instance.MaxPushDescriptors();
-    const auto flags = uses_push_descriptors
-                           ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
-                           : vk::DescriptorSetLayoutCreateFlagBits{};
-    const vk::DescriptorSetLayoutCreateInfo desc_layout_ci = {
-        .flags = flags,
-        .bindingCount = static_cast<u32>(bindings.size()),
-        .pBindings = bindings.data(),
-    };
     const auto device = instance.GetDevice();
-    auto [descriptor_set_result, descriptor_set] =
-        device.createDescriptorSetLayoutUnique(desc_layout_ci);
-    ASSERT_MSG(descriptor_set_result == vk::Result::eSuccess,
-               "Failed to create compute descriptor set layout: {}",
-               vk::to_string(descriptor_set_result));
-    desc_layout = std::move(descriptor_set);
-
-    const vk::DescriptorSetLayout set_layout = *desc_layout;
-    const vk::PipelineLayoutCreateInfo layout_info = {
-        .setLayoutCount = 1U,
-        .pSetLayouts = &set_layout,
-        .pushConstantRangeCount = 1U,
-        .pPushConstantRanges = &push_constants,
+    const auto create = [&](bool push, vk::PipelineCache cache) {
+        const vk::DescriptorSetLayoutCreateInfo desc_layout_ci = {
+            .flags = push ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
+                          : vk::DescriptorSetLayoutCreateFlags{},
+            .bindingCount = static_cast<u32>(bindings.size()),
+            .pBindings = bindings.data(),
+        };
+        auto [descriptor_result, descriptor_set] = device.createDescriptorSetLayoutUnique(desc_layout_ci);
+        if (descriptor_result != vk::Result::eSuccess) {
+            return descriptor_result;
+        }
+        const vk::DescriptorSetLayout set_layout = *descriptor_set;
+        const vk::PipelineLayoutCreateInfo layout_ci = {
+            .setLayoutCount = 1U,
+            .pSetLayouts = &set_layout,
+            .pushConstantRangeCount = 1U,
+            .pPushConstantRanges = &push_constants,
+        };
+        auto [layout_result, layout] = device.createPipelineLayoutUnique(layout_ci);
+        if (layout_result != vk::Result::eSuccess) {
+            return layout_result;
+        }
+        const vk::ComputePipelineCreateInfo compute_ci = {.stage = shader_ci, .layout = *layout};
+        auto [result, compiled] = device.createComputePipelineUnique(cache, compute_ci);
+        if (result == vk::Result::eSuccess) {
+            desc_layout = std::move(descriptor_set);
+            pipeline_layout = std::move(layout);
+            pipeline = std::move(compiled);
+            uses_push_descriptors = push;
+        }
+        return result;
     };
-    auto [layout_result, layout] = instance.GetDevice().createPipelineLayoutUnique(layout_info);
-    ASSERT_MSG(layout_result == vk::Result::eSuccess,
-               "Failed to create compute pipeline layout: {}", vk::to_string(layout_result));
-    pipeline_layout = std::move(layout);
+    const bool push = binding < instance.MaxPushDescriptors();
+    auto result = create(push, pipeline_cache);
+    if (result == vk::Result::eErrorUnknown &&
+        instance.GetDriverID() == vk::DriverId::eQualcommProprietary) {
+        // The shader and bindings stay identical. Retry with the regular descriptor pool and
+        // bypass the live driver's cache. Only drop the explicit wave size when it is redundant.
+        const bool lane_sensitive = info->uses_lane_id || info->uses_group_ballot ||
+                                    info->uses_group_shuffle || info->uses_group_quad;
+        if (!lane_sensitive || instance.SubgroupSize() == 64) {
+            shader_ci.pNext = nullptr;
+        }
+        result = create(false, {});
+        LOG_WARNING(Render_Vulkan,
+                    "Qualcomm compute retry: shader {:#x}, pipeline {:#x}, regular sets, result {}",
+                    info->pgm_hash, compute_key.value, vk::to_string(result));
+    }
+    if (result != vk::Result::eSuccess) {
+        LOG_ERROR(Render_Vulkan,
+                  "Compute shader {:#x} pipeline {:#x}, driver {}, {} bindings, wave64 {}, preload {}: {}",
+                  info->pgm_hash, compute_key.value, vk::to_string(instance.GetDriverID()), binding,
+                  shader_ci.pNext != nullptr, preloading, vk::to_string(result));
+        ASSERT_MSG(preloading, "Failed to create compute pipeline for shader {:#x}: {}",
+                   info->pgm_hash, vk::to_string(result));
+        return;
+    }
     SetObjectName(device, *pipeline_layout, "Compute PipelineLayout {}", debug_str);
-
-    const vk::ComputePipelineCreateInfo compute_pipeline_ci = {
-        .stage = shader_ci,
-        .layout = *pipeline_layout,
-    };
-    auto [pipeline_result, pipe] =
-        instance.GetDevice().createComputePipelineUnique(pipeline_cache, compute_pipeline_ci);
-    ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create compute pipeline: {}",
-               vk::to_string(pipeline_result));
-    pipeline = std::move(pipe);
     SetObjectName(device, *pipeline, "Compute Pipeline {}", debug_str);
 }
 

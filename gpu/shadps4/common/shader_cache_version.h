@@ -7,7 +7,7 @@
 
 namespace Common::ShaderCacheVersion {
 
-inline constexpr u32 Binary = 15u;
+inline constexpr u32 Binary = 16u;
 inline constexpr u32 PipelineKey = 8u;
 inline constexpr u32 NativeSrt = 2u;
 #if defined(BB_NATIVE_SRT) || defined(BB_GUEST_AOT)

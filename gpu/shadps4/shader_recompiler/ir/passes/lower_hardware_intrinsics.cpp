@@ -23,7 +23,7 @@ static void LowerCmpClass(IR::Block& block, IR::Inst& inst) {
     }
 }
 
-static void LowerPackedAncillary(IR::Block& block, IR::Inst& inst) {
+static void LowerPackedAncillary(IR::Block& block, IR::Inst& inst, bool constant_sample_index) {
     if (inst.Arg(0).IsImmediate() || !inst.Arg(1).IsImmediate() || !inst.Arg(2).IsImmediate()) {
         return;
     }
@@ -36,7 +36,8 @@ static void LowerPackedAncillary(IR::Block& block, IR::Inst& inst) {
     const u32 bits = inst.Arg(2).U32();
     IR::IREmitter ir{block, IR::Block::InstructionList::s_iterator_to(inst)};
     if (offset >= 8 && offset + bits <= 12) {
-        const auto sample_index = ir.GetAttributeU32(IR::Attribute::SampleIndex);
+        const auto sample_index = constant_sample_index ? ir.Imm32(0u)
+                                                      : ir.GetAttributeU32(IR::Attribute::SampleIndex);
         if (offset == 8 && bits == 4) {
             inst.ReplaceUsesWithAndRemove(sample_index);
         } else {
@@ -66,12 +67,12 @@ static void LowerMaskedBitCount(IR::Block& block, IR::Inst& inst) {
     inst.ReplaceUsesWithAndRemove(ir.IAdd(masked_value, IR::U32{inst.Arg(1)}));
 }
 
-static void Lower(IR::Block& block, IR::Inst& inst) {
+static void Lower(IR::Block& block, IR::Inst& inst, bool constant_sample_index) {
     switch (inst.GetOpcode()) {
     case IR::Opcode::FPCmpClass32:
         return LowerCmpClass(block, inst);
     case IR::Opcode::BitFieldUExtract:
-        return LowerPackedAncillary(block, inst);
+        return LowerPackedAncillary(block, inst, constant_sample_index);
     case IR::Opcode::MaskedBitCount32:
         return LowerMaskedBitCount(block, inst);
     default:
@@ -79,10 +80,12 @@ static void Lower(IR::Block& block, IR::Inst& inst) {
     }
 }
 
-void LowerHardwareIntrinsics(IR::Program& program) {
+void LowerHardwareIntrinsics(IR::Program& program, const RuntimeInfo& runtime) {
+    const bool constant_sample_index = program.info.hw_stage == HwStage::Fragment &&
+                                       runtime.hw.fs.constant_sample_index;
     for (IR::Block* const block : program.blocks) {
         for (IR::Inst& inst : block->Instructions()) {
-            Lower(*block, inst);
+            Lower(*block, inst, constant_sample_index);
         }
     }
 }

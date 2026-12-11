@@ -172,14 +172,13 @@ bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
         return false;
     }
 
-    const auto [it, is_new] = compute_pipelines.try_emplace(compute_key);
-    ASSERT(is_new);
-
-    it.value() =
+    auto candidate =
         std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile, *pipeline_cache,
                                           compute_key, *sel.infos[0], sel.modules[0], sdata, true);
-
-    return true;
+    if (!candidate->IsValid()) {
+        return false;
+    }
+    return compute_pipelines.try_emplace(compute_key, std::move(candidate)).second;
 }
 
 void GraphicsPipelineKey::Serialize(Serialization::Archive& ar) const {
