@@ -97,7 +97,28 @@ jobs:
           set -euo pipefail
           preload_output="$RUNNER_TEMP/elden-startup-vulkan"
           mkdir -p "$preload_output"
-          preload_icd=$(rg --files /usr/share/vulkan/icd.d | rg '/lvp[^/]*\.json
+          preload_icd=$(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp*.json' -print -quit)
+          test -n "$preload_icd"
+          glslangValidator -V --target-env vulkan1.3 tests/shaders/elden_startup_r16.comp -o "$preload_output/elden-r16.spv"
+          spirv-val --target-env vulkan1.3 "$preload_output/elden-r16.spv"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers \
+            -Igpu/shadps4 tests/test_elden_startup_r16_vulkan.cpp \
+            -Wl,-l:libvulkan.so.1 -lSPIRV-Tools-opt -lSPIRV-Tools -o "$preload_output/test-elden-r16"
+          VK_ICD_FILENAMES="$preload_icd" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+            LP_NUM_THREADS=2 timeout 60s "$preload_output/test-elden-r16" \
+            "$preload_output/elden-r16.spv" "$preload_output/elden-r16-trimmed.spv" > "$preload_output/elden-r16.log" 2>&1 || {
+              cat "$preload_output/elden-r16.log"; exit 1;
+            }
+          if rg -q 'Validation Error|VUID-' "$preload_output/elden-r16.log"; then
+            cat "$preload_output/elden-r16.log"; exit 1
+          fi
+          spirv-val --target-env vulkan1.3 "$preload_output/elden-r16-trimmed.spv"
+          python3 tests/test_elden_startup_capture.py
+          python3 scripts/extract_elden_startup_spirv.py "$preload_output/elden-r16-trimmed.spv.capture" "$preload_output/elden-captured.spv"
+          cmp "$preload_output/elden-captured.spv" "$preload_output/elden-r16-trimmed.spv.original"
+          spirv-val --target-env vulkan1.3 "$preload_output/elden-captured.spv"
+          rg '^PASS:' "$preload_output/elden-r16.log"
+      - name: Restore pinned dependency builds
         id: native-cache
         uses: actions/cache@v4
         with:
