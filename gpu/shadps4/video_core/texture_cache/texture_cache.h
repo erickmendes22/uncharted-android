@@ -123,6 +123,7 @@ public:
 
     /// Schedules a copy of pending images for download back to CPU memory.
     void ProcessDownloadImages(bool before_deferred_fence = false);
+    void PrepareSpiderSceneReadback();
     void NoteGuestFlip(u32 frame, u64 draws);
 
     /// Retrieves the image handle of the image with the provided attributes.
@@ -368,6 +369,7 @@ private:
     void DownloadImageMemory(ImageId image_id, bool sync = false);
 
     bool TryDeferSpiderReadback(Image& image);
+    std::shared_ptr<Buffer> AcquireSpiderReadbackBuffer();
 
     /// Thread function for copying downloaded images out to CPU memory.
     void DownloadedImagesThread(const std::stop_token& token);
@@ -456,6 +458,12 @@ private:
     double readback_timestamp_period = 0;
     u32 readback_probe_batch = 0;
     std::array<std::shared_ptr<Buffer>, 3> spider_readback_buffers{};
+    struct StagedSpiderReadback {
+        std::shared_ptr<Buffer> buffer;
+        u64 uid = 0;
+        u64 tick = 0;
+    };
+    StagedSpiderReadback spider_early_readback;
     u64 spider_previous_flip_draws = 0;
     u32 spider_gameplay_frames = 0;
     /// bbport: tiny render results (a few pixels) the game reads on the CPU, copied back to

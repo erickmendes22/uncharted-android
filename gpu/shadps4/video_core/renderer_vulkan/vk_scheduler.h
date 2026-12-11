@@ -903,7 +903,7 @@ public:
     void SignalAfterHostCopies(std::function<void()> signal);
 
     /// Submit a guest readback whose publication must precede later guest fences.
-    void SubmitGuestReadback(Common::UniqueFunction<void>&& publish);
+    void SubmitGuestReadback(Common::UniqueFunction<void>&& publish, u64 submitted_tick = 0);
     void WaitGuestReadbackSignals() {
         if (guest_readback_tick != 0) {
             WaitDeferredSignals();
@@ -951,7 +951,8 @@ public:
     }
 
     void TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame, bool pass_boundary,
-                                  bool scene_dispatch);
+                                  bool scene_dispatch,
+                                  const std::function<void()>& prepare_scene_readback);
 
     /// CommandBuffer() calls that waited for a recording thread (BB_FRAME_STATS).
     static inline std::atomic<u64> direct_recordings{0};

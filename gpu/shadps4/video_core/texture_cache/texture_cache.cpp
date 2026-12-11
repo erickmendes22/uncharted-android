@@ -159,51 +159,102 @@ static bool IsSpiderFenceImage(const Image& image) {
            info.guest_size >= SpiderFenceImageBytes;
 }
 
-bool TextureCache::TryDeferSpiderReadback(Image& image) {
+static bool SpiderFencedReadbackEnabled() {
     static const bool enabled = [] {
         const char* env = std::getenv("BB_SPIDERMAN_LINEAR_FENCE");
         const char* async_fences = std::getenv("BB_ASYNC_FENCES");
         return (!env || env[0] != '0') && (!async_fences || async_fences[0] != '1');
     }();
-    const auto& info = image.info;
-    constexpr u64 Bytes = SpiderFenceImageBytes;
-    if (!enabled || BbToggle::Disabled(BbToggle::OrderedGuestWrites) ||
-        spider_gameplay_frames < 4 || !IsSpiderFenceImage(image) ||
+    return enabled && !BbToggle::Disabled(BbToggle::OrderedGuestWrites);
+}
+
+std::shared_ptr<Buffer> TextureCache::AcquireSpiderReadbackBuffer() {
+    auto slot = std::ranges::find_if(spider_readback_buffers, [](const auto& buffer) {
+        return !buffer || buffer.use_count() == 1;
+    });
+    if (slot == spider_readback_buffers.end()) {
+        return {};
+    }
+    if (!*slot) {
+        *slot = std::make_shared<Buffer>(instance, 0, SpiderFenceImageBytes, MemoryType::HostCached,
+                                         "Spider-Man linear readback");
+    }
+    return *slot;
+}
+
+static Vulkan::StagingBufferRef SpiderReadbackStaging(const std::shared_ptr<Buffer>& buffer) {
+    return {
+        .buffer = buffer.get(),
+        .offset = 0,
+        .size = SpiderFenceImageBytes,
+        .mapped = buffer->mapped_data.data(),
+        .type = MemoryType::HostCached,
+    };
+}
+
+void TextureCache::PrepareSpiderSceneReadback() {
+    if (spider_gameplay_frames < 4 || !SpiderFencedReadbackEnabled()) {
+        return;
+    }
+    static const bool enabled = [] {
+        const char* setting = std::getenv("BB_SPIDERMAN_EARLY_LINEAR_COPY");
+        return !setting || setting[0] != '0';
+    }();
+    const auto* profiler = Vulkan::GpuProfiler::ForReadback(scheduler);
+    if (!enabled || (profiler && profiler->ReadbackSamplePending())) {
+        return;
+    }
+    std::unique_lock lock{download_images_mutex};
+    if (download_images.size() != 1 || spider_early_readback.buffer) {
+        return;
+    }
+    auto& image = slot_images[*download_images.begin()];
+    if (!IsSpiderFenceImage(image) || image.scene_proxy ||
+        True(image.flags & ImageFlagBits::Dirty) ||
         False(image.flags & ImageFlagBits::GpuModified)) {
+        return;
+    }
+    if (auto buffer = AcquireSpiderReadbackBuffer()) {
+        RecordImageDownload(runtime, image, SpiderReadbackStaging(buffer), 0, true);
+        runtime.WatchReadbackImage(image);
+        spider_early_readback = {std::move(buffer), image.image_uid, scheduler.CurrentTick()};
+        BbStats::spider_readback_staged.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+bool TextureCache::TryDeferSpiderReadback(Image& image) {
+    if (!SpiderFencedReadbackEnabled() || spider_gameplay_frames < 4 ||
+        !IsSpiderFenceImage(image) || False(image.flags & ImageFlagBits::GpuModified)) {
         return false;
     }
     const auto* profiler = Vulkan::GpuProfiler::ForReadback(scheduler);
     if (profiler && profiler->ReadbackSamplePending()) {
         return false;
     }
-    auto slot = std::ranges::find_if(spider_readback_buffers, [](const auto& buffer) {
-        return !buffer || buffer.use_count() == 1;
-    });
-    if (slot == spider_readback_buffers.end()) {
+    const bool staged = Vulkan::ReadbackOverlap::CanReuseLinearCopy(
+        spider_early_readback.tick, scheduler.CurrentTick(), spider_early_readback.uid,
+        image.image_uid, runtime.ReadbackUnchanged(image) &&
+                             False(image.flags & ImageFlagBits::Dirty));
+    const u64 tick = staged ? spider_early_readback.tick : 0;
+    auto buffer = staged ? std::move(spider_early_readback.buffer) : AcquireSpiderReadbackBuffer();
+    if (!buffer) {
         return false;
     }
-    if (!*slot) {
-        *slot = std::make_shared<Buffer>(instance, 0, Bytes, MemoryType::HostCached,
-                                         "Spider-Man linear readback");
-    }
-    const auto buffer = *slot;
-    const Vulkan::StagingBufferRef download{
-        .buffer = buffer.get(),
-        .offset = 0,
-        .size = Bytes,
-        .mapped = buffer->mapped_data.data(),
-        .type = MemoryType::HostCached,
-    };
+    const auto download = SpiderReadbackStaging(buffer);
     scheduler.ReadbackOverlapBoundary(VideoCore::g_guest_frames.load(std::memory_order_relaxed),
                                       true);
-    RecordImageDownload(runtime, image, download, 0, true);
-    scheduler.SubmitGuestReadback([buffer, download, address = info.guest_address] {
+    if (!staged) {
+        RecordImageDownload(runtime, image, download, 0, true);
+    } else {
+        BbStats::spider_readback_stage_used.fetch_add(1, std::memory_order_relaxed);
+    }
+    scheduler.SubmitGuestReadback([buffer, download, address = image.info.guest_address] {
         download.Invalidate();
         Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(address), download.mapped,
                                                   download.size);
-    });
+    }, tick);
     BbStats::linear_readback_batches.fetch_add(1, std::memory_order_relaxed);
-    BbStats::linear_readback_bytes.fetch_add(Bytes, std::memory_order_relaxed);
+    BbStats::linear_readback_bytes.fetch_add(download.size, std::memory_order_relaxed);
     BbStats::spider_fenced_linear_readbacks.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -213,6 +264,10 @@ void TextureCache::ProcessDownloadImages(bool before_deferred_fence) {
     if (before_deferred_fence && BbSettings::Get().spider_man && download_images.size() == 1 &&
         TryDeferSpiderReadback(slot_images[*download_images.begin()])) {
         download_images.clear();
+    }
+    if (spider_early_readback.tick != 0) {
+        spider_early_readback = {};
+        runtime.ClearReadbackWatch();
     }
     if (BbSettings::Get().spider_man && !download_images.empty()) {
         // One staging block and GPU wait per group. Hold publication until the fence completes.
@@ -1068,6 +1123,7 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, Vi
                                      bool refresh) {
     Image& image = slot_images[image_id];
     if (desc.type == BindingType::Storage) {
+        runtime.NoteImageWrite(image);
         image.flags |= ImageFlagBits::GpuModified;
         if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8) &&
             image.info.guest_address != 0) {
@@ -1099,6 +1155,7 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, Vi
 
 ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& desc) {
     Image& image = slot_images[image_id];
+    runtime.NoteImageWrite(image);
     image.flags |= ImageFlagBits::GpuModified;
     if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8)) {
         std::unique_lock lk{download_images_mutex};

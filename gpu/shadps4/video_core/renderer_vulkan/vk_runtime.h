@@ -125,12 +125,27 @@ public:
             image_access_hook(image_access_context);
         }
     }
+    void WatchReadbackImage(const VideoCore::Image& image) noexcept {
+        readback_watch = image.backing;
+    }
+    void ClearReadbackWatch() noexcept {
+        readback_watch = nullptr;
+    }
+    [[nodiscard]] bool ReadbackUnchanged(const VideoCore::Image& image) const noexcept {
+        return readback_watch == image.backing;
+    }
+    void NoteImageWrite(const VideoCore::Image& image) noexcept {
+        if (readback_watch == image.backing) {
+            ClearReadbackWatch();
+        }
+    }
 
 private:
     void (*image_access_hook)(void*) = nullptr;
     void* image_access_context = nullptr;
     const Instance& instance;
     Scheduler& scheduler;
+    const VideoCore::Image::BackingImage* readback_watch = nullptr;
     std::unique_ptr<VideoCore::BlitHelper> blit_helper;
     StagingBufferPool staging_pool;
     BarrierTracker barrier_tracker;

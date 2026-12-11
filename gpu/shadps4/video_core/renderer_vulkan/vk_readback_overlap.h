@@ -29,6 +29,11 @@ public:
         return unconfirmed <= (long_tail ? 1 : 0);
     }
 
+    static constexpr bool CanReuseLinearCopy(u64 copy_tick, u64 current_tick, u64 copied_image,
+                                             u64 image, bool unchanged) noexcept {
+        return copy_tick != 0 && copy_tick < current_tick && copied_image == image && unchanged;
+    }
+
     void DrawRecorded() noexcept {
         ++draws;
     }
