@@ -34,3 +34,26 @@ O modelo supõe redução proporcional de draws e de custo no atlas. Com quatro 
 Quatro fragment shaders de alto custo continuam fora do VRS. Os módulos no cache declaram interpolação por sample e contêm dois `OpDemoteToHelperInvocation` por módulo. A cobertura original do shader exige provar que esses ramos são inalcançáveis antes de ampliar a elegibilidade. O replay de preparação de tabelas de recursos teve redução de 0,05–0,18 ms de CPU no host e ficou fora do APK.
 
 O teste no Turnip deve comparar a mesma rota com cache quente, a mesma resolução e o mesmo limite de FPS, em três grupos de opções. Usar a referência com todos os novos patches desligados, depois comparar as duas opções de sombras em conjunto e por fim ativar os seis patches. Comparar GPU ativa, atlas, G-buffer, outros passes de cor e tempo de CPU de cada estágio usando as janelas estáveis exportadas pelo aplicativo. As metas de 1 ms de CPU e cerca de 3 ms de GPU precisam dessa medição.
+
+## Medição no aparelho com os seis patches
+
+O log de 11 de dezembro de 2026 às 20h52 identifica a versão 0.1.57, o driver Turnip Gen8 V39 patched, a resolução 1024×576, o limite de 60 FPS e os seis efeitos ativos. O jogo entrou em gameplay e a sessão atual termina com o app indo para o segundo plano. O registro de encerramento na primeira linha se refere ao processo anterior. Esta captura valida o Turnip.
+
+A comparação usa a 0.1.54 às 19h23, no mesmo driver, resolução e limite de FPS. Usei 12 pares únicos de janelas com zero compilações, pelo menos oito amostras válidas de GPU e zero marcas perdidas. As janelas de referência tinham pelo menos 1.700 draws por quadro. O pareamento minimiza diferenças de G-buffer e binds de compute, com tolerância de 8% e 12%, respectivamente. Draws de sombra e timings ficam fora do pareamento porque são resultados da mudança. As câmeras e as condições térmicas podem variar entre as capturas.
+
+| Métrica por quadro | Mediana 0.1.54 | Mediana 0.1.57 | Mediana das diferenças por par |
+|---|---:|---:|---:|
+| Draws de sombra | 363,8 | 2,0 | −361,8 |
+| GPU ativa | 18,44 ms | 16,27 ms | −2,24 ms |
+| GPU no atlas de sombras | 2,28 ms | 0,10 ms | −2,19 ms |
+| GPU no G-buffer | 8,73 ms | 8,36 ms | −0,30 ms |
+| GPU em outros passes de cor | 5,53 ms | 5,45 ms | −0,11 ms |
+| CPU em execução, estágio A | 11,04 ms | 8,63 ms | −1,77 ms |
+| CPU em execução, estágio B | 11,35 ms | 9,71 ms | −1,22 ms |
+| Maior custo de CPU entre A e B | 11,36 ms | 9,71 ms | −1,22 ms |
+| Tempo de quadro mediano | 19,37 ms | 16,86 ms | −2,45 ms |
+| FPS | 50,20 | 56,95 | +6,70 |
+
+O corte mediano de GPU foi de 2,20–2,28 ms com tolerâncias de pareamento diferentes. No par com maior GPU de referência, o custo foi de 21,23 para 17,02 ms, uma queda de 4,21 ms. Já no pareamento pela mesma posição temporal da sessão, o ganho mediano no estágio de CPU mais caro foi de 0,42 ms. O pareamento por carga indica um ganho superior a 1 ms de CPU, com sensibilidade à fase da captura. O estágio B ainda atingiu 12,57 ms em uma janela de 1.609 draws. O resultado agregado confirma que o atlas responde pela maior parte da redução de GPU e não permite separar o ganho individual de cada efeito.
+
+Os quatro fragment shaders de alto custo fora do VRS somaram 5,63 ms na mediana das janelas pareadas da 0.1.57. Esse valor soma os segmentos atribuídos aos shaders, incluindo trabalho além das suas invocações, e representa custo observado, não economia prevista. A passagem para gameplay no Qualcomm 891.14 segue pendente de um log desse driver.
