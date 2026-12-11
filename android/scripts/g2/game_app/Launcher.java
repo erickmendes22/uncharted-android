@@ -500,6 +500,10 @@ public class Launcher extends Activity {
             check(optional, "VRS 2×2 (Vulkan)", "elden_vrs", false);
             check(optional, "Experimental: reuse graphics pipeline binds", "elden_graphics_bind_ab", true);
             check(optional, "Experimental: skip read-only depth draws", "elden_depth_test_draw_ab", false);
+            LinearLayout effects = card(patches, "Effects and shadows");
+            for (PatchRecipe.EldenEffect effect : PatchRecipe.EldenEffect.values()) {
+                check(effects, effect.label, effect.preference, false);
+            }
             note(options, "Changes apply on the next game start.");
             note(options, "Elden Ring 01.00 · verified executable only.");
         }
@@ -1393,7 +1397,13 @@ public class Launcher extends Activity {
                     return;
                 }
             } else if (elden) {
-                made = PatchRecipe.eldenRing(new File(dir, g[1]), boot, width, height, elden60, includedPatches);
+                java.util.EnumSet<PatchRecipe.EldenEffect> effects =
+                    java.util.EnumSet.noneOf(PatchRecipe.EldenEffect.class);
+                for (PatchRecipe.EldenEffect effect : PatchRecipe.EldenEffect.values()) {
+                    if (prefs.getBoolean(effect.preference, false)) effects.add(effect);
+                }
+                made = PatchRecipe.eldenRing(new File(dir, g[1]), boot, width, height,
+                    elden60, effects, includedPatches);
                 if (made == null) {
                     LogExport.start(this);
                     LogExport.note(this, "Elden Ring patch verification failed: " + PatchRecipe.eldenFailure + "\n");

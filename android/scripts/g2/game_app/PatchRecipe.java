@@ -8,6 +8,7 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.function.Predicate;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -91,15 +92,42 @@ final class PatchRecipe {
         }
     }
 
+    enum EldenEffect {
+        DOF("elden_patch_no_dof", "Disable depth of field",
+            new EldenWrite(0x01d05635, "410f95443758", "41c644375800")),
+        BLOOM("elden_patch_no_bloom", "Disable ToneMap bloom",
+            new EldenWrite(0x02e84fb6, "0f848c180000", "e98d18000090")),
+        ONE_SHADOW_CASCADE("elden_patch_one_shadow_cascade", "Directional shadows: one cascade",
+            new EldenWrite(0x02d9038b, "c783247c000004000000", "c783247c000001000000")),
+        DYNAMIC_SHADOWS("elden_patch_no_dynamic_shadows", "Disable dynamic mesh shadows",
+            new EldenWrite(0x02e04eb8, "7425", "6690")),
+        MESH_LOD("elden_patch_coarsest_lod", "Use coarsest available mesh LOD",
+            new EldenWrite(0x02d04fe7, "7717ffc9", "6690ffc9"),
+            new EldenWrite(0x02d4c90d, "7717ffc9", "6690ffc9"),
+            new EldenWrite(0x02d1afbc, "7711ffc9", "6690ffc9")),
+        GRASS_LIMIT("elden_patch_grass_limit", "Limit grass instances to 8192",
+            new EldenWrite(0x01f04054, "e8979b1601", "b800200000"));
+
+        final String preference;
+        final String label;
+        private final List<EldenWrite> writes;
+
+        EldenEffect(String preference, String label, EldenWrite... writes) {
+            this.preference = preference;
+            this.label = label;
+            this.writes = List.of(writes);
+        }
+    }
+
     static byte[] eldenRing(File executable, File boot, int width, int height, boolean fps60,
-                            List<String> included) {
+                            Set<EldenEffect> effects, List<String> included) {
         eldenFailure = "Invalid prepared guest image";
         final boolean patchResolution = width != 1920 || height != 1080;
         if (!ELDEN_RESOLUTIONS.contains(width + "x" + height)) {
             eldenFailure = "Unsupported Elden Ring render size: " + width + "x" + height;
             return null;
         }
-        if (!patchResolution && !fps60) return new byte[24];
+        if (!patchResolution && !fps60 && effects.isEmpty()) return new byte[24];
         try {
             MessageDigest sha = MessageDigest.getInstance("SHA-256");
             try (java.io.InputStream input = new java.io.FileInputStream(executable)) {
@@ -125,6 +153,9 @@ final class PatchRecipe {
                 writes.add(new EldenWrite(0x02021e3c, "b909000000", "b805000000"));
                 writes.add(new EldenWrite(0x02021e41, "0900", "eb06"));
             }
+            for (EldenEffect effect : EldenEffect.values()) {
+                if (effects.contains(effect)) writes.addAll(effect.writes);
+            }
             try (RandomAccessFile f = new RandomAccessFile(boot, "r")) {
                 byte[] head = new byte[16]; f.readFully(head);
                 long imageSize = ByteBuffer.wrap(head, 8, 8).order(ByteOrder.LITTLE_ENDIAN).getLong();
@@ -142,6 +173,11 @@ final class PatchRecipe {
                             "Unexpected bytes in the prepared 01.00 executable at 0x%x", write.address);
                         return null;
                     }
+                    for (long[] range : places) {
+                        if (offset < range[0] + range[1] && range[0] < offset + bytes.length) {
+                            return null;
+                        }
+                    }
                     places.add(new long[]{offset, bytes.length});
                     contents.add(bytes);
                 }
@@ -154,6 +190,9 @@ final class PatchRecipe {
                 out.putLong(places.get(i)[0]).putLong(places.get(i)[1]).put(contents.get(i));
             if (patchResolution) included.add(width == 1280 ? "720p (Bachata Plus)" : width + "x" + height);
             if (fps60) included.add("60 FPS");
+            for (EldenEffect effect : EldenEffect.values()) {
+                if (effects.contains(effect)) included.add(effect.label);
+            }
             return out.array();
         } catch (Exception e) { eldenFailure = e.toString(); return null; }
     }
