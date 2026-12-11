@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "common/serdes.h"
+#include "common/shader_cache_version.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "shader_recompiler/info.h"
@@ -9,19 +10,16 @@
 #include "video_core/cache_storage.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+#include "video_core/renderer_vulkan/vk_pipeline_preload.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
 namespace Serialization {
 /* You should increment versions below once corresponding serialization scheme is changed. */
 // g2-arm64: 10 BB_CS_SPLIT; 11 constant windows per shader and sharps read through them (0047,
 // 0048: cached shaders with windowed reads kept the old clamp and a null cookie)
-static constexpr u32 ShaderBinaryVersion = 13u; // Elden Ring: rebuild translated shaders.
-#if defined(BB_NATIVE_SRT) || defined(BB_GUEST_AOT)
-static constexpr u32 ShaderMetaVersion = 0xA0700001u; // Portable SRT IR, never legacy ISA bytes.
-#else
-static constexpr u32 ShaderMetaVersion = 9u; // g2-arm64: 8 Info::cs_split_safe, 9 T# tables
-#endif
-static constexpr u32 PipelineKeyVersion = 6u; // g2-arm64: HwComputeRuntimeInfo::split_factor
+static constexpr u32 ShaderBinaryVersion = Common::ShaderCacheVersion::Binary;
+static constexpr u32 ShaderMetaVersion = Common::ShaderCacheVersion::Metadata;
+static constexpr u32 PipelineKeyVersion = Common::ShaderCacheVersion::PipelineKey;
 } // namespace Serialization
 
 namespace Vulkan {
@@ -155,6 +153,7 @@ bool ComputePipeline::SerializationSupport::Deserialize(Serialization::Archive& 
 }
 
 bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
+    ScopedPreloadSelection attempt{sel};
     compute_key.Deserialize(ar);
 
     ComputePipeline::SerializationSupport sdata{};
@@ -179,9 +178,6 @@ bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
     it.value() =
         std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile, *pipeline_cache,
                                           compute_key, *sel.infos[0], sel.modules[0], sdata, true);
-
-    sel.infos.fill(nullptr);
-    sel.modules.fill(nullptr);
 
     return true;
 }
@@ -223,6 +219,7 @@ bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive&
 }
 
 bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
+    ScopedPreloadSelection attempt{sel};
     sel.graphics_key.Deserialize(ar);
 
     GraphicsPipeline::SerializationSupport sdata{};
@@ -254,10 +251,6 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
     it.value() = std::make_unique<GraphicsPipeline>(
         instance, scheduler, desc_heap, profile, sel.graphics_key, *pipeline_cache, sel.infos,
         sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, true);
-
-    sel.infos.fill(nullptr);
-    sel.modules.fill(nullptr);
-    sel.fetch_shader.reset();
 
     return true;
 }

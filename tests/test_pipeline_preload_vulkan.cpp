@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Real Vulkan regression gate for selection lifetime across a partial preload.
+// Uses the production PipelineSelection and ScopedPreloadSelection. The legacy
+// arm retains the former success-only cleanup. Full cache-file/Archive migration
+// is exercised by the separate database gate; no game shaders are embedded here.
+#define VK_ENABLE_BETA_EXTENSIONS
+#include <vulkan/vulkan.h>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <optional>
+#include <vector>
+
+#include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+#include "video_core/renderer_vulkan/vk_pipeline_preload.h"
+
+void assert_fail_impl() { std::abort(); }
+[[noreturn]] void unreachable_impl() { std::abort(); }
+
+namespace {
+constexpr size_t FragmentIndex = static_cast<size_t>(Shader::SwStage::Fragment);
+constexpr size_t VertexIndex = static_cast<size_t>(Shader::SwStage::Vertex);
+// LoadComputePipeline explicitly stores its sole stage in slot zero.
+constexpr size_t ComputeIndex = 0;
+void Check(bool condition, const char* message) {
+    if (!condition) {
+        std::fprintf(stderr, "FAIL: %s\n", message);
+        std::abort();
+    }
+}
+void VkCheck(VkResult result, const char* operation) {
+    if (result != VK_SUCCESS) {
+        std::fprintf(stderr, "FAIL: %s returned %d\n", operation, int(result));
+        std::abort();
+    }
+}
+std::vector<uint32_t> ReadSpv(const char* path) {
+    std::ifstream stream(path, std::ios::binary | std::ios::ate);
+    Check(bool(stream), "open SPIR-V");
+    const auto bytes = stream.tellg();
+    Check(bytes >= 20 && bytes % 4 == 0, "SPIR-V size");
+    std::vector<uint32_t> words(static_cast<size_t>(bytes) / 4);
+    stream.seekg(0);
+    stream.read(reinterpret_cast<char*>(words.data()), bytes);
+    Check(bool(stream) && words[0] == 0x07230203, "SPIR-V contents");
+    return words;
+}
+
+class Driver {
+public:
+    static constexpr uint32_t Width = 8, Height = 8;
+    VkInstance instance{};
+    VkPhysicalDevice physical{};
+    VkDevice device{};
+    VkQueue queue{};
+    VkPhysicalDeviceMemoryProperties memory{};
+    uint32_t family{};
+    VkCommandPool pool{};
+    VkCommandBuffer command{};
+    VkBuffer data{}, readback{};
+    VkDeviceMemory data_memory{}, readback_memory{}, image_memory{};
+    void* data_map{};
+    void* readback_map{};
+    VkImage image{};
+    VkImageView view{};
+    VkRenderPass render_pass{};
+    VkFramebuffer framebuffer{};
+    std::array<VkDescriptorSetLayout, 2> set_layouts{};
+    std::array<VkDescriptorSet, 2> sets{};
+    VkDescriptorPool descriptor_pool{};
+    VkPipelineLayout layout{};
+    std::array<VkShaderModule, 3> shaders{};
+
+    Driver(const char* vertex, const char* fragment, const char* compute) {
+        const VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr,
+            "preload-lifetime-gate", 1, "test", 1, VK_API_VERSION_1_1};
+        VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+        ici.pApplicationInfo = &app;
+        VkCheck(vkCreateInstance(&ici, nullptr, &instance), "vkCreateInstance");
+        uint32_t count = 0;
+        VkCheck(vkEnumeratePhysicalDevices(instance, &count, nullptr), "enumerate devices");
+        Check(count != 0, "Vulkan physical device available");
+        std::vector<VkPhysicalDevice> devices(count);
+        VkCheck(vkEnumeratePhysicalDevices(instance, &count, devices.data()), "enumerate devices");
+        physical = devices.front();
+        VkPhysicalDeviceProperties properties{};
+        vkGetPhysicalDeviceProperties(physical, &properties);
+        std::printf("Vulkan device: %s\n", properties.deviceName);
+        vkGetPhysicalDeviceMemoryProperties(physical, &memory);
+        vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, nullptr);
+        std::vector<VkQueueFamilyProperties> families(count);
+        vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, families.data());
+        family = count;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto required = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+            if ((families[i].queueFlags & required) == required) { family = i; break; }
+        }
+        Check(family != count, "graphics/compute queue");
+        const float priority = 1.f;
+        const VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            nullptr, 0, family, 1, &priority};
+        VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+        dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
+        VkCheck(vkCreateDevice(physical, &dci, nullptr, &device), "vkCreateDevice");
+        vkGetDeviceQueue(device, family, 0, &queue);
+        const VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, family};
+        VkCheck(vkCreateCommandPool(device, &pci, nullptr, &pool), "command pool");
+        const VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+        VkCheck(vkAllocateCommandBuffers(device, &cai, &command), "command buffer");
+        MakeBuffer(64, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                   data, data_memory, data_map);
+        MakeBuffer(Width * Height * sizeof(float), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                   readback, readback_memory, readback_map);
+        const float stale_depth = .25f;
+        std::memcpy(data_map, &stale_depth, sizeof(stale_depth));
+        const VkDescriptorSetLayoutBinding uniform{1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        const VkDescriptorSetLayoutBinding storage{3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        for (uint32_t i = 0; i < 2; ++i) {
+            const VkDescriptorSetLayoutCreateInfo sci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                nullptr, 0, 1, i ? &storage : &uniform};
+            VkCheck(vkCreateDescriptorSetLayout(device, &sci, nullptr, &set_layouts[i]), "set layout");
+        }
+        const VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            nullptr, 0, 2, set_layouts.data(), 0, nullptr};
+        VkCheck(vkCreatePipelineLayout(device, &lci, nullptr, &layout), "pipeline layout");
+        const VkDescriptorPoolSize sizes[]{{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
+                                            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
+        const VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            nullptr, 0, 2, 2, sizes};
+        VkCheck(vkCreateDescriptorPool(device, &dpci, nullptr, &descriptor_pool), "descriptor pool");
+        const VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            nullptr, descriptor_pool, 2, set_layouts.data()};
+        VkCheck(vkAllocateDescriptorSets(device, &dai, sets.data()), "allocate sets");
+        const VkDescriptorBufferInfo buffers[]{{data, 0, 16}, {data, 16, 16}};
+        VkWriteDescriptorSet writes[2]{};
+        for (uint32_t i = 0; i < 2; ++i) {
+            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[i].dstSet = sets[i]; writes[i].dstBinding = i ? 3 : 1;
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = i ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            writes[i].pBufferInfo = &buffers[i];
+        }
+        vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
+        VkImageCreateInfo imci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        imci.imageType = VK_IMAGE_TYPE_2D; imci.format = VK_FORMAT_D32_SFLOAT;
+        imci.extent = {Width, Height, 1}; imci.mipLevels = imci.arrayLayers = 1;
+        imci.samples = VK_SAMPLE_COUNT_1_BIT; imci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        imci.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        VkCheck(vkCreateImage(device, &imci, nullptr, &image), "depth image");
+        VkMemoryRequirements requirements{};
+        vkGetImageMemoryRequirements(device, image, &requirements);
+        const VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            nullptr, requirements.size, MemoryType(requirements.memoryTypeBits, 0)};
+        VkCheck(vkAllocateMemory(device, &mai, nullptr, &image_memory), "depth memory");
+        VkCheck(vkBindImageMemory(device, image, image_memory, 0), "bind depth memory");
+        VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        ivci.image = image; ivci.viewType = VK_IMAGE_VIEW_TYPE_2D; ivci.format = VK_FORMAT_D32_SFLOAT;
+        ivci.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+        VkCheck(vkCreateImageView(device, &ivci, nullptr, &view), "depth view");
+        const VkAttachmentDescription attachment{0, VK_FORMAT_D32_SFLOAT, VK_SAMPLE_COUNT_1_BIT,
+            VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+            VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL};
+        const VkAttachmentReference depth{0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription subpass{}; subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.pDepthStencilAttachment = &depth;
+        const VkSubpassDependency dependencies[]{
+            {VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+             VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+             0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, 0},
+            {0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+             VK_ACCESS_TRANSFER_READ_BIT, 0}};
+        const VkRenderPassCreateInfo rpci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+            nullptr, 0, 1, &attachment, 1, &subpass, 2, dependencies};
+        VkCheck(vkCreateRenderPass(device, &rpci, nullptr, &render_pass), "render pass");
+        const VkFramebufferCreateInfo fci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+            nullptr, 0, render_pass, 1, &view, Width, Height, 1};
+        VkCheck(vkCreateFramebuffer(device, &fci, nullptr, &framebuffer), "framebuffer");
+        const char* files[]{vertex, fragment, compute};
+        for (size_t i = 0; i < shaders.size(); ++i) {
+            const auto code = ReadSpv(files[i]);
+            const VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                nullptr, 0, code.size() * 4, code.data()};
+            VkCheck(vkCreateShaderModule(device, &smci, nullptr, &shaders[i]), "shader module");
+        }
+    }
+
+    ~Driver() {
+        vkDeviceWaitIdle(device);
+        for (auto shader : shaders) vkDestroyShaderModule(device, shader, nullptr);
+        vkDestroyFramebuffer(device, framebuffer, nullptr);
+        vkDestroyRenderPass(device, render_pass, nullptr);
+        vkDestroyImageView(device, view, nullptr);
+        vkDestroyImage(device, image, nullptr); vkFreeMemory(device, image_memory, nullptr);
+        vkDestroyDescriptorPool(device, descriptor_pool, nullptr);
+        vkDestroyPipelineLayout(device, layout, nullptr);
+        for (auto set : set_layouts) vkDestroyDescriptorSetLayout(device, set, nullptr);
+        vkUnmapMemory(device, data_memory); vkUnmapMemory(device, readback_memory);
+        vkDestroyBuffer(device, data, nullptr); vkDestroyBuffer(device, readback, nullptr);
+        vkFreeMemory(device, data_memory, nullptr); vkFreeMemory(device, readback_memory, nullptr);
+        vkDestroyCommandPool(device, pool, nullptr);
+        vkDestroyDevice(device, nullptr); vkDestroyInstance(instance, nullptr);
+    }
+
+    float Draw(const Vulkan::PipelineSelection& selection) {
+        std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
+        uint32_t count = 0;
+        const auto add = [&](VkShaderStageFlagBits stage, VkShaderModule module) {
+            if (module) stages[count++] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                nullptr, 0, stage, module, "main", nullptr};
+        };
+        add(VK_SHADER_STAGE_VERTEX_BIT, selection.modules[VertexIndex]);
+        add(VK_SHADER_STAGE_FRAGMENT_BIT, selection.modules[FragmentIndex]);
+        const VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        const VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+            nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
+        const VkViewport viewport{0, 0, float(Width), float(Height), 0, 1};
+        const VkRect2D scissor{{0, 0}, {Width, Height}};
+        const VkPipelineViewportStateCreateInfo vs{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+            nullptr, 0, 1, &viewport, 1, &scissor};
+        VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        raster.polygonMode = VK_POLYGON_MODE_FILL; raster.cullMode = VK_CULL_MODE_NONE;
+        raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE; raster.lineWidth = 1;
+        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        depth.depthTestEnable = depth.depthWriteEnable = VK_TRUE; depth.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+        const VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        VkGraphicsPipelineCreateInfo pci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        pci.stageCount = count; pci.pStages = stages.data(); pci.pVertexInputState = &vi;
+        pci.pInputAssemblyState = &ia; pci.pViewportState = &vs; pci.pRasterizationState = &raster;
+        pci.pMultisampleState = &ms; pci.pDepthStencilState = &depth; pci.pColorBlendState = &blend;
+        pci.layout = layout; pci.renderPass = render_pass;
+        VkPipeline pipeline{};
+        VkCheck(vkCreateGraphicsPipelines(device, {}, 1, &pci, nullptr, &pipeline), "graphics pipeline");
+        Begin();
+        VkClearValue clear{}; clear.depthStencil.depth = 1.f;
+        const VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            nullptr, render_pass, framebuffer, {{0, 0}, {Width, Height}}, 1, &clear};
+        vkCmdBeginRenderPass(command, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, sets.data(), 0, nullptr);
+        vkCmdDraw(command, 3, 1, 0, 0);
+        vkCmdEndRenderPass(command);
+        const VkBufferImageCopy region{0, 0, 0, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1},
+            {0, 0, 0}, {Width, Height, 1}};
+        vkCmdCopyImageToBuffer(command, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &region);
+        HostBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        Submit();
+        float result{};
+        std::memcpy(&result, static_cast<const char*>(readback_map) + (Width * 4 + 4) * 4, 4);
+        vkDestroyPipeline(device, pipeline, nullptr);
+        return result;
+    }
+
+    uint32_t Dispatch(const Vulkan::PipelineSelection& selection) {
+        std::memset(static_cast<char*>(data_map) + 16, 0, 16);
+        VkComputePipelineCreateInfo pci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+            VK_SHADER_STAGE_COMPUTE_BIT, selection.modules[ComputeIndex], "main", nullptr};
+        pci.layout = layout;
+        VkPipeline pipeline{};
+        VkCheck(vkCreateComputePipelines(device, {}, 1, &pci, nullptr, &pipeline), "compute pipeline");
+        Begin();
+        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+        vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 2, sets.data(), 0, nullptr);
+        vkCmdDispatch(command, 1, 1, 1);
+        HostBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+        Submit();
+        uint32_t result{}; std::memcpy(&result, static_cast<const char*>(data_map) + 16, 4);
+        vkDestroyPipeline(device, pipeline, nullptr);
+        return result;
+    }
+
+private:
+    uint32_t MemoryType(uint32_t mask, VkMemoryPropertyFlags required) {
+        for (uint32_t i = 0; i < memory.memoryTypeCount; ++i)
+            if ((mask & (1u << i)) && (memory.memoryTypes[i].propertyFlags & required) == required) return i;
+        Check(false, "required memory type"); return 0;
+    }
+    void MakeBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer& buffer,
+                    VkDeviceMemory& allocation, void*& mapped) {
+        const VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            nullptr, 0, size, usage, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+        VkCheck(vkCreateBuffer(device, &bci, nullptr, &buffer), "buffer");
+        VkMemoryRequirements r{}; vkGetBufferMemoryRequirements(device, buffer, &r);
+        const VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, r.size,
+            MemoryType(r.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+        VkCheck(vkAllocateMemory(device, &mai, nullptr, &allocation), "buffer memory");
+        VkCheck(vkBindBufferMemory(device, buffer, allocation, 0), "bind buffer");
+        VkCheck(vkMapMemory(device, allocation, 0, VK_WHOLE_SIZE, 0, &mapped), "map buffer");
+    }
+    void Begin() {
+        VkCheck(vkResetCommandBuffer(command, 0), "reset command");
+        const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+        VkCheck(vkBeginCommandBuffer(command, &begin), "begin command");
+    }
+    void HostBarrier(VkPipelineStageFlags stage, VkAccessFlags access) {
+        const VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, access, VK_ACCESS_HOST_READ_BIT};
+        vkCmdPipelineBarrier(command, stage, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+    }
+    void Submit() {
+        VkCheck(vkEndCommandBuffer(command), "end command");
+        const VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr,
+            0, nullptr, nullptr, 1, &command, 0, nullptr};
+        VkCheck(vkQueueSubmit(queue, 1, &submit, {}), "queue submit");
+        VkCheck(vkQueueWaitIdle(queue), "queue wait");
+    }
+};
+
+template <bool Fixed>
+float Sequence(Driver& driver) {
+    Vulkan::PipelineSelection selection{};
+    Shader::Info vertex{}, fragment{}, compute{};
+    vertex.hw_stage = Shader::HwStage::Vertex;
+    vertex.sw_stage = Shader::SwStage::Vertex;
+    fragment.hw_stage = Shader::HwStage::Fragment;
+    fragment.sw_stage = Shader::SwStage::Fragment;
+    compute.hw_stage = Shader::HwStage::Compute;
+    compute.sw_stage = Shader::SwStage::Compute;
+    const auto clean_after_success = [&] {
+        if constexpr (!Fixed) {
+            selection.infos.fill(nullptr); selection.modules.fill(nullptr);
+            selection.fetch_shader.reset();
+        }
+    };
+    // Valid warm entries, then an entry that resolves FS but fails on a later stage.
+    for (int warm = 0; warm < 2; ++warm) {
+        std::optional<Vulkan::ScopedPreloadSelection<Vulkan::PipelineSelection>> scope;
+        if constexpr (Fixed) scope.emplace(selection);
+        selection.infos[FragmentIndex] = &fragment; selection.modules[FragmentIndex] = driver.shaders[1];
+        selection.infos[VertexIndex] = &vertex; selection.modules[VertexIndex] = driver.shaders[0];
+        Check(std::fabs(driver.Draw(selection) - .25f) < .00001f, "valid warm graphics output");
+        clean_after_success();
+    }
+    {
+        std::optional<Vulkan::ScopedPreloadSelection<Vulkan::PipelineSelection>> scope;
+        if constexpr (Fixed) scope.emplace(selection);
+        selection.infos[FragmentIndex] = &fragment; selection.modules[FragmentIndex] = driver.shaders[1];
+        selection.fetch_shader.emplace();
+        // A later metadata/binary lookup fails: legacy returned without cleanup.
+    }
+    float depth = 0;
+    {
+        std::optional<Vulkan::ScopedPreloadSelection<Vulkan::PipelineSelection>> scope;
+        if constexpr (Fixed) scope.emplace(selection);
+        // This key has no FS hash, exactly the skipped-slot condition in preload.
+        selection.infos[VertexIndex] = &vertex; selection.modules[VertexIndex] = driver.shaders[0];
+        if constexpr (Fixed) Check(!selection.modules[FragmentIndex] && !selection.infos[FragmentIndex] && !selection.fetch_shader,
+                                  "partial preload cannot leak into depth-only selection");
+        depth = driver.Draw(selection);
+        clean_after_success();
+    }
+    {
+        std::optional<Vulkan::ScopedPreloadSelection<Vulkan::PipelineSelection>> scope;
+        if constexpr (Fixed) scope.emplace(selection);
+        selection.infos[ComputeIndex] = &compute; selection.modules[ComputeIndex] = driver.shaders[2];
+        Check(driver.Dispatch(selection) == 0x4291a55au, "compute SSBO output after graphics/failure/depth");
+        clean_after_success();
+    }
+    for (size_t i = 0; i < selection.modules.size(); ++i)
+        Check(!selection.modules[i] && !selection.infos[i], "no stages outlive their preload attempt");
+    Check(!selection.fetch_shader, "fetch shader reset");
+    return depth;
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc != 4) {
+        std::fprintf(stderr, "usage: %s depth.vert.spv stale.frag.spv compute.comp.spv\n", argv[0]);
+        return 2;
+    }
+    Driver driver(argv[1], argv[2], argv[3]);
+    const float legacy = Sequence<false>(driver);
+    const float fixed = Sequence<true>(driver);
+    Check(std::fabs(legacy - .25f) < .00001f, "legacy stale FS must reproduce the incorrect depth");
+    Check(std::fabs(fixed - .75f) < .00001f, "transactional selection must preserve depth-only output");
+    Check(legacy != fixed, "regression oracle must distinguish policies");
+    std::puts("PASS: real Vulkan warm/partial-preload/depth/compute sequence; legacy stale-stage error reproduced");
+}
