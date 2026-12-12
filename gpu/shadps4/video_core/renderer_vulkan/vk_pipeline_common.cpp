@@ -66,57 +66,7 @@ void Pipeline::CreatePushTemplate(std::span<const vk::DescriptorSetLayoutBinding
         push_template_types.reserve(entries.size());
         std::ranges::transform(entries, std::back_inserter(push_template_types),
                                &vk::DescriptorUpdateTemplateEntry::descriptorType);
-        static const bool dense = [] {
-            const char* value = std::getenv("BB_ELDEN_DENSE");
-            return !value || *value != '0';
-        }();
-        if (!dense || IsCompute() || entries.size() > 64) return;
-        for (auto* stage : GetStages()) {
-            if (!stage) continue;
-            for (const auto& image : stage->images) {
-                if (image.is_written || image.table_count ||
-                    image.mip_fallback_mode != Shader::MipStorageFallbackMode::None) return;
-            }
-        }
-        for (auto type : push_template_types) {
-            const bool buffer = type == vk::DescriptorType::eStorageBuffer;
-            dense_buffers += buffer;
-            if (dense_runs.empty() || dense_runs.back().buffer != buffer)
-                dense_runs.push_back({buffer, 0});
-            ++dense_runs.back().count;
-        }
     }
-}
-
-void Pipeline::BindDense(std::span<const vk::DescriptorBufferInfo> buffers,
-                         std::span<const vk::DescriptorImageInfo> images,
-                         const Shader::PushData& push_data) const {
-    const size_t count = push_template_types.size();
-    ASSERT(HasDenseTemplate() && buffers.size() == dense_buffers &&
-           buffers.size() + images.size() == count && count <= 64);
-    const auto bytes = count * DescriptorRecording::TemplateStride;
-    const bool deferred = scheduler.IsRecordingDeferred();
-    alignas(DescriptorRecording::Alignment) std::byte local[64 * DescriptorRecording::TemplateStride];
-    auto* data = deferred ? static_cast<std::byte*>(
-        scheduler.AllocateRecordData(bytes, DescriptorRecording::Alignment)) : local;
-    DescriptorRecording::PackDense(data, dense_runs, buffers.data(), images.data());
-    if (BbStats::Enabled()) {
-        if (deferred) {
-            BbStats::descriptor_deferred_calls.fetch_add(1, std::memory_order_relaxed);
-            BbStats::descriptor_deferred_writes.fetch_add(count, std::memory_order_relaxed);
-            BbStats::descriptor_deferred_payloads.fetch_add(count, std::memory_order_relaxed);
-            BbStats::descriptor_deferred_bytes.fetch_add(bytes, std::memory_order_relaxed);
-        } else {
-            BbStats::descriptor_direct_calls.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
-    auto issue = [layout = *pipeline_layout, update = *push_template, data, push_data]
-                 (vk::CommandBuffer cmd) {
-        cmd.pushConstants(layout, AllGraphicsStageBits, 0u, sizeof(push_data), &push_data);
-        cmd.pushDescriptorSetWithTemplateKHR(update, layout, 0, data);
-    };
-    if (deferred) scheduler.Record(std::move(issue));
-    else issue(scheduler.CommandBuffer());
 }
 
 void Pipeline::BindResources(DescriptorWrites& set_writes,

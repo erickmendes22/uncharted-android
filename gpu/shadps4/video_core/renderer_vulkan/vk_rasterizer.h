@@ -403,14 +403,6 @@ private:
 
     u32 set_write_index{};
     Pipeline::DescriptorWrites set_writes;
-    bool dense_writes = false;
-    struct SamplerSlot {
-        u64 lo{}, hi{}, border{};
-        u32 bias{};
-        bool depth{};
-        vk::Sampler handle{};
-    };
-    std::array<SamplerSlot, 128> draw_samplers{};
     Shader::PushData push_data;
 
     // bbport: bindings point at their description instead of copying it (a hot spot): into
@@ -488,8 +480,6 @@ private:
         VertexInputs<vk::DeviceSize> host_strides;
         u32 num_buffers = 0;
     } vertex_binds;
-    VertexInputs<vk::VertexInputAttributeDescription2EXT> last_attributes;
-    VertexInputs<vk::VertexInputBindingDescription2EXT> last_bindings;
     struct IndexBind {
         vk::Buffer handle;
         u64 offset;
