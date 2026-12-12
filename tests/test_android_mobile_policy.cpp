@@ -7,6 +7,25 @@
 #include "bbport_frame_pacing.h"
 
 static void TestRenderCpuPlacement() {
+ {
+    using namespace BbAndroidCpu;
+    RenderLoad w{};
+    w.frame_ns = 39'800'000;
+    w.draws = 2705;
+    w.cpu[GuestRender] = {34'250'000,170'000};
+    w.cpu[Recorder] = {21'290'000,3'870'000};
+    w.cpu[Command] = {10'260'000,13'680'000};
+    w.cpu[Main] = {16'940'000,550'000};
+    assert(GuestLimited(w) && !RecorderLimited(w));
+    w.cpu[Command].wait = 23'000'000;
+    assert(!GuestLimited(w));
+    w.cpu[Command].wait = 0;
+    w.cpu[GuestRender].wait = 1'000'000;
+    assert(!GuestLimited(w));
+    w.cpu[GuestRender] = {17'550'000,580'000};
+    w.cpu[Recorder] = {21'020'000,230'000};
+    assert(!GuestLimited(w) && RecorderLimited(w));
+ }
  using BbAndroidCpu::Core;
  using BbAndroidCpu::RenderMask;
  constexpr std::array dual_prime{Core{2,800,3500},Core{3,800,3500},Core{4,800,3500},
@@ -131,7 +150,16 @@ static void TestRecorderLimits() {
     for (int i = 0; i < 7; ++i) assert(!guard.Revert(base, i < 3 ? base : cost));
     assert(guard.Revert(base, cost));
     assert(!ConfirmRenderSplit(base, cost, base));
-    std::puts("DrawRec saturation and early rollback: PASS");
+    auto before = base, after = base;
+    before.draws = 1350;
+    after.draws = 2606;
+    for (int i = 0; i < 8; ++i) assert(!guard.Revert(before, i < 4 ? after : before));
+    for (int i = 0; i < 7; ++i) assert(!guard.Revert(before, after));
+    assert(guard.Revert(before, after));
+    after.draws = before.draws;
+    after.upload_bytes *= 3;
+    for (int i = 0; i < 8; ++i) assert(!guard.Revert(before, after));
+    std::puts("DrawRec saturation, scene change and early rollback: PASS");
 }
 
 int main(){

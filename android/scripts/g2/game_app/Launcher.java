@@ -1268,6 +1268,20 @@ public class Launcher extends Activity {
 
     private void play() { play(false); }
 
+    // Match the last setting consumed by GameActivity. Explicit CPU masks
+    // still follow the generated defaults in env.txt and take precedence.
+    private static boolean cumulativeProfile(String extra) {
+        boolean enabled = false;
+        for (String raw : extra.split("\n")) {
+            String line = raw.trim();
+            if (line.startsWith("BB_SPIDER_CUMULATIVE="))
+                enabled = line.equals("BB_SPIDER_CUMULATIVE=1");
+            else if (line.equals("-BB_SPIDER_CUMULATIVE"))
+                enabled = false;
+        }
+        return enabled;
+    }
+
     private void play(boolean aot) {
         if (busy) return;
         if(!Environment.isExternalStorageManager()){requestStorageAccess();return;}
@@ -1387,7 +1401,8 @@ public class Launcher extends Activity {
             e.append("BB_CS_SPLIT=256:8f067540\nBB_OBJECT_MOTION=0\nBB_MAX_FRAMES_AHEAD=2\n");
         }
         e.append("BB_DUMP_REQUEST=").append(d).append("/dump-request\n");
-        if (spiderman && prefs.getBoolean("spider_fast_render_cores", false)) {
+        if (spiderman && (prefs.getBoolean("spider_fast_render_cores", false) ||
+                (aot && cumulativeProfile(extraEnv.getText().toString())))) {
             e.append("BB_SPIDERMAN_CPU_AFFINITY=1\n");
         } else {
             String cpus = fastCpus();

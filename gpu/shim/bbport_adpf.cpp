@@ -252,6 +252,12 @@ bool ApplyDrawPlacement(State& s) {
     return true;
 }
 
+bool TryGuestPrimes(const BbAndroidCpu::RenderLoad& load) {
+    const char* value = std::getenv("BB_SPIDER_GUEST_PRIMES");
+    return value && std::strcmp(value, "1") == 0 && !ReserveRenderCores() &&
+           BbAndroidCpu::GuestLimited(load);
+}
+
 bool TryDrawPlacement(State& s) {
     auto& place = s.draw_placement;
     if (sched_getaffinity(s.render_probe.tid, sizeof(cpu_set_t), &place.guest_original) != 0 ||
@@ -278,7 +284,14 @@ bool TryDrawPlacement(State& s) {
     CPU_CLR(masks.guest_prime, &place.masks.recorder);
     place.support.clear();
     const bool shared_primes = !ReserveRenderCores() && BbAndroidCpu::RecorderLimited(place.baseline);
-    if (shared_primes) {
+    const bool guest_primes = TryGuestPrimes(place.baseline);
+    if (guest_primes) {
+        // Both CPUs were selected from the intersection of the original masks.
+        CPU_ZERO(&place.masks.guest);
+        CPU_SET(masks.guest_prime, &place.masks.guest);
+        CPU_SET(masks.recorder_prime, &place.masks.guest);
+        place.masks.recorder = place.recorder_original;
+    } else if (shared_primes) {
         // Try both prime CPUs without evicting the main, guest or command threads.
         place.masks.guest = place.guest_original;
         CPU_ZERO(&place.masks.recorder);
@@ -310,6 +323,13 @@ bool TryDrawPlacement(State& s) {
     }
     if (!ApplyDrawPlacement(s)) {
         return false;
+    }
+    if (guest_primes) {
+        std::printf("Spider-Man CPU placement: Render trial on shared CPUs %u/%u, "
+                    "other masks unchanged, render CPU %.2f ms/frame\n",
+                    masks.guest_prime, masks.recorder_prime,
+                    place.baseline.cpu[BbAndroidCpu::GuestRender].run * 1e-6);
+        return true;
     }
     if (shared_primes) {
         std::printf("Spider-Man CPU placement: DrawRec trial on shared CPUs %u/%u, "
@@ -388,7 +408,7 @@ void CheckDrawPlacement(State& s, BbAndroidCpu::RenderLoad frame) {
         place.guard.Revert(place.baseline, frame)) {
         place.sum = {};
         place.frames = 0;
-        RestoreDrawPlacement(s, "excess queue wait on at least five of eight frames");
+        RestoreDrawPlacement(s, "queue delay or draw load changed on at least five of eight frames");
         return;
     }
     if (place.settle > 0) {
@@ -428,7 +448,7 @@ void CheckDrawPlacement(State& s, BbAndroidCpu::RenderLoad frame) {
 
     switch (place.phase) {
     case Phase::Observe:
-        if (RecorderLimited(mean) || RenderContended(mean)) {
+        if (TryGuestPrimes(mean) || RecorderLimited(mean) || RenderContended(mean)) {
             place.baseline = mean;
             place.phase = TryDrawPlacement(s) ? Phase::Trial : Phase::Disabled;
         }

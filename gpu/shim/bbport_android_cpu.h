@@ -90,19 +90,32 @@ inline bool RecorderLimited(const RenderLoad& mean) {
            mean.frame_ns > 20'000'000;
 }
 
+inline bool GuestLimited(const RenderLoad& mean) {
+    const auto& g = mean.cpu[GuestRender];
+    return mean.draws >= 1500 && mean.frame_ns > 20'000'000 &&
+           g.run >= 20'000'000 && g.wait < 1'000'000 && g.run >= mean.frame_ns * 2 / 3 &&
+           g.run >= mean.cpu[Recorder].Demand() + 2'000'000 &&
+           g.run >= mean.cpu[Command].Demand() + 2'000'000 &&
+           g.run >= mean.cpu[Main].Demand() + 2'000'000;
+}
+
 // Rolling back a bad trial should not require waiting all 90 frames. Ignore
 // isolated spikes. A majority of a block must show large excess queue time.
 struct PlacementGuard {
-    unsigned frames{}, delayed{};
+    unsigned frames{}, delayed{}, changed{};
     bool Revert(const RenderLoad& base, const RenderLoad& frame) {
         bool slow = false;
         for (unsigned role = 0; role < RenderRoleCount; ++role) {
             slow |= frame.cpu[role].wait > base.cpu[role].wait + 3'000'000;
         }
         delayed += slow;
+        // A large scene transition invalidates the control. Do not use upload
+        // bursts alone as a signal, since streaming varies between frames.
+        const auto [low, high] = std::minmax(base.draws, frame.draws);
+        changed += high - low > low / 3 + 64;
         if (++frames < 8) return false;
-        const bool revert = delayed >= 5;
-        frames = delayed = 0;
+        const bool revert = delayed >= 5 || changed >= 5;
+        frames = delayed = changed = 0;
         return revert;
     }
 };
