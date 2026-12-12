@@ -88,7 +88,11 @@ public:
         bool Deserialize(Serialization::Archive& ar);
     };
 
-    using RecoveryModules = std::array<std::span<const u32>, MaxShaderStages>;
+    struct EldenModule {
+        std::span<const u32> words;
+        bool lane_independent{};
+    };
+    using EldenModules = std::array<EldenModule, MaxShaderStages>;
 
     GraphicsPipeline(const Instance& instance, Scheduler& scheduler, DescriptorHeap& desc_heap,
                      const Shader::Profile& profile, const GraphicsPipelineKey& key,
@@ -97,7 +101,7 @@ public:
                      std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
                      std::optional<const Shader::Gcn::FetchShaderData> fetch_shader,
                      std::span<const vk::ShaderModule> modules, SerializationSupport& sdata,
-                     bool preloading, const RecoveryModules& recovery_words = {});
+                     bool preloading, const EldenModules& elden_modules);
     ~GraphicsPipeline();
 
     bool IsValid() const noexcept { return bool(pipeline); }

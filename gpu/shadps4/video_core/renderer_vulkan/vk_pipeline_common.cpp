@@ -56,7 +56,8 @@ void Pipeline::CreatePushTemplate(std::span<const vk::DescriptorSetLayoutBinding
         .descriptorUpdateEntryCount = static_cast<u32>(entries.size()),
         .pDescriptorUpdateEntries = entries.data(),
         .templateType = vk::DescriptorUpdateTemplateType::ePushDescriptorsKHR,
-        .pipelineBindPoint = vk::PipelineBindPoint::eGraphics,
+        .pipelineBindPoint = IsCompute() ? vk::PipelineBindPoint::eCompute
+                                         : vk::PipelineBindPoint::eGraphics,
         .pipelineLayout = *pipeline_layout,
     };
     auto [result, update] = instance.GetDevice().createDescriptorUpdateTemplateUnique(info);

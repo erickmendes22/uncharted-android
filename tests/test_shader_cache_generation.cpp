@@ -255,6 +255,28 @@ void Run() {
         }
     }
     ConcurrentWrites(db, native);
+    constexpr std::array<const char*, 2> drivers = {"-vk-turnip-test", "-vk-qualcomm-test"};
+    for (size_t i = 0; i < drivers.size(); ++i) {
+        db.Open(drivers[i]);
+        db.FinishPreload();
+        Bytes empty;
+        db.Load(BlobType::ShaderProfile, "profile", empty);
+        Check(empty.empty(), "driver cache leaked a previous profile");
+        const Bytes marker{static_cast<u8>(i + 1)};
+        Check(db.Save(BlobType::ShaderProfile, "profile", Bytes{marker}), "driver profile save");
+        auto path = native;
+        path += drivers[i];
+        WaitForCompleteFile(path / "profile.bin", marker);
+        db.Close();
+    }
+    for (size_t i : {size_t{1}, size_t{0}}) {
+        db.Open(drivers[i]);
+        Bytes profile;
+        db.Load(BlobType::ShaderProfile, "profile", profile);
+        Check(profile == Bytes{static_cast<u8>(i + 1)}, "switching drivers lost cached profile");
+        db.FinishPreload();
+        db.Close();
+    }
 }
 } // namespace
 

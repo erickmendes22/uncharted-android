@@ -112,24 +112,31 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
         }
         return result;
     };
-    const bool push = binding < instance.MaxPushDescriptors();
+    const bool push = UsePushDescriptors(binding, instance.MaxPushDescriptors());
+    const bool qualcomm = instance.GetDriverID() == vk::DriverId::eQualcommProprietary;
+    const bool canonical_push_first = qualcomm && push && !startup_words.empty() &&
+                                      PreferEldenPushRecovery();
+    const auto* initial_subgroup = shader_ci.pNext;
     auto result = create(push, pipeline_cache);
-    if (result == vk::Result::eErrorUnknown &&
-        instance.GetDriverID() == vk::DriverId::eQualcommProprietary) {
-        // The shader and bindings stay identical. Retry with the regular descriptor pool and
-        // bypass the live driver's cache. Only drop the explicit wave size when it is redundant.
+    const auto relax_redundant_subgroup = [&] {
         const bool lane_sensitive = info->uses_lane_id || info->uses_group_ballot ||
                                     info->uses_group_shuffle || info->uses_group_quad;
         if (!lane_sensitive || instance.SubgroupSize() == 64) {
             shader_ci.pNext = nullptr;
         }
+    };
+    const auto regular_fallback = [&] {
+        // Keep the original shader for this retry and bypass the native cache.
+        relax_redundant_subgroup();
         result = create(false, {});
         LOG_WARNING(Render_Vulkan,
                     "Qualcomm compute retry: shader {:#x}, pipeline {:#x}, regular sets, result {}",
                     info->pgm_hash, compute_key.value, vk::to_string(result));
+    };
+    if (result == vk::Result::eErrorUnknown && qualcomm && !canonical_push_first) {
+        regular_fallback();
     }
-    if (result == vk::Result::eErrorUnknown && !startup_words.empty() &&
-        instance.GetDriverID() == vk::DriverId::eQualcommProprietary) {
+    if (result == vk::Result::eErrorUnknown && qualcomm && !startup_words.empty()) {
         // Recover any original Elden compute, not only the first failing hash.
         // Original compilation remains the fast path.
         std::printf("Elden compute recovery: shader=%08x pipeline=%llx words=%zu preload=%u buffers=%zu images=%zu\n",
@@ -159,7 +166,8 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
                         names[i],unsigned(variant.output_valid),variant.words.size(),variant.bindings_before,
                         variant.bindings_after,variant.wide_products,variant.integer_selects,
                         variant.expanded_products,variant.removed_caps,variant.error.c_str());
-            if(!variant.output_valid || variant.words.empty() ||
+            if(!variant.output_valid || variant.bindings_before != variant.bindings_after ||
+               variant.words.empty() ||
                std::ranges::equal(startup_words,variant.words))continue;
             const vk::ShaderModuleCreateInfo ci{.codeSize=variant.words.size()*sizeof(u32),
                                                .pCode=variant.words.data()};
@@ -169,8 +177,17 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
                 continue;
             }
             shader_ci.module=*candidate;
-            result=create(false,{});
-            std::printf("Elden startup %s pipeline: %s\n",names[i],vk::to_string(result).c_str());
+            if (canonical_push_first) {
+                shader_ci.pNext = initial_subgroup;
+                result = create(true, pipeline_cache);
+                std::printf("Elden startup %s push pipeline: %s\n", names[i],
+                            vk::to_string(result).c_str());
+            }
+            if (result == vk::Result::eErrorUnknown) {
+                relax_redundant_subgroup();
+                result = create(false, {});
+                std::printf("Elden startup %s pipeline: %s\n", names[i], vk::to_string(result).c_str());
+            }
             if(result==vk::Result::eErrorUnknown) {
                 result=create(false,{},vk::PipelineCreateFlagBits::eDisableOptimization);
                 std::printf("Elden startup %s no-opt pipeline: %s\n",names[i],vk::to_string(result).c_str());
@@ -208,6 +225,10 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
         }
         }
 #endif
+        if (result == vk::Result::eErrorUnknown && canonical_push_first) {
+            shader_ci.module = module;
+            regular_fallback();
+        }
         if (result == vk::Result::eErrorUnknown) {
             shader_ci.module=module;
             result=create(false,{},vk::PipelineCreateFlagBits::eDisableOptimization);
@@ -245,6 +266,7 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
                    info->pgm_hash, vk::to_string(result));
         return;
     }
+    CreatePushTemplate(bindings);
     SetObjectName(device, *pipeline_layout, "Compute PipelineLayout {}", debug_str);
     SetObjectName(device, *pipeline, "Compute Pipeline {}", debug_str);
 }

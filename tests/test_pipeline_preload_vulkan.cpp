@@ -19,6 +19,7 @@
 #include "video_core/renderer_vulkan/vk_pipeline_preload.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
 #include "shader_recompiler/elden_center_sample.h"
+#include "shader_recompiler/elden_graphics_recovery.h"
 #include "shader_recompiler/elden_spirv_diagnostics.h"
 #include "shader_recompiler/elden_startup_optimizer.h"
 
@@ -32,6 +33,9 @@ constexpr size_t TessControlIndex = static_cast<size_t>(Shader::SwStage::Tessell
 constexpr size_t TessEvalIndex = static_cast<size_t>(Shader::SwStage::TessellationEval);
 // LoadComputePipeline explicitly stores its sole stage in slot zero.
 constexpr size_t ComputeIndex = 0;
+static_assert(Vulkan::FitsPushDescriptorSet(32, 32));
+static_assert(!Vulkan::FitsPushDescriptorSet(33, 32));
+static_assert(!Vulkan::FitsPushDescriptorSet(0, 0));
 void Check(bool condition, const char* message) {
     if (!condition) {
         std::fprintf(stderr, "FAIL: %s\n", message);
@@ -79,6 +83,10 @@ public:
     std::array<VkDescriptorSet, 2> sets{};
     VkDescriptorPool descriptor_pool{};
     VkPipelineLayout layout{};
+    std::array<VkDescriptorSetLayout, 2> push_sets{};
+    std::array<VkPipelineLayout, 2> push_layouts{};
+    std::array<VkDescriptorUpdateTemplate, 2> push_templates{};
+    PFN_vkCmdPushDescriptorSetWithTemplateKHR push_command{};
     std::array<VkShaderModule, 3> shaders{};
 
     Driver(const char* vertex, const char* fragment, const char* compute,
@@ -123,7 +131,13 @@ public:
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
             .shaderDemoteToHelperInvocation = VK_TRUE};
         dci.pNext = &enabled13;
+        const char* push_extension = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
+        dci.enabledExtensionCount = 1;
+        dci.ppEnabledExtensionNames = &push_extension;
         VkCheck(vkCreateDevice(physical, &dci, nullptr, &device), "vkCreateDevice");
+        push_command = reinterpret_cast<PFN_vkCmdPushDescriptorSetWithTemplateKHR>(
+            vkGetDeviceProcAddr(device, "vkCmdPushDescriptorSetWithTemplateKHR"));
+        Check(push_command != nullptr, "push descriptor template supported");
         vkGetDeviceQueue(device, family, 0, &queue);
         const VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
             nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, family};
@@ -149,6 +163,29 @@ public:
         const VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
             nullptr, 0, 2, set_layouts.data(), 0, nullptr};
         VkCheck(vkCreatePipelineLayout(device, &lci, nullptr, &layout), "pipeline layout");
+        for (uint32_t i = 0; i < 2; ++i) {
+            const auto& binding = i == 0 ? uniform : storage;
+            const VkDescriptorSetLayoutCreateInfo sci{
+                VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr,
+                VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, 1, &binding};
+            VkCheck(vkCreateDescriptorSetLayout(device, &sci, nullptr, &push_sets[i]),
+                    "push set layout");
+            auto layouts = set_layouts;
+            layouts[i] = push_sets[i];
+            auto push_lci = lci;
+            push_lci.pSetLayouts = layouts.data();
+            VkCheck(vkCreatePipelineLayout(device, &push_lci, nullptr, &push_layouts[i]),
+                    "push pipeline layout");
+            const VkDescriptorUpdateTemplateEntry entry{
+                binding.binding, 0, 1, binding.descriptorType, 0, sizeof(VkDescriptorBufferInfo)};
+            const VkDescriptorUpdateTemplateCreateInfo update{
+                VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO, nullptr, 0, 1, &entry,
+                VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR, VK_NULL_HANDLE,
+                i == 0 ? VK_PIPELINE_BIND_POINT_GRAPHICS : VK_PIPELINE_BIND_POINT_COMPUTE,
+                push_layouts[i], i};
+            VkCheck(vkCreateDescriptorUpdateTemplate(device, &update, nullptr, &push_templates[i]),
+                    "push descriptor template");
+        }
         const VkDescriptorPoolSize sizes[]{{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
                                             {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
         const VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -234,6 +271,11 @@ public:
         vkDestroyImageView(device, view, nullptr);
         vkDestroyImage(device, image, nullptr); vkFreeMemory(device, image_memory, nullptr);
         vkDestroyDescriptorPool(device, descriptor_pool, nullptr);
+        for (size_t i = 0; i < push_templates.size(); ++i) {
+            vkDestroyDescriptorUpdateTemplate(device, push_templates[i], nullptr);
+            vkDestroyPipelineLayout(device, push_layouts[i], nullptr);
+            vkDestroyDescriptorSetLayout(device, push_sets[i], nullptr);
+        }
         vkDestroyPipelineLayout(device, layout, nullptr);
         for (auto set : set_layouts) vkDestroyDescriptorSetLayout(device, set, nullptr);
         vkUnmapMemory(device, data_memory); vkUnmapMemory(device, readback_memory);
@@ -244,7 +286,7 @@ public:
     }
 
     float Draw(const Vulkan::PipelineSelection& selection, bool disable_optimization=false,
-               bool sample_shading=false) {
+               bool sample_shading=false, bool push=false) {
         std::array<VkPipelineShaderStageCreateInfo, 4> stages{};
         uint32_t count = 0;
         const auto add = [&](VkShaderStageFlagBits stage, VkShaderModule module) {
@@ -281,7 +323,7 @@ public:
         pci.pInputAssemblyState = &ia; pci.pViewportState = &vs; pci.pRasterizationState = &raster;
         pci.pTessellationState = rect ? &tess : nullptr;
         pci.pMultisampleState = &ms; pci.pDepthStencilState = &depth; pci.pColorBlendState = &blend;
-        pci.layout = layout; pci.renderPass = render_pass;
+        pci.layout = push ? push_layouts[0] : layout; pci.renderPass = render_pass;
         VkPipeline pipeline{};
         VkCheck(vkCreateGraphicsPipelines(device, {}, 1, &pci, nullptr, &pipeline), "graphics pipeline");
         Begin();
@@ -290,7 +332,12 @@ public:
             nullptr, render_pass, framebuffer, {{0, 0}, {Width, Height}}, 1, &clear};
         vkCmdBeginRenderPass(command, &rbi, VK_SUBPASS_CONTENTS_INLINE);
         vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-        vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, sets.data(), 0, nullptr);
+        if (push) {
+            const VkDescriptorBufferInfo uniform{data, 0, 16};
+            push_command(command, push_templates[0], push_layouts[0], 0, &uniform);
+        } else {
+            vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, sets.data(), 0, nullptr);
+        }
         vkCmdDraw(command, 3, 1, 0, 0);
         vkCmdEndRenderPass(command);
         const VkBufferImageCopy region{0, 0, 0, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1},
@@ -310,17 +357,22 @@ public:
         return result;
     }
 
-    uint32_t Dispatch(const Vulkan::PipelineSelection& selection) {
+    uint32_t Dispatch(const Vulkan::PipelineSelection& selection, bool push=false) {
         std::memset(static_cast<char*>(data_map) + 16, 0, 16);
         VkComputePipelineCreateInfo pci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         pci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
             VK_SHADER_STAGE_COMPUTE_BIT, selection.modules[ComputeIndex], "main", nullptr};
-        pci.layout = layout;
+        pci.layout = push ? push_layouts[1] : layout;
         VkPipeline pipeline{};
         VkCheck(vkCreateComputePipelines(device, {}, 1, &pci, nullptr, &pipeline), "compute pipeline");
         Begin();
         vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-        vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 2, sets.data(), 0, nullptr);
+        if (push) {
+            const VkDescriptorBufferInfo storage{data, 16, 16};
+            push_command(command, push_templates[1], push_layouts[1], 1, &storage);
+        } else {
+            vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 2, sets.data(), 0, nullptr);
+        }
         vkCmdDispatch(command, 1, 1, 1);
         HostBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
         Submit();
@@ -420,6 +472,10 @@ void TestCenteredSample(Driver& driver, const char* vertex, const char* fragment
     subgroup.insert(subgroup.begin() + 5, {2u << 16 | 17u, 68u});
     Check(Shader::EldenGraphics::CenterSampleInterpolation(subgroup).empty(),
           "refuse subgroup-sensitive sample shaders");
+    Check(Shader::EldenGraphics::MayDropWave64(centered, 32),
+          "native subgroup width allowed for a lane-independent module");
+    Check(!Shader::EldenGraphics::MayDropWave64(subgroup, 32),
+          "native subgroup width cannot replace a lane-sensitive module's wave");
 
     const auto make = [&](const std::vector<uint32_t>& words) {
         const VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
@@ -550,6 +606,12 @@ int main(int argc, char** argv) {
         selection.modules[FragmentIndex]=recovered.shaders[1];
         Check(std::fabs(recovered.Draw(selection,true)-.25f)<.00001f,
               "graphics no-opt fallback retains linked varying, UBO and depth result");
+        Check(std::fabs(recovered.Draw(selection, false, false, true)-.25f)<.00001f,
+              "canonical graphics module also reads the same UBO through a push template");
+        Vulkan::PipelineSelection compute{};
+        compute.modules[ComputeIndex] = recovered.shaders[2];
+        Check(recovered.Dispatch(compute, true) == 0x4291a55au,
+              "compute push template preserves the SSBO result");
         std::printf("PASS: graphics recovery mode %u linked VS/FS, original depth and uniform readback, no Int64 feature\n",unsigned(mode));
     }
 }

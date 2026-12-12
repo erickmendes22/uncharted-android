@@ -44,6 +44,23 @@ static constexpr auto AllGraphicsStageBits =
     vk::ShaderStageFlagBits::eTessellationEvaluation | vk::ShaderStageFlagBits::eGeometry |
     vk::ShaderStageFlagBits::eFragment;
 
+constexpr bool FitsPushDescriptorSet(u32 descriptors, u32 limit) {
+    return limit > 0 && descriptors <= limit;
+}
+
+inline bool UsePushDescriptors(u32 descriptors, u32 limit) {
+    static const bool disabled = std::getenv("BB_NO_PUSH_DESCRIPTORS") != nullptr;
+    return !disabled && FitsPushDescriptorSet(descriptors, limit);
+}
+
+inline bool PreferEldenPushRecovery() {
+    static const bool enabled = [] {
+        const char* setting = std::getenv("BB_ELDEN_PUSH_RECOVERY");
+        return !setting || setting[0] != '0';
+    }();
+    return enabled;
+}
+
 class Instance;
 class Scheduler;
 class DescriptorHeap;

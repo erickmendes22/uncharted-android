@@ -19,6 +19,7 @@
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/elden_compute_format.h"
 #include "shader_recompiler/elden_spirv_diagnostics.h"
+#include "shader_recompiler/elden_graphics_recovery.h"
 #include "shader_recompiler/elden_fragment_rate.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/recompiler.h"
@@ -477,7 +478,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             sel.graphics_key.z_format != AmdGpu::DepthBuffer::ZFormat::Invalid;
         it.value() = std::make_unique<GraphicsPipeline>(
             instance, scheduler, desc_heap, profile, sel.graphics_key, *pipeline_cache, sel.infos,
-            sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, false, GraphicsRecoveryWords());
+            sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, false, SelectedEldenModules());
 
         RegisterPipelineData(sel.graphics_key, pipeline_hash, sdata);
         ++num_new_pipelines;
@@ -974,7 +975,7 @@ std::tuple<vk::ShaderModule, bool, bool> PipelineCache::CompileModule(
     }
 
     if (!is_patched && !Shader::Backend::SPIRV::IsForcedShader(info.pgm_hash)) {
-        RememberStartupWords(module, spv);
+        RememberEldenModule(module, spv, info.hw_stage);
         if(BbSettings::Get().elden_ring && info.hw_stage==HwStage::Fragment)
             Shader::EldenDiagnostics::Report(u32(info.pgm_hash),spv,
                 Shader::AllowsEldenCoarseShading(info,runtime_info.hw.fs),false);
@@ -1140,26 +1141,40 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     return std::make_tuple(&program->info, module, selected.fetch_shader_data, perm_hash);
 }
 
-void PipelineCache::RememberStartupWords(vk::ShaderModule module, std::span<const u32> words) {
-    if (!BbSettings::Get().elden_ring ||
-        instance.GetDriverID() != vk::DriverId::eQualcommProprietary || words.empty()) return;
-    if (!startup_modules.contains(module))
-        startup_modules.emplace(module, std::vector<u32>(words.begin(),words.end()));
+void PipelineCache::RememberEldenModule(vk::ShaderModule module, std::span<const u32> words,
+                                        Shader::HwStage stage) {
+    if (!BbSettings::Get().elden_ring || words.empty()) {
+        return;
+    }
+    auto [entry, inserted] = elden_module_sources.try_emplace(module);
+    if (!inserted) {
+        return;
+    }
+    auto& source = entry->second;
+    source.lane_independent = Shader::EldenGraphics::MayDropWave64(words, 0);
+    if (instance.GetDriverID() == vk::DriverId::eQualcommProprietary ||
+        (stage == Shader::HwStage::Fragment && source.lane_independent &&
+         Shader::EldenDiagnostics::InspectFragment(words).sample_decorations > 0)) {
+        source.words.assign(words.begin(), words.end());
+    }
 }
 
-GraphicsPipeline::RecoveryModules PipelineCache::GraphicsRecoveryWords() const {
-    GraphicsPipeline::RecoveryModules words{};
-    if (!BbSettings::Get().elden_ring ||
-        instance.GetDriverID() != vk::DriverId::eQualcommProprietary) return words;
-    for (unsigned i=0;i<words.size();++i)
-        if(sel.modules[i]) words[i]=StartupWords(sel.modules[i]);
-    return words;
+GraphicsPipeline::EldenModules PipelineCache::SelectedEldenModules() const {
+    GraphicsPipeline::EldenModules modules{};
+    if (BbSettings::Get().elden_ring) {
+        for (size_t i = 0; i < modules.size(); ++i) {
+            const auto source = elden_module_sources.find(sel.modules[i]);
+            if (source != elden_module_sources.end()) {
+                modules[i] = {source->second.words, source->second.lane_independent};
+            }
+        }
+    }
+    return modules;
 }
 
 std::span<const u32> PipelineCache::StartupWords(vk::ShaderModule module) const {
-    const auto it=startup_modules.find(module);
-    if(it==startup_modules.end()) return {};
-    return {it->second.data(),it->second.size()};
+    const auto it = elden_module_sources.find(module);
+    return it == elden_module_sources.end() ? std::span<const u32>{} : it->second.words;
 }
 
 std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule module,
@@ -1169,7 +1184,7 @@ std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule mo
         for (auto& m : program->modules) {
             if (m.module == module) {
                 const auto& d = instance.GetDevice();
-                startup_modules.erase(m.module);
+                elden_module_sources.erase(m.module);
                 d.destroyShaderModule(m.module);
                 m.module = CompileSPV(spv_code, d);
                 new_module = m.module;
