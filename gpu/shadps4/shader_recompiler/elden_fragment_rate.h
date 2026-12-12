@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include <algorithm>
+#include <cstdlib>
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/runtime_info.h"
 
 namespace Shader {
 
-inline bool FragmentEffectsFree(const Info& shader) {
+inline bool FragmentEffectsFree(const Info& shader, bool allow_discard = false) {
     using IR::Attribute;
-    return !shader.translation_failed && !shader.has_discard &&
+    return !shader.translation_failed && (!shader.has_discard || allow_discard) &&
            !shader.uses_dma && !shader.uses_shader_clock &&
            !shader.stores.GetAny(Attribute::Depth) &&
            !shader.stores.GetAny(Attribute::StencilRef) &&
@@ -17,14 +18,36 @@ inline bool FragmentEffectsFree(const Info& shader) {
            std::ranges::none_of(shader.images, &ImageResource::is_written);
 }
 
+inline bool EldenCutoutVrsEnabled() {
+    static const bool enabled = [] {
+        const char* option = std::getenv("BB_ELDEN_VRS_CUTOUT");
+        return option && option[0] == '1';
+    }();
+    return enabled;
+}
+
+// These material programs discard coverage via EXEC, and are eligible for
+// 2x2 only when the player allows the coarser cutout edges.
+constexpr bool EldenCutoutVrsShader(u64 hash) {
+    switch (u32(hash)) {
+    case 0x9c0e8998: case 0xb572822e: case 0x455f6cb8:
+        return true;
+    default:
+        return false;
+    }
+}
+
 // Evaluate translated IR, not incomplete Info restored from resource metadata.
-inline u32 EldenCoarseBlockers(const Info& shader, const HwFragmentRuntimeInfo& runtime) {
+inline u32 EldenCoarseBlockers(const Info& shader, const HwFragmentRuntimeInfo& runtime,
+                              bool cutout_vrs = EldenCutoutVrsEnabled()) {
     using IR::Attribute;
     u32 bits = 0;
     if (!runtime.allow_coarse_fragment_rate) bits |= 1;
     if (runtime.num_samples != 1) bits |= 2;
-    if (!FragmentEffectsFree(shader)) bits |= 4;
+    const bool cutout = cutout_vrs && EldenCutoutVrsShader(shader.pgm_hash);
+    if (!FragmentEffectsFree(shader, cutout) || (cutout && (runtime.mrtz_mask & 8u))) bits |= 4;
     if (shader.uses_lane_id || shader.uses_group_shuffle || shader.uses_group_ballot) bits |= 8;
+    if (cutout && shader.uses_group_quad) bits |= 8;
     if (shader.loads.GetAny(Attribute::SampleIndex) || shader.loads.GetAny(Attribute::SampleMask) ||
         shader.loads.GetAny(Attribute::PackedAncillary) ||
         shader.loads.GetAny(Attribute::IsHelperInvocation)) bits |= 16;
