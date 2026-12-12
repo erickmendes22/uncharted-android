@@ -96,6 +96,10 @@ inline std::atomic<std::uint64_t> image_upload_bytes{0};
 inline std::atomic<std::uint64_t> spider_alias_pages_skipped{0}, spider_shadow_page_probes_skipped{0};
 inline std::atomic<std::uint64_t> spider_fenced_linear_readbacks{0},
     spider_guest_fence_wait_ns{0};
+enum class GuestFenceWait : std::size_t { Retirement, Flip, MemoryWrite, LinearCopy, Command, Other, Count };
+inline constexpr auto GuestFenceWaitCount = static_cast<std::size_t>(GuestFenceWait::Count);
+inline std::array<std::atomic<std::uint64_t>, GuestFenceWaitCount> spider_guest_fence_site_ns{};
+inline std::atomic<std::uint64_t> spider_deferred_flips{0};
 inline std::atomic<std::uint64_t> spider_readback_tick_wait_ns{0}, spider_readback_publish_ns{0};
 inline std::atomic<std::uint64_t> spider_readback_staged{0}, spider_readback_stage_used{0};
 inline std::atomic<std::uint64_t> spider_cp_contended_yields{0}, spider_cp_event_parks{0};
@@ -112,6 +116,7 @@ inline std::array<std::atomic<std::uint64_t>, DrawCpuPhaseCount> spider_draw_cpu
 inline std::atomic<std::uint64_t> spider_draw_cpu_samples{0};
 inline std::atomic<std::uint64_t> spider_overlap_submits{0}, spider_overlap_submit_ns{0};
 inline std::atomic<std::uint64_t> spider_scene_pass_submits{0};
+inline std::atomic<std::uint64_t> spider_graphics_pass_submits{0};
 inline std::atomic<std::uint64_t> spider_overlap_backlog_skips{0}, spider_overlap_queued_behind{0};
 inline std::atomic<std::uint64_t> image_upload_bytes_saved{0}, linear_readback_wait_ns{0},
     game_flips_requested{0}, game_flips_submitted{0}, game_submit_wait_ns{0},

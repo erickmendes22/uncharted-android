@@ -567,7 +567,7 @@ void Liverpool::Process(std::stop_token stoken) {
             // guest may rewrite their sources (a submission deferred to that thread no longer
             // waits for them here, BB_DEFERRED_SUBMIT).
             rasterizer->WaitHostCopies();
-            rasterizer->WaitDeferredSignals();
+            rasterizer->WaitDeferredSignals(BbStats::GuestFenceWait::Retirement);
         }
         if (frame_end) {
             IdleStatsFrame(g_idle.submit_done_ns.load(std::memory_order_relaxed), t_decoded,
@@ -866,16 +866,23 @@ void NoteTaskStep(u32 step, u64 begin_ns, u64 end_ns) {
     t.window_start = end_ns;
 }
 
+void PublishFlip() {
+    Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
+}
+
 void SignalFlip(Vulkan::Rasterizer& rasterizer, const u8*) {
     const bool steps = TaskStepsOn();
+    if (!steps && rasterizer.TryDeferSpiderFlip(&PublishFlip)) {
+        return;
+    }
     const u64 t0 = steps ? SteadyNs() : 0;
-    rasterizer.WaitDeferredSignals();
+    rasterizer.WaitDeferredSignals(BbStats::GuestFenceWait::Flip);
     const u64 t1 = steps ? SteadyNs() : 0;
     rasterizer.OnGuestFlip();
     rasterizer.GetBufferCache().CheckStableBindings();
     rasterizer.CheckConstants();
     const u64 t2 = steps ? SteadyNs() : 0;
-    Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
+    PublishFlip();
     if (steps) {
         const u64 t3 = SteadyNs();
         NoteTaskStep(0, t0, t1);
@@ -901,7 +908,7 @@ void RunWriteData(Vulkan::Rasterizer& rasterizer, const u8* data) {
     const u64 t0 = steps ? SteadyNs() : 0;
     rasterizer.WaitHostCopies();
     const u64 t1 = steps ? SteadyNs() : 0;
-    rasterizer.WaitDeferredSignals();
+    rasterizer.WaitDeferredSignals(BbStats::GuestFenceWait::MemoryWrite);
     const u64 t2 = steps ? SteadyNs() : 0;
     rasterizer.GetBufferCache().CheckStableBindings();
     rasterizer.CheckConstants();
@@ -1415,7 +1422,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                   reinterpret_cast<const PM4DmaData*>(header)->dst_addr_lo == 0x3022C)) {
                 rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
                 // They may write guest memory: not before fences deferred earlier.
-                rasterizer->WaitDeferredSignals();
+                rasterizer->WaitDeferredSignals(BbStats::GuestFenceWait::Command);
             }
             switch (opcode) {
             case PM4ItOpcode::Nop: {
@@ -2353,7 +2360,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             // so do graphics fences deferred to it (the pipe was drained before this packet).
             if (rasterizer) {
                 rasterizer->WaitHostCopies();
-                rasterizer->WaitDeferredSignals();
+                rasterizer->WaitDeferredSignals(BbStats::GuestFenceWait::MemoryWrite);
             }
             const auto* write_data = reinterpret_cast<const PM4CmdWriteData*>(header);
             ASSERT(write_data->dst_sel.Value() == 2 || write_data->dst_sel.Value() == 5);

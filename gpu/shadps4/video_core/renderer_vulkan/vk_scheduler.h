@@ -903,11 +903,18 @@ public:
     /// it to the copy threads' completion (BbCopy::AfterCopies).
     void SignalAfterHostCopies(std::function<void()> signal);
 
+    [[nodiscard]] bool PendingGuestReadbackSignal() const noexcept {
+        return guest_readback_tick != 0 &&
+               deferred_signals_done->load(std::memory_order_acquire) <
+                   deferred_signals_issued.load(std::memory_order_relaxed) &&
+               !BbToggle::Disabled(BbToggle::OrderedGuestWrites);
+    }
+
     /// Submit a guest readback whose publication must precede later guest fences.
     void SubmitGuestReadback(Common::UniqueFunction<void>&& publish, u64 submitted_tick = 0);
     void WaitGuestReadbackSignals() {
         if (guest_readback_tick != 0) {
-            WaitDeferredSignals();
+            WaitDeferredSignals(BbStats::GuestFenceWait::LinearCopy);
         }
     }
 
@@ -915,7 +922,7 @@ public:
     /// fences, flip): waits until every signal handed to SignalAfterHostCopies ran, so that
     /// the write cannot overtake an earlier fence. Otherwise the guest, seeing the later value,
     /// may free memory the earlier fence then writes into (corrupted heap, guest fault).
-    void WaitDeferredSignals();
+    void WaitDeferredSignals(BbStats::GuestFenceWait site = BbStats::GuestFenceWait::Other);
 
     /// Whether a render pass with exactly this state is open.
     [[nodiscard]] bool IsRenderingWith(const RenderState& state) const {
@@ -965,7 +972,7 @@ public:
         }
     }
 
-    void TrySubmitScenePass(const std::function<void()>& prepare_readback);
+    void TrySubmitScenePass(const std::function<void()>& prepare_readback, bool idle_only = false);
 
     void TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame, bool pass_boundary,
                                   bool scene_dispatch, bool readback_producer,

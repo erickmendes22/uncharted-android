@@ -1009,7 +1009,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             mapped_sizes[index] = static_cast<u32>(size);
         }
         if (desc.is_written) {
-            NotePendingGpuWrite(address, size);
+            pending_writes.Add(address, size, PendingGpuWrites::Uncommitted);
             continue;
         }
         // The stream path of BufferCache::ObtainBuffer, taken here: small, read-only, not
@@ -1217,6 +1217,9 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     }
     dirty.Clear();
     draw_pipe->Commit(static_cast<u32>(out - start));
+    // Begin() may wrap the ring. Neither the previous packet's end nor the
+    // start of this one proves that the recorder has handled its writes.
+    pending_writes.Commit(draw_pipe->Head());
     g_stage_a_copies.packets += static_cast<u64>(out - start);
     g_stage_a_copies.regs += num_blocks * AmdGpu::RegDirty::BlockWords * sizeof(u32);
     for (const auto* stage : stages) {
@@ -1900,6 +1903,23 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
     };
     const auto& regs = Regs();
+    static const bool graphics_prefix = [] {
+        const char* value = std::getenv("BB_SPIDER_GRAPHICS_PREFIX");
+        return value && value[0] == '1';
+    }();
+    if (graphics_prefix && scheduler.SceneSubmitEnabled() && DrawPipe::OnStageB() &&
+        !FrameCapture::Active()) {
+        const std::array<VAddr, 2> targets{
+            (pipeline->GetGraphicsKey().mrt_mask & 1) ? regs.color_buffers[0].Address() : 0,
+            regs.depth_control.depth_enable ? regs.depth_buffer.DepthAddress() : 0,
+        };
+        if (targets != std::exchange(spider_pass_targets, targets) &&
+            spider_graphics_readback_tick != scheduler.CurrentTick()) {
+            // Only the previous draw's commands are in the batch. New attachments
+            // and descriptors will be resolved after a possible submission.
+            scheduler.TrySubmitScenePass({}, true);
+        }
+    }
     // bbport: the pass copying a finished frame to a display buffer; the previous draw's
     // target is that frame.
     const auto* display_ps=pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
@@ -5216,6 +5236,26 @@ bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {
         return false;
     }
     buffer_cache.ReadMemory(addr, size, false, assume_locks);
+    return true;
+}
+
+bool Rasterizer::TryDeferSpiderFlip(void (*signal)()) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("BB_SPIDER_DEFER_FLIP");
+        const char* stable_check = std::getenv("BB_STABLE_CHECK");
+        return BbSettings::Get().spider_man && value && value[0] == '1' &&
+               (!stable_check || stable_check[0] != '1') && !ConstCheckHash() &&
+               !StaleCheckEnabled();
+    }();
+    if (!enabled || !DrawPipe::OnStageB() || !scheduler.IsRecordingDeferred() ||
+        FrameCapture::Active() || !scheduler.PendingGuestReadbackSignal()) {
+        return false;
+    }
+    // This tracks the frame in command-packet order on the recorder. Only the
+    // interrupt makes the flip visible to the guest, after the prior labels.
+    OnGuestFlip();
+    scheduler.SignalAfterHostCopies(signal);
+    BbStats::spider_deferred_flips.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 

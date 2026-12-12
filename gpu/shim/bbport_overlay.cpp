@@ -858,6 +858,7 @@ void NotePresentedFrame(bool original, bool generated) {
             u64 readback_gpu_copy_samples = 0;
             u64 overlap_submits = 0;
             u64 scene_pass_submits = 0;
+            u64 graphics_pass_submits = 0;
             u64 overlap_submit_ns = 0;
             u64 overlap_backlog_skips = 0;
             u64 overlap_queued_behind = 0;
@@ -868,6 +869,8 @@ void NotePresentedFrame(bool original, bool generated) {
             u64 shadow_page_probes_skipped = 0;
             u64 fenced_readbacks = 0;
             u64 guest_fence_wait_ns = 0;
+            std::array<u64, BbStats::GuestFenceWaitCount> guest_fence_site_ns{};
+            u64 deferred_flips = 0;
             u64 readback_tick_wait_ns = 0;
             u64 readback_publish_ns = 0;
             u64 readback_staged = 0;
@@ -928,6 +931,8 @@ void NotePresentedFrame(bool original, bool generated) {
             current.overlap_submits = BbStats::spider_overlap_submits.load(std::memory_order_relaxed);
             current.scene_pass_submits =
                 BbStats::spider_scene_pass_submits.load(std::memory_order_relaxed);
+            current.graphics_pass_submits =
+                BbStats::spider_graphics_pass_submits.load(std::memory_order_relaxed);
             current.overlap_submit_ns =
                 BbStats::spider_overlap_submit_ns.load(std::memory_order_relaxed);
             current.overlap_backlog_skips =
@@ -948,6 +953,11 @@ void NotePresentedFrame(bool original, bool generated) {
                 BbStats::spider_fenced_linear_readbacks.load(std::memory_order_relaxed);
             current.guest_fence_wait_ns =
                 BbStats::spider_guest_fence_wait_ns.load(std::memory_order_relaxed);
+            for (size_t i = 0; i < current.guest_fence_site_ns.size(); ++i) {
+                current.guest_fence_site_ns[i] =
+                    BbStats::spider_guest_fence_site_ns[i].load(std::memory_order_relaxed);
+            }
+            current.deferred_flips = BbStats::spider_deferred_flips.load(std::memory_order_relaxed);
             current.readback_tick_wait_ns =
                 BbStats::spider_readback_tick_wait_ns.load(std::memory_order_relaxed);
             current.readback_publish_ns =
@@ -1063,7 +1073,7 @@ void NotePresentedFrame(bool original, bool generated) {
                     std::printf("Spider-Man readback overlap: %.2f early GPU submissions/frame "
                                 "(%.2f progressive); %.2f ms/frame CPU submit; "
                                 "%.2f queued behind one tick/frame, "
-                                "%.2f backlog skips/frame\n",
+                                "%.2f backlog skips/frame; %.2f graphics prefixes/frame\n",
                                 double(current.overlap_submits - previous.overlap_submits) / frames,
                                 double(current.scene_pass_submits - previous.scene_pass_submits) /
                                     frames,
@@ -1072,7 +1082,9 @@ void NotePresentedFrame(bool original, bool generated) {
                                 double(current.overlap_queued_behind -
                                        previous.overlap_queued_behind) / frames,
                                 double(current.overlap_backlog_skips -
-                                       previous.overlap_backlog_skips) / frames);
+                                       previous.overlap_backlog_skips) / frames,
+                                double(current.graphics_pass_submits -
+                                       previous.graphics_pass_submits) / frames);
                 }
                 if (current.fenced_readbacks != previous.fenced_readbacks ||
                     current.guest_fence_wait_ns != previous.guest_fence_wait_ns) {
@@ -1092,6 +1104,22 @@ void NotePresentedFrame(bool original, bool generated) {
                                                                 previous.readback_staged),
                                 static_cast<unsigned long long>(current.readback_stage_used -
                                                                 previous.readback_stage_used));
+                }
+                if (current.guest_fence_site_ns != previous.guest_fence_site_ns ||
+                    current.deferred_flips != previous.deferred_flips) {
+                    const auto site_ms = [&](BbStats::GuestFenceWait site) {
+                        const size_t i = static_cast<size_t>(site);
+                        return (current.guest_fence_site_ns[i] - previous.guest_fence_site_ns[i]) *
+                               ns_to_ms_per_frame;
+                    };
+                    using Site = BbStats::GuestFenceWait;
+                    std::printf("Spider-Man guest fence waits (ms/frame): retirement %.2f, "
+                                "flip %.2f, write %.2f, linear copy %.2f, command %.2f, other %.2f; "
+                                "%.2f flips queued to the readback worker/frame\n",
+                                site_ms(Site::Retirement), site_ms(Site::Flip),
+                                site_ms(Site::MemoryWrite), site_ms(Site::LinearCopy),
+                                site_ms(Site::Command), site_ms(Site::Other),
+                                double(current.deferred_flips - previous.deferred_flips) / frames);
                 }
                 const auto bind_samples = [&](size_t kind) {
                     return current.texture_bind_samples[kind] - previous.texture_bind_samples[kind];

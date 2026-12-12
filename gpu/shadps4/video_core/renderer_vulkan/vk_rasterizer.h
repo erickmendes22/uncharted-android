@@ -130,8 +130,8 @@ public:
     /// buffers, DMA, WriteData, fences); constants overlapping it are bound there, not copied here.
     void NotePendingGpuWrite(VAddr address, u64 size);
     /// Before a guest-visible write: fences deferred earlier are written first.
-    void WaitDeferredSignals() {
-        scheduler.WaitDeferredSignals();
+    void WaitDeferredSignals(BbStats::GuestFenceWait site = BbStats::GuestFenceWait::Other) {
+        scheduler.WaitDeferredSignals(site);
     }
     /// Runs `signal` after the guest memory copies issued so far, without waiting here.
     void SignalAfterHostCopies(std::function<void()> signal) {
@@ -149,6 +149,8 @@ public:
     void CheckComputeOutputs();
     /// bbport diagnosis: the guest's flip, in stream order (BB_STALE_CHECK frames).
     void OnGuestFlip();
+    /// Queues the flip interrupt after the active readback and its preceding labels.
+    bool TryDeferSpiderFlip(void (*signal)());
     /// bbport diagnosis (BB_CONST_CHECK): before a fence the guest can see.
     void CheckConstants();
     u32 current_vs_hash{}; ///< bbport diagnosis: the draw being bound (BB_FORCE_UPLOAD_VS)
@@ -405,6 +407,7 @@ private:
     u64 shader_stream_draw = 0;
     u64 shader_stream_reuses = 0;
     u64 spider_graphics_readback_tick = 0;
+    std::array<VAddr, 2> spider_pass_targets{};
 
     u32 set_write_index{};
     bool use_push_template{};
