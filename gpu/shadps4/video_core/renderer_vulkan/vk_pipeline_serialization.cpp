@@ -5,6 +5,7 @@
 #include "common/shader_cache_version.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
+#include "shader_recompiler/elden_fragment_rate.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "video_core/cache_storage.h"
@@ -328,7 +329,12 @@ void PipelineCache::WarmUp() {
         return;
     }
 
-    Storage::DataBase::Instance().Open();
+    const auto cutout_cache_suffix =
+        instance.IsEldenVrsEnabled() && Shader::EldenCutoutVrsEnabled()
+            ? fmt::format("-vrs-cutout-{}-{}", u32(instance.GetDriverID()),
+                          instance.GetDriverVersion())
+            : std::string{};
+    Storage::DataBase::Instance().Open(cutout_cache_suffix);
 
     // Check if cache is compatible
     std::vector<u8> profile_data{};

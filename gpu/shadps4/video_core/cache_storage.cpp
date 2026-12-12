@@ -94,7 +94,7 @@ constexpr std::string GetBlobFileExtension(BlobType type) {
     }
 }
 
-void DataBase::Open() {
+void DataBase::Open(std::string_view variant_suffix) {
     if (opened) {
         return;
     }
@@ -105,7 +105,8 @@ void DataBase::Open() {
     // Isolate incompatible shader binaries, metadata and pipeline keys as a single generation.
     const auto cache_name = std::string{game_info.GameSerial()} +
                             BbNanGuard::ShaderCacheSuffix() +
-                            Common::ShaderCacheVersion::GenerationSuffix();
+                            Common::ShaderCacheVersion::GenerationSuffix() +
+                            std::string{variant_suffix};
     if (EmulatorSettings.IsPipelineCacheArchived()) {
         mz_zip_zero_struct(&zip_ar);
 

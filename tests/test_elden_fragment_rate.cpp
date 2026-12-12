@@ -88,6 +88,25 @@ int main() {
 
     shader.has_discard = true;
     assert(!AllowsEldenCoarseShading(shader, runtime));
+    for (const u64 hash : {0x9c0e8998u, 0xb572822eu, 0x455f6cb8u}) {
+        shader.pgm_hash = hash;
+        assert(EldenCoarseBlockers(shader, runtime, false) == 4);
+        assert(EldenCoarseBlockers(shader, runtime, true) == 0);
+        assert(EldenCoarseBlockers(shader, multisampled, true) == 2);
+        shader.uses_group_quad = true;
+        assert(EldenCoarseBlockers(shader, runtime, true) == 8);
+        shader.uses_group_quad = false;
+        shader.stores.Set(Attribute::SampleMask);
+        assert(EldenCoarseBlockers(shader, runtime, true) == 4);
+        shader.stores = {};
+        runtime.mrtz_mask = 8;
+        assert(EldenCoarseBlockers(shader, runtime, true) == 4);
+        runtime.mrtz_mask = 0;
+        assert(!AllowsEldenEarlyTests(shader, runtime));
+    }
+    shader.pgm_hash = 0x8fb80459;
+    assert(EldenCoarseBlockers(shader, runtime, true) == 4);
+    shader.pgm_hash = 0;
     shader.has_discard = false;
     shader.uses_dma = true;
     assert(!AllowsEldenCoarseShading(shader, runtime));
