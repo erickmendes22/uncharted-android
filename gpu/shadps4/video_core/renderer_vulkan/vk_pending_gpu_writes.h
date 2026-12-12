@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <vector>
@@ -13,6 +14,8 @@ namespace Vulkan {
 // to the overlap test. The page mask only rules out misses in the exact list.
 class PendingGpuWrites {
 public:
+    static constexpr uint64_t Uncommitted = std::numeric_limits<uint64_t>::max();
+
     void Add(uint64_t address, uint64_t size, uint64_t position) {
         if (size == 0 || size > MaxAddress - address) {
             return;
@@ -21,18 +24,32 @@ public:
         // Adjacent writes merge in the exact list, so include the boundary bytes.
         const uint64_t first = address == 0 ? 0 : address - 1;
         if (pages.Any(first, end)) {
-            for (auto& write : writes) {
+            for (std::size_t i = 0; i < writes.size(); ++i) {
+                auto& write = writes[i];
                 if (address <= write.end && write.begin <= end) {
                     write.begin = std::min(write.begin, address);
                     write.end = std::max(write.end, end);
+                    if (position == Uncommitted && write.position != Uncommitted) {
+                        uncommitted.push_back(i);
+                    }
                     write.position = position;
                     AddCoverage(address, end);
                     return;
                 }
             }
         }
+        if (position == Uncommitted) {
+            uncommitted.push_back(writes.size());
+        }
         writes.push_back({address, end, position});
         AddCoverage(address, end);
+    }
+
+    void Commit(uint64_t position) noexcept {
+        for (const auto i : uncommitted) {
+            writes[i].position = position;
+        }
+        uncommitted.clear();
     }
 
     bool Overlaps(uint64_t address, uint64_t size, auto&& reached) {
@@ -40,7 +57,7 @@ public:
             address >= maximum || address + size <= minimum) {
             return false;
         }
-        if ((++checks & 63) == 0) {
+        if ((++checks & 63) == 0 && uncommitted.empty()) {
             std::erase_if(writes, [&](const Write& write) { return reached(write.position); });
             minimum = MaxAddress;
             maximum = 0;
@@ -54,7 +71,8 @@ public:
             return false;
         }
         return std::ranges::any_of(writes, [&](const Write& write) {
-            return address < write.end && write.begin < end && !reached(write.position);
+            return address < write.end && write.begin < end &&
+                   (write.position == Uncommitted || !reached(write.position));
         });
     }
 
@@ -114,6 +132,7 @@ private:
     }
 
     std::vector<Write> writes;
+    std::vector<std::size_t> uncommitted;
     PageMask pages;
     uint64_t minimum = MaxAddress;
     uint64_t maximum = 0;

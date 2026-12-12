@@ -395,7 +395,7 @@ void Scheduler::SubmitGuestReadback(Common::UniqueFunction<void>&& publish, u64 
     guest_readback_tick = tick;
 }
 
-void Scheduler::WaitDeferredSignals() {
+void Scheduler::WaitDeferredSignals(BbStats::GuestFenceWait site) {
     const u64 issued = deferred_signals_issued.load(std::memory_order_relaxed);
     if (deferred_signals_done->load(std::memory_order_acquire) >= issued ||
         BbToggle::Disabled(BbToggle::OrderedGuestWrites)) {
@@ -414,10 +414,11 @@ void Scheduler::WaitDeferredSignals() {
              done < issued; done = deferred_signals_done->load(std::memory_order_acquire)) {
             deferred_signals_done->wait(done, std::memory_order_acquire);
         }
-        BbStats::spider_guest_fence_wait_ns.fetch_add(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - timer.start).count(),
-            std::memory_order_relaxed);
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - timer.start).count();
+        BbStats::spider_guest_fence_wait_ns.fetch_add(ns, std::memory_order_relaxed);
+        BbStats::spider_guest_fence_site_ns[static_cast<std::size_t>(site)].fetch_add(
+            ns, std::memory_order_relaxed);
         return;
     }
     while (deferred_signals_done->load(std::memory_order_acquire) < issued) {
@@ -609,23 +610,28 @@ void Scheduler::Flush() {
     Flush(info);
 }
 
-void Scheduler::TrySubmitScenePass(const std::function<void()>& prepare_readback) {
+void Scheduler::TrySubmitScenePass(const std::function<void()>& prepare_readback, bool idle_only) {
     if (!scene_submit.NeedsTimeCheck() || !scene_submit.CanTry(SceneSubmit::Clock::now())) {
         return;
     }
     const u64 current_tick = CurrentTick();
     u64 completed_tick = work_semaphore.KnownGpuTick();
-    if (!ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, true)) {
+    const auto can_queue = [current_tick, idle_only](u64 completed) {
+        return ReadbackOverlap::CanQueuePrefix(current_tick, completed, !idle_only);
+    };
+    if (!can_queue(completed_tick)) {
         work_semaphore.Refresh();
         completed_tick = work_semaphore.KnownGpuTick();
-        if (!ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, true)) {
+        if (!can_queue(completed_tick)) {
             BbStats::spider_overlap_backlog_skips.fetch_add(1, std::memory_order_relaxed);
             return;
         }
     }
     scene_submit.Split();
     BbStats::WaitTimer timer{BbStats::spider_overlap_submit_ns};
-    prepare_readback();
+    if (prepare_readback) {
+        prepare_readback();
+    }
     static const bool defer_prefix = [] {
         const char* setting = std::getenv("BB_SPIDER_ASYNC_PREFIX");
         return !setting || setting[0] == '1';
@@ -636,6 +642,9 @@ void Scheduler::TrySubmitScenePass(const std::function<void()>& prepare_readback
         BbStats::spider_overlap_queued_behind.fetch_add(1, std::memory_order_relaxed);
     }
     BbStats::spider_scene_pass_submits.fetch_add(1, std::memory_order_relaxed);
+    if (idle_only) {
+        BbStats::spider_graphics_pass_submits.fetch_add(1, std::memory_order_relaxed);
+    }
     BbStats::spider_overlap_submits.fetch_add(1, std::memory_order_relaxed);
 }
 
