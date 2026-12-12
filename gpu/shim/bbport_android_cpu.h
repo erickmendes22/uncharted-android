@@ -69,6 +69,15 @@ struct RenderLoad {
     std::uint64_t draws{}, dispatches{}, upload_bytes{};
 };
 
+// Select only from the active window. The storage is also used for longer trials.
+template <typename T>
+inline T FrameP95(std::span<T> frames) {
+    if (frames.empty()) return 0;
+    auto p95 = frames.begin() + (95 * frames.size() + 99) / 100 - 1;
+    std::nth_element(frames.begin(), p95, frames.end());
+    return *p95;
+}
+
 inline bool ComparableRenderLoad(const RenderLoad& base, const RenderLoad& trial) {
     const auto comparable = [](std::uint64_t a, std::uint64_t b, std::uint64_t divisor,
                                std::uint64_t slack) {

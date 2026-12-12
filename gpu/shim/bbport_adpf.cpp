@@ -495,9 +495,7 @@ void CheckDrawPlacement(State& s, BbAndroidCpu::RenderLoad frame) {
         cpu.run /= n;
         cpu.wait /= n;
     }
-    const auto p95 = place.frame_times.begin() + (95 * n + 99) / 100 - 1;
-    std::nth_element(place.frame_times.begin(), p95, place.frame_times.end());
-    mean.frame_p95_ns = *p95;
+    mean.frame_p95_ns = FrameP95(std::span{place.frame_times}.first(n));
 
     switch (place.phase) {
     case Phase::Observe:

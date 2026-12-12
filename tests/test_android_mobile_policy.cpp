@@ -9,6 +9,11 @@
 static void TestRenderCpuPlacement() {
  {
     using namespace BbAndroidCpu;
+    std::array<std::uint64_t,90> samples{};
+    for (unsigned i = 0; i < 24; ++i) samples[i] = 24-i;
+    assert(FrameP95(std::span{samples}.first(24)) == 23);
+    samples.fill(42);
+    assert(FrameP95(std::span{samples}.first(90)) == 42);
     RenderLoad w{};
     w.frame_ns = 39'800'000;
     w.draws = 2705;
