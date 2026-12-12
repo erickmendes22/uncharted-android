@@ -21,6 +21,7 @@
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/renderer_vulkan/elden_copy.h"
 #include "video_core/renderer_vulkan/elden_effects.h"
+#include "video_core/renderer_vulkan/elden_perf.h"
 #include "video_core/renderer_vulkan/elden_image_cache.h"
 #include "video_core/renderer_vulkan/image_desc_cache.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
@@ -1590,7 +1591,13 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         if (self.elden_geometry >= self.elden_next_probe && !self.scheduler.IsRendering() &&
             !FrameCapture::Active()) {
             self.elden_next_probe = self.elden_geometry + 128;
-            if (self.PendingSubmissions() > 1) return;
+            // One outstanding submission can still keep the device busy.
+            // A second submission here also forces any pending host copies.
+            static const bool legacy = [] {
+                const char* env = std::getenv("BB_ELDEN_EARLY_SUBMIT");
+                return env && *env == '1';
+            }();
+            if (!EldenPerf::FeedEmptyQueue(self.PendingSubmissions(), legacy)) return;
             self.elden_submitted = true;
             self.scheduler.Flush();
             BbStats::midframe_flushes.fetch_add(1, std::memory_order_relaxed);
@@ -3505,6 +3512,13 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, bool direct_compute) {
     // bbport: G-buffer passes sample material textures for a scene rendered below the output
     // size; the temporal upscaler restores the detail of the output's mip level (FSR guide:
     // log2(render / output)). Shadows, post-processing and UI keep the guest's bias.
+    static const bool material_filter = [] {
+        const char* env = std::getenv("BB_ELDEN_MATERIAL_FILTER");
+        return !env || *env != '0';
+    }();
+    elden_material = material_filter && BbSettings::Get().elden_ring && !pipeline->IsCompute() &&
+        static_cast<const GraphicsPipeline*>(pipeline)->IsEldenGbuffer() &&
+        !upscaler->Enabled() && !FrameCapture::Active();
     sampler_lod_bias = 0.0f;
     if (!pipeline->IsCompute() && !BbToggle::Disabled(BbToggle::SceneMipBias) &&
         std::popcount(static_cast<const GraphicsPipeline*>(pipeline)->GetGraphicsKey().mrt_mask &
@@ -3796,7 +3810,8 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
             buffer_cache.ForceUpload(range.base_address, size);
         }
         std::tie(range.buffer, range.offset) =
-            buffer_cache.ObtainBuffer(range.base_address, size, false);
+            buffer_cache.ObtainBuffer(range.base_address, size, false, false, false,
+                !force_this_draw && size == range.GetSize() && pipeline->IsEldenGbuffer());
         needs_barrier |= runtime.IsBufferAccessed(range.buffer, range.offset, size);
     }
 
@@ -3878,7 +3893,10 @@ void Rasterizer::ResolveIndexBuffer(u32 index_offset) {
         buffer_cache.ForceUpload(index_address, index_buffer_size);
     }
     const auto [buffer, offset] =
-        buffer_cache.ObtainBuffer(index_address, index_buffer_size, false);
+        buffer_cache.ObtainBuffer(index_address, index_buffer_size, false, false, false,
+            !force_ib_upload && !ForceUploadVs(true) && BbSettings::Get().elden_ring &&
+            index_buffer_size > VideoCore::BufferCache::STREAM_THRESHOLD &&
+            memory->ClampRangeSize(index_address, index_buffer_size) == index_buffer_size);
     needs_barrier |= runtime.IsBufferAccessed(buffer, offset, index_buffer_size);
     index_bind = {buffer->Handle(), offset, index_type};
 }
@@ -5017,8 +5035,13 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
         const auto& sampler = stage.samplers[sampler_index];
         auto ssharp =
             prepared ? prepared->sampler_sharps[sampler_index] : sampler.GetSharp(stage);
+        float bias = sampler.is_depth ? 0.0f : sampler_lod_bias;
+        if (elden_material && stage.sw_stage == Shader::SwStage::Fragment &&
+            !sampler.is_depth && EldenEffects::FilterMaterial(ssharp)) {
+            bias += 0.5f;
+        }
         const auto vk_sampler = texture_cache.GetSampler(
-            ssharp, Regs().ta_bc_base, sampler.is_depth, sampler.is_depth ? 0.0f : sampler_lod_bias);
+            ssharp, Regs().ta_bc_base, sampler.is_depth, bias);
         image_infos.emplace_back(vk_sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
         auto& set_write = set_writes[write_index++];
         set_write.dstSet = VK_NULL_HANDLE;

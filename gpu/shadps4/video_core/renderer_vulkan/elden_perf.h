@@ -6,6 +6,17 @@
 #include <optional>
 
 namespace EldenPerf {
+// Keep separate space for dynamic mesh data. Geometry must not evict the
+// existing material budget. Static meshes remain in their resident arena.
+constexpr bool CanStreamMesh(std::uint64_t used, std::uint64_t bytes, bool rendering) {
+    constexpr std::uint64_t cap = 3 * 1024 * 1024;
+    return rendering && bytes > 16 * 1024 && bytes <= 256 * 1024 &&
+           used <= cap && bytes <= cap - used;
+}
+constexpr bool FeedEmptyQueue(std::uint64_t pending, bool legacy) {
+    return pending == 0 || (legacy && pending == 1);
+}
+
 // Streaming does not clear CPU-dirty state: another binding of the same range
 // can copy it again. The arena fallback synchronizes that state and permits
 // reuse, so rejected candidate bytes are not a fixed demand that can safely

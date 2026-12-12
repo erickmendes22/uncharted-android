@@ -861,7 +861,7 @@ void BufferCache::CheckStableBindings() {
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
                                                         bool is_written, bool is_texel_buffer,
-                                                        bool stream_scene_data) {
+                                                        bool stream_scene_data, bool mesh_input) {
     const bool stats = BufferStatsEnabled();
     if (stats) {
         PrintBufferStats();
@@ -873,11 +873,18 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         std::scoped_lock lk{stable_mutex};
         stable_bindings.try_emplace(device_addr, StableBinding{size, SampleHash(device_addr, size)});
     }
-    if (stream_scene_data) {
+    static const bool stream_inputs = [] {
+        const char* value = std::getenv("BB_ELDEN_STREAM_INPUTS");
+        return !value || *value != '0';
+    }();
+    mesh_input = mesh_input && stream_inputs && !is_written && !is_texel_buffer &&
+                 BbSettings::Get().elden_ring;
+    if (stream_scene_data || mesh_input) {
         const u32 frame = g_guest_frames.load(std::memory_order_relaxed);
         if (scene_stream_frame != frame) {
             scene_stream_frame = frame;
             scene_stream_bytes = 0;
+            mesh_stream_bytes = 0;
             scene_stream_cache.NewFrame();
         }
     }
@@ -936,17 +943,27 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     }();
     // Image aliases and GPU-owned data must go through the coherency path as before.
     const u64 spill_budget = std::min<u64>(scene_stream_budget + 3_MB, EldenPerf::MaxSceneStreamBudget);
+    // Formatted buffers are still ordinary storage bindings when they have no
+    // image/metadata alias. Reject actual aliases, not the format bit alone.
     const bool spill = dirty_candidate && !budget_ok && scene_stream_budget && spill_ab &&
-        !stream_buffer.mapped_data.empty() && (between_passes || scheduler.IsRendering()) &&
-        EldenPerf::FitsSceneStream(scene_stream_bytes, size, spill_budget) && !is_texel_buffer &&
-        !IsRegionGpuModified(device_addr, size) && memory->IsHostMapped(device_addr, size) &&
-        !texture_cache.HasImageOrMetadataInRange(device_addr, size);
-    if (spill) {
+        (between_passes || scheduler.IsRendering()) &&
+        EldenPerf::FitsSceneStream(scene_stream_bytes, size, spill_budget) &&
+        (!is_texel_buffer || stream_inputs);
+    const bool mesh = mesh_input && EldenPerf::CanStreamMesh(
+        mesh_stream_bytes, size, scheduler.IsRendering()) && IsRegionCpuModified(device_addr, size);
+    if ((mesh || spill) && !stream_buffer.mapped_data.empty() &&
+        !IsRegionGpuModified(device_addr, size) && !IsRangeGpuWritten(device_addr, size) &&
+        memory->IsHostMapped(device_addr, size) &&
+        !texture_cache.HasImageOrMetadataInRange(device_addr, size)) {
         const u64 alignment = std::max(instance.UniformMinAlignment(), instance.StorageMinAlignment());
         if (const auto offset = stream_buffer.Reserve(size, alignment, false)) {
-            scene_stream_bytes += size;
-            BbStats::scene_stream_count.fetch_add(1, std::memory_order_relaxed);
-            BbStats::scene_stream_size.fetch_add(size, std::memory_order_relaxed);
+            if (mesh) {
+                mesh_stream_bytes += size;
+            } else {
+                scene_stream_bytes += size;
+                BbStats::scene_stream_count.fetch_add(1, std::memory_order_relaxed);
+                BbStats::scene_stream_size.fetch_add(size, std::memory_order_relaxed);
+            }
             SmallGuestCopy({
                 .run = &RunGuestCopy,
                 .context = this,
