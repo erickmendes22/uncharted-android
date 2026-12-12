@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "video_core/renderer_vulkan/elden_work_reduction.h"
 #include "video_core/renderer_vulkan/elden_cpu_sync.h"
+#include "video_core/renderer_vulkan/elden_descriptor_delta.h"
 #include <cassert>
 #include <cstdio>
 #include <random>
@@ -21,6 +22,41 @@ struct Payload {
 
 int main() {
     using Vulkan::EldenWork::FlushBufferHistory;
+    {
+        struct Key {
+            std::uint64_t a{}, b{}, c{};
+            unsigned type{};
+            bool operator==(const Key&) const = default;
+        };
+        std::mt19937_64 random(169);
+        EldenCpu::DescriptorDelta<unsigned, Key> memo;
+        std::array<Key, 64> desired{}, actual{};
+        unsigned last_layout = 0;
+        for (unsigned step = 0; step < 500000; ++step) {
+            unsigned n = 1 + random() % 64, layout = random() % 5;
+            const bool reset = random() % 11 == 0 || layout != last_layout;
+            if (reset) { memo.Invalidate(); actual.fill({}); }
+            for (unsigned i = 0; i < n; ++i)
+                if (random() % 3 == 0)
+                    desired[i] = {random(), random(), random(), unsigned(random() % 4)};
+            const bool reject = random() % 29 == 0;
+            const unsigned reject_idx = random() % n;
+            const auto mask = memo.Update(layout, n, [&](unsigned i) -> std::optional<Key> {
+                if (reject && i == reject_idx) return {};
+                return desired[i];
+            });
+            if (!mask) {
+                assert(reject);
+                std::copy_n(desired.begin(), n, actual.begin());
+            } else {
+                if (reset) assert(std::popcount(*mask) == int(n));
+                for (unsigned i = 0; i < n; ++i)
+                    if ((*mask >> i) & 1) actual[i] = desired[i];
+            }
+            assert(std::equal(desired.begin(), desired.begin() + n, actual.begin()));
+            last_layout = layout;
+        }
+    }
     {
         using namespace EldenCpu;
         std::mt19937_64 random(169);

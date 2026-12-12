@@ -236,6 +236,7 @@ bool Scheduler::ContinueClearedRendering(const RenderState& next) {
 void Scheduler::EndRendering(BbStats::RenderBreak reason) {
     FrontCheck check{this, "EndRendering"};
     guest_graphics_bind.Invalidate();
+    guest_descriptor_memo.Invalidate();
     if (!is_rendering) {
         return;
     }
@@ -621,6 +622,7 @@ void Scheduler::PopPendingOperations() {
 
 void Scheduler::AllocateWorkerCommandBuffers() {
     guest_graphics_bind.Invalidate();
+    guest_descriptor_memo.Invalidate();
     const vk::CommandBufferBeginInfo begin_info = {
         .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
     };
@@ -735,8 +737,14 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     }
     if (defer && IsRecordingDeferred()) {
         ++deferred_submits_issued;
-        Record([this, info, signal_value](vk::CommandBuffer cmdbuf) mutable {
-            SubmitRecorded(cmdbuf, info, signal_value);
+        static const bool scoped_copies = [] {
+            const auto* env = std::getenv("BB_ELDEN_SCOPED_SUBMIT_COPY");
+            return env && *env == '1'; // opt-in pending full device validation
+        }();
+        const bool scoped = scoped_copies && on_submit && BbSettings::Get().elden_ring;
+        auto fence = scoped ? BbCopy::CaptureFence() : BbCopy::Fence{};
+        Record([this, info, signal_value, scoped, fence = std::move(fence)](vk::CommandBuffer cmdbuf) mutable {
+            SubmitRecorded(cmdbuf, info, signal_value, scoped, fence);
         });
         // Commands recorded from here on go to the next command buffer: its dynamic state
         // starts unset.
@@ -757,10 +765,17 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     PopPendingOperations();
 }
 
-void Scheduler::SubmitRecorded(vk::CommandBuffer cmdbuf, SubmitInfo& info, u64 signal_value) {
+void Scheduler::SubmitRecorded(vk::CommandBuffer cmdbuf, SubmitInfo& info, u64 signal_value,
+                               bool scoped, const BbCopy::Fence& fence) {
     // Guest memory copies into staging read by this submission: this thread ran its own
-    // (RecordHostCopy) before; the copy threads' may still run.
-    BbCopy::WaitAsync();
+    // (RecordHostCopy) before; the copy threads' may still run. A recorder that issued
+    // additional work or signals after capture must use the original global wait.
+    if (scoped && BbCopy::ActivitySerial() == recorder_copy_serial) {
+        BbCopy::WaitFence(fence);
+    } else {
+        BbCopy::WaitAsync();
+    }
+    recorder_copy_serial = BbCopy::ActivitySerial();
     Check(cmdbuf.end());
     {
         std::scoped_lock lk{submit_mutex};

@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <span>
 #include <type_traits>
 
@@ -123,6 +124,46 @@ Packed Pack(std::span<const vk::WriteDescriptorSet> source, Allocate&& allocate)
     ASSERT(offset == result.layout.bytes);
     result.writes = {writes, source.size()};
     return result;
+}
+
+// Compare only meaningful fields; ignored Vulkan payload members and padding
+// cannot cause a false hit. Only the four scalar types supported by templates.
+struct ScalarKey {
+    vk::DescriptorType type{};
+    vk::DescriptorBufferInfo buffer{};
+    vk::DescriptorImageInfo image{};
+    bool operator==(const ScalarKey& o) const {
+        return type == o.type && buffer.buffer == o.buffer.buffer &&
+               buffer.offset == o.buffer.offset && buffer.range == o.buffer.range &&
+               image.sampler == o.image.sampler && image.imageView == o.image.imageView &&
+               image.imageLayout == o.image.imageLayout;
+    }
+};
+inline std::optional<ScalarKey> ReadScalar(const vk::WriteDescriptorSet& w,
+                                          vk::DescriptorType type, size_t binding) {
+    if (w.pNext || w.dstBinding != binding || w.dstArrayElement ||
+        w.descriptorCount != 1 || w.descriptorType != type || w.pTexelBufferView)
+        return std::nullopt;
+    ScalarKey key{};
+    key.type = type;
+    switch (type) {
+    case vk::DescriptorType::eStorageBuffer:
+        if (!w.pBufferInfo) return std::nullopt;
+        key.buffer = *w.pBufferInfo;
+        break;
+    case vk::DescriptorType::eSampler:
+        if (!w.pImageInfo) return std::nullopt;
+        key.image.sampler = w.pImageInfo->sampler;
+        break;
+    case vk::DescriptorType::eSampledImage:
+    case vk::DescriptorType::eStorageImage:
+        if (!w.pImageInfo) return std::nullopt;
+        key.image.imageView = w.pImageInfo->imageView;
+        key.image.imageLayout = w.pImageInfo->imageLayout;
+        break;
+    default: return std::nullopt;
+    }
+    return key;
 }
 
 // Scalar layouts reuse the Vulkan descriptor types and binding numbers stored

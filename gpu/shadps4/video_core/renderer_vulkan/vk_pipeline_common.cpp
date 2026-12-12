@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <bit>
+#include <chrono>
+#include <cstdio>
 #include <iterator>
 #include <span>
 
@@ -79,6 +82,76 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
     // for the common deferred path. Record owns the descriptor pointees.
     if (uses_push_descriptors && !set_writes.empty() && scheduler.IsRecordingDeferred()) {
         if (push_template) {
+            // Keep identical layouts only; unknown commands, render boundaries,
+            // and raw command-buffer access invalidate this front-end memo.
+            static const bool delta_enabled = [] {
+                const auto* env = std::getenv("BB_ELDEN_DELTA_DESCRIPTORS");
+                return !env || *env != '0';
+            }();
+            static const bool partial_enabled = [] {
+                const auto* env = std::getenv("BB_ELDEN_PARTIAL_DESCRIPTORS");
+                return env && *env == '1'; // opt-in: compare driver cost to full templates
+            }();
+            std::optional<std::uint64_t> delta;
+            if (delta_enabled && !IsCompute() && BbSettings::Get().elden_ring &&
+                scheduler.IsRendering() && set_writes.size() == push_template_types.size()) {
+                delta = scheduler.GuestDescriptorMemo().Update(layout, set_writes.size(),
+                    [&](size_t i) {
+                        return DescriptorRecording::ReadScalar(set_writes[i], push_template_types[i], i);
+                    });
+            } else {
+                scheduler.GuestDescriptorMemo().Invalidate();
+            }
+            const auto changed = delta ? size_t(std::popcount(*delta)) : set_writes.size();
+            const bool incremental = delta && (changed == 0 ||
+                (partial_enabled && changed <= set_writes.size() / 4));
+            if (BbStats::Enabled() && delta_enabled && !IsCompute() && BbSettings::Get().elden_ring) {
+                struct DeltaStats {
+                    u64 calls{}, candidates{}, skipped{}, partial{}, omitted{};
+                    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+                };
+                static thread_local DeltaStats stats;
+                ++stats.calls;
+                stats.candidates += delta.has_value();
+                if (incremental) {
+                    stats.skipped += changed == 0;
+                    stats.partial += changed != 0;
+                    stats.omitted += set_writes.size() - changed;
+                }
+                if ((stats.calls & 1023) == 0) {
+                    const auto now = std::chrono::steady_clock::now();
+                    const double seconds = std::chrono::duration<double>(now - stats.start).count();
+                    if (seconds >= 5.0) {
+                        std::printf("Elden descriptor delta over %.1f s: %llu calls, %llu candidates, "
+                                    "%llu identical, %llu partial, %llu writes omitted\n", seconds,
+                                    (unsigned long long)stats.calls, (unsigned long long)stats.candidates,
+                                    (unsigned long long)stats.skipped, (unsigned long long)stats.partial,
+                                    (unsigned long long)stats.omitted);
+                        stats = {};
+                    }
+                }
+            }
+            if (incremental) {
+                boost::container::static_vector<vk::WriteDescriptorSet, 64> dirty;
+                for (size_t i = 0; i < set_writes.size(); ++i) {
+                    if (((*delta >> i) & 1) == 0) continue;
+                    auto write = set_writes[i];
+                    // Only the type's active payload is valid for deep copying.
+                    if (write.descriptorType == vk::DescriptorType::eStorageBuffer)
+                        write.pImageInfo = nullptr;
+                    else
+                        write.pBufferInfo = nullptr;
+                    dirty.push_back(write);
+                }
+                const auto writes = dirty.empty() ? std::span<const vk::WriteDescriptorSet>{} :
+                    DescriptorRecording::Record(scheduler,
+                        std::span<const vk::WriteDescriptorSet>{dirty.data(), dirty.size()});
+                scheduler.RecordGuest([layout, stage_flags, push_data, bind_point, writes](vk::CommandBuffer cmdbuf) {
+                    cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
+                    if (!writes.empty()) cmdbuf.pushDescriptorSetKHR(bind_point, layout, 0, writes);
+                });
+                return;
+            }
             const auto* data = DescriptorRecording::PackTemplate(
                 set_writes, push_template_types, [this](size_t bytes, size_t alignment) {
                     return scheduler.AllocateRecordData(bytes, alignment);
@@ -91,11 +164,12 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
                     BbStats::descriptor_deferred_bytes.fetch_add(
                         set_writes.size() * DescriptorRecording::TemplateStride, std::memory_order_relaxed);
                 }
-                scheduler.Record(
-                    [layout, stage_flags, push_data, update = *push_template, data](vk::CommandBuffer cmdbuf) {
-                        cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
-                        cmdbuf.pushDescriptorSetWithTemplateKHR(update, layout, 0, data);
-                    });
+                auto record = [layout, stage_flags, push_data, update = *push_template, data](vk::CommandBuffer cmdbuf) {
+                    cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
+                    cmdbuf.pushDescriptorSetWithTemplateKHR(update, layout, 0, data);
+                };
+                if (delta) scheduler.RecordGuest(std::move(record));
+                else scheduler.Record(std::move(record));
                 return;
             }
         }

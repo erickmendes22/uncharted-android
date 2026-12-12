@@ -3,6 +3,9 @@
 #pragma once
 #include <cstddef>
 #include <functional>
+#include <atomic>
+#include <cstdint>
+#include <memory>
 
 namespace BbCopy {
 
@@ -36,6 +39,16 @@ void FlushBatch();
 /// Starts the calling thread's batch, then waits until every task passed to Async() so far
 /// has finished.
 void WaitAsync();
+
+/// Experimental submission-scoped fence. The caller must have flushed all
+/// independent uploads needed by this submission and exclude nested producers.
+struct Fence {
+    std::uint64_t epoch{};
+    std::shared_ptr<std::atomic<bool>> ready;
+};
+Fence CaptureFence();
+bool WaitFence(const Fence& fence); ///< returns whether later tasks remain
+std::uint64_t ActivitySerial(); ///< activity of the calling producer only
 
 /// Starts the calling thread's batch and runs `callback` once every task passed to Async() so
 /// far has finished (at once when none is pending), on whichever thread finishes last.

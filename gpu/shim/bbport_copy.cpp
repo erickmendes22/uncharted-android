@@ -21,6 +21,7 @@ namespace BbCopy {
 namespace {
 
 thread_local bool in_copy_thread = false;
+thread_local std::uint64_t activity_serial = 0;
 
 class Pool {
 public:
@@ -74,6 +75,40 @@ public:
             }
         }
         callback();
+    }
+
+    Fence Capture() {
+        std::scoped_lock lk{mutex};
+        if (epochs.size() == 1 && pending == 0 && !draining) return {};
+        Fence fence{epoch_base + epochs.size() - 1, std::make_shared<std::atomic<bool>>(false)};
+        epochs.back().callbacks.emplace_back([this, ready = fence.ready] {
+            std::scoped_lock lk{mutex};
+            ready->store(true, std::memory_order_release);
+            done_cv.notify_all();
+        });
+        epochs.emplace_back();
+        return fence;
+    }
+
+    bool WaitFence(const Fence& fence) {
+        std::unique_lock lk{mutex};
+        if (!fence.ready) return pending != 0;
+        const auto ready = [&] { return fence.ready->load(std::memory_order_acquire); };
+        const auto eligible = [&] {
+            return !async_tasks.empty() && async_tasks.front().epoch <= fence.epoch;
+        };
+        while (!ready()) {
+            if (eligible()) {
+                Task task = std::move(async_tasks.front());
+                async_tasks.pop_front();
+                lk.unlock();
+                RunAsync(task);
+                lk.lock();
+            } else {
+                done_cv.wait(lk, [&] { return ready() || eligible(); });
+            }
+        }
+        return pending != 0;
     }
 
     void WaitAll() {
@@ -250,6 +285,7 @@ bool Enabled() {
 }
 
 void Async(std::function<void()> task) {
+    ++activity_serial;
     if (!Enabled()) {
         task();
         return;
@@ -273,6 +309,7 @@ void FlushBatch() {
 }
 
 void QueueCopy(const Item& item) {
+    ++activity_serial;
     if (!Enabled()) {
         item.run(item);
         return;
@@ -286,6 +323,7 @@ void QueueCopy(const Item& item) {
 }
 
 void AfterCopies(std::function<void()> callback) {
+    ++activity_serial;
     FlushBatch();
     GetPool().AfterCopies(std::move(callback));
 }
@@ -301,6 +339,10 @@ void WaitAsync() {
     }
     GetPool().WaitAll();
 }
+
+Fence CaptureFence() { FlushBatch(); return GetPool().Capture(); }
+bool WaitFence(const Fence& fence) { return GetPool().WaitFence(fence); }
+std::uint64_t ActivitySerial() { return activity_serial; }
 
 void ParallelFor(std::size_t count, const std::function<void(std::size_t)>& task) {
     if (count <= 1 || in_copy_thread || !Enabled()) {

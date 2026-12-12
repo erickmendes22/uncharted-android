@@ -212,6 +212,32 @@ static void PoolCorrectness() {
     assert(callback_stage == 2);
 }
 
+static void ScopedCopyFenceCorrectness() {
+    unsigned value = 0;
+    BbCopy::Async([&] { value = 17; });
+    BbCopy::WaitFence(BbCopy::CaptureFence());
+    assert(value == 17);
+    if (!BbCopy::Enabled()) return;
+    for (int i = 0; i < 250; ++i) {
+        std::latch old_start{1}, old_release{1}, late_start{1}, late_release{1};
+        unsigned old = 0, callback = 0;
+        BbCopy::Async([&] { old_start.count_down(); old_release.wait(); old = 17; });
+        old_start.wait();
+        BbCopy::AfterCopies([&] { assert(old == 17); callback = 42; });
+        const auto fence = BbCopy::CaptureFence();
+        BbCopy::Async([&] { late_start.count_down(); late_release.wait(); });
+        late_start.wait();
+        std::thread waiter([&] {
+            assert(BbCopy::WaitFence(fence));
+            assert(old == 17 && callback == 42);
+        });
+        old_release.count_down();
+        waiter.join();
+        late_release.count_down();
+        BbCopy::WaitAsync();
+    }
+}
+
 struct YieldCounter {
     std::atomic<u64> value{0};
     void Publish(u64 target) { value.store(target, std::memory_order_release); }
@@ -299,5 +325,6 @@ int main(int argc, char** argv) {
     CounterCorrectness();
     OwnerHandoff();
     PoolCorrectness();
+    ScopedCopyFenceCorrectness();
     std::puts("completion counter, owner handoff and production copy pool: PASS");
 }

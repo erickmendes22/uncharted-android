@@ -31,6 +31,9 @@
 #include "video_core/amdgpu/regs_primitive.h"
 #include "video_core/renderer_vulkan/elden_draw_work.h"
 #include "video_core/renderer_vulkan/elden_work_reduction.h"
+#include "video_core/renderer_vulkan/elden_descriptor_delta.h"
+#include "video_core/renderer_vulkan/vk_descriptor_recording.h"
+#include "bbport_copy.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 
@@ -778,6 +781,7 @@ public:
     [[gnu::noinline]] vk::CommandBuffer CommandBuffer() {
         FrontCheck check{this, "CommandBuffer"};
         guest_graphics_bind.Invalidate();
+        guest_descriptor_memo.Invalidate();
         if (check.on && recording_threaded) {
             CheckDirectOwner("CommandBuffer");
         }
@@ -797,8 +801,18 @@ public:
     /// everything it uses (capture by value): it may run later on the recording thread.
     template <typename Func>
     void Record(Func&& func) {
+        // Unclassified commands may change descriptor state. Conservative by default.
+        guest_descriptor_memo.Invalidate();
+        RecordGuest(std::forward<Func>(func));
+    }
+
+    /// Only use for audited guest graphics commands that preserve push descriptors,
+    /// or for the full/partial push that updated the memo immediately before recording.
+    template <typename Func>
+    void RecordGuest(Func&& func) {
         FrontCheck check{this, "Record"};
         if (!recording_threaded || direct_mode) {
+            guest_descriptor_memo.Invalidate();
             if (check.on && recording_threaded) {
                 CheckDirect("Record (direct)");
                 CheckDirectOwner("Record (direct)");
@@ -807,6 +821,7 @@ public:
             return;
         }
         if (BbToggle::Disabled(BbToggle::ThreadedRecording)) {
+            guest_descriptor_memo.Invalidate();
             SyncRecording();
             direct_mode = true;
             func(current_cmdbuf);
@@ -1005,6 +1020,8 @@ public:
 
     // Only used by guest graphics draws. This decision belongs to the recording front end,
     // not the asynchronous worker. A new rendering scope starts with an invalid memo.
+    auto& GuestDescriptorMemo() noexcept { return guest_descriptor_memo; }
+
     bool ShouldBindGuestGraphics(vk::Pipeline handle, bool enabled) noexcept {
         return guest_graphics_bind.ShouldBind(handle, enabled && is_rendering);
     }
@@ -1070,7 +1087,8 @@ private:
 
     /// g2-arm64: a submission deferred to the recording thread (BB_DEFERRED_SUBMIT), run there
     /// after the commands recorded before it.
-    void SubmitRecorded(vk::CommandBuffer cmdbuf, SubmitInfo& info, u64 signal_value);
+    void SubmitRecorded(vk::CommandBuffer cmdbuf, SubmitInfo& info, u64 signal_value,
+                        bool scoped, const BbCopy::Fence& fence);
 
     [[nodiscard]] bool DeferredSubmitsPending() const noexcept {
         return deferred_submits_done.load(std::memory_order_acquire) < deferred_submits_issued;
@@ -1102,6 +1120,7 @@ private:
     RenderState render_state;
     bool is_rendering = false;
     EldenWork::GraphicsBindMemo<vk::Pipeline> guest_graphics_bind;
+    EldenCpu::DescriptorDelta<vk::PipelineLayout, DescriptorRecording::ScalarKey> guest_descriptor_memo;
     // bbport: threaded recording
     EldenCopyBatch scene_copies;
     std::unique_ptr<RecordChunk> record_chunk;
@@ -1122,6 +1141,7 @@ private:
     BbCompletion::Counter host_copies_done;
     u64 deferred_submits_issued = 0; ///< g2-arm64: by the thread recording (A or B)
     std::atomic<u64> deferred_submits_done{0};
+    u64 recorder_copy_serial = 0; ///< only read/written by the recording thread
     std::atomic<u64> deferred_signals_issued{0}; ///< by the thread recording (A or B)
     std::shared_ptr<BbCompletion::Counter> deferred_signals_done =
         std::make_shared<BbCompletion::Counter>();
