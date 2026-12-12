@@ -255,7 +255,7 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
     if (graphics_pipelines.contains(sel.graphics_key)) return false;
     auto candidate = std::make_unique<GraphicsPipeline>(
         instance, scheduler, desc_heap, profile, sel.graphics_key, *pipeline_cache, sel.infos,
-        sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, true, GraphicsRecoveryWords());
+        sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, true, SelectedEldenModules());
     // A rejected preload is not a usable pipeline. Let the live path retry
     // with the current guest state, as already done for compute.
     if (!candidate->IsValid()) return false;
@@ -319,7 +319,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
 
     sel.infos[stage] = &it_pgm.value()->info;
     sel.modules[stage] = module;
-    RememberStartupWords(module, spv);
+    RememberEldenModule(module, spv, it_pgm.value()->info.hw_stage);
 
     return true;
 }
@@ -329,12 +329,17 @@ void PipelineCache::WarmUp() {
         return;
     }
 
-    const auto cutout_cache_suffix =
-        instance.IsEldenVrsEnabled() && Shader::EldenCutoutVrsEnabled()
-            ? fmt::format("-vrs-cutout-{}-{}", u32(instance.GetDriverID()),
-                          instance.GetDriverVersion())
-            : std::string{};
-    Storage::DataBase::Instance().Open(cutout_cache_suffix);
+    std::string cache_suffix;
+    if (BbSettings::Get().elden_ring) {
+        if (instance.IsEldenVrsEnabled() && Shader::EldenCutoutVrsEnabled()) {
+            cache_suffix = fmt::format("-vrs-cutout-{}-{}", u32(instance.GetDriverID()),
+                                       instance.GetDriverVersion());
+        } else {
+            cache_suffix = fmt::format("-vk-{}-{:x}-{:x}", u32(instance.GetDriverID()),
+                                       instance.GetDeviceID(), instance.GetDriverVersion());
+        }
+    }
+    Storage::DataBase::Instance().Open(cache_suffix);
 
     // Check if cache is compatible
     std::vector<u8> profile_data{};

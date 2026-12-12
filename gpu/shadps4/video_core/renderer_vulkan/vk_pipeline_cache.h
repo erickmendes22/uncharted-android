@@ -176,8 +176,9 @@ private:
     bool RefreshGraphicsStages(PipelineSelection& sel);
     bool RefreshComputeKey();
 
-    void RememberStartupWords(vk::ShaderModule module, std::span<const u32> words);
-    GraphicsPipeline::RecoveryModules GraphicsRecoveryWords() const;
+    void RememberEldenModule(vk::ShaderModule module, std::span<const u32> words,
+                             Shader::HwStage stage);
+    GraphicsPipeline::EldenModules SelectedEldenModules() const;
     std::span<const u32> StartupWords(vk::ShaderModule module) const;
     void DumpShader(std::span<const u32> code, u64 hash, Shader::HwStage stage, size_t perm_idx,
                     std::string_view ext);
@@ -203,9 +204,13 @@ private:
     vk::UniquePipelineCache pipeline_cache;
     vk::UniquePipelineLayout pipeline_layout;
     Shader::Profile profile{};
-    // Original translated modules for Qualcomm Elden recovery, including warm cache.
-    // Never retain duplicate SPIR-V copies on Turnip.
-    std::unordered_map<vk::ShaderModule, std::vector<u32>> startup_modules;
+    // Retain the lane proof on both drivers. Outside Qualcomm recovery, only
+    // fragment modules with per-sample inputs need their original SPIR-V.
+    struct EldenModuleSource {
+        std::vector<u32> words;
+        bool lane_independent{};
+    };
+    std::unordered_map<vk::ShaderModule, EldenModuleSource> elden_module_sources;
     Shader::Pools pools;
     tsl::robin_map<size_t, std::unique_ptr<Program>> program_cache;
     /// bbport: exclusive for program/permutation insertions, shared for worker lookups.
