@@ -87,6 +87,9 @@ struct DrawPlacement {
     };
     std::vector<SupportAffinity> support;
     size_t support_applied = 0;
+    bool exchanging = false;
+    static constexpr unsigned RenderFrames = 24;
+    unsigned control_frames = WindowFrames;
     std::array<u64, WindowFrames> frame_times{};
     u64 previous_draws = 0, previous_dispatches = 0, previous_upload_bytes = 0;
     unsigned cooldown = 0, settle = 0, bad_windows = 0;
@@ -225,7 +228,7 @@ bool RestoreDrawPlacement(State& s, const char* reason) {
     }
     place.phase = restored ? DrawPlacement::Phase::Observe : DrawPlacement::Phase::Disabled;
     place.settle = 12;
-    place.cooldown = 4 * DrawPlacement::WindowFrames;
+    place.cooldown = (place.exchanging ? 1 : 4) * DrawPlacement::WindowFrames;
     std::printf("Spider-Man CPU placement: guest render and draw %s (%s)\n",
                 restored ? "restored" : "restore incomplete", reason);
     return restored;
@@ -254,7 +257,7 @@ bool ApplyDrawPlacement(State& s) {
 
 bool TryGuestPrimes(const BbAndroidCpu::RenderLoad& load) {
     const char* value = std::getenv("BB_SPIDER_GUEST_PRIMES");
-    return value && std::strcmp(value, "1") == 0 && !ReserveRenderCores() &&
+    return (!value || std::strcmp(value, "1") == 0) && !ReserveRenderCores() &&
            BbAndroidCpu::GuestLimited(load);
 }
 
@@ -285,7 +288,31 @@ bool TryDrawPlacement(State& s) {
     place.support.clear();
     const bool shared_primes = !ReserveRenderCores() && BbAndroidCpu::RecorderLimited(place.baseline);
     const bool guest_primes = TryGuestPrimes(place.baseline);
-    if (guest_primes) {
+    place.exchanging = false;
+    BbAndroidCpu::RenderExchange exchange{};
+    if (guest_primes && render_cpu >= 0 && unsigned(render_cpu) != masks.guest_prime &&
+        unsigned(render_cpu) != masks.recorder_prime) {
+        using namespace BbAndroidCpu;
+        const std::array tids{s.main_probe.tid, s.gpu_probe.tid, s.render_probe.tid, s.draw_probe.tid};
+        const std::array last{LastCpu(tids[Main]), LastCpu(tids[Command]), render_cpu, draw_cpu};
+        std::array<cpu_set_t, RenderRoleCount> allowed{};
+        allowed[GuestRender] = place.guest_original;
+        allowed[Recorder] = place.recorder_original;
+        for (auto role : {Main, Command}) {
+            if (sched_getaffinity(tids[role], sizeof(cpu_set_t), &allowed[role]) != 0) return false;
+        }
+        exchange = PlanRenderExchange(place.baseline, masks, last, allowed);
+        if (exchange.target >= 0) {
+            place.exchanging = true;
+            place.masks.guest = exchange.masks[GuestRender];
+            place.masks.recorder = exchange.masks[Recorder];
+            for (auto role : {Main, Command}) {
+                if (!CPU_EQUAL(&allowed[role], &exchange.masks[role]))
+                    place.support.push_back({tids[role], allowed[role], exchange.masks[role]});
+            }
+        }
+    }
+    if (guest_primes && !place.exchanging) {
         // Both CPUs were selected from the intersection of the original masks.
         CPU_ZERO(&place.masks.guest);
         CPU_SET(masks.guest_prime, &place.masks.guest);
@@ -323,6 +350,15 @@ bool TryDrawPlacement(State& s) {
     }
     if (!ApplyDrawPlacement(s)) {
         return false;
+    }
+    if (place.exchanging) {
+        constexpr const char* names[]{"Main", "GpuComm", "Render", "DrawRec", "none"};
+        std::printf("Spider-Man CPU exchange: Render %d -> %d, displaced %s, destination %d, "
+                    "render CPU %.2f ms/frame\n", exchange.source, exchange.target,
+                    names[exchange.displaced],
+                    exchange.displaced == BbAndroidCpu::RenderRoleCount ? -1 : exchange.source,
+                    place.baseline.cpu[BbAndroidCpu::GuestRender].run * 1e-6);
+        return true;
     }
     if (guest_primes) {
         std::printf("Spider-Man CPU placement: Render trial on shared CPUs %u/%u, "
@@ -417,7 +453,12 @@ void CheckDrawPlacement(State& s, BbAndroidCpu::RenderLoad frame) {
     }
     if (place.phase == Phase::Observe && place.cooldown > 0) {
         --place.cooldown;
-        return;
+        // A failed DrawRec trial should not suppress a subsequent render-bound scene.
+        if (place.exchanging || !TryGuestPrimes(frame)) {
+            place.frames = 0;
+            place.sum = {};
+            return;
+        }
     }
     auto& sum = place.sum;
     sum.frame_ns += frame.frame_ns;
@@ -429,7 +470,19 @@ void CheckDrawPlacement(State& s, BbAndroidCpu::RenderLoad frame) {
     sum.dispatches += frame.dispatches;
     sum.upload_bytes += frame.upload_bytes;
     place.frame_times[place.frames] = frame.frame_ns;
-    if (++place.frames != DrawPlacement::WindowFrames) {
+    ++place.frames;
+    const unsigned window = place.phase == Phase::Observe ? DrawPlacement::WindowFrames
+                                                          : place.control_frames;
+    if (place.phase == Phase::Observe && place.frames == DrawPlacement::RenderFrames) {
+        auto early = sum;
+        early.frame_ns /= place.frames;
+        early.draws /= place.frames;
+        for (auto& cost : early.cpu) {
+            cost.run /= place.frames;
+            cost.wait /= place.frames;
+        }
+        if (!TryGuestPrimes(early)) return;
+    } else if (place.frames != window) {
         return;
     }
     const auto n = std::exchange(place.frames, 0);
@@ -450,6 +503,7 @@ void CheckDrawPlacement(State& s, BbAndroidCpu::RenderLoad frame) {
     case Phase::Observe:
         if (TryGuestPrimes(mean) || RecorderLimited(mean) || RenderContended(mean)) {
             place.baseline = mean;
+            place.control_frames = n;
             place.phase = TryDrawPlacement(s) ? Phase::Trial : Phase::Disabled;
         }
         return;

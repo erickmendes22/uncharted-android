@@ -17,6 +17,33 @@ static void TestRenderCpuPlacement() {
     w.cpu[Command] = {10'260'000,13'680'000};
     w.cpu[Main] = {16'940'000,550'000};
     assert(GuestLimited(w) && !RecorderLimited(w));
+    std::array<cpu_set_t, RenderRoleCount> allowed{};
+    std::array<Core, 8> cores{};
+    for (unsigned i = 0; i < 8; ++i) {
+        cores[i] = {i, i < 6 ? 800u : 1024u, 0};
+        for (auto& mask : allowed) CPU_SET(i, &mask);
+    }
+    const auto lanes = SplitRenderLanes(cores, 4);
+    const auto shared = PlanRenderExchange(w, lanes, {5,7,4,7}, allowed);
+    assert(shared.target == 7 && shared.source == 4 && shared.displaced == Command);
+    assert(CPU_COUNT(&shared.masks[GuestRender]) == 1 && CPU_ISSET(7,&shared.masks[GuestRender]));
+    assert(CPU_COUNT(&shared.masks[Command]) == 1 && CPU_ISSET(4,&shared.masks[Command]));
+    assert(!CPU_ISSET(7,&shared.masks[Recorder]) && CPU_ISSET(6,&shared.masks[Recorder]));
+    const auto draw = PlanRenderExchange(w, lanes, {5,2,4,7}, allowed);
+    assert(draw.displaced == Recorder && CPU_ISSET(4,&draw.masks[Recorder]));
+    const auto both = PlanRenderExchange(w, lanes, {6,7,4,0}, allowed);
+    assert(both.displaced == Command && both.target == 7);
+    assert(PlanRenderExchange(w, lanes, {5,7,6,0}, allowed).target == -1);
+    assert(PlanRenderExchange(w, lanes, {5,7,-1,0}, allowed).target == -1);
+    CPU_CLR(4,&allowed[Command]);
+    auto restricted = PlanRenderExchange(w, lanes, {5,7,4,7}, allowed);
+    assert(restricted.displaced == Recorder && !CPU_ISSET(4,&restricted.masks[Command]));
+    CPU_ZERO(&allowed[Command]);
+    CPU_SET(7,&allowed[Command]);
+    restricted = PlanRenderExchange(w, lanes, {5,7,4,7}, allowed);
+    assert(restricted.target == 6 && restricted.displaced == RenderRoleCount);
+    assert(CPU_EQUAL(&restricted.masks[Command],&allowed[Command]));
+    std::puts("Render CPU exchange and restricted masks: PASS");
     w.cpu[Command].wait = 23'000'000;
     assert(!GuestLimited(w));
     w.cpu[Command].wait = 0;

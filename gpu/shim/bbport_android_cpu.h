@@ -99,6 +99,51 @@ inline bool GuestLimited(const RenderLoad& mean) {
            g.run >= mean.cpu[Main].Demand() + 2'000'000;
 }
 
+// Exchange the guest's current CPU with the least expensive observed prime
+// resident. Never widen an existing cpuset, even when Android narrows it.
+struct RenderExchange {
+    std::array<cpu_set_t, RenderRoleCount> masks{};
+    int source = -1, target = -1;
+    RenderRole displaced = RenderRoleCount;
+};
+
+inline RenderExchange PlanRenderExchange(
+    const RenderLoad& load, const RenderLanes& lanes,
+    const std::array<int, RenderRoleCount>& last,
+    const std::array<cpu_set_t, RenderRoleCount>& allowed) {
+    const int source = last[GuestRender];
+    const int a = lanes.guest_prime, b = lanes.recorder_prime;
+    if (!GuestLimited(load) || source < 0 || source >= CPU_SETSIZE ||
+        a == b || a < 0 || b < 0 || a >= CPU_SETSIZE || b >= CPU_SETSIZE ||
+        source == a || source == b || !CPU_ISSET(source, &allowed[GuestRender])) return {};
+    RenderExchange best{};
+    for (int target : {a, b}) {
+        if (!CPU_ISSET(target, &allowed[GuestRender])) continue;
+        RenderExchange plan{allowed, source, target};
+        CPU_ZERO(&plan.masks[GuestRender]);
+        CPU_SET(target, &plan.masks[GuestRender]);
+        bool usable = true;
+        for (auto role : {Main, Command, Recorder}) {
+            CPU_CLR(target, &plan.masks[role]);
+            if (!CPU_COUNT(&plan.masks[role])) usable = false;
+            if (last[role] != target || !CPU_ISSET(target, &allowed[role]) ||
+                !CPU_ISSET(source, &allowed[role])) continue;
+            if (plan.displaced == RenderRoleCount ||
+                load.cpu[role].run < load.cpu[plan.displaced].run) plan.displaced = role;
+        }
+        if (!usable) continue;
+        if (plan.displaced != RenderRoleCount) {
+            auto& mask = plan.masks[plan.displaced];
+            CPU_ZERO(&mask);
+            CPU_SET(source, &mask);
+        }
+        if (best.target < 0 || (plan.displaced != RenderRoleCount &&
+            (best.displaced == RenderRoleCount ||
+             load.cpu[plan.displaced].run < load.cpu[best.displaced].run))) best = plan;
+    }
+    return best;
+}
+
 // Rolling back a bad trial should not require waiting all 90 frames. Ignore
 // isolated spikes. A majority of a block must show large excess queue time.
 struct PlacementGuard {
