@@ -985,6 +985,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
         constant_ring->Flush(*offset, size);
         out.push_back({index, static_cast<u32>(size), *offset, address});
     };
+    const auto binding_view = prepared_stage ? Shader::Info::BindingView{} : stage.BindingsForDraw();
     for (u32 index = 0; index < stage.buffers.size(); ++index) {
         const auto& desc = stage.buffers[index];
         if (!mapped_sizes.empty()) {
@@ -999,7 +1000,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             continue;
         }
         const auto vsharp = prepared_stage ? prepared_stage->buffer_sharps[index]
-                                           : desc.GetSharp(stage);
+                                           : desc.GetSharp(binding_view);
         const VAddr address = vsharp.base_address;
         if (address == 0 || vsharp.GetSize() == 0) {
             continue;
@@ -3111,13 +3112,14 @@ bool Rasterizer::HelperEligible(const Pipeline* pipeline) const {
 bool Rasterizer::TexturesBindableOnHelper(const Shader::Info& stage,
                                           const PreparedStage* prepared) {
     const u64 generation = texture_cache.RegistryGeneration();
+    const auto binding_view = prepared ? Shader::Info::BindingView{} : stage.BindingsForDraw();
     for (u32 image_index = 0; image_index < stage.images.size(); ++image_index) {
         const auto& image_desc = stage.images[image_index];
         if (image_desc.is_written) {
             return false;
         }
         const auto tsharp =
-            prepared ? prepared->image_sharps[image_index] : image_desc.GetSharp(stage);
+            prepared ? prepared->image_sharps[image_index] : image_desc.GetSharp(binding_view);
         const auto data_fmt = tsharp.GetDataFmt();
         const auto num_fmt = tsharp.GetNumberFmt();
         if (tsharp.Address() == 0 || data_fmt == AmdGpu::DataFormat::FormatInvalid ||
@@ -3813,6 +3815,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
     const auto* mapped_sizes = ring && ring->buffer_sizes &&
                                        ring_mapping_epoch == memory->MappingEpoch()
                                    ? ring->buffer_sizes : nullptr;
+    const auto binding_view = prepared ? Shader::Info::BindingView{} : stage.BindingsForDraw();
     for (u32 buffer_index = 0; buffer_index < stage.buffers.size(); ++buffer_index) {
         const auto& desc = stage.buffers[buffer_index];
         if (!ring_bindings.empty() && ring_bindings.front().index == buffer_index) {
@@ -3856,13 +3859,14 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                                 runtime.NeedsBufferBarrier(gds_buf, 0, gds_buf->SizeBytes());
             } else if (desc.buffer_type == Shader::BufferType::Flatbuf) {
                 auto& vk_buffer = buffer_cache.GetStreamBuffer();
-                const u32 ubo_size = stage.FlatUserData().size() * sizeof(u32);
+                const auto flat_words = prepared ? stage.FlatUserData() : binding_view.FlatUserData();
+                const u32 ubo_size = flat_words.size() * sizeof(u32);
                 if (FrameCapture::Active()) {
                     FrameCapture::Buffer(stage.pgm_hash, binding.buffer, 0,
-                                         stage.FlatUserData().data(), ubo_size);
+                                         flat_words.data(), ubo_size);
                 }
                 const u64 offset =
-                    vk_buffer.Copy(stage.FlatUserData().data(), ubo_size, alignment);
+                    vk_buffer.Copy(flat_words.data(), ubo_size, alignment);
                 buffer_infos.emplace_back(vk_buffer.Handle(), offset, ubo_size);
             } else if (desc.buffer_type == Shader::BufferType::ClipPlanes) {
                 // Permutations compiled without enabled planes never read the buffer, so the
@@ -3902,7 +3906,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             }
         } else {
             const auto vsharp =
-                prepared ? prepared->buffer_sharps[buffer_index] : desc.GetSharp(stage);
+                prepared ? prepared->buffer_sharps[buffer_index] : desc.GetSharp(binding_view);
             if (vsharp.GetSize() == 864 && gbuffer_draw &&
                 memory->IsValidGpuMapping(vsharp.base_address, 0)) {
                 camera_motion->OnConstants(reinterpret_cast<const float*>(vsharp.base_address));
@@ -4269,6 +4273,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     const bool sample_proxies = !BbToggle::Disabled(BbToggle::SampleSceneProxies) &&
                                 !on_helper && scene_targets->Reduced();
 
+    const auto binding_view = prepared ? Shader::Info::BindingView{} : stage.BindingsForDraw();
     for (u32 image_index = 0; image_index < stage.images.size(); ++image_index) {
         const auto& image_desc = stage.images[image_index];
         // g2-arm64: a table of T#s the shader indexes (ImageResource::table_count): an array of
@@ -4305,7 +4310,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             continue;
         }
         const auto tsharp =
-            prepared ? prepared->image_sharps[image_index] : image_desc.GetSharp(stage);
+            prepared ? prepared->image_sharps[image_index] : image_desc.GetSharp(binding_view);
         // bbport: a hash lookup per texture per draw for a diagnostic only.
         static const bool warn_meta = std::getenv("BB_WARN_META_TEXTURE") != nullptr;
         if (warn_meta && texture_cache.IsMeta(tsharp.Address())) {
@@ -4570,10 +4575,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
 
 void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* prepared,
                               Shader::Backend::Bindings& binding, u32& write_index) {
+    const auto binding_view = prepared ? Shader::Info::BindingView{} : stage.BindingsForDraw();
     for (u32 sampler_index = 0; sampler_index < stage.samplers.size(); ++sampler_index) {
         const auto& sampler = stage.samplers[sampler_index];
         auto ssharp =
-            prepared ? prepared->sampler_sharps[sampler_index] : sampler.GetSharp(stage);
+            prepared ? prepared->sampler_sharps[sampler_index] : sampler.GetSharp(binding_view);
         const auto vk_sampler = texture_cache.GetSampler(
             ssharp, Regs().ta_bc_base, sampler.is_depth, sampler.is_depth ? 0.0f : sampler_lod_bias);
         image_infos.emplace_back(vk_sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);

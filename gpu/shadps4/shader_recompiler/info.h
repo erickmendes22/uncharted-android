@@ -212,6 +212,22 @@ struct Info : InfoPersistent {
         return pgm_base;
     }
 
+    struct BindingView {
+        std::span<const u32> flat;
+        VAddr base;
+
+        std::span<const u32> FlatUserData() const noexcept { return flat; }
+        VAddr ProgramBase() const noexcept { return base; }
+    };
+
+    // A packet owns immutable stage words until all of its bindings are consumed.
+    BindingView BindingsForDraw() const noexcept {
+        if (const auto* snapshot = Snapshot()) {
+            return {{snapshot->flat, snapshot->flat_size}, snapshot->pgm_base};
+        }
+        return {flattened_ud_buf, pgm_base};
+    }
+
     template <typename T>
     inline T ReadUdSharp(u32 sharp_idx) const noexcept {
         return *reinterpret_cast<const T*>(&FlatUserData()[sharp_idx]);
