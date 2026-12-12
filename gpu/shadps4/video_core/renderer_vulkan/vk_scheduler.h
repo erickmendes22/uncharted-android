@@ -22,6 +22,7 @@
 
 #include "bbport_toggles.h"
 #include "bbport_completion.h"
+#include "elden_copy_batch.h"
 #include "bbport_tsc.h"
 #include "common/assert.h"
 #include "common/interval_set.h"
@@ -946,6 +947,7 @@ public:
     /// (it may then rewrite the memory, e.g. UI vertices: flickering) and before the
     /// submission that reads them. Waits for all.
     void WaitHostCopies();
+    void QueueSceneCopy(const BbCopy::Item& item) { scene_copies.Push(item); }
 
     /// Runs `copy` on the recording thread in order with the commands (the thread spins for
     /// work anyway, so small copies cost no wakeup); WaitHostCopies() covers it.
@@ -1088,6 +1090,7 @@ private:
     bool is_rendering = false;
     EldenWork::GraphicsBindMemo<vk::Pipeline> guest_graphics_bind;
     // bbport: threaded recording
+    EldenCopyBatch scene_copies;
     std::unique_ptr<RecordChunk> record_chunk;
     std::vector<std::unique_ptr<RecordChunk>> full_chunks;
     std::mutex recorder_mutex;

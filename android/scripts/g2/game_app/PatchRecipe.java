@@ -109,8 +109,8 @@ final class PatchRecipe {
             new EldenWrite(0x02d04fe7, "7717ffc9", "6690ffc9"),
             new EldenWrite(0x02d4c90d, "7717ffc9", "6690ffc9"),
             new EldenWrite(0x02d1afbc, "7711ffc9", "6690ffc9")),
-        GRASS_LIMIT("elden_patch_grass_limit", "Limit grass instances to 8192",
-            new EldenWrite(0x01f04054, "e8979b1601", "b800200000"));
+        GRASS_LIMIT("elden_patch_grass_limit", "Limit grass instances to 2048",
+            new EldenWrite(0x01f04054, "e8979b1601", "b800080000"));
 
         final String preference;
         final String label;

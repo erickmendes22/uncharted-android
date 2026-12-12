@@ -17,6 +17,7 @@
 #include <functional>
 
 #include "bbport_copy.h"
+#include "bbport_settings.h"
 #include "bbport_owner_wait.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "bbport_toggles.h"
@@ -335,6 +336,7 @@ std::unique_ptr<RecordChunk> Scheduler::AcquireChunk() {
 }
 
 void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
+    scene_copies.Flush();
     if (!IsRecordingDeferred()) {
         WaitHostCopies();
         signal();
@@ -368,6 +370,7 @@ void Scheduler::WaitDeferredSignals() {
 }
 
 void Scheduler::WaitHostCopies() {
+    scene_copies.Flush();
     // g2-arm64: a fence label on the recording or a copy thread may need the owner meanwhile.
     const BbOwnerWait::Scope owner_waits;
     if (host_copies_done.Load() < host_copies_issued) {
@@ -496,6 +499,8 @@ void Scheduler::RecorderThread(std::stop_token stoken) {
             if (const char* env = std::getenv("BB_RECORDER_SPIN_US")) {
                 return static_cast<u64>(std::max(0, std::atoi(env)));
             }
+            // Keep a short handoff window for bursts, then park between batches.
+            if (BbSettings::Get().elden_ring) return u64{12};
             return u64{BbThreads::Available() >= 12 || bb_wfe_enabled() ? 200u : 20u};
         }();
         const BbSpinDeadline spin_until{spin_us};
@@ -640,6 +645,7 @@ bool DeferredSubmitWanted() {
 } // namespace
 
 void Scheduler::SubmitExecution(SubmitInfo& info) {
+    scene_copies.Flush();
     // g2-arm64: a deferred submission takes submit_mutex on the recording thread: none may be
     // pending while this thread holds it and waits for that thread. Direct recording (or
     // deferral off) means the recording thread has nothing queued.

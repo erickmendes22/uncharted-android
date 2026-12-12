@@ -1613,7 +1613,14 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
                 const char* env = std::getenv("BB_ELDEN_EARLY_SUBMIT");
                 return env && *env == '1';
             }();
-            if (!EldenPerf::FeedEmptyQueue(self.PendingSubmissions(), legacy)) return;
+            static const bool paced = [] {
+                const auto* env = std::getenv("BB_ELDEN_FEED_GEOMETRY");
+                return !env || *env != '0';
+            }();
+            const auto pending = self.PendingSubmissions();
+            if (!(paced && !legacy && !old_window
+                    ? EldenPerf::FeedGeometry(self.elden_geometry, pending)
+                    : EldenPerf::FeedEmptyQueue(pending, legacy))) return;
             self.elden_submitted = true;
             self.scheduler.Flush();
             BbStats::midframe_flushes.fetch_add(1, std::memory_order_relaxed);
@@ -5051,6 +5058,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
 
 void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* prepared,
                               Shader::Backend::Bindings& binding, u32& write_index) {
+    // Same binding call, same border base and sampler lifetime. Never retain
+    // a sampler handle across draws, across garbage collection or on disk.
+    AmdGpu::Sampler prev{};
+    vk::Sampler last_handle{};
+    float last_bias = 0;
+    bool last_depth = false;
     for (u32 sampler_index = 0; sampler_index < stage.samplers.size(); ++sampler_index) {
         const auto& sampler = stage.samplers[sampler_index];
         auto ssharp =
@@ -5058,11 +5071,23 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
         float bias = sampler.is_depth ? 0.0f : sampler_lod_bias;
         if (elden_material && stage.sw_stage == Shader::SwStage::Fragment &&
             !sampler.is_depth && EldenEffects::FilterMaterial(ssharp)) {
-            bias += 0.5f;
+            static const bool lean = [] {
+                const auto* env = std::getenv("BB_ELDEN_LEAN_MATERIAL");
+                return !env || *env != '0';
+            }();
+            if (lean) EldenEffects::ReduceMaterialTaps(ssharp);
+            bias += lean ? 1.5f : 0.5f;
         }
-        const auto vk_sampler = texture_cache.GetSampler(
-            ssharp, Regs().ta_bc_base, sampler.is_depth, bias);
-        image_infos.emplace_back(vk_sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
+        if (!elden_material || !last_handle || last_depth != sampler.is_depth ||
+            last_bias != bias || !(prev == ssharp) ||
+            ssharp.border_color_type.Value() == AmdGpu::BorderColor::Custom) {
+            last_handle = texture_cache.GetSampler(
+                ssharp, Regs().ta_bc_base, sampler.is_depth, bias);
+            last_depth = sampler.is_depth;
+            last_bias = bias;
+            prev = ssharp;
+        }
+        image_infos.emplace_back(last_handle, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
         auto& set_write = set_writes[write_index++];
         set_write.dstSet = VK_NULL_HANDLE;
         set_write.dstBinding = binding.unified++;

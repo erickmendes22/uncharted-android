@@ -31,6 +31,13 @@ static ImageInfo Bc7Volume(u32 width, u32 height, u32 depth) {
 }
 
 int main() {
+    static_assert(EldenPerf::FeedGeometry(288, 0));
+    static_assert(!EldenPerf::FeedGeometry(415, 1));
+    static_assert(EldenPerf::FeedGeometry(416, 1));
+    static_assert(EldenPerf::FeedGeometry(608, 1));
+    static_assert(!EldenPerf::FeedGeometry(609, 1));
+    static_assert(!EldenPerf::FeedGeometry(512, 2));
+    static_assert(EldenPerf::SpillLimit(1024 * 1024, false) == 4 * 1024 * 1024);
     static_assert(EldenPerf::ProbeQueue(288, 288, false));
     static_assert(!EldenPerf::ProbeQueue(673, 288, false));
     static_assert(EldenPerf::ProbeQueue(760, 384, true));
@@ -61,6 +68,13 @@ int main() {
         assert(copy.max_aniso.Value() == AmdGpu::AnisoRatio::Two);
         assert(guest.mip_filter.Value() == AmdGpu::MipFilter::Linear);
         assert(guest.max_aniso.Value() == AmdGpu::AnisoRatio::Eight);
+        copy.xy_mag_filter.Assign(AmdGpu::Filter::AnisoLinear);
+        copy.xy_min_filter.Assign(AmdGpu::Filter::AnisoLinear);
+        Vulkan::EldenEffects::ReduceMaterialTaps(copy);
+        assert(copy.max_aniso.Value() == AmdGpu::AnisoRatio::One);
+        assert(copy.xy_mag_filter.Value() == AmdGpu::Filter::Bilinear);
+        assert(copy.xy_min_filter.Value() == AmdGpu::Filter::Point);
+        assert(copy.mip_filter.Value() == AmdGpu::MipFilter::Point);
         guest.force_unnormalized.Assign(1);
         assert(!FilterMaterial(guest));
         guest.force_unnormalized.Assign(0);

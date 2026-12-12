@@ -550,6 +550,19 @@ void BufferCache::RunGuestCopy(const BbCopy::Item& item) {
 // Small guest copies run on the recording thread (it spins for work: no wakeup, and it is
 // idle most of the time); PoolSmallCopies (toggle 524288) batches them for the copy threads.
 void BufferCache::SmallGuestCopy(const BbCopy::Item& item) {
+    static const bool overlap = [] {
+        const char* env = std::getenv("BB_ELDEN_COPY_BATCH");
+        return !env || *env != '0';
+    }();
+    // Only independent slices reserved in the coherent stream. Keep sparse
+    // source handling and the original path for arena and noncoherent writes.
+    if (overlap && item.run == &RunGuestCopy && item.size > 16_KB &&
+        item.size <= 256_KB && stream_buffer.is_coherent &&
+        item.extra == reinterpret_cast<u64>(static_cast<Buffer*>(&stream_buffer)) &&
+        BbSettings::Get().elden_ring && scheduler.IsRecordingDeferred() && BbCopy::Enabled()) {
+        scheduler.QueueSceneCopy(item);
+        return;
+    }
     if (scheduler.IsRecordingDeferred() && !BbToggle::Disabled(BbToggle::PoolSmallCopies)) {
         scheduler.RecordHostCopy([item] { item.run(item); });
         return;
@@ -944,7 +957,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     // Image aliases and GPU-owned data must go through the coherency path as before.
     static const bool extended = [] {
         const char* env = std::getenv("BB_ELDEN_EXTEND_SPILL");
-        return !env || *env != '0';
+        return env && *env == '1';
     }();
     const u64 spill_budget = EldenPerf::SpillLimit(scene_stream_budget, extended);
     // Formatted buffers are still ordinary storage bindings when they have no

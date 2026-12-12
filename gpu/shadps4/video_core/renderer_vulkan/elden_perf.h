@@ -25,6 +25,10 @@ constexpr bool CanStreamMesh(std::uint64_t used, std::uint64_t bytes, bool rende
     return rendering && bytes > 16 * 1024 && bytes <= 256 * 1024 &&
            used <= cap && bytes <= cap - used;
 }
+constexpr bool FeedGeometry(std::uint32_t draws, std::uint64_t pending) {
+    // Allow one previous submission only in the middle of geometry.
+    return pending == 0 || (pending == 1 && draws >= 416 && draws <= 608);
+}
 constexpr bool FeedEmptyQueue(std::uint64_t pending, bool legacy) {
     return pending == 0 || (legacy && pending == 1);
 }

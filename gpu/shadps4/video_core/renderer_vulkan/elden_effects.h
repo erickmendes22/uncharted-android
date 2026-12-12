@@ -49,6 +49,21 @@ bool FilterMaterial(Sampler& sampler) {
     return true;
 }
 
+// Only for mipmapped G-buffer materials. Minify with one tap. Keep linear
+// magnification for close surfaces if the guest requested it.
+template<class Sampler>
+void ReduceMaterialTaps(Sampler& s) {
+    using Filter = decltype(s.xy_min_filter.Value());
+    using Ratio = decltype(s.max_aniso.Value());
+    const auto plain = [](Filter mode) {
+        return mode == Filter::AnisoLinear ? Filter::Bilinear :
+               mode == Filter::AnisoPoint ? Filter::Point : mode;
+    };
+    s.xy_min_filter.Assign(Filter::Point);
+    s.xy_mag_filter.Assign(plain(s.xy_mag_filter.Value()));
+    s.max_aniso.Assign(Ratio::One);
+}
+
 // Slots 4 and 5 of b86a58ce are current scene color and previous accumulation, respectively.
 constexpr u32 CurrentHdrSlot = 4;
 constexpr u32 HistoryHdrSlot = 5;
