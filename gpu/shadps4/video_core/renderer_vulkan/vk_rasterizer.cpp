@@ -428,12 +428,40 @@ VideoCore::ImageId Rasterizer::FindTargetMemoized(VideoCore::TextureCache::Image
                                                   LastTarget& last, auto&& make_desc,
                                                   const Parts&... parts) {
     static_assert((sizeof(Parts) + ...) <= 256, "target memo key too large");
-    // Elden deliberately bypasses this unqualified target memo. Do not build,
-    // hash or populate entries that it cannot use. FindImage still applies its
-    // unique-image, complete-layout and registry-epoch checks on every lookup.
+    static const bool target_reuse = [] {
+        const char* env = std::getenv("BB_ELDEN_TARGET_REUSE");
+        return !env || *env != '0';
+    }();
     if (BbSettings::Get().elden_ring) {
-        make_desc();
-        return texture_cache.FindImage(desc);
+        if (!target_reuse || BbToggle::Disabled(BbToggle::TextureBindingMemo) ||
+            BbToggle::Disabled(BbToggle::FindImageCache)) {
+            make_desc();
+            return texture_cache.FindImage(desc);
+        }
+        // Match every constructor input, including extents, depth control and HTILE.
+        // Restore the unmodified descriptor: overlap resolution may change view ranges.
+        size_t pos = 0;
+        const auto matches = [&](const auto& part) {
+            const auto at = pos;
+            pos += sizeof(part);
+            return std::memcmp(last.key.data() + at, &part, sizeof(part)) == 0;
+        };
+        if (last.key_size == (sizeof(Parts) + ...) && (matches(parts) && ...)) {
+            desc = last.original;
+            if (last.proof.exact_candidate) {
+                if (const auto id = texture_cache.ReuseTarget(last.proof, desc)) return id;
+            }
+        } else {
+            make_desc();
+            last.original = desc;
+            last.key_size = 0;
+            const auto save = [&](const auto& part) {
+                std::memcpy(last.key.data() + last.key_size, &part, sizeof(part));
+                last.key_size += sizeof(part);
+            };
+            (save(parts), ...);
+        }
+        return texture_cache.FindImage(desc, false, &last.proof);
     }
     std::array<u8, 256> key{};
     u32 key_size = 0;
@@ -1547,6 +1575,26 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
     self.num_ring_stages = 0;
     if (self.constant_ring) {
         self.constant_ring->Stamp(packet.ring_end);
+    }
+    // Only between complete packets, after stamping ring allocations. Never drain
+    // stage B from itself or close a rendering scope just to get work queued.
+    static const bool feed = [] {
+        const auto* env = std::getenv("BB_ELDEN_EARLY_SUBMIT");
+        const auto* forced = std::getenv("BB_MIDFRAME_FLUSH");
+        return (!env || *env != '0') && (!forced || !std::atoi(forced));
+    }();
+    if (feed && BbSettings::Get().elden_ring && !self.elden_submitted) {
+        if (packet.kind == PacketKind::Draw &&
+            static_cast<const GraphicsPipeline*>(packet.pipeline)->IsEldenGbuffer())
+            ++self.elden_geometry;
+        if (self.elden_geometry >= self.elden_next_probe && !self.scheduler.IsRendering() &&
+            !FrameCapture::Active()) {
+            self.elden_next_probe = self.elden_geometry + 128;
+            if (self.PendingSubmissions() > 1) return;
+            self.elden_submitted = true;
+            self.scheduler.Flush();
+            BbStats::midframe_flushes.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 }
 
@@ -3305,6 +3353,9 @@ void Rasterizer::Finish() {
 
 void Rasterizer::OnSubmit() {
     DrainDrawPipe();
+    elden_geometry = 0;
+    elden_next_probe = 384;
+    elden_submitted = false;
     if (fault_process_pending) {
         fault_process_pending = false;
         buffer_cache.ProcessFaultBuffer();
@@ -3519,7 +3570,8 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, bool direct_compute) {
                 ? BoundEldenCopyDestination(*stage, prepared, copy_slot) : 0;
             BindBuffers(*stage, prepared, binding, push_data, set_write_index, copy_records,
                         copy_slot, stream_scene_data);
-            BindTextures(*stage, prepared, binding, set_write_index, needs_image_barrier);
+            if (!stage->images.empty() || !stage->samplers.empty())
+                BindTextures(*stage, prepared, binding, set_write_index, needs_image_barrier);
             uses_dma |= stage->uses_dma;
         }
     } else {
@@ -4149,7 +4201,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                              Shader::Backend::Bindings& binding,
                              Shader::PushData& push_data, u32& write_index, u32 copy_records,
                              u32 copy_slot, bool stream_scene_data) {
-    BbStats::Timer binding_timer{BbStats::t_bind_buffers};
+    BbStats::BindDetailTimer binding_timer{BbStats::t_bind_buffers, BbSettings::Get().elden_ring};
     const u64 alignment = instance.StorageMinAlignment();
     // bbport diagnosis: BB_TRACE_BUFFERS=<hash> prints the V# of every buffer binding of that
     // shader and the first bytes of guest memory behind it (first 6 draws).
@@ -4405,7 +4457,7 @@ Rasterizer::ImageDescCacheEntry& Rasterizer::CachedImageDescEntry(const AmdGpu::
 void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* prepared,
                               Shader::Backend::Bindings& binding, u32& write_index,
                               bool& barrier, bool on_helper) {
-    BbStats::Timer binding_timer{BbStats::t_bind_textures};
+    BbStats::BindDetailTimer binding_timer{BbStats::t_bind_textures, BbSettings::Get().elden_ring};
     // Reuse the existing timer start; sample only one in 64 eligible calls.
     // Measure the complete binding path, including layout transitions and writes.
     struct SetTiming {
@@ -4421,8 +4473,10 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         }
     };
     static thread_local u32 set_sample_sequence=0;
-    SetTiming set_timing{BbSettings::Get().elden_ring && BbStats::Enabled() &&
-                         (++set_sample_sequence&63)==0,-1,binding_timer.start};
+    const bool sample_set = BbSettings::Get().elden_ring && BbStats::Enabled() &&
+                            (++set_sample_sequence & 63) == 0;
+    SetTiming set_timing{sample_set, -1, sample_set && !binding_timer.weight
+        ? std::chrono::steady_clock::now() : binding_timer.start};
     // Elden deliberately resolves every T# binding. Its decoded descriptor
     // cache remains active; the separate image-identity memo has no consumers.
     const bool identity_memo_enabled = !BbSettings::Get().elden_ring;

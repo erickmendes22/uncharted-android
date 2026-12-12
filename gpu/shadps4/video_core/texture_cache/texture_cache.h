@@ -149,7 +149,10 @@ public:
     void QueueExposureReadback(ImageId image_id);
 
     /// Retrieves the image handle of the image with the provided attributes.
-    [[nodiscard]] ImageId FindImage(ImageDesc& desc, bool exact_fmt = false);
+    using TargetProof = ImageIdentity::Entry<BindingType>;
+    [[nodiscard]] ImageId FindImage(ImageDesc& desc, bool exact_fmt = false,
+                                    TargetProof* proof = nullptr);
+    [[nodiscard]] ImageId ReuseTarget(const TargetProof& proof, const ImageDesc& desc);
 
     /// Retrieves an image at this address. A registered image can acquire valid GPU data later.
     [[nodiscard]] ImageId FindImageFromRange(VAddr address, size_t size, bool ensure_valid = true,

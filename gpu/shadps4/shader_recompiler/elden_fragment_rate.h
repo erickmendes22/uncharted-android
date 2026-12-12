@@ -37,6 +37,21 @@ constexpr bool EldenCutoutVrsShader(u64 hash) {
     }
 }
 
+inline bool EldenExpandedRate() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_ELDEN_EXPANDED_VRS");
+        return !env || *env != '0';
+    }();
+    return enabled;
+}
+
+// Only intermediate lighting passes, never presentation, UI or history.
+constexpr bool EldenHdrShader(u64 hash, u32 exports) {
+    if (exports == 3)
+        return hash == 0xc2f0f4b9 || hash == 0x0709c795 || hash == 0x584281fd;
+    return exports == 1 && (hash == 0x9b8bdc02 || hash == 0xd50b3795);
+}
+
 // Evaluate translated IR, not incomplete Info restored from resource metadata.
 inline u32 EldenCoarseBlockers(const Info& shader, const HwFragmentRuntimeInfo& runtime,
                               bool cutout_vrs = EldenCutoutVrsEnabled()) {
@@ -44,7 +59,8 @@ inline u32 EldenCoarseBlockers(const Info& shader, const HwFragmentRuntimeInfo& 
     u32 bits = 0;
     if (!runtime.allow_coarse_fragment_rate) bits |= 1;
     if (runtime.num_samples != 1) bits |= 2;
-    const bool cutout = cutout_vrs && EldenCutoutVrsShader(shader.pgm_hash);
+    const bool cutout = cutout_vrs && (EldenCutoutVrsShader(shader.pgm_hash) ||
+        (EldenExpandedRate() && shader.has_discard && (shader.mrt_mask & 7u) == 7u));
     if (!FragmentEffectsFree(shader, cutout) || (cutout && (runtime.mrtz_mask & 8u))) bits |= 4;
     if (shader.uses_lane_id || shader.uses_group_shuffle || shader.uses_group_ballot) bits |= 8;
     if (cutout && shader.uses_group_quad) bits |= 8;
@@ -80,6 +96,17 @@ inline bool CoarseAttachmentsCompatible(bool base, u32 exports,
         const auto& a = attachments[i];
         if (i < 3 && !a.bound) return false;
         if (a.bound && (!a.single_sample || !a.opaque)) return false;
+    }
+    return true;
+}
+inline bool HdrAttachmentsCompatible(u64 hash, u32 exports,
+                                      std::span<const CoarseAttachment> attachments) {
+    if (!EldenHdrShader(hash, exports) || attachments.size() < 2) return false;
+    for (u32 i = 0; i < attachments.size(); ++i) {
+        if (!(exports & (1u << i))) continue;
+        if (!attachments[i].bound || !attachments[i].single_sample) return false;
+        // Fixed-function additive lighting still blends separately per pixel.
+        if (!attachments[i].opaque && hash != 0xc2f0f4b9 && hash != 0x0709c795) return false;
     }
     return true;
 }

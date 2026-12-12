@@ -445,6 +445,8 @@ private:
     // bbport: consecutive draws mostly keep their targets; the slot's description (cb_descs,
     // db_desc) is then still the right one and is neither looked up nor copied.
     struct LastTarget {
+        VideoCore::TextureCache::TargetProof proof{};
+        VideoCore::TextureCache::ImageDesc original{};
         std::array<u8, 256> key{};
         u32 key_size = 0;
         u64 generation = ~0ULL;
@@ -519,6 +521,9 @@ private:
     // stops first).
     // g2-arm64: stage B only, read after DrawPipe::OnStageB() (were thread_local: the dynamic
     // TLS resolver on every Regs() call, libbbgpu is loaded with dlopen).
+    // Written by stage B, reset only after DrainDrawPipe.
+    u32 elden_geometry = 0, elden_next_probe = 384;
+    bool elden_submitted = false;
     const AmdGpu::Regs* stage_regs = nullptr;
     const AmdGpu::ComputeProgram* stage_cs = nullptr;
     AmdGpu::Regs pipe_regs{};

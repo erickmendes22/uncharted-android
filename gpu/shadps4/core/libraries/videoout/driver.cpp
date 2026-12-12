@@ -525,9 +525,10 @@ void VideoOutDriver::Flip(const Request& req) {
                 delta[i] = double(values[i] - previous[i]) / frames;
                 previous[i] = values[i];
             }
-            std::printf("Elden costs per presented frame (elapsed-ms, nested): protect %.3f (%0.1f calls), write fault %.3f, read fault %.3f, resident %.3f (allocate %.3f), refresh %.3f, bind %.3f (buffers %.3f, textures %.3f)\n",
+            std::printf("Elden costs per presented frame (elapsed-ms, nested): protect %.3f (%0.1f calls), write fault %.3f, read fault %.3f, resident %.3f (allocate %.3f), refresh %.3f, bind %.3f (buffers %.3f, textures %.3f)%s\n",
                 delta[0]/1e6,delta[9],delta[1]/1e6,delta[2]/1e6,delta[3]/1e6,delta[4]/1e6,
-                delta[5]/1e6,delta[6]/1e6,delta[7]/1e6,delta[8]/1e6);
+                delta[5]/1e6,delta[6]/1e6,delta[7]/1e6,delta[8]/1e6,
+                BbStats::SampleNestedBinds() ? " [buffers/textures estimated 1/16]" : "");
             std::printf("Elden work per presented frame: residency %.2f requests -> %.2f allocs, %.2f KiB bound; image cache %.1f hits / %.1f misses; scatter %.1f ranges, %.1f saved, %.1f candidates / %.1f eligible; scene stream %.1f KiB; midframe flush %.2f\n",
                 delta[10],delta[11],delta[12]/1024,delta[13],delta[14],delta[15],delta[16],
                 delta[17],delta[18],delta[19]/1024,delta[20]);

@@ -12,6 +12,7 @@
 #include "shader_recompiler/backend/spirv/emit_spirv_discard_frag.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
 #include "shader_recompiler/elden_center_sample.h"
+#include "shader_recompiler/elden_fragment_rate.h"
 #include "shader_recompiler/elden_graphics_recovery.h"
 #include "shader_recompiler/elden_startup_capture.h"
 #ifdef BB_ELDEN_SPIRV_TOOLS
@@ -486,13 +487,21 @@ GraphicsPipeline::GraphicsPipeline(
                    pipeline_rendering_ci.depthAttachmentFormat == vk::Format::eD32SfloatS8Uint;
     const auto* fragment = infos[u32(Shader::SwStage::Fragment)];
     using Shader::IR::Attribute;
+    const bool hdr = elden && fragment && Shader::EldenExpandedRate() &&
+        Shader::EldenHdrShader(fragment->pgm_hash, key.mrt_mask) &&
+        key.num_color_attachments == std::bit_width(key.mrt_mask) &&
+        std::ranges::all_of(std::span{color_formats}.first(key.num_color_attachments),
+            [](auto f) { return f == vk::Format::eB10G11R11UfloatPack32; });
+    const bool lighting_blend = hdr && (fragment->pgm_hash == 0xc2f0f4b9 ||
+                                        fragment->pgm_hash == 0x0709c795);
     bool use_vrs =
-        instance.IsEldenVrsEnabled() && elden_gbuffer && fragment &&
+        instance.IsEldenVrsEnabled() && (elden_gbuffer || hdr) && fragment &&
         sdata.multisampling.rasterizationSamples == vk::SampleCountFlagBits::e1 &&
         !sdata.multisampling.sampleShadingEnable && !sdata.multisampling.alphaToCoverageEnable &&
         !color_blending.logicOpEnable && sdata.uses_elden_vrs &&
-        std::ranges::none_of(std::span{attachments}.first(key.num_color_attachments),
-                            &vk::PipelineColorBlendAttachmentState::blendEnable);
+        (lighting_blend || std::ranges::none_of(
+            std::span{attachments}.first(key.num_color_attachments),
+            &vk::PipelineColorBlendAttachmentState::blendEnable));
     uses_elden_vrs = use_vrs;
     const vk::PipelineFragmentShadingRateStateCreateInfoKHR vrs_state = {
         .pNext = &pipeline_rendering_ci,
@@ -765,7 +774,7 @@ GraphicsPipeline::GraphicsPipeline(
     if (use_vrs) {
         static std::atomic<unsigned> reports{};
         if (reports.fetch_add(1, std::memory_order_relaxed) < 24) {
-            std::printf("Elden VRS 2x2: opaque G-buffer ps %08x\n", u32(fragment->pgm_hash));
+            std::printf("Elden VRS 2x2: %s ps %08x\n", hdr ? "HDR" : "G-buffer", u32(fragment->pgm_hash));
         }
     }
     SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);

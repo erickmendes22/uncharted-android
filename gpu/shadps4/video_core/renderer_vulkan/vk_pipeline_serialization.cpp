@@ -339,6 +339,8 @@ void PipelineCache::WarmUp() {
                                        instance.GetDeviceID(), instance.GetDriverVersion());
         }
     }
+    if (BbSettings::Get().elden_ring && instance.IsEldenVrsEnabled() && Shader::EldenExpandedRate())
+        cache_suffix += "-lighting62";
     Storage::DataBase::Instance().Open(cache_suffix);
 
     // Check if cache is compatible

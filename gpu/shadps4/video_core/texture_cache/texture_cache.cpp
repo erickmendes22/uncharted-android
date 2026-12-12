@@ -837,7 +837,20 @@ void PoolLog(const char* what, const ImageInfo& info, u32 binding, u32 image_ind
 
 } // namespace
 
-ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
+ImageId TextureCache::ReuseTarget(const TargetProof& proof, const ImageDesc& desc) {
+    std::scoped_lock lock{mutex};
+    const u64 epoch = image_epochs.Get(desc.info.guest_address, desc.info.guest_size,
+                                       registry_generation.load(std::memory_order_relaxed));
+    if (!ImageIdentity::KeyMatches(proof, desc, false) ||
+        !ImageIdentity::CanReuseExact(proof, desc, slot_images, epoch)) return {};
+    auto& image = slot_images[proof.image_id];
+    image.tick_accessed_last = scheduler.CurrentTick();
+    TouchImage(image);
+    return proof.image_id;
+}
+
+ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt, TargetProof* proof) {
+    if (proof) *proof = {};
     const auto& info = desc.info;
     const auto view_type = desc.view_info.type;
     ASSERT(info.guest_address != 0);
@@ -877,6 +890,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
                 BbStats::find_image_target_alias_hits.fetch_add(1, std::memory_order_relaxed);
             }
         }
+        if (proof && elden_exact && !info.props.is_volume) *proof = cached;
         Image& image = slot_images[cached.image_id];
         image.tick_accessed_last = scheduler.CurrentTick();
         TouchImage(image);
