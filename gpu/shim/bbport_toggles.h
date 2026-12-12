@@ -99,7 +99,9 @@ inline std::atomic<std::uint64_t> spider_fenced_linear_readbacks{0},
 enum class GuestFenceWait : std::size_t { Retirement, Flip, MemoryWrite, LinearCopy, Command, Other, Count };
 inline constexpr auto GuestFenceWaitCount = static_cast<std::size_t>(GuestFenceWait::Count);
 inline std::array<std::atomic<std::uint64_t>, GuestFenceWaitCount> spider_guest_fence_site_ns{};
-inline std::atomic<std::uint64_t> spider_deferred_flips{0};
+inline std::atomic<std::uint64_t> spider_prepared_frames{0}, spider_prepare_ns{0};
+inline std::atomic<std::uint64_t> spider_idle_samples{0}, spider_idle_cpu_ns{0},
+    spider_idle_gaps{0}, spider_idle_sleeps{0};
 inline std::atomic<std::uint64_t> spider_readback_tick_wait_ns{0}, spider_readback_publish_ns{0};
 inline std::atomic<std::uint64_t> spider_readback_staged{0}, spider_readback_stage_used{0};
 inline std::atomic<std::uint64_t> spider_cp_contended_yields{0}, spider_cp_event_parks{0};

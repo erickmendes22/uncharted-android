@@ -149,8 +149,8 @@ public:
     void CheckComputeOutputs();
     /// bbport diagnosis: the guest's flip, in stream order (BB_STALE_CHECK frames).
     void OnGuestFlip();
-    /// Queues the flip interrupt after the active readback and its preceding labels.
-    bool TryDeferSpiderFlip(void (*signal)());
+    /// Prepare the display on the recording thread while waiting for earlier labels.
+    bool CanPrepareSpiderFlip();
     /// bbport diagnosis (BB_CONST_CHECK): before a fence the guest can see.
     void CheckConstants();
     u32 current_vs_hash{}; ///< bbport diagnosis: the draw being bound (BB_FORCE_UPLOAD_VS)

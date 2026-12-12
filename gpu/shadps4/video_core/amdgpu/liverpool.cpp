@@ -33,6 +33,7 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "bbport_write_log.h"
 #include "video_core/amdgpu/pm4_cmds.h"
+#include "video_core/amdgpu/spider_display_lock.h"
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
@@ -872,9 +873,6 @@ void PublishFlip() {
 
 void SignalFlip(Vulkan::Rasterizer& rasterizer, const u8*) {
     const bool steps = TaskStepsOn();
-    if (!steps && rasterizer.TryDeferSpiderFlip(&PublishFlip)) {
-        return;
-    }
     const u64 t0 = steps ? SteadyNs() : 0;
     rasterizer.WaitDeferredSignals(BbStats::GuestFenceWait::Flip);
     const u64 t1 = steps ? SteadyNs() : 0;
@@ -897,6 +895,40 @@ void RunWriteDataSeq(Vulkan::Rasterizer& rasterizer, const u8* data) {
     const auto& task = *reinterpret_cast<const WriteDataTask*>(data);
     RunWriteData(rasterizer, reinterpret_cast<const u8*>(task.packet));
     FenceWritten(task.seq);
+}
+
+bool PrepareDisplayEnabled() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto* value = std::getenv("BB_SPIDER_PREPARE_DISPLAY");
+        return BbSettings::Get().spider_man && value && value[0] == '1';
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+struct DisplayPair {
+    WriteDataTask lock;
+    Libraries::VideoOut::VideoOutPort* port;
+    u32 index;
+};
+
+// PrepareFrame uses the draw scheduler and texture cache. It must run here,
+// never in the readback completion worker. Keep the lock and IRQ synchronous.
+void RunDisplayPair(Vulkan::Rasterizer& rasterizer, const u8* data) {
+    const auto& pair = *reinterpret_cast<const DisplayPair*>(data);
+    const auto* lock = reinterpret_cast<const u8*>(&pair.lock);
+    if (!TaskStepsOn() && rasterizer.CanPrepareSpiderFlip()) {
+        const u64 start = SteadyNs();
+        if (Libraries::VideoOut::PrepareOrderedDisplay(pair.port, pair.index)) {
+            BbStats::spider_prepared_frames.fetch_add(1, std::memory_order_relaxed);
+            BbStats::spider_prepare_ns.fetch_add(SteadyNs() - start, std::memory_order_relaxed);
+        }
+    }
+    RunWriteDataSeq(rasterizer, lock);
+    SignalFlip(rasterizer, nullptr);
 }
 
 void RunWriteData(Vulkan::Rasterizer& rasterizer, const u8* data) {
@@ -1837,29 +1869,46 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (rasterizer) {
                     // In order with the draws (on the draw recording thread when in use).
                     BbWriteLog::NoteIntent(write_data->Address<u64>(), write_data->data,
-                                           (count - 2) * sizeof(u32),
+                                           write_data->Size(),
                                            BbWriteLog::WriteDataIntent);
                     const u32 packet_bytes = (count + 1) * sizeof(u32);
                     WriteDataTask task{};
                     const bool label = packet_bytes <= sizeof(task.packet) &&
-                                       (count - 2) * sizeof(u32) <= sizeof(u64);
+                                       write_data->Size() <= sizeof(u64);
+                    u32 pair_words = 0;
+                    if (label && vo_port && PrepareDisplayEnabled() && FenceSeqEnabled()) {
+                        pair_words = SpiderDisplayPairWords(dcb, vo_port->buffer_labels);
+                    }
                     bool handed_over;
                     if (label) {
                         task.seq = IssueFenceSeq();
                         std::memcpy(task.packet, header, packet_bytes);
-                        handed_over = rasterizer->RunInOrder(&RunWriteDataSeq, &task, sizeof(task),
-                                                             BbToggle::PipelinedMemoryWrites);
+                        if (pair_words) {
+                            const auto offset = write_data->Address<VAddr>() -
+                                                reinterpret_cast<VAddr>(vo_port->buffer_labels.data());
+                            const DisplayPair pair{task, vo_port, u32(offset / sizeof(u64))};
+                            handed_over = rasterizer->RunInOrder(
+                                &RunDisplayPair, &pair, sizeof(pair), BbToggle::PipelinedMemoryWrites);
+                        } else {
+                            handed_over = rasterizer->RunInOrder(
+                                &RunWriteDataSeq, &task, sizeof(task), BbToggle::PipelinedMemoryWrites);
+                        }
                     } else {
                         handed_over = rasterizer->RunInOrder(&RunWriteData, header, packet_bytes,
                                                              BbToggle::PipelinedMemoryWrites);
                     }
                     if (handed_over) {
-                        NotePendingWrite(*write_data, (count - 2) * sizeof(u32), task.seq);
+                        NotePendingWrite(*write_data, write_data->Size(), task.seq);
                         rasterizer->NotePendingGpuWrite(write_data->Address<VAddr>(),
-                                                        (count - 2) * sizeof(u32));
+                                                        write_data->Size());
+                    }
+                    if (pair_words) {
+                        dcb = NextPacket(dcb, packet_bytes / sizeof(u32));
+                        dcb = NextPacket(dcb, pair_words - packet_bytes / sizeof(u32));
+                        continue;
                     }
                 } else {
-                    std::memcpy(write_data->Address<u64*>(), write_data->data, (count - 2) * 4);
+                    std::memcpy(write_data->Address<u64*>(), write_data->data, write_data->Size());
                 }
                 break;
             }
@@ -1907,6 +1956,12 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 // there are no other submits to yield to we can sleep the thread
                 // instead and allow other tasks to run.
                 const u64* wait_addr = wait_reg_mem->Address<u64*>();
+                // A queued display lock still reads as zero until publication.
+                // Never reuse that surface on the strength of its old value.
+                if (u32 pending; rasterizer && PrepareDisplayEnabled() && vo_port->IsVoLabel(wait_addr) &&
+                    PendingFenceValue(reinterpret_cast<VAddr>(wait_addr), pending)) {
+                    rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
+                }
                 if (vo_port->IsVoLabel(wait_addr) &&
                     num_submits == mapped_queues[GfxQueueId].submits.size()) {
                     // g2-arm64: a display buffer released long ago (the usual case, once a

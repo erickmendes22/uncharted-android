@@ -5245,23 +5245,16 @@ bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {
     return true;
 }
 
-bool Rasterizer::TryDeferSpiderFlip(void (*signal)()) {
+bool Rasterizer::CanPrepareSpiderFlip() {
     static const bool enabled = [] {
-        const char* value = std::getenv("BB_SPIDER_DEFER_FLIP");
         const char* stable_check = std::getenv("BB_STABLE_CHECK");
-        return BbSettings::Get().spider_man && value && value[0] == '1' &&
-               (!stable_check || stable_check[0] != '1') && !ConstCheckHash() &&
+        return BbSettings::Get().spider_man && (!stable_check || stable_check[0] != '1') && !ConstCheckHash() &&
                !StaleCheckEnabled();
     }();
     if (!enabled || !DrawPipe::OnStageB() || !scheduler.IsRecordingDeferred() ||
         FrameCapture::Active() || !scheduler.PendingGuestReadbackSignal()) {
         return false;
     }
-    // This tracks the frame in command-packet order on the recorder. Only the
-    // interrupt makes the flip visible to the guest, after the prior labels.
-    OnGuestFlip();
-    scheduler.SignalAfterHostCopies(signal);
-    BbStats::spider_deferred_flips.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 

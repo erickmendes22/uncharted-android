@@ -870,7 +870,8 @@ void NotePresentedFrame(bool original, bool generated) {
             u64 fenced_readbacks = 0;
             u64 guest_fence_wait_ns = 0;
             std::array<u64, BbStats::GuestFenceWaitCount> guest_fence_site_ns{};
-            u64 deferred_flips = 0;
+            u64 prepared_frames = 0, prepare_ns = 0;
+            u64 idle_gaps = 0, idle_sleeps = 0, idle_samples = 0, idle_cpu_ns = 0;
             u64 readback_tick_wait_ns = 0;
             u64 readback_publish_ns = 0;
             u64 readback_staged = 0;
@@ -957,7 +958,12 @@ void NotePresentedFrame(bool original, bool generated) {
                 current.guest_fence_site_ns[i] =
                     BbStats::spider_guest_fence_site_ns[i].load(std::memory_order_relaxed);
             }
-            current.deferred_flips = BbStats::spider_deferred_flips.load(std::memory_order_relaxed);
+            current.prepared_frames = BbStats::spider_prepared_frames.load(std::memory_order_acquire);
+            current.prepare_ns = BbStats::spider_prepare_ns.load(std::memory_order_acquire);
+            current.idle_gaps = BbStats::spider_idle_gaps.load(std::memory_order_acquire);
+            current.idle_sleeps = BbStats::spider_idle_sleeps.load(std::memory_order_acquire);
+            current.idle_samples = BbStats::spider_idle_samples.load(std::memory_order_acquire);
+            current.idle_cpu_ns = BbStats::spider_idle_cpu_ns.load(std::memory_order_acquire);
             current.readback_tick_wait_ns =
                 BbStats::spider_readback_tick_wait_ns.load(std::memory_order_relaxed);
             current.readback_publish_ns =
@@ -1053,6 +1059,18 @@ void NotePresentedFrame(bool original, bool generated) {
                             copy_ms, static_cast<unsigned long long>(copy_samples),
                             double(current.texture_sets_retained - previous.texture_sets_retained) /
                                 frames);
+                const u64 sampled = current.idle_samples - previous.idle_samples;
+                if (sampled && draw_record_ms > 0) {
+                    const u64 gaps = current.idle_gaps - previous.idle_gaps;
+                    const double idle_estimate = (current.idle_cpu_ns - previous.idle_cpu_ns) *
+                        ns_to_ms_per_frame * double(gaps) / sampled;
+                    std::printf("Spider-Man DrawRec queue: %.2f gaps, %.2f sleeps/frame, "
+                                "%llu samples, empty CPU est %.3f, other CPU est %.3f ms/frame\n",
+                                double(gaps) / frames,
+                                double(current.idle_sleeps - previous.idle_sleeps) / frames,
+                                static_cast<unsigned long long>(sampled), idle_estimate,
+                                std::max(0.0, draw_record_ms - idle_estimate));
+                }
                 std::printf("Spider-Man host waits (all schedulers): recorder %.2f ms/frame; "
                             "copy pool %.2f ms/frame\n",
                             (current.sync_recording_ns - previous.sync_recording_ns) *
@@ -1106,7 +1124,7 @@ void NotePresentedFrame(bool original, bool generated) {
                                                                 previous.readback_stage_used));
                 }
                 if (current.guest_fence_site_ns != previous.guest_fence_site_ns ||
-                    current.deferred_flips != previous.deferred_flips) {
+                    current.prepared_frames != previous.prepared_frames) {
                     const auto site_ms = [&](BbStats::GuestFenceWait site) {
                         const size_t i = static_cast<size_t>(site);
                         return (current.guest_fence_site_ns[i] - previous.guest_fence_site_ns[i]) *
@@ -1115,11 +1133,12 @@ void NotePresentedFrame(bool original, bool generated) {
                     using Site = BbStats::GuestFenceWait;
                     std::printf("Spider-Man guest fence waits (ms/frame): retirement %.2f, "
                                 "flip %.2f, write %.2f, linear copy %.2f, command %.2f, other %.2f; "
-                                "%.2f flips queued to the readback worker/frame\n",
+                                "%.2f displays prepared early/frame, %.3f ms/frame including waits\n",
                                 site_ms(Site::Retirement), site_ms(Site::Flip),
                                 site_ms(Site::MemoryWrite), site_ms(Site::LinearCopy),
                                 site_ms(Site::Command), site_ms(Site::Other),
-                                double(current.deferred_flips - previous.deferred_flips) / frames);
+                                double(current.prepared_frames - previous.prepared_frames) / frames,
+                                (current.prepare_ns - previous.prepare_ns) * ns_to_ms_per_frame);
                 }
                 const auto bind_samples = [&](size_t kind) {
                     return current.texture_bind_samples[kind] - previous.texture_bind_samples[kind];

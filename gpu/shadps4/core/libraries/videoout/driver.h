@@ -90,6 +90,8 @@ struct ServiceThreadParams {
     u64 affinity;
 };
 
+bool PrepareOrderedDisplay(VideoOutPort* port, u32 index);
+
 class VideoOutDriver {
 public:
     VideoOutDriver(u32 width, u32 height);

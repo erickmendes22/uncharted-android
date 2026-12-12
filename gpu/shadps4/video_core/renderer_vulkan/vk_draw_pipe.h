@@ -235,12 +235,43 @@ private:
         stage_b_thread.SetCurrent();
         stage_b_tid.store(static_cast<u32>(gettid()), std::memory_order_release);
         const bool pipe_stats = std::getenv("BB_FRAME_STATS") != nullptr;
+#ifdef __ANDROID__
+        u32 rng = 0x7901b00du;
+        const auto cpu_time = []() -> u64 {
+            timespec ts{};
+            if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return 0;
+            return u64(ts.tv_sec) * 1'000'000'000ull + ts.tv_nsec;
+        };
+#endif
         u64 at = 0;
         while (true) {
             // Packets follow each other within microseconds while a frame is decoded: spin,
             // and sleep only after a longer pause (between frames).
             u64 available = published.load(std::memory_order_acquire);
             if (available == at) {
+#ifdef __ANDROID__
+                // Sample empty intervals on the thread clock. Time asleep in
+                // futex and work flushed by the idle handler do not count.
+                u64 begin = 0, idle = 0;
+                if (sleep_on_backlog) {
+                    BbStats::spider_idle_gaps.fetch_add(1, std::memory_order_relaxed);
+                    rng ^= rng << 13;
+                    rng ^= rng >> 17;
+                    rng ^= rng << 5;
+                    if ((rng & 15) == 0) begin = cpu_time();
+                }
+                const auto flush_idle = [&] {
+                    if (begin) {
+                        const auto end = cpu_time();
+                        if (end >= begin) idle += end - begin;
+                        else begin = 0;
+                    }
+                    idle_handler(context);
+                    if (begin) begin = cpu_time();
+                };
+#else
+                const auto flush_idle = [&] { idle_handler(context); };
+#endif
                 // With few hardware threads (Steam Deck: 8) a long spin takes time from the
                 // game's own threads. BB_PIPE_SPIN_US overrides.
                 static const u64 spin_us = [] {
@@ -260,23 +291,38 @@ private:
                     // g2-arm64: held work goes out at once when stage A drains.
                     if (held_work.load(std::memory_order_relaxed) &&
                         drain_requested.load(std::memory_order_acquire)) {
-                        idle_handler(context);
+                        flush_idle();
                     }
                     bb_wait_word(&published, at);
                     if ((bb_wfe_enabled() || !(spins & 255)) && spin_until.Passed()) {
                         if (held_work.load(std::memory_order_relaxed)) {
-                            idle_handler(context); // not across a sleep
+                            flush_idle(); // not across a sleep
                         }
                         const u32 seen = wake.load(std::memory_order_seq_cst);
                         sleeping.store(true, std::memory_order_seq_cst);
                         if (published.load(std::memory_order_seq_cst) == at &&
                             !stop.stop_requested()) {
+#ifdef __ANDROID__
+                            if (sleep_on_backlog) {
+                                BbStats::spider_idle_sleeps.fetch_add(1, std::memory_order_relaxed);
+                            }
+#endif
                             wake.wait(seen, std::memory_order_seq_cst);
                         }
                         sleeping.store(false, std::memory_order_relaxed);
                     }
                     available = published.load(std::memory_order_acquire);
                 }
+#ifdef __ANDROID__
+                if (begin) {
+                    const auto end = cpu_time();
+                    if (end >= begin) {
+                        BbStats::spider_idle_cpu_ns.fetch_add(idle + end - begin,
+                                                             std::memory_order_relaxed);
+                        BbStats::spider_idle_samples.fetch_add(1, std::memory_order_release);
+                    }
+                }
+#endif
             }
             const auto* header = reinterpret_cast<const Header*>(ring.get() + at % Capacity);
             if (header->size == 0) {

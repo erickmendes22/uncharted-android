@@ -638,6 +638,28 @@ void WaitEopFlipsReached(u64 count, u32 timeout_ms) {
     });
 }
 
+// Used only across the synchronous GfxFlip IRQ on the draw thread. The
+// command processor cannot submit another frame here before this one returns.
+struct OrderedDisplay {
+    VideoOutPort* port;
+    u32 index;
+    Vulkan::Frame* frame;
+};
+static thread_local OrderedDisplay ordered_display{};
+
+bool PrepareOrderedDisplay(VideoOutPort* port, u32 index) {
+    if (ordered_display.frame || index >= port->buffer_slots.size()) {
+        return false;
+    }
+    const auto& slot = port->buffer_slots[index];
+    if (slot.group_index < 0) {
+        return false;
+    }
+    ordered_display = {port, index,
+        presenter->PrepareFrame(port->groups[slot.group_index], slot.address_left)};
+    return true;
+}
+
 void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop) {
 #ifdef __ANDROID__
     BbAdpf::FrameSubmitted();
@@ -647,6 +669,10 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
     Vulkan::Frame* frame;
     if (index == -1) {
         frame = presenter->PrepareBlankFrame(false);
+    } else if (is_eop && ordered_display.frame && ordered_display.port == port &&
+               ordered_display.index == static_cast<u32>(index)) {
+        frame = ordered_display.frame;
+        ordered_display = {};
     } else {
         const auto& buffer = port->buffer_slots[index];
         ASSERT_MSG(buffer.group_index >= 0, "Trying to flip an unregistered buffer!");
