@@ -110,7 +110,32 @@ static void TestRecorderQueueTrial() {
     std::puts("Recorder queue: PASS (repeatable gain, workload changes, cost transfers and tail)");
 }
 
+static void TestRecorderLimits() {
+    using namespace BbAndroidCpu;
+    const RenderLoad base{
+        .frame_ns = 33'200'000, .frame_p95_ns = 42'000'000,
+        .cpu = {{{11'230'000, 1'880'000}, {7'490'000, 2'240'000},
+                 {17'550'000, 580'000}, {21'020'000, 230'000}}},
+        .draws = 2492, .dispatches = 62, .upload_bytes = 25 * 1024 * 1024};
+    assert(!RenderContended(base) && RecorderLimited(base));
+    auto cost = base;
+    cost.cpu[GuestRender].run = 34'250'000;
+    assert(!RecorderLimited(cost));
+    cost = base;
+    cost.cpu[Recorder].wait = 3'870'000;
+    assert(!RecorderLimited(cost));
+    PlacementGuard guard{};
+    cost = base;
+    cost.cpu[Command].wait = 12'070'000;
+    for (int i = 0; i < 8; ++i) assert(!guard.Revert(base, i < 4 ? cost : base));
+    for (int i = 0; i < 7; ++i) assert(!guard.Revert(base, i < 3 ? base : cost));
+    assert(guard.Revert(base, cost));
+    assert(!ConfirmRenderSplit(base, cost, base));
+    std::puts("DrawRec saturation and early rollback: PASS");
+}
+
 int main(){
+ TestRecorderLimits();
  TestRenderCpuPlacement();
  TestRecorderQueueTrial();
  using namespace BbGcBudgetPolicy;

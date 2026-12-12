@@ -80,6 +80,33 @@ inline bool ComparableRenderLoad(const RenderLoad& base, const RenderLoad& trial
            comparable(base.upload_bytes, trial.upload_bytes, 5, 256 * 1024);
 }
 
+// A recorder already running most of the frame can be slow on a lower
+// capacity CPU without spending much time runnable in the kernel queue.
+inline bool RecorderLimited(const RenderLoad& mean) {
+    const auto& r = mean.cpu[Recorder];
+    return mean.draws >= 2000 && r.run >= 18'000'000 && r.wait < 1'000'000 &&
+           r.run >= mean.cpu[GuestRender].Demand() + 1'000'000 &&
+           r.run >= mean.cpu[Command].Demand() && r.run >= mean.cpu[Main].Demand() &&
+           mean.frame_ns > 20'000'000;
+}
+
+// Rolling back a bad trial should not require waiting all 90 frames. Ignore
+// isolated spikes. A majority of a block must show large excess queue time.
+struct PlacementGuard {
+    unsigned frames{}, delayed{};
+    bool Revert(const RenderLoad& base, const RenderLoad& frame) {
+        bool slow = false;
+        for (unsigned role = 0; role < RenderRoleCount; ++role) {
+            slow |= frame.cpu[role].wait > base.cpu[role].wait + 3'000'000;
+        }
+        delayed += slow;
+        if (++frames < 8) return false;
+        const bool revert = delayed >= 5;
+        frames = delayed = 0;
+        return revert;
+    }
+};
+
 inline bool RenderContended(const RenderLoad& mean) {
     const auto& draw = mean.cpu[Recorder];
     const auto& render = mean.cpu[GuestRender];

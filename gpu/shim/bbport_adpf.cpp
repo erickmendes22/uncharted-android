@@ -78,6 +78,7 @@ struct DrawPlacement {
     enum class Phase { Observe, Trial, Verify, Keep, Disabled };
     Phase phase = Phase::Observe;
     BbAndroidCpu::RenderLoad baseline{}, trial{}, sum{};
+    BbAndroidCpu::PlacementGuard guard{};
     cpu_set_t guest_original{}, recorder_original{};
     BbAndroidCpu::RenderLanes masks{};
     struct SupportAffinity {
@@ -232,6 +233,7 @@ bool RestoreDrawPlacement(State& s, const char* reason) {
 
 bool ApplyDrawPlacement(State& s) {
     auto& place = s.draw_placement;
+    place.guard = {};
     if (!SetDrawMask(s.render_probe.tid, place.masks.guest) ||
         !SetDrawMask(s.draw_probe.tid, place.masks.recorder)) {
         RestoreDrawPlacement(s, "split mask unavailable");
@@ -275,7 +277,14 @@ bool TryDrawPlacement(State& s) {
     CPU_CLR(masks.recorder_prime, &place.masks.guest);
     CPU_CLR(masks.guest_prime, &place.masks.recorder);
     place.support.clear();
-    if (ReserveRenderCores()) {
+    const bool shared_primes = !ReserveRenderCores() && BbAndroidCpu::RecorderLimited(place.baseline);
+    if (shared_primes) {
+        // Try both prime CPUs without evicting the main, guest or command threads.
+        place.masks.guest = place.guest_original;
+        CPU_ZERO(&place.masks.recorder);
+        CPU_SET(masks.guest_prime, &place.masks.recorder);
+        CPU_SET(masks.recorder_prime, &place.masks.recorder);
+    } else if (ReserveRenderCores()) {
         const bool reserve_guest = place.baseline.draws >= 2600;
         if (reserve_guest) {
             CPU_ZERO(&place.masks.guest);
@@ -301,6 +310,13 @@ bool TryDrawPlacement(State& s) {
     }
     if (!ApplyDrawPlacement(s)) {
         return false;
+    }
+    if (shared_primes) {
+        std::printf("Spider-Man CPU placement: DrawRec trial on shared CPUs %u/%u, "
+                    "other masks unchanged, draw CPU %.2f ms/frame\n",
+                    masks.guest_prime, masks.recorder_prime,
+                    place.baseline.cpu[BbAndroidCpu::Recorder].run * 1e-6);
+        return true;
     }
     std::printf("Spider-Man CPU placement: render prime %u, draw prime %u; "
                 "%d + %d available CPUs, last CPUs before trial %d/%d\n",
@@ -368,6 +384,13 @@ void CheckDrawPlacement(State& s, BbAndroidCpu::RenderLoad frame) {
     if (frame.frame_ns == 0) {
         return;
     }
+    if ((place.phase == Phase::Trial || place.phase == Phase::Keep) &&
+        place.guard.Revert(place.baseline, frame)) {
+        place.sum = {};
+        place.frames = 0;
+        RestoreDrawPlacement(s, "excess queue wait on at least five of eight frames");
+        return;
+    }
     if (place.settle > 0) {
         --place.settle;
         return;
@@ -405,7 +428,7 @@ void CheckDrawPlacement(State& s, BbAndroidCpu::RenderLoad frame) {
 
     switch (place.phase) {
     case Phase::Observe:
-        if (RenderContended(mean)) {
+        if (RecorderLimited(mean) || RenderContended(mean)) {
             place.baseline = mean;
             place.phase = TryDrawPlacement(s) ? Phase::Trial : Phase::Disabled;
         }
