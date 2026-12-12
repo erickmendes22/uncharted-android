@@ -242,6 +242,11 @@ void Correctness() {
     const auto* payload = static_cast<const std::byte*>(
         Packing::PackTemplate(scalar.writes, scalar_types, allocate));
     assert(payload);
+    std::array<std::byte, 2 * Packing::TemplateStride> dense_copy{};
+    const std::array runs{Packing::DenseRun{true, 1}, Packing::DenseRun{false, 1}};
+    Packing::PackDense(dense_copy.data(), runs, scalar.writes[0].pBufferInfo,
+                       scalar.writes[1].pImageInfo);
+    assert(std::memcmp(dense_copy.data(), payload, dense_copy.size()) == 0);
     vk::DescriptorBufferInfo result_buffer{};
     vk::DescriptorImageInfo result_image{};
     std::memcpy(&result_buffer, payload, sizeof(result_buffer));

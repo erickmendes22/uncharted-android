@@ -130,6 +130,29 @@ Packed Pack(std::span<const vk::WriteDescriptorSet> source, Allocate&& allocate)
 inline constexpr size_t TemplateStride =
     std::max(sizeof(vk::DescriptorBufferInfo), sizeof(vk::DescriptorImageInfo));
 
+// Dense templates consume buffers and images in their own insertion order.
+// Group adjacent bindings once, outside the draw loop.
+struct DenseRun {
+    bool buffer;
+    size_t count;
+};
+inline void PackDense(std::byte* dst, std::span<const DenseRun> runs,
+                      const vk::DescriptorBufferInfo* buffers,
+                      const vk::DescriptorImageInfo* images) {
+    static_assert(sizeof(*buffers) == TemplateStride && sizeof(*images) == TemplateStride);
+    for (auto run : runs) {
+        const size_t bytes = run.count * TemplateStride;
+        if (run.buffer) {
+            std::memcpy(dst, buffers, bytes);
+            buffers += run.count;
+        } else {
+            std::memcpy(dst, images, bytes);
+            images += run.count;
+        }
+        dst += bytes;
+    }
+}
+
 template <class Allocate>
 const void* PackTemplate(std::span<const vk::WriteDescriptorSet> writes,
                          std::span<const vk::DescriptorType> types, Allocate&& allocate) {

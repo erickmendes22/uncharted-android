@@ -6,6 +6,18 @@
 #include <optional>
 
 namespace EldenPerf {
+// Don't force a second submission for the small tail of a frame.
+constexpr bool ProbeQueue(std::uint32_t draws, std::uint32_t next, bool legacy) {
+    return draws >= next && (legacy || draws <= 672);
+}
+constexpr std::uint64_t SpillLimit(std::uint64_t base, bool extended) {
+    constexpr std::uint64_t mib = 1024 * 1024;
+    return std::min(base + (extended ? 5 : 3) * mib, 8 * mib);
+}
+constexpr std::uint64_t SetIndex(std::uint64_t key, bool expanded) {
+    return expanded ? (key >> 1) : key;
+}
+
 // Keep separate space for dynamic mesh data. Geometry must not evict the
 // existing material budget. Static meshes remain in their resident arena.
 constexpr bool CanStreamMesh(std::uint64_t used, std::uint64_t bytes, bool rendering) {

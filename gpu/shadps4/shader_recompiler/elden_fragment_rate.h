@@ -45,6 +45,18 @@ inline bool EldenExpandedRate() {
     return enabled;
 }
 
+inline bool EldenAuxiliaryRate() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_ELDEN_AUX_RATE");
+        return !env || *env != '0';
+    }();
+    return EldenExpandedRate() && enabled;
+}
+
+constexpr bool AuxiliaryTarget(u64 hash, u32 exports, bool single, bool opaque) {
+    return hash == 0x3e586b92 && exports == 1 && single && opaque;
+}
+
 // Only intermediate lighting passes, never presentation, UI or history.
 constexpr bool EldenHdrShader(u64 hash, u32 exports) {
     if (exports == 3)
@@ -60,6 +72,9 @@ inline u32 EldenCoarseBlockers(const Info& shader, const HwFragmentRuntimeInfo& 
     if (!runtime.allow_coarse_fragment_rate) bits |= 1;
     if (runtime.num_samples != 1) bits |= 2;
     const bool cutout = cutout_vrs && (EldenCutoutVrsShader(shader.pgm_hash) ||
+        (EldenAuxiliaryRate() && shader.has_discard && shader.mrt_mask &&
+         (shader.pgm_hash == 0x8fb80459 || shader.pgm_hash == 0x44012c3f ||
+          shader.pgm_hash == 0x3e586b92)) ||
         (EldenExpandedRate() && shader.has_discard && (shader.mrt_mask & 7u) == 7u));
     if (!FragmentEffectsFree(shader, cutout) || (cutout && (runtime.mrtz_mask & 8u))) bits |= 4;
     if (shader.uses_lane_id || shader.uses_group_shuffle || shader.uses_group_ballot) bits |= 8;

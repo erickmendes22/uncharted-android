@@ -266,6 +266,10 @@ void ArenaBounds() {
     assert(reinterpret_cast<uintptr_t>(wide_copy) % 8 == 0);
     assert(std::equal(wide.begin(), wide.end(), wide_copy));
     assert(std::equal(bytes.begin(), bytes.end(), bytes_copy));
+    FlatArena generated;
+    const auto* first = generated.GenerateArray<u64>(100, [](size_t i) { return 1000 + i; });
+    generated.GenerateArray<u64>(FlatArena::ChunkWords, [](size_t i) { return i; });
+    assert(first[0] == 1000 && first[99] == 1099);
     FlatArena exact;
     std::vector<u32> full(FlatArena::ChunkWords, 0x12345678);
     const auto* full_copy = exact.Append(full);

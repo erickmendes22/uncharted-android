@@ -647,6 +647,12 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
         colors[2].data_format == DataFormat::Format8_8_8_8 &&
         colors[2].num_format == NumberFormat::Srgb;
 
+    if (allow_coarse && Shader::EldenAuxiliaryRate() && regs.aa_config.NumSamples() == 1 &&
+        colors[0].data_format == DataFormat::Format16_16 &&
+        colors[0].num_format == NumberFormat::Float) {
+        sel.allow_coarse_fragment_rate = true;
+    }
+
     if (Shader::EldenExpandedRate() && instance.IsEldenVrsEnabled() &&
         instance.GetLimits().standardSampleLocations && !EmulatorSettings.IsPatchShaders() &&
         key.depth_samples == 1 && regs.aa_config.NumSamples() == 1 &&
@@ -929,7 +935,11 @@ static void ResolveCoarseAttachments(Shader::RuntimeInfo& runtime,
         attachments[cb] = {true, buffer.NumSamples() == 1,
                            !regs.blend_control[cb].enable || buffer.info.blend_bypass};
     }
-    if (regs.color_buffers[0].GetDataFmt() == AmdGpu::DataFormat::Format10_11_11) {
+    if (regs.color_buffers[0].GetDataFmt() == AmdGpu::DataFormat::Format16_16) {
+        runtime.hw.fs.allow_coarse_fragment_rate = Shader::EldenAuxiliaryRate() &&
+            attachments[0].bound && Shader::AuxiliaryTarget(hash, exports,
+                attachments[0].single_sample, attachments[0].opaque);
+    } else if (regs.color_buffers[0].GetDataFmt() == AmdGpu::DataFormat::Format10_11_11) {
         runtime.hw.fs.allow_coarse_fragment_rate =
             Shader::HdrAttachmentsCompatible(hash, exports, attachments) &&
             (exports == 1 || (regs.color_buffers[1].GetDataFmt() == AmdGpu::DataFormat::Format10_11_11 &&
@@ -1033,8 +1043,10 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                                                 Shader::Backend::Bindings& binding) {
     auto runtime_info = BuildRuntimeInfo(sel, hw_stage, sw_stage);
     if (hw_stage == HwStage::Fragment && sel.allow_coarse_fragment_rate &&
-        sel.regs->color_buffers[0].GetDataFmt() == AmdGpu::DataFormat::Format10_11_11 &&
-        !Shader::EldenHdrShader(params.hash, 1) && !Shader::EldenHdrShader(params.hash, 3)) {
+        ((sel.regs->color_buffers[0].GetDataFmt() == AmdGpu::DataFormat::Format10_11_11 &&
+          !Shader::EldenHdrShader(params.hash, 1) && !Shader::EldenHdrShader(params.hash, 3)) ||
+         (sel.regs->color_buffers[0].GetDataFmt() == AmdGpu::DataFormat::Format16_16 &&
+          params.hash != 0x3e586b92))) {
         runtime_info.hw.fs.constant_sample_index = false;
         runtime_info.hw.fs.allow_coarse_fragment_rate = false;
     }

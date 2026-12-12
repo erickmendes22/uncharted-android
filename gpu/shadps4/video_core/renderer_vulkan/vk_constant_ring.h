@@ -17,6 +17,7 @@
 #include <utility>
 
 #include "common/assert.h"
+#include "bbport_settings.h"
 #include "common/types.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -40,8 +41,13 @@ public:
     // IO-coherent) instead of write-combined: stage A writes several hundred MB/s here.
     static VideoCore::MemoryType RingMemoryType() {
         const char* env = std::getenv("BB_RING_CACHED");
-        return env && env[0] == '1' ? VideoCore::MemoryType::HostCached
+        return (env ? env[0] == '1' : BbSettings::Get().elden_ring) ? VideoCore::MemoryType::HostCached
                                     : VideoCore::MemoryType::Stream;
+    }
+
+    // Never read back a write-combined mapping in the inner draw loop.
+    [[nodiscard]] bool CanCompare() const noexcept {
+        return buffer.is_host_cached && buffer.is_coherent;
     }
 
     [[nodiscard]] vk::Buffer Handle() const noexcept {
@@ -75,6 +81,7 @@ public:
     /// by later packets of that epoch. An epoch ends after EpochBytes of allocations; its bytes
     /// are kept until every packet produced in it has completed (its end position retired).
     static constexpr u64 EpochBytes = 8ull << 20;
+    [[nodiscard]] bool EpochsEnabled() const noexcept { return epochs; }
     void EnableEpochs() {
         epochs = true;
         epoch_start = position;

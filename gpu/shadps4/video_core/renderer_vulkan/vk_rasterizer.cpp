@@ -1028,10 +1028,20 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
         StreamDedupe::Entry* entry = nullptr;
         u64 hash = 0;
         if (!source && dedupe && StreamDedupeEnabled() && memory->IsHostMapped(address, size)) {
-            hash = XXH3_64bits(reinterpret_cast<const void*>(address), size);
             entry = &g_stream_dedupe.Slot(address, size);
-            if (entry->address == address && entry->size == size && entry->hash == hash &&
-                entry->position >= constant_ring->EpochStart()) {
+            // Constants are read-only until epoch retirement. Compare the live
+            // snapshot directly, including the tail. A cold slot needs no hash.
+            static const bool compare = [] {
+                const char* env = std::getenv("BB_ELDEN_RING_COMPARE");
+                return !env || *env != '0';
+            }();
+            const bool exact = compare && BbSettings::Get().elden_ring && constant_ring->CanCompare();
+            const auto* src = reinterpret_cast<const void*>(address);
+            if (!exact) hash = XXH3_64bits(src, size);
+            if (entry->address == address && entry->size == size &&
+                entry->position >= constant_ring->EpochStart() &&
+                (exact ? std::memcmp(constant_ring->Data(entry->offset), src, size) == 0
+                       : entry->hash == hash)) {
                 ++g_stage_a_copies.reused;
                 g_stage_a_copies.reused_bytes += size;
                 // BB_STREAM_DEDUPE_CHECK=1: the copy bound again still holds those bytes.
@@ -1176,7 +1186,8 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     u32 size = sizeof(DrawPacket) + AlignPacket(num_blocks * sizeof(u16)) +
                num_blocks * AmdGpu::RegDirty::BlockWords * sizeof(u32);
     if (constant_ring && StreamDedupeEnabled()) {
-        if (!g_stream_dedupe.epochs) {
+        if (!constant_ring->EpochsEnabled()) {
+            if (g_stream_dedupe.epochs) g_stream_dedupe.table.fill({});
             constant_ring->EnableEpochs();
             g_stream_dedupe.epochs = true;
         }
@@ -1588,9 +1599,14 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         if (packet.kind == PacketKind::Draw &&
             static_cast<const GraphicsPipeline*>(packet.pipeline)->IsEldenGbuffer())
             ++self.elden_geometry;
-        if (self.elden_geometry >= self.elden_next_probe && !self.scheduler.IsRendering() &&
+        static const bool old_window = [] {
+            const char* env = std::getenv("BB_ELDEN_QUEUE_WINDOW");
+            return env && *env == '0';
+        }();
+        if (EldenPerf::ProbeQueue(self.elden_geometry, self.elden_next_probe, old_window) &&
+            !self.scheduler.IsRendering() &&
             !FrameCapture::Active()) {
-            self.elden_next_probe = self.elden_geometry + 128;
+            self.elden_next_probe = self.elden_geometry + (old_window ? 128 : 64);
             // One outstanding submission can still keep the device busy.
             // A second submission here also forces any pending host copies.
             static const bool legacy = [] {
@@ -2560,7 +2576,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             });
         }
     }
-    pipeline->BindResources(set_writes, push_data);
+    if (dense_writes) {
+        pipeline->BindDense({buffer_infos.data(), buffer_infos.size()},
+                            {image_infos.data(), image_infos.size()}, push_data);
+    } else {
+        pipeline->BindResources(set_writes, push_data);
+    }
     // bbport: jitter geometry drawn with the scene depth, not full-screen passes (a shifted
     // full-screen quad leaves an edge column unwritten).
     draw_jitter = {};
@@ -2907,7 +2928,12 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     push_data.xoffset *= target_scale[0];
     push_data.yscale *= target_scale[1];
     push_data.yoffset *= target_scale[1];
-    pipeline->BindResources(set_writes, push_data);
+    if (dense_writes) {
+        pipeline->BindDense({buffer_infos.data(), buffer_infos.size()},
+                            {image_infos.data(), image_infos.size()}, push_data);
+    } else {
+        pipeline->BindResources(set_writes, push_data);
+    }
     draw_jitter = {};
     if (upscaler->Enabled() && db_desc.first && db_desc.first == camera_motion->Depth()) {
         draw_jitter = upscaler->Jitter();
@@ -3361,13 +3387,19 @@ void Rasterizer::Finish() {
 void Rasterizer::OnSubmit() {
     DrainDrawPipe();
     elden_geometry = 0;
-    elden_next_probe = 384;
+    static const bool old_window = [] {
+        const char* env = std::getenv("BB_ELDEN_QUEUE_WINDOW");
+        return env && *env == '0';
+    }();
+    elden_next_probe = old_window ? 384 : 288;
     elden_submitted = false;
     if (fault_process_pending) {
         fault_process_pending = false;
         buffer_cache.ProcessFaultBuffer();
     }
     texture_cache.ProcessDownloadImages();
+    // The draw pipe has drained. A handle must never cross sampler collection.
+    draw_samplers.fill({});
     texture_cache.RunGarbageCollector();
     runtime.TickFrame();
 }
@@ -3507,6 +3539,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, bool direct_compute) {
 
     set_write_index = 0;
     set_writes.clear();
+    dense_writes = false;
     buffer_infos.clear();
     image_infos.clear();
     // bbport: G-buffer passes sample material textures for a scene rendered below the output
@@ -3559,6 +3592,9 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, bool direct_compute) {
         const auto* graphics = pipeline->IsCompute() ? nullptr
                                                      : static_cast<const GraphicsPipeline*>(pipeline);
         const bool stream_scene_data = graphics && IsEldenGbufferDraw(graphics);
+        static const bool trace = std::getenv("BB_TRACE_SHADER") != nullptr;
+        dense_writes = graphics && graphics->HasDenseTemplate() &&
+                       !graphics->OmitsEldenFragment() && !trace && !FrameCapture::Active();
         ++helper_serial;
         for (const auto* stage : pipeline->GetStages()) {
             if (!stage) {
@@ -3575,7 +3611,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, bool direct_compute) {
                 }
                 continue;
             }
-            set_writes.resize(set_writes.size() + stage->buffers.size() + stage->images.size() +
+            if (!dense_writes) set_writes.resize(set_writes.size() + stage->buffers.size() + stage->images.size() +
                               stage->samplers.size());
             stage->PushUd(binding, push_data);
             const PreparedStage* prepared = FindPreparedStage(*stage);
@@ -3671,7 +3707,19 @@ void Rasterizer::EmitVertexBuffers() {
     scheduler.ReserveRecordData(
         v.bindings.size() * sizeof(v.bindings[0]) + v.attributes.size() * sizeof(v.attributes[0]) +
         num_buffers * (sizeof(vk::Buffer) + 3 * sizeof(vk::DeviceSize)) + 128);
-    if (dynamic_input) {
+    static const bool memo = [] {
+        const char* env = std::getenv("BB_ELDEN_VERTEX_STATE");
+        return !env || *env != '0';
+    }();
+    const bool track = dynamic_input && memo && BbSettings::Get().elden_ring &&
+                       !FrameCapture::Active() && scheduler.IsRendering();
+    const bool unchanged = scheduler.TrackVertexInput(track) &&
+                           v.bindings == last_bindings && v.attributes == last_attributes;
+    if (dynamic_input && !unchanged) {
+        if (track) {
+            last_bindings = v.bindings;
+            last_attributes = v.attributes;
+        }
         scheduler.Record([bindings = scheduler.RecordData(std::span<const vk::VertexInputBindingDescription2EXT>{v.bindings.data(), v.bindings.size()}),
                           attributes = scheduler.RecordData(std::span<const vk::VertexInputAttributeDescription2EXT>{
                               v.attributes.data(), v.attributes.size()})](
@@ -4450,6 +4498,11 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             }
         }
 
+        if (dense_writes) {
+            ++binding.buffer;
+            ++binding.unified;
+            continue;
+        }
         auto& set_write = set_writes[write_index++];
         set_write.dstSet = VK_NULL_HANDLE;
         set_write.dstBinding = binding.unified++;
@@ -4602,6 +4655,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     const bool set_hit=!on_helper && BindTexturesFromSet(stage,prepared,first_image_idx,barrier,set_slot);
     set_timing.outcome=set_hit?1:set_slot?0:-1;
     if (set_hit) {
+        if (dense_writes) {
+            binding.unified += stage.images.size();
+            BindSamplers(stage, prepared, binding, write_index);
+            return;
+        }
         // Descriptor writes: one per image (no mip arrays in a memoized set).
         for (u32 i = 0; i < stage.images.size(); ++i) {
             auto& set_write = set_writes[write_index++];
@@ -5007,6 +5065,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         set_slot->key = 0;
     }
 
+    if (dense_writes) {
+        binding.unified += stage.images.size();
+        BindSamplers(stage, prepared, binding, write_index);
+        return;
+    }
     u32 image_info_idx = first_image_idx;
     u32 image_binding_idx = 0;
     for (u32 array_size : image_descriptor_array_sizes) {
@@ -5040,9 +5103,31 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
             !sampler.is_depth && EldenEffects::FilterMaterial(ssharp)) {
             bias += 0.5f;
         }
-        const auto vk_sampler = texture_cache.GetSampler(
-            ssharp, Regs().ta_bc_base, sampler.is_depth, bias);
+        const auto border = Regs().ta_bc_base;
+        const u32 bits = std::bit_cast<u32>(bias);
+        vk::Sampler vk_sampler{};
+        // Serial graphics path only. First use in a GC tick always touches the LRU.
+        if (dense_writes) {
+            const u64 hash = (ssharp.raw0 ^ std::rotl(ssharp.raw1, 29) ^ bits) *
+                             0x9e3779b97f4a7c15ULL;
+            auto& slot = draw_samplers[hash >> 57];
+            if (slot.handle && slot.lo == ssharp.raw0 && slot.hi == ssharp.raw1 &&
+                slot.bias == bits && slot.depth == sampler.is_depth &&
+                slot.border == border.Address()) {
+                vk_sampler = slot.handle;
+            } else {
+                vk_sampler = texture_cache.GetSampler(ssharp, border, sampler.is_depth, bias);
+                slot = {ssharp.raw0, ssharp.raw1, border.Address(), bits,
+                        bool(sampler.is_depth), vk_sampler};
+            }
+        } else {
+            vk_sampler = texture_cache.GetSampler(ssharp, border, sampler.is_depth, bias);
+        }
         image_infos.emplace_back(vk_sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
+        if (dense_writes) {
+            ++binding.unified;
+            continue;
+        }
         auto& set_write = set_writes[write_index++];
         set_write.dstSet = VK_NULL_HANDLE;
         set_write.dstBinding = binding.unified++;
@@ -5105,7 +5190,12 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
     u64 key = XXH3_64bits_withSeed(prepared->image_hashes, count * sizeof(u64),
                                    reinterpret_cast<u64>(&stage));
     key |= 1; // 0 marks an empty slot
-    auto& set = texture_sets[key % texture_sets.size()];
+    // Bit zero is reserved above, so use the next 15 bits for the slot.
+    static const bool expanded = [] {
+        const char* env = std::getenv("BB_ELDEN_SET_INDEX");
+        return !env || *env != '0';
+    }();
+    auto& set = texture_sets[EldenPerf::SetIndex(key, elden && expanded) % texture_sets.size()];
     slot = &set;
     u64 generation = texture_cache.RegistryGeneration();
     const bool key_match = set.key == key && set.stage == &stage && set.count == count &&

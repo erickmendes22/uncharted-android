@@ -340,7 +340,7 @@ void PipelineCache::WarmUp() {
         }
     }
     if (BbSettings::Get().elden_ring && instance.IsEldenVrsEnabled() && Shader::EldenExpandedRate())
-        cache_suffix += "-lighting62";
+        cache_suffix += Shader::EldenAuxiliaryRate() ? "-lighting64" : "-lighting62";
     Storage::DataBase::Instance().Open(cache_suffix);
 
     // Check if cache is compatible

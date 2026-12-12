@@ -9,6 +9,7 @@
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/renderer_vulkan/vk_common.h"
+#include "video_core/renderer_vulkan/vk_descriptor_recording.h"
 
 #include <boost/container/small_vector.hpp>
 
@@ -97,6 +98,11 @@ public:
         return is_compute;
     }
 
+    bool HasDenseTemplate() const { return !dense_runs.empty(); }
+    void BindDense(std::span<const vk::DescriptorBufferInfo> buffers,
+                   std::span<const vk::DescriptorImageInfo> images,
+                   const Shader::PushData& push_data) const;
+
     using DescriptorWrites = std::vector<vk::WriteDescriptorSet>;
     void BindResources(DescriptorWrites& set_writes, const Shader::PushData& push_data) const;
 
@@ -113,6 +119,8 @@ protected:
     vk::UniqueDescriptorSetLayout desc_layout;
     vk::UniqueDescriptorUpdateTemplate push_template;
     std::vector<vk::DescriptorType> push_template_types;
+    std::vector<DescriptorRecording::DenseRun> dense_runs;
+    size_t dense_buffers{};
     std::array<const Shader::Info*, Shader::MaxStageTypes> stages{};
     bool uses_push_descriptors{};
     bool is_compute;

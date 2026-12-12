@@ -104,6 +104,21 @@ int main() {
         runtime.mrtz_mask = 0;
         assert(!AllowsEldenEarlyTests(shader, runtime));
     }
+    static_assert(AuxiliaryTarget(0x3e586b92, 1, true, true));
+    static_assert(!AuxiliaryTarget(0x3e586b92, 3, true, true));
+    static_assert(!AuxiliaryTarget(0x3e586b92, 1, false, true));
+    static_assert(!AuxiliaryTarget(0x3e586b92, 1, true, false));
+    static_assert(!AuxiliaryTarget(0x44012c3f, 1, true, true));
+    shader.mrt_mask = 1;
+    for (u64 hash : {0x3e586b92u, 0x8fb80459u, 0x44012c3fu}) {
+        shader.pgm_hash = hash;
+        assert(EldenCoarseBlockers(shader, runtime, true) == 0);
+        assert(EldenCoarseBlockers(shader, runtime, false) == 4);
+        shader.uses_group_quad = true;
+        assert(EldenCoarseBlockers(shader, runtime, true) == 8);
+        shader.uses_group_quad = false;
+    }
+    shader.mrt_mask = 0;
     shader.pgm_hash = 0x8fb80459;
     assert(EldenCoarseBlockers(shader, runtime, true) == 4);
     shader.mrt_mask = 31;

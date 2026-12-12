@@ -492,10 +492,16 @@ GraphicsPipeline::GraphicsPipeline(
         key.num_color_attachments == std::bit_width(key.mrt_mask) &&
         std::ranges::all_of(std::span{color_formats}.first(key.num_color_attachments),
             [](auto f) { return f == vk::Format::eB10G11R11UfloatPack32; });
+    const bool auxiliary = elden && fragment && Shader::EldenAuxiliaryRate() &&
+        key.num_color_attachments == 1 && color_formats[0] == vk::Format::eR16G16Sfloat &&
+        pipeline_rendering_ci.depthAttachmentFormat == vk::Format::eD32SfloatS8Uint &&
+        Shader::AuxiliaryTarget(fragment->pgm_hash, key.mrt_mask,
+            sdata.multisampling.rasterizationSamples == vk::SampleCountFlagBits::e1,
+            !attachments[0].blendEnable);
     const bool lighting_blend = hdr && (fragment->pgm_hash == 0xc2f0f4b9 ||
                                         fragment->pgm_hash == 0x0709c795);
     bool use_vrs =
-        instance.IsEldenVrsEnabled() && (elden_gbuffer || hdr) && fragment &&
+        instance.IsEldenVrsEnabled() && (elden_gbuffer || hdr || auxiliary) && fragment &&
         sdata.multisampling.rasterizationSamples == vk::SampleCountFlagBits::e1 &&
         !sdata.multisampling.sampleShadingEnable && !sdata.multisampling.alphaToCoverageEnable &&
         !color_blending.logicOpEnable && sdata.uses_elden_vrs &&
@@ -774,7 +780,7 @@ GraphicsPipeline::GraphicsPipeline(
     if (use_vrs) {
         static std::atomic<unsigned> reports{};
         if (reports.fetch_add(1, std::memory_order_relaxed) < 24) {
-            std::printf("Elden VRS 2x2: %s ps %08x\n", hdr ? "HDR" : "G-buffer", u32(fragment->pgm_hash));
+            std::printf("Elden VRS 2x2: %s ps %08x\n", hdr ? "HDR" : auxiliary ? "RG16" : "G-buffer", u32(fragment->pgm_hash));
         }
     }
     SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);

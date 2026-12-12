@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "bbport_settings.h"
 #include "bbport_threads.h"
 #include "bbport_toggles.h"
 #include "common/thread.h"
@@ -38,6 +39,25 @@ u32 DefaultWorkerCount() {
 /// Reads the stage's resource sharps from the worker's flattened user data, so the GPU thread
 /// only binds them (the sharp fetches and texture-description hashing were ~7% of it).
 void PrepareResources(const Shader::Info& info, PreparedStage& stage, FlatArena& arena) {
+    static const bool direct = [] {
+        const char* env = std::getenv("BB_ELDEN_PREP_DIRECT");
+        return !env || *env != '0';
+    }();
+    if (direct && BbSettings::Get().elden_ring) {
+        stage.num_images = static_cast<u32>(info.images.size());
+        stage.num_samplers = static_cast<u32>(info.samplers.size());
+        stage.num_buffers = static_cast<u32>(info.buffers.size());
+        stage.image_sharps = arena.GenerateArray<AmdGpu::Image>(stage.num_images,
+            [&](size_t i) { return info.images[i].GetSharp(info); });
+        stage.image_hashes = arena.GenerateArray<u64>(stage.num_images,
+            [&](size_t i) { return ImageDescHash(stage.image_sharps[i], info.images[i]); });
+        stage.sampler_sharps = arena.GenerateArray<AmdGpu::Sampler>(stage.num_samplers,
+            [&](size_t i) { return info.samplers[i].GetSharp(info); });
+        stage.buffer_sharps = arena.GenerateArray<AmdGpu::Buffer>(stage.num_buffers,
+            [&](size_t i) { const auto& res = info.buffers[i];
+                return res.IsSpecial() ? AmdGpu::Buffer::Null() : res.GetSharp(info); });
+        return;
+    }
     thread_local std::vector<AmdGpu::Image> images;
     thread_local std::vector<u64> hashes;
     thread_local std::vector<AmdGpu::Sampler> samplers;

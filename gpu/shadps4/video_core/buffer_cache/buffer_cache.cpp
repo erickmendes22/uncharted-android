@@ -942,7 +942,11 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         return !env || *env != '0';
     }();
     // Image aliases and GPU-owned data must go through the coherency path as before.
-    const u64 spill_budget = std::min<u64>(scene_stream_budget + 3_MB, EldenPerf::MaxSceneStreamBudget);
+    static const bool extended = [] {
+        const char* env = std::getenv("BB_ELDEN_EXTEND_SPILL");
+        return !env || *env != '0';
+    }();
+    const u64 spill_budget = EldenPerf::SpillLimit(scene_stream_budget, extended);
     // Formatted buffers are still ordinary storage bindings when they have no
     // image/metadata alias. Reject actual aliases, not the format bit alone.
     const bool spill = dirty_candidate && !budget_ok && scene_stream_budget && spill_ab &&

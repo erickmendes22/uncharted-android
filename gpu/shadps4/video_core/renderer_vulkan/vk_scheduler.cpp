@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdio>
 #include "bbport_tsc.h"
+#include "bbport_settings.h"
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -235,6 +236,7 @@ bool Scheduler::ContinueClearedRendering(const RenderState& next) {
 void Scheduler::EndRendering(BbStats::RenderBreak reason) {
     FrontCheck check{this, "EndRendering"};
     guest_graphics_bind.Invalidate();
+    guest_vertex_valid = false;
     if (!is_rendering) {
         return;
     }
@@ -496,10 +498,14 @@ void Scheduler::RecorderThread(std::stop_token stoken) {
             if (const char* env = std::getenv("BB_RECORDER_SPIN_US")) {
                 return static_cast<u64>(std::max(0, std::atoi(env)));
             }
+            // The Elden producer hands off 32 KiB batches. Park on an empty
+            // queue so other CPU work can run. BB_RECORDER_SPIN_US=200 restores
+            // the previous ARM64 WFE window.
+            if (BbSettings::Get().elden_ring) return u64{0};
             return u64{BbThreads::Available() >= 12 || bb_wfe_enabled() ? 200u : 20u};
         }();
         const BbSpinDeadline spin_until{spin_us};
-        for (u32 spins = 1; queued_chunks.load(std::memory_order_acquire) == 0; ++spins) {
+        for (u32 spins = 1; spin_us && queued_chunks.load(std::memory_order_acquire) == 0; ++spins) {
             bb_wait_word(&queued_chunks, size_t{0});
             // Without wfe the clock is read every 256 pauses, not per iteration.
             if ((bb_wfe_enabled() || !(spins & 255)) &&
@@ -601,6 +607,7 @@ void Scheduler::PopPendingOperations() {
 
 void Scheduler::AllocateWorkerCommandBuffers() {
     guest_graphics_bind.Invalidate();
+    guest_vertex_valid = false;
     const vk::CommandBufferBeginInfo begin_info = {
         .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
     };

@@ -31,6 +31,12 @@ static ImageInfo Bc7Volume(u32 width, u32 height, u32 depth) {
 }
 
 int main() {
+    static_assert(EldenPerf::ProbeQueue(288, 288, false));
+    static_assert(!EldenPerf::ProbeQueue(673, 288, false));
+    static_assert(EldenPerf::ProbeQueue(760, 384, true));
+    static_assert(EldenPerf::SetIndex(3, true) == 1 && EldenPerf::SetIndex(5, true) == 2);
+    static_assert(EldenPerf::SpillLimit(1024 * 1024, true) == 6 * 1024 * 1024);
+    static_assert(EldenPerf::SpillLimit(7 * 1024 * 1024, true) == 8 * 1024 * 1024);
     static_assert(EldenPerf::FeedEmptyQueue(0, false));
     static_assert(!EldenPerf::FeedEmptyQueue(1, false));
     static_assert(EldenPerf::FeedEmptyQueue(1, true));

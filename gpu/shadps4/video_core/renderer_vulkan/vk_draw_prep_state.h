@@ -117,6 +117,24 @@ struct FlatArena {
     /// copied bytes are initialized; no consumer may read the alignment/word padding.
     template <typename T>
     const T* AppendArray(const T* data, size_t count) {
+        auto* dst = Reserve<T>(count);
+        if (count) std::memcpy(dst, data, count * sizeof(T));
+        return reinterpret_cast<const T*>(dst);
+    }
+
+    template <typename T, typename Generate>
+    const T* GenerateArray(size_t count, Generate generate) {
+        auto* dst = reinterpret_cast<std::byte*>(Reserve<T>(count));
+        for (size_t i = 0; i < count; ++i) {
+            const T value = generate(i);
+            std::memcpy(dst + i * sizeof(T), &value, sizeof(T));
+        }
+        return reinterpret_cast<const T*>(dst);
+    }
+
+private:
+    template <typename T>
+    u32* Reserve(size_t count) {
         static_assert(std::is_trivially_copyable_v<T> && alignof(T) <= 8);
         const size_t words = (count * sizeof(T) + sizeof(u32) - 1) / sizeof(u32);
         used = (used + 1) & ~size_t(1);
@@ -125,11 +143,8 @@ struct FlatArena {
             used = 0;
         }
         u32* dst = chunks.back().get() + used;
-        if (count) {
-            std::memcpy(dst, data, count * sizeof(T));
-        }
         used += words;
-        return reinterpret_cast<const T*>(dst);
+        return dst;
     }
 };
 
