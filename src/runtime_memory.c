@@ -891,9 +891,19 @@ int runtime_memory_write_backing(uintptr_t address, const void *data, uint64_t s
 typedef struct { uint64_t generation; uintptr_t start, end; int kind; } CachedRegion;
 static __thread CachedRegion region_cache[8];
 static __thread unsigned region_cache_next;
+/* The draw producer revisits several disjoint guest arenas per packet.
+ * Keep a direct hint by address as well as the eight most recent VMAs.
+ * A collision only costs a miss. Never cache pointers into the VMA table. */
+static __thread CachedRegion region_hint[128];
+static unsigned hint_index(uintptr_t address) {
+    return (unsigned)(((uint64_t)(address >> 16) * UINT64_C(11400714819323198485)) >> 57);
+}
 static const CachedRegion *cached_region(uintptr_t address) {
     uint64_t generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
     if (generation & 1) return NULL;
+    const CachedRegion *hint=&region_hint[hint_index(address)];
+    if (hint->generation==generation && hint->start<=address && address<hint->end)
+        return hint;
     for (unsigned i=0;i<8;++i) {
         const CachedRegion *c=&region_cache[i];
         if (c->generation==generation && c->end && c->start<=address && address<c->end) return c;
@@ -901,19 +911,22 @@ static const CachedRegion *cached_region(uintptr_t address) {
     return NULL;
 }
 /* Called under the read lock after a lookup of address. */
-static void cache_region(size_t i) {
+static void cache_region(size_t i, uintptr_t address) {
     uint64_t generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
     if (i==vma_count || (generation & 1)) return;
-    region_cache[region_cache_next++ % 8]=(CachedRegion){generation,vmas[i].start,vmas[i].end,vmas[i].kind};
+    CachedRegion region={generation,vmas[i].start,vmas[i].end,vmas[i].kind};
+    region_hint[hint_index(address)]=region;
+    region_cache[region_cache_next++ % 8]=region;
 }
 /* Mapped length from address, up to size, across adjacent mappings. */
 uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
     const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
     if (c && c->kind!=KIND_RESERVED && size<=c->end-address) return size;
     read_lock();
-    { size_t i=vma_index(address); if (i<vma_count && vmas[i].start<=address) cache_region(i); }
+    size_t i=vma_index(address);
+    if (i<vma_count && vmas[i].start<=address) cache_region(i,address);
     uint64_t length=0;
-    for (size_t i=vma_index(address); i<vma_count && length<size; ++i) {
+    for (; i<vma_count && length<size; ++i) {
         if (vmas[i].start>address+length || vmas[i].kind==KIND_RESERVED) break;
         length=vmas[i].end-address;
     }
@@ -928,7 +941,7 @@ int runtime_memory_region(uintptr_t address, uintptr_t *start, uintptr_t *end, i
     size_t i=vma_index(address);
     int found=i<vma_count;
     if (found && vmas[i].start<=address) {
-        cache_region(i);
+        cache_region(i,address);
         *start=vmas[i].start; *end=vmas[i].end; *mapped=vmas[i].kind!=KIND_RESERVED;
     } else if (found) {
         *start=i ? vmas[i-1].end : 0; *end=vmas[i].start; *mapped=0;
@@ -955,7 +968,14 @@ int runtime_memory_is_mapped(uintptr_t address, uint64_t size) {
     const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
     if (c && c->kind!=KIND_RESERVED && size<=c->end-address) return 1;
     read_lock();
-    int result=covered(address,address+size,0);
+    size_t i=vma_index(address);
+    int result;
+    if (i<vma_count && vmas[i].start<=address && size<=vmas[i].end-address) {
+        cache_region(i,address);
+        result=!size || vmas[i].kind!=KIND_RESERVED;
+    } else {
+        result=covered(address,address+size,0);
+    }
     read_unlock();
     return result;
 }

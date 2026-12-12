@@ -554,8 +554,24 @@ void BufferCache::SmallGuestCopy(const BbCopy::Item& item) {
         const char* env = std::getenv("BB_ELDEN_COPY_BATCH");
         return !env || *env != '0';
     }();
-    // Only independent slices reserved in the coherent stream. Keep sparse
-    // source handling and the original path for arena and noncoherent writes.
+    // All callers use a fresh stream reservation or a private upload slice.
+    // Keep noncoherent flushes serialized on the recording thread. The pool
+    // reads the same sparse source, and every guest signal, submit and host
+    // wait flushes both batches before observing completion.
+    static const bool slices = [] {
+        const auto* env = std::getenv("BB_ELDEN_SLICE_COPIES");
+        return !env || *env != '0';
+    }();
+    if (slices && overlap && item.run == &RunGuestCopy && item.size && item.extra &&
+        BbSettings::Get().elden_ring && scheduler.IsRecordingDeferred() &&
+        !BbToggle::Disabled(BbToggle::PoolSmallCopies) &&
+        reinterpret_cast<Buffer*>(item.extra)->is_coherent && BbCopy::Enabled()) {
+        if (item.size <= 16_KB)
+            scheduler.QueueSliceCopy(item);
+        else
+            scheduler.QueueSceneCopy(item);
+        return;
+    }
     if (overlap && item.run == &RunGuestCopy && item.size > 16_KB &&
         item.size <= 256_KB && stream_buffer.is_coherent &&
         item.extra == reinterpret_cast<u64>(static_cast<Buffer*>(&stream_buffer)) &&

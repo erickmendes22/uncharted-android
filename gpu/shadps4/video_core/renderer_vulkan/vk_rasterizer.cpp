@@ -1608,14 +1608,19 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
             return !env || *env != '0';
         }();
         const bool open = self.scheduler.IsRendering();
-        if (EldenPerf::ProbeQueue(self.elden_geometry, self.elden_next_probe, old_window) &&
-            !FrameCapture::Active()) {
+        // Extra probes at closed scopes never postpone a regular probe.
+        const bool regular = EldenPerf::ProbeQueue(self.elden_geometry, self.elden_next_probe,
+                                                    old_window);
+        const bool advance = self.elden_advance && !open &&
+            self.elden_geometry >= self.elden_closed_probe && self.elden_geometry <= 608;
+        if ((regular || advance) && !FrameCapture::Active()) {
             if (open && (!feed_stored || old_window ||
                 !EldenDraw::CanFeed(self.elden_geometry, 0, self.scheduler.StoredGeometry(),
                     packet.kind == PacketKind::Draw &&
                     static_cast<const GraphicsPipeline*>(packet.pipeline)->IsEldenGbuffer(),
                     self.attachment_feedback_loop))) return;
-            self.elden_next_probe = self.elden_geometry + (old_window ? 128 : 64);
+            if (regular) self.elden_next_probe = self.elden_geometry + (old_window ? 128 : 64);
+            if (advance) self.elden_closed_probe = self.elden_geometry + 64;
             // One outstanding submission can still keep the device busy.
             // A second submission here also forces any pending host copies.
             static const bool legacy = [] {
@@ -1627,12 +1632,20 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
                 return !env || *env != '0';
             }();
             const auto pending = self.PendingSubmissions();
+            const bool drain = self.draw_pipe->ProducerDraining();
             // One split at most, only after a complete stored draw on an empty queue.
             if (open && pending != 0) return;
             if (!(paced && !legacy && !old_window
-                    ? EldenPerf::FeedGeometry(self.elden_geometry, pending)
+                    ? (self.elden_advance && !open ? EldenDraw::FeedClosed(self.elden_geometry, pending, drain)
+                               : EldenPerf::FeedGeometry(self.elden_geometry, pending))
                     : EldenPerf::FeedEmptyQueue(pending, legacy))) return;
             self.elden_submitted = true;
+            if (BbStats::Enabled()) {
+                self.feed_total.fetch_add(1, std::memory_order_relaxed);
+                self.feed_draws.fetch_add(self.elden_geometry, std::memory_order_relaxed);
+                if (drain) self.feed_draining.fetch_add(1, std::memory_order_relaxed);
+                if (open) self.feed_open.fetch_add(1, std::memory_order_relaxed);
+            }
             self.scheduler.Flush();
             if (open) {
                 // Resuming dynamic rendering loads the attachments stored by
@@ -1681,6 +1694,13 @@ void Rasterizer::PrintPipeStats() {
                 (draw_pipe->drain_sleeps - last_drain_sleeps) / seconds,
                 100.0 * (draw_pipe->drain_cycles - last_drain_cycles) / cycles,
                 100.0 * (busy - last_busy) / cycles);
+    if (BbSettings::Get().elden_ring) {
+        const auto feeds = feed_total.exchange(0);
+        const auto draws = feed_draws.exchange(0);
+        std::printf("Elden geometry over %.1f s: %u submissions, %u draining, %u open, %.1f draws at feed\n",
+                    seconds, feeds, feed_draining.exchange(0), feed_open.exchange(0),
+                    feeds ? double(draws) / feeds : 0.);
+    }
     std::printf("  drains by reason/s:");
     for (u32 r = 0; r < DrawPipe::NumReasons; ++r) {
         if (const u64 n = draw_pipe->drains_by_reason[r]) {
@@ -3417,7 +3437,16 @@ void Rasterizer::OnSubmit() {
         const char* env = std::getenv("BB_ELDEN_QUEUE_WINDOW");
         return env && *env == '0';
     }();
+    static const bool advance = [] {
+        const auto* env = std::getenv("BB_ELDEN_ADVANCE");
+        const auto* paced = std::getenv("BB_ELDEN_FEED_GEOMETRY");
+        const auto* legacy = std::getenv("BB_ELDEN_EARLY_SUBMIT");
+        return (!env || *env != '0') && (!paced || *paced != '0') &&
+               (!legacy || *legacy != '1');
+    }();
+    elden_advance = advance && !old_window;
     elden_next_probe = old_window ? 384 : 288;
+    elden_closed_probe = 192;
     elden_submitted = false;
     if (fault_process_pending) {
         fault_process_pending = false;

@@ -14,7 +14,7 @@ extern "C" { std::uint64_t runtime_disabled_optimizations = 0; }
 int main() {
     Vulkan::EldenCopyBatch batch;
     for (unsigned count : {1u, 7u, 8u, 12u, 13u, 127u, 193u}) {
-        for (unsigned bytes : {17920u, 32768u, 65536u}) {
+        for (unsigned bytes : {64u, 256u, 4096u, 16384u, 17920u, 32768u, 65536u}) {
             std::vector<unsigned char> src(count * bytes), dst(src.size(), 0);
             for (unsigned i=0; i<src.size(); ++i) src[i] = (i * 37u + (i >> 11)) % 251u;
             std::atomic<unsigned> copies{};
@@ -25,8 +25,11 @@ int main() {
             };
             std::thread stage_b([&] {
                 for (unsigned i=0; i<count; ++i) {
-                    batch.Push({run, &copies, reinterpret_cast<uintptr_t>(src.data()+i*bytes),
-                                reinterpret_cast<uintptr_t>(dst.data()+i*bytes), bytes, 0});
+                    BbCopy::Item item{run, &copies, reinterpret_cast<uintptr_t>(src.data()+i*bytes),
+                                reinterpret_cast<uintptr_t>(dst.data()+i*bytes), bytes, 0};
+                    if (bytes <= 16384 && i % 5) batch.PushSmall(item);
+                    else batch.Push(item);
+                    if (i % 73 == 72) batch.Flush();
                 }
             });
             stage_b.join();

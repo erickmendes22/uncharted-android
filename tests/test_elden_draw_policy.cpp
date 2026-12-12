@@ -32,6 +32,12 @@ int main() {
     assert(bucket.tags[0]==8 && bucket.hand==1);
     bucket.Commit(bucket.Probe(8),8);
     assert(bucket.hand==1);
+    for (unsigned draws = 0; draws <= 1600; ++draws) {
+        assert(!FeedClosed(draws, 2, true));
+        assert(FeedClosed(draws, 0, false) == (draws >= 192 && draws <= 672));
+        assert(FeedClosed(draws, 1, true) == (draws >= 288 && draws <= 608));
+        assert(FeedClosed(draws, 1, false) == (draws >= 384 && draws <= 608));
+    }
     // Hash collisions never substitute for comparing the complete descriptor.
     std::mt19937_64 gen{81};
     std::vector<Bucket> directory(8192);

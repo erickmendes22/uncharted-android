@@ -184,6 +184,10 @@ public:
         return consumed.load(std::memory_order_acquire) >= position;
     }
 
+    bool ProducerDraining() const noexcept {
+        return drain_requested.load(std::memory_order_acquire);
+    }
+
     /// Stage A (statistics): packets committed that stage B has not run yet.
     [[nodiscard]] u64 PendingPackets() const noexcept {
         return packets - packets_run.load(std::memory_order_acquire);

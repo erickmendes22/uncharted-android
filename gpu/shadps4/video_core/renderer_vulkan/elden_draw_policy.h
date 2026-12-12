@@ -27,4 +27,10 @@ constexpr bool CanFeed(unsigned draws, std::uint64_t pending, bool stored,
                        bool geometry, bool feedback) {
     return stored && geometry && !feedback && !pending && draws >= 416 && draws <= 608;
 }
+// A queued submit can be waiting in the Vulkan recorder. The oldest work
+// is worth dispatching early only when the producer is already draining.
+constexpr bool FeedClosed(unsigned draws, std::uint64_t pending, bool draining) {
+    if (draws < 192 || draws > 672 || pending > 1) return false;
+    return !pending || (draws >= (draining ? 288u : 384u) && draws <= 608);
+}
 } // namespace EldenDraw

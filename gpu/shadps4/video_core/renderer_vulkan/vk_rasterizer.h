@@ -530,7 +530,9 @@ private:
     // TLS resolver on every Regs() call, libbbgpu is loaded with dlopen).
     // Written by stage B, reset only after DrainDrawPipe.
     u32 elden_geometry = 0, elden_next_probe = 384;
-    bool elden_submitted = false;
+    u32 elden_closed_probe = 192;
+    bool elden_submitted = false, elden_advance = false;
+    std::atomic<unsigned> feed_total{}, feed_draws{}, feed_draining{}, feed_open{};
     const AmdGpu::Regs* stage_regs = nullptr;
     const AmdGpu::ComputeProgram* stage_cs = nullptr;
     AmdGpu::Regs pipe_regs{};

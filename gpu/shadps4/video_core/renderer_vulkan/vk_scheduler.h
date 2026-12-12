@@ -947,6 +947,7 @@ public:
     /// (it may then rewrite the memory, e.g. UI vertices: flickering) and before the
     /// submission that reads them. Waits for all.
     void WaitHostCopies();
+    void QueueSliceCopy(const BbCopy::Item& item) { scene_copies.PushSmall(item); }
     void QueueSceneCopy(const BbCopy::Item& item) { scene_copies.Push(item); }
 
     /// Runs `copy` on the recording thread in order with the commands (the thread spins for

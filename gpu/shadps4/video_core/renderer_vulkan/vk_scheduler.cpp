@@ -394,19 +394,34 @@ void Scheduler::KickRecording(bool force) {
     // Callers kick where nobody holds the raw command buffer: deferral resumes.
     direct_mode = false;
     // Batches of tens of KiB keep the queue handoff cheap relative to the work it carries.
-    if (!force && full_chunks.empty() && record_chunk->Size() < 32 * 1024) {
+    // Hand off the first commands of a burst sooner. Keep normal batching
+    // while the recorder already has queued chunks.
+    static const bool prompt = [] {
+        const auto* env = std::getenv("BB_ELDEN_PROMPT_RECORD");
+        return !env || *env != '0';
+    }();
+    if (!force && full_chunks.empty() && record_chunk->Size() < 32 * 1024 &&
+        (record_chunk->Size() < 12 * 1024 || !prompt || !BbSettings::Get().elden_ring ||
+         queued_chunks.load(std::memory_order_relaxed) != 0)) {
         return;
     }
     if (full_chunks.empty() && record_chunk->Empty()) {
         return;
     }
-    // g2-arm64 (from uncharted_Linux 53fba30): the replacement is taken before the current chunk
-    // is handed over, so record_chunk is never null (see RetireChunk). AcquireChunk() takes
-    // recorder_mutex itself.
-    std::unique_ptr<RecordChunk> next = record_chunk->Empty() ? nullptr : AcquireChunk();
+    // Recycle and publish under one lock. Keep the front chunk valid
+    // throughout, including on allocation failure.
     bool wake;
     {
         std::scoped_lock lk{recorder_mutex};
+        std::unique_ptr<RecordChunk> next;
+        if (!record_chunk->Empty()) {
+            if (free_chunks.empty()) {
+                next = std::make_unique<RecordChunk>();
+            } else {
+                next = std::move(free_chunks.back());
+                free_chunks.pop_back();
+            }
+        }
         for (auto& chunk : full_chunks) {
             recorder_queue.push_back(std::move(chunk));
         }
