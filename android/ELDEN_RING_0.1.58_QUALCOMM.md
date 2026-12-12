@@ -17,6 +17,8 @@ Todas as janelas de gameplay do Qualcomm registraram compilações. Usei as trê
 | Tempo mediano de quadro | 17,00 ms | 27,41 ms | +10,41 ms |
 | FPS | 57,4 | 35,8 | −22,6 |
 
+A janela com menor custo total de compilação do Qualcomm teve quatro compilações que somaram 3,4 ms na janela inteira, cerca de 0,02 ms por quadro. Nesse par, o tempo mediano de quadro foi de 16,67 ms no Turnip para 27,47 ms no Qualcomm. A GPU ativa foi de 15,65 para 26,85 ms, e o G-buffer de 8,24 para 17,54 ms. Os dois executaram proporções semelhantes de VRS no G-buffer, 49,9% e 50,1%. Outra janela do conjunto de três teve uma compilação excepcionalmente cara, por isso esse par de 3,4 ms é a verificação direta com a menor interferência do cache frio.
+
 ## Alteração da 0.1.58
 
 Os três PS `9c0e8998`, `b572822e` e `455f6cb8` usam `Sample` e descartam pixels. Seus segmentos somam 11,39 ms de GPU no Qualcomm nos três pares mais pesados. A nova variante conserva as operações e a cobertura e usa a interpolação central quando o pipeline do G-buffer tem uma única amostra na posição padrão e rasteriza a 1×1. O emulador verifica o SPIR-V real, inclusive no cache. Built-ins de amostra, operações dependentes de subgroup e interpolação explícita por amostra preservam o módulo original. O PS `8fb80459`, cujo log indica dependência de subgroup, continua no caminho original.
