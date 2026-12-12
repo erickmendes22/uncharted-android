@@ -4,6 +4,7 @@
 #include "video_core/amdgpu/resource.h"
 #include "video_core/renderer_vulkan/elden_copy.h"
 #include "video_core/renderer_vulkan/elden_effects.h"
+#include "video_core/renderer_vulkan/elden_perf.h"
 #include "video_core/texture_cache/cmask.h"
 #include "video_core/texture_cache/image_flags.h"
 #include "video_core/texture_cache/tile.h"
@@ -30,6 +31,39 @@ static ImageInfo Bc7Volume(u32 width, u32 height, u32 depth) {
 }
 
 int main() {
+    static_assert(EldenPerf::FeedEmptyQueue(0, false));
+    static_assert(!EldenPerf::FeedEmptyQueue(1, false));
+    static_assert(EldenPerf::FeedEmptyQueue(1, true));
+    static_assert(!EldenPerf::FeedEmptyQueue(2, true));
+    static_assert(!EldenPerf::CanStreamMesh(0, 16384, true));
+    static_assert(!EldenPerf::CanStreamMesh(0, 16385, false));
+    static_assert(EldenPerf::CanStreamMesh(0, 262144, true));
+    static_assert(!EldenPerf::CanStreamMesh(0, 262145, true));
+    static_assert(!EldenPerf::CanStreamMesh(~0ull, 32768, true));
+    static_assert(EldenPerf::CanStreamMesh(3*1024*1024-32768, 32768, true));
+    static_assert(!EldenPerf::CanStreamMesh(3*1024*1024-32767, 32768, true));
+    {
+        using Vulkan::EldenEffects::FilterMaterial;
+        AmdGpu::Sampler guest{};
+        guest.max_aniso.Assign(AmdGpu::AnisoRatio::Eight);
+        guest.max_lod.Assign(2048);
+        assert(!FilterMaterial(guest));
+        guest.mip_filter.Assign(AmdGpu::MipFilter::Linear);
+        auto copy = guest;
+        assert(FilterMaterial(copy));
+        assert(copy.mip_filter.Value() == AmdGpu::MipFilter::Point);
+        assert(copy.max_aniso.Value() == AmdGpu::AnisoRatio::Two);
+        assert(guest.mip_filter.Value() == AmdGpu::MipFilter::Linear);
+        assert(guest.max_aniso.Value() == AmdGpu::AnisoRatio::Eight);
+        guest.force_unnormalized.Assign(1);
+        assert(!FilterMaterial(guest));
+        guest.force_unnormalized.Assign(0);
+        guest.filter_mode.Assign(AmdGpu::FilterMode::Min);
+        assert(!FilterMaterial(guest));
+        guest.filter_mode.Assign(AmdGpu::FilterMode::Blend);
+        guest.max_lod.Assign(0);
+        assert(!FilterMaterial(guest));
+    }
     static_assert(CanCheckMaybeCpuDirty(ImageFlagBits::MaybeCpuDirty));
     static_assert(!CanCheckMaybeCpuDirty(static_cast<ImageFlagBits>(
         u32(ImageFlagBits::MaybeCpuDirty) | u32(ImageFlagBits::GpuDirty))));

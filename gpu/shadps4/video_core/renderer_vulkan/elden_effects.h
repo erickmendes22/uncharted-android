@@ -34,6 +34,21 @@ constexpr DrawAction Action(u64 vertex, u64 pixel) {
     return DrawAction::None;
 }
 
+// Select one mip while preserving within-level filtering. This operates on
+// a local sampler copy before hashing, never on a prepared guest descriptor.
+template<class Sampler>
+bool FilterMaterial(Sampler& sampler) {
+    using Mip = decltype(sampler.mip_filter.Value());
+    using Mode = decltype(sampler.filter_mode.Value());
+    using Aniso = decltype(sampler.max_aniso.Value());
+    if (sampler.force_unnormalized.Value() || sampler.filter_mode.Value() != Mode::Blend ||
+        sampler.mip_filter.Value() != Mip::Linear ||
+        sampler.MaxLod() - sampler.MinLod() < 1.0f) return false;
+    sampler.mip_filter.Assign(Mip::Point);
+    if (sampler.max_aniso.Value() > Aniso::Two) sampler.max_aniso.Assign(Aniso::Two);
+    return true;
+}
+
 // Slots 4 and 5 of b86a58ce are current scene color and previous accumulation, respectively.
 constexpr u32 CurrentHdrSlot = 4;
 constexpr u32 HistoryHdrSlot = 5;
