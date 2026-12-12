@@ -365,6 +365,23 @@ void FpsCounter() {
             if(std::fscanf(f,"%lld %lld",&busy,&total)==2 && total>0){
                 sample.gpu=std::clamp(int(100.0*double(busy)/total),0,100);
                 sample.gpu_busy=busy;sample.gpu_total=total;
+                // Record the same successful reads shown on screen, never
+                // convert Vulkan timestamp gaps into a KGSL busy percentage.
+                if (settings.elden_ring && settings.hud_mode > 0) {
+                    static int count=0, sum=0, low=100, high=0;
+                    static double first=0;
+                    if (!count || now - sample.at > 2.0) {
+                        count=0; sum=0; low=100; high=0; first=now;
+                    }
+                    sum+=sample.gpu;
+                    low=std::min(low,sample.gpu);
+                    high=std::max(high,sample.gpu);
+                    if (++count==5) {
+                        std::printf("Elden HUD GPU: 5 KGSL samples over %.2f s, mean %.1f%% min %d%% max %d%%\n",
+                                    now-first,sum/5.0,low,high);
+                        count=0;
+                    }
+                }
             }
             std::fclose(f);
         }

@@ -1589,7 +1589,7 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         self.constant_ring->Stamp(packet.ring_end);
     }
     // Only between complete packets, after stamping ring allocations. Never drain
-    // stage B from itself or close a rendering scope just to get work queued.
+    // stage B from itself. Only a fully stored scope may be split on starvation.
     static const bool feed = [] {
         const auto* env = std::getenv("BB_ELDEN_EARLY_SUBMIT");
         const auto* forced = std::getenv("BB_MIDFRAME_FLUSH");
@@ -1603,9 +1603,18 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
             const char* env = std::getenv("BB_ELDEN_QUEUE_WINDOW");
             return env && *env == '0';
         }();
+        static const bool feed_stored = [] {
+            const auto* env = std::getenv("BB_ELDEN_FEED_STORED");
+            return !env || *env != '0';
+        }();
+        const bool open = self.scheduler.IsRendering();
         if (EldenPerf::ProbeQueue(self.elden_geometry, self.elden_next_probe, old_window) &&
-            !self.scheduler.IsRendering() &&
             !FrameCapture::Active()) {
+            if (open && (!feed_stored || old_window ||
+                !EldenDraw::CanFeed(self.elden_geometry, 0, self.scheduler.StoredGeometry(),
+                    packet.kind == PacketKind::Draw &&
+                    static_cast<const GraphicsPipeline*>(packet.pipeline)->IsEldenGbuffer(),
+                    self.attachment_feedback_loop))) return;
             self.elden_next_probe = self.elden_geometry + (old_window ? 128 : 64);
             // One outstanding submission can still keep the device busy.
             // A second submission here also forces any pending host copies.
@@ -1618,11 +1627,31 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
                 return !env || *env != '0';
             }();
             const auto pending = self.PendingSubmissions();
+            // One split at most, only after a complete stored draw on an empty queue.
+            if (open && pending != 0) return;
             if (!(paced && !legacy && !old_window
                     ? EldenPerf::FeedGeometry(self.elden_geometry, pending)
                     : EldenPerf::FeedEmptyQueue(pending, legacy))) return;
             self.elden_submitted = true;
             self.scheduler.Flush();
+            if (open) {
+                // Resuming dynamic rendering loads the attachments stored by
+                // the preceding submission, even if their layouts are unchanged.
+                self.scheduler.Record([](vk::CommandBuffer cmd) {
+                    const vk::MemoryBarrier2 stored{
+                        .srcStageMask = vk::PipelineStageFlagBits2::eAllGraphics,
+                        .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite |
+                                         vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+                        .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                        .dstAccessMask = vk::AccessFlagBits2::eMemoryRead |
+                                         vk::AccessFlagBits2::eMemoryWrite,
+                    };
+                    const vk::DependencyInfo dep{
+                        .memoryBarrierCount = 1, .pMemoryBarriers = &stored,
+                    };
+                    cmd.pipelineBarrier2(dep);
+                });
+            }
             BbStats::midframe_flushes.fetch_add(1, std::memory_order_relaxed);
         }
     }
@@ -3836,9 +3865,16 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
         if (force_this_draw) {
             buffer_cache.ForceUpload(range.base_address, size);
         }
+        static const bool mesh = [] {
+            const auto* env = std::getenv("BB_ELDEN_COLOR_MESH");
+            return !env || *env != '0';
+        }();
+        // Keep the same shared mesh budget, dirty, alias and GPU ownership checks.
+        const bool color = mesh && BbSettings::Get().elden_ring &&
+            (pipeline->GetGraphicsKey().mrt_mask & 0xff) && !FrameCapture::Active();
         std::tie(range.buffer, range.offset) =
             buffer_cache.ObtainBuffer(range.base_address, size, false, false, false,
-                !force_this_draw && size == range.GetSize() && pipeline->IsEldenGbuffer());
+                !force_this_draw && size == range.GetSize() && (pipeline->IsEldenGbuffer() || color));
         needs_barrier |= runtime.IsBufferAccessed(range.buffer, range.offset, size);
     }
 
@@ -4625,8 +4661,41 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             std::fflush(stdout);
         }
     }
+    // A late preparation worker should cost a local T# decode, not a full
+    // image lookup per binding. Source descriptors from THIS packet only.
+    // Samplers still use the original path. No stack pointers escape the call.
+    const PreparedStage* sampler_source = prepared;
+    static const bool local_sets = [] {
+        const auto* env = std::getenv("BB_ELDEN_LOCAL_SETS");
+        return !env || *env != '0';
+    }();
+    PreparedStage local{};
+    boost::container::static_vector<AmdGpu::Image, TextureSet::MaxImages> local_images;
+    std::array<u64, TextureSet::MaxImages> local_hashes;
+    if (!prepared && local_sets && !on_helper && BbSettings::Get().elden_ring &&
+        stage.sw_stage == Shader::SwStage::Fragment && !stage.images.empty() &&
+        stage.images.size() <= TextureSet::MaxImages && !FrameCapture::Active() &&
+        !upscaler->Enabled() && !scene_targets->Reduced() &&
+        !BbToggle::Disabled(BbToggle::PreparedResources) &&
+        !BbToggle::Disabled(BbToggle::TextureSetMemo) &&
+        std::ranges::none_of(stage.images, [](const auto& image) {
+            return image.is_written || image.is_depth || image.table_count ||
+                image.mip_fallback_mode != Shader::MipStorageFallbackMode::None;
+        })) {
+        for (const auto& image : stage.images) {
+            const auto i = local_images.size();
+            local_images.push_back(image.GetSharp(stage));
+            local_hashes[i] = ImageDescHash(local_images.back(), image);
+        }
+        local.image_sharps = local_images.data();
+        local.image_hashes = local_hashes.data();
+        local.num_images = static_cast<u32>(local_images.size());
+        prepared = &local;
+    }
     TextureSet* set_slot = nullptr;
-    const bool set_hit=!on_helper && BindTexturesFromSet(stage,prepared,first_image_idx,barrier,set_slot);
+    SetProbe probe;
+    const bool set_hit = !on_helper &&
+        BindTexturesFromSet(stage, prepared, first_image_idx, barrier, set_slot, probe);
     set_timing.outcome=set_hit?1:set_slot?0:-1;
     if (set_hit) {
         // Descriptor writes: one per image (no mip arrays in a memoized set).
@@ -4639,7 +4708,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             set_write.descriptorType = vk::DescriptorType::eSampledImage;
             set_write.pImageInfo = &image_infos[first_image_idx + i];
         }
-        BindSamplers(stage, prepared, binding, write_index);
+        BindSamplers(stage, sampler_source, binding, write_index);
         return;
     }
     image_bindings.clear();
@@ -5019,6 +5088,10 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     }
     if (set_ok && image_bindings.size() == stage.images.size()) {
         // Remember the set: the same T#s resolve the same way while no image is (un)registered.
+        set_slot->key = probe.key;
+        set_slot->stage = &stage;
+        std::copy_n(prepared->image_hashes, stage.images.size(), set_slot->hashes.begin());
+        if (probe.bucket) probe.bucket->Commit(probe.way, probe.key);
         set_slot->generation = texture_cache.RegistryGeneration();
         set_slot->scene_generation = scene_targets->Generation();
         set_slot->count = static_cast<u32>(stage.images.size());
@@ -5030,7 +5103,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             std::memcpy(set_slot->exact_sharps->data(), prepared->image_sharps,
                         set_slot->count * sizeof(AmdGpu::Image));
         }
-    } else if (set_slot) {
+    } else if (set_slot && (!probe.bucket || set_slot->key == probe.key)) {
         set_slot->key = 0;
     }
 
@@ -5053,7 +5126,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         binding.unified += array_size;
     }
 
-    BindSamplers(stage, prepared, binding, write_index);
+    BindSamplers(stage, sampler_source, binding, write_index);
 }
 
 void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* prepared,
@@ -5128,7 +5201,7 @@ Rasterizer::BeginSignature Rasterizer::MakeBeginSignature(const GraphicsPipeline
 }
 
 bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedStage* prepared,
-                                     u32 first_image_idx, bool& barrier, TextureSet*& slot) {
+                                     u32 first_image_idx, bool& barrier, TextureSet*& slot, SetProbe& probe) {
     const u32 count = static_cast<u32>(stage.images.size());
     const bool elden = BbSettings::Get().elden_ring;
     static const bool elden_exact_sets = [] {
@@ -5155,7 +5228,19 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
         const char* env = std::getenv("BB_ELDEN_SET_INDEX");
         return !env || *env != '0';
     }();
-    auto& set = texture_sets[EldenPerf::SetIndex(key, elden && expanded) % texture_sets.size()];
+    static const bool associative = [] {
+        const char* env = std::getenv("BB_ELDEN_SET_WAYS");
+        return !env || *env != '0';
+    }();
+    auto index = EldenPerf::SetIndex(key, elden && expanded) % texture_sets.size();
+    probe.key = key;
+    if (elden && associative && expanded) {
+        auto& bucket = set_directory[index / 4];
+        probe.bucket = &bucket;
+        probe.way = bucket.Probe(key);
+        index = (index / 4) * 4 + probe.way;
+    }
+    auto& set = texture_sets[index];
     slot = &set;
     u64 generation = texture_cache.RegistryGeneration();
     const bool key_match = set.key == key && set.stage == &stage && set.count == count &&
@@ -5186,11 +5271,8 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
                 set.generation != generation)
                 BbStats::elden_texture_set_generation_misses.fetch_add(1, std::memory_order_relaxed);
         }
-        set.key = key;
-        set.stage = &stage;
-        set.count = 0;
-        set.generation = ~0ull;
-        std::copy_n(prepared->image_hashes, count, set.hashes.begin());
+        // Delay replacement until the full binding path proves cacheability.
+        if (set.key == key) set.generation = ~0ull;
         return false;
     }
     // Every image still has the backing its view belongs to and needs no refresh.
@@ -5536,7 +5618,14 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         // A read-only depth test may still use the attachment layout of the open
         // render instance. Keep its existing STORE operation and the tile data.
         // BindTextures has already identified any use of this image as a descriptor.
-        if (continue_depth && pipeline->IsEldenGbuffer() && !reduced && !upscaler->Enabled() &&
+        static const bool other_depth = [] {
+            const auto* env = std::getenv("BB_ELDEN_KEEP_COLOR_SCOPE");
+            return !env || *env != '0';
+        }();
+        const bool exact_color = other_depth && BbSettings::Get().elden_ring &&
+            state.num_color_attachments && !FrameCapture::Active();
+        if (continue_depth && (pipeline->IsEldenGbuffer() || exact_color) &&
+            !reduced && !upscaler->Enabled() &&
             !attachment_feedback_loop && !image.binding.is_bound && !image.binding.force_general &&
             !needs_barrier && !needs_image_barrier && !runtime.HasImageBarriers() &&
             !is_depth_clear && !is_stencil_clear && attachment.has_depth &&

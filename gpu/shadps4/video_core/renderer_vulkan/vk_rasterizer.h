@@ -8,6 +8,7 @@
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/ring_binding_lookup.h"
+#include "video_core/renderer_vulkan/elden_draw_policy.h"
 #include "video_core/renderer_vulkan/vk_bind_helper.h"
 #include "video_core/renderer_vulkan/vk_camera_motion.h"
 #include "video_core/renderer_vulkan/vk_constant_ring.h"
@@ -315,11 +316,17 @@ private:
         std::unique_ptr<std::array<AmdGpu::Image, MaxImages>> exact_sharps;
     };
     std::array<TextureSet, 32768> texture_sets{};
+    std::array<EldenDraw::Bucket,8192> set_directory{};
+    struct SetProbe {
+        EldenDraw::Bucket* bucket{};
+        u64 key{};
+        unsigned way{};
+    };
     u64 texture_set_hits = 0, texture_set_misses = 0;
     std::array<u64, 4> texture_set_why{}; ///< misses: other key, generation, image check, new
     /// Returns true when the stage's images were bound from the memo.
     bool BindTexturesFromSet(const Shader::Info& stage, const PreparedStage* prepared,
-                             u32 first_image_idx, bool& barrier, TextureSet*& slot);
+                             u32 first_image_idx, bool& barrier, TextureSet*& slot, SetProbe& probe);
     /// The prepared sharps of `stage` in the current prepared draw, if they fit it.
     const PreparedStage* FindPreparedStage(const Shader::Info& stage) const;
     /// Whether the helper may bind textures for this pipeline at all (fixed descriptor layout,

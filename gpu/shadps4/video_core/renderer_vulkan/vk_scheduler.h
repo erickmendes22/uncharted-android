@@ -976,6 +976,18 @@ public:
         return is_rendering;
     }
 
+    bool StoredGeometry() const {
+        if (!is_rendering || render_state.num_color_attachments < 3 ||
+            render_state.shadow_area.Restricted() ||
+            render_state.depth_store_op != vk::AttachmentStoreOp::eStore ||
+            render_state.stencil_store_op != vk::AttachmentStoreOp::eStore ||
+            render_state.depth_stencil_attachment.depth_clear ||
+            render_state.depth_stencil_attachment.stencil_clear) return false;
+        for (unsigned i=0; i<render_state.num_color_attachments; ++i)
+            if (render_state.color_attachments[i].is_clear) return false;
+        return true;
+    }
+
     /// Whether a render pass with exactly this state is open.
     [[nodiscard]] bool IsRenderingWith(const RenderState& state) const {
         return is_rendering && render_state == state;

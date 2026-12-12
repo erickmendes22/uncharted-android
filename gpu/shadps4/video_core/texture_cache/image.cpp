@@ -288,7 +288,7 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
     const u32 combined = ImageBarrierState::Transition(
         backing->state, backing->subresource_states, barriers, GetImage(), aspect_mask,
         info.resources, dst_layout, dst_mask, dst_stage, subres_range,
-        BbSettings::Get().spider_man);
+        BbSettings::Get().spider_man || BbSettings::Get().elden_ring);
     if (combined != 0) {
         BbStats::image_barriers_merged.fetch_add(combined, std::memory_order_relaxed);
     }

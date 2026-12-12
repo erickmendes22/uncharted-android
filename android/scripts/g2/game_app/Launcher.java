@@ -1502,6 +1502,7 @@ public class Launcher extends Activity {
             e.append("BB_ELDEN_GRAPHICS_BIND_AB=").append(prefs.getBoolean("elden_graphics_bind_ab", true) ? 1 : 0).append('\n');
             e.append("BB_ELDEN_DEPTH_TEST_DRAW_AB=").append(prefs.getBoolean("elden_depth_test_draw_ab", false) ? 1 : 0).append('\n');
             e.append("BB_ELDEN_DRAW_WORK_PROFILE=1\n");
+            e.append("BB_ELDEN_DRAW_CLUSTER=1\n");
         }
         e.append("BB_SHOW_FPS=").append(showFps.isChecked()?1:0).append('\n');
         e.append(extraEnv.getText().toString().trim()).append('\n');

@@ -19,6 +19,7 @@ extern "C" void bbgpu_adpf_thread_named(const char* name);
 
 
 #include "common/error.h"
+#include "common/draw_cluster.h"
 #include "common/logging/log.h"
 #include "common/thread.h"
 #include "ntapi.h"
@@ -300,6 +301,36 @@ void SetCurrentThreadName(const char* name) {
     bbgpu_adpf_thread_named(truncated.c_str());
 #endif
     ApplyRenderAffinity(truncated);
+#ifdef __ANDROID__
+    const char* prefer = std::getenv("BB_ELDEN_DRAW_CLUSTER");
+    if (truncated == "bb:DrawRec" && prefer && *prefer == '1') {
+        cpu_set_t allowed;
+        CPU_ZERO(&allowed);
+        if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+            std::array<unsigned,64> khz{};
+            for (unsigned i=0; i<khz.size() && i<CPU_SETSIZE; ++i) {
+                if (!CPU_ISSET(i, &allowed)) continue;
+                char path[128];
+                std::snprintf(path, sizeof(path),
+                    "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq", i);
+                FILE* file = std::fopen(path, "r");
+                if (!file) continue;
+                if (std::fscanf(file, "%u", &khz[i]) != 1) khz[i] = 0;
+                std::fclose(file);
+            }
+            const auto mask = DrawCluster(khz);
+            if (mask) {
+                cpu_set_t fastest;
+                CPU_ZERO(&fastest);
+                for (unsigned i=0; i<khz.size() && i<CPU_SETSIZE; ++i)
+                    if (mask & (std::uint64_t{1} << i)) CPU_SET(i, &fastest);
+                if (sched_setaffinity(0, sizeof(fastest), &fastest) == 0)
+                    std::printf("Elden DrawRec cluster mask 0x%llx\n",
+                                static_cast<unsigned long long>(mask));
+            }
+        }
+    }
+#endif
     ApplyHostNice(name);
 #else
     pthread_setname_np(pthread_self(), name);
