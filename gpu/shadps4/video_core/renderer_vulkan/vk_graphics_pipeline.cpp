@@ -11,6 +11,7 @@
 #include "common/assert.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_discard_frag.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
+#include "shader_recompiler/elden_center_sample.h"
 #include "shader_recompiler/elden_graphics_recovery.h"
 #include "shader_recompiler/elden_startup_capture.h"
 #ifdef BB_ELDEN_SPIRV_TOOLS
@@ -492,10 +493,45 @@ GraphicsPipeline::GraphicsPipeline(
         .layout = *pipeline_layout,
     };
 
-    auto [pipeline_result, pipe] =
-        device.createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
     const bool qualcomm = BbSettings::Get().elden_ring &&
         instance.GetDriverID()==vk::DriverId::eQualcommProprietary;
+    static const bool center_sample = [] {
+        const char* env = std::getenv("BB_ELDEN_CENTER_SAMPLE");
+        return !env || env[0] != '0';
+    }();
+    auto centered_multisampling = sdata.multisampling;
+    const auto create_pipeline = [&] {
+        // Keep the serialized state original so a warm cache can use either A/B path.
+        if (center_sample && qualcomm && elden_gbuffer && fragment && !use_vrs &&
+            sdata.multisampling.sampleShadingEnable && key.num_samples == 1 &&
+            instance.GetLimits().standardSampleLocations &&
+            !sdata.multisampling.alphaToCoverageEnable && !color_blending.logicOpEnable) {
+            const auto centered = Shader::EldenGraphics::CenterSampleInterpolation(
+                recovery_words[u32(Shader::SwStage::Fragment)]);
+            if (!centered.empty()) {
+                const vk::ShaderModuleCreateInfo ci{
+                    .codeSize = centered.size() * sizeof(u32), .pCode = centered.data()};
+                auto [module_result, module] = device.createShaderModuleUnique(ci);
+                if (module_result == vk::Result::eSuccess) {
+                    auto ps = std::ranges::find(shader_stages, vk::ShaderStageFlagBits::eFragment,
+                                                &vk::PipelineShaderStageCreateInfo::stage);
+                    ASSERT(ps != shader_stages.end());
+                    const auto original = std::exchange(ps->module, *module);
+                    centered_multisampling.sampleShadingEnable = false;
+                    pipeline_info.pMultisampleState = &centered_multisampling;
+                    auto candidate = device.createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
+                    ps->module = original;
+                    if (candidate.result == vk::Result::eSuccess ||
+                        candidate.result == vk::Result::eErrorDeviceLost) {
+                        return candidate;
+                    }
+                    pipeline_info.pMultisampleState = &sdata.multisampling;
+                }
+            }
+        }
+        return device.createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
+    };
+    auto [pipeline_result, pipe] = create_pipeline();
     if (pipeline_result==vk::Result::eErrorUnknown && qualcomm) {
         const auto pipeline_hash=static_cast<unsigned long long>(std::hash<GraphicsPipelineKey>{}(key));
         const auto stage_index=[](vk::ShaderStageFlagBits bit) -> size_t {
@@ -693,7 +729,7 @@ GraphicsPipeline::GraphicsPipeline(
                     int(std::ranges::any_of(std::span{attachments}.first(key.num_color_attachments),
                         &vk::PipelineColorBlendAttachmentState::blendEnable)),
                     u32(sdata.multisampling.rasterizationSamples),
-                    int(sdata.multisampling.sampleShadingEnable),
+                    int(pipeline_info.pMultisampleState->sampleShadingEnable),
                     int(sdata.multisampling.alphaToCoverageEnable), int(color_blending.logicOpEnable),
                     int(std::ranges::count_if(fragment->buffers, &Shader::BufferResource::is_written)),
                     int(std::ranges::count_if(fragment->buffers, [](const auto& buffer) {

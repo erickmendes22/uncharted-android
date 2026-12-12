@@ -18,6 +18,8 @@
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_pipeline_preload.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
+#include "shader_recompiler/elden_center_sample.h"
+#include "shader_recompiler/elden_spirv_diagnostics.h"
 #include "shader_recompiler/elden_startup_optimizer.h"
 
 void assert_fail_impl() { std::abort(); }
@@ -113,8 +115,14 @@ public:
         VkPhysicalDeviceFeatures features{};
         vkGetPhysicalDeviceFeatures(physical, &features);
         Check(features.tessellationShader, "tessellation support");
-        const VkPhysicalDeviceFeatures enabled{.tessellationShader = VK_TRUE};
+        Check(features.sampleRateShading, "sample shading support");
+        const VkPhysicalDeviceFeatures enabled{
+            .tessellationShader = VK_TRUE, .sampleRateShading = VK_TRUE};
         dci.pEnabledFeatures = &enabled;
+        const VkPhysicalDeviceVulkan13Features enabled13{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+            .shaderDemoteToHelperInvocation = VK_TRUE};
+        dci.pNext = &enabled13;
         VkCheck(vkCreateDevice(physical, &dci, nullptr, &device), "vkCreateDevice");
         vkGetDeviceQueue(device, family, 0, &queue);
         const VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -235,7 +243,8 @@ public:
         vkDestroyDevice(device, nullptr); vkDestroyInstance(instance, nullptr);
     }
 
-    float Draw(const Vulkan::PipelineSelection& selection, bool disable_optimization=false) {
+    float Draw(const Vulkan::PipelineSelection& selection, bool disable_optimization=false,
+               bool sample_shading=false) {
         std::array<VkPipelineShaderStageCreateInfo, 4> stages{};
         uint32_t count = 0;
         const auto add = [&](VkShaderStageFlagBits stage, VkShaderModule module) {
@@ -261,6 +270,8 @@ public:
         raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE; raster.lineWidth = 1;
         VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
         ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        ms.sampleShadingEnable = sample_shading;
+        ms.minSampleShading = sample_shading ? 1.f : 0.f;
         VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
         depth.depthTestEnable = depth.depthWriteEnable = VK_TRUE; depth.depthCompareOp = VK_COMPARE_OP_ALWAYS;
         const VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
@@ -388,6 +399,56 @@ void TestDepthRectangle(Driver& driver) {
     std::puts("PASS: production position-only rectangle stages ignore stale varyings and preserve all 64 depth pixels");
 }
 
+void TestCenteredSample(Driver& driver, const char* vertex, const char* fragment) {
+    const auto source = ReadSpv(fragment);
+    const auto centered = Shader::EldenGraphics::CenterSampleInterpolation(source);
+    const spvtools::SpirvTools validator(SPV_ENV_VULKAN_1_3);
+    Check(!centered.empty() && validator.Validate(centered), "centered module validates");
+    const auto before = Shader::EldenDiagnostics::InspectFragment(source);
+    const auto after = Shader::EldenDiagnostics::InspectFragment(centered);
+    Check(before.sample_decorations == 2 && before.sample_rate && before.demotes == 2,
+          "baseline uses two sample inputs and keeps two coverage tests");
+    Check(after.sample_decorations == 0 && !after.sample_rate && after.demotes == before.demotes,
+          "drop per-sample linkage while preserving both coverage tests");
+    Check(Shader::EldenGraphics::CenterSampleInterpolation(ReadSpv(vertex)).empty(),
+          "never rewrite a non-fragment module");
+    auto sample_id = source;
+    sample_id.insert(sample_id.end(), {4u << 16 | 71u, 1u, 11u, 18u});
+    Check(Shader::EldenGraphics::CenterSampleInterpolation(sample_id).empty(),
+          "refuse any explicit SampleId use");
+    auto subgroup = source;
+    subgroup.insert(subgroup.begin() + 5, {2u << 16 | 17u, 68u});
+    Check(Shader::EldenGraphics::CenterSampleInterpolation(subgroup).empty(),
+          "refuse subgroup-sensitive sample shaders");
+
+    const auto make = [&](const std::vector<uint32_t>& words) {
+        const VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            nullptr, 0, words.size() * sizeof(uint32_t), words.data()};
+        VkShaderModule module{};
+        VkCheck(vkCreateShaderModule(driver.device, &ci, nullptr, &module), "coverage test module");
+        return module;
+    };
+    const auto vs = make(ReadSpv(vertex));
+    const auto fs = make(source);
+    const auto centered_fs = make(centered);
+    Vulkan::PipelineSelection selection{};
+    selection.modules[VertexIndex] = vs;
+    selection.modules[FragmentIndex] = fs;
+    driver.Draw(selection, false, true);
+    std::array<float, Driver::Width * Driver::Height> expected{};
+    std::memcpy(expected.data(), driver.readback_map, sizeof(expected));
+    Check(std::ranges::count(expected, 1.f) > 0 && std::ranges::count(expected, .75f) > 0,
+          "coverage test includes both drawn pixels and cleared pixels");
+    selection.modules[FragmentIndex] = centered_fs;
+    driver.Draw(selection);
+    Check(std::memcmp(expected.data(), driver.readback_map, sizeof(expected)) == 0,
+          "coverage and depth match for all pixels");
+    vkDestroyShaderModule(driver.device, centered_fs, nullptr);
+    vkDestroyShaderModule(driver.device, fs, nullptr);
+    vkDestroyShaderModule(driver.device, vs, nullptr);
+    std::puts("PASS: single-sample center interpolation preserves both demotes and exact depth coverage");
+}
+
 [[gnu::noinline]] void PopulateFetchShader(Vulkan::PipelineSelection& selection) {
     selection.fetch_shader.emplace().attributes.emplace_back();
 }
@@ -465,12 +526,13 @@ float Sequence(Driver& driver) {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 5) {
-        std::fprintf(stderr, "usage: %s depth.vert.spv stale.frag.spv compute.comp.spv integer.frag.spv\n", argv[0]);
+    if (argc != 7) {
+        std::fprintf(stderr, "usage: %s depth.vert.spv stale.frag.spv compute.comp.spv integer.frag.spv center.vert.spv center.frag.spv\n", argv[0]);
         return 2;
     }
     Driver driver(argv[1], argv[2], argv[3]);
     TestDepthRectangle(driver);
+    TestCenteredSample(driver, argv[5], argv[6]);
     const float legacy = Sequence<false>(driver);
     const float fixed = Sequence<true>(driver);
     Check(std::fabs(legacy - .25f) < .00001f, "legacy stale FS must reproduce the incorrect depth");
