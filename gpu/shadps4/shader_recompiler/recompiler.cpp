@@ -6,6 +6,7 @@
 #include <string>
 #include <magic_enum/magic_enum.hpp>
 #include "common/logging/classes.h"
+#include "shader_recompiler/elden_fragment_rate.h"
 #include "shader_recompiler/frontend/control_flow_graph.h"
 #include "shader_recompiler/frontend/decode.h"
 #include "shader_recompiler/frontend/structured_control_flow.h"
@@ -178,6 +179,25 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     Shader::Optimization::SsaRewritePass(program);
     Shader::Optimization::SharedMemoryBarrierPass(program, runtime_info, profile);
     Shader::Optimization::DeadCodeEliminationPass(program);
+    if (info.sw_stage == SwStage::Fragment && runtime_info.hw.fs.allow_coarse_fragment_rate &&
+        EldenExpandedRate()) {
+        // A broadcast of a literal or push constant cannot vary across invocations.
+        // Eliminate these before wave lowering and the final DCE / feature collection.
+        for (auto* block : program.post_order_blocks) {
+            for (auto& inst : block->Instructions()) {
+                const auto op = inst.GetOpcode();
+                if (op != IR::Opcode::ReadFirstLane && op != IR::Opcode::ShuffleXor &&
+                    op != IR::Opcode::QuadBroadcast && op != IR::Opcode::Shuffle &&
+                    op != IR::Opcode::ReadLane) continue;
+                const auto value = inst.Arg(0);
+                if (value.IsImmediate() || value.Inst()->GetOpcode() == IR::Opcode::GetUserData ||
+                    (op == IR::Opcode::ShuffleXor && inst.Arg(1).IsImmediate() &&
+                     inst.Arg(1).U32() == 0)) {
+                    inst.ReplaceUsesWithAndRemove(value);
+                }
+            }
+        }
+    }
     Shader::Optimization::LowerWave64BallotPass(program, runtime_info, profile);
     Shader::Optimization::ConstantPropagationPass(program.post_order_blocks);
     Shader::Optimization::DeadCodeEliminationPass(program);

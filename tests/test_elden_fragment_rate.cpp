@@ -106,6 +106,25 @@ int main() {
     }
     shader.pgm_hash = 0x8fb80459;
     assert(EldenCoarseBlockers(shader, runtime, true) == 4);
+    shader.mrt_mask = 31;
+    shader.uses_group_shuffle = true;
+    assert(EldenCoarseBlockers(shader, runtime, true) == 8);
+    shader.uses_group_shuffle = false;
+    assert(EldenCoarseBlockers(shader, runtime, true) == 0);
+    assert(EldenCoarseBlockers(shader, runtime, false) == 4);
+    shader.mrt_mask = 0;
+    CoarseAttachment lighting[2]{{true,true,false},{true,true,true}};
+    assert(HdrAttachmentsCompatible(0xc2f0f4b9, 3, lighting));
+    assert(!HdrAttachmentsCompatible(0x584281fd, 3, lighting));
+    lighting[0].opaque = true;
+    assert(HdrAttachmentsCompatible(0x584281fd, 3, lighting));
+    assert(!HdrAttachmentsCompatible(0xed1314d1, 1, lighting));
+    assert(!HdrAttachmentsCompatible(0x0709c795, 1, lighting));
+    lighting[1].bound = false;
+    assert(!HdrAttachmentsCompatible(0x0709c795, 3, lighting));
+    lighting[1] = {true,false,true};
+    assert(!HdrAttachmentsCompatible(0xc2f0f4b9, 3, lighting));
+    assert(HdrAttachmentsCompatible(0xd50b3795, 1, lighting));
     shader.pgm_hash = 0;
     shader.has_discard = false;
     shader.uses_dma = true;

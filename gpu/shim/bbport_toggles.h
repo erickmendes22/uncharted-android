@@ -219,6 +219,40 @@ inline void SampleFault(std::uint64_t addr) {
     else
         fault_samples_dropped.fetch_add(1,std::memory_order_relaxed);
 }
+// The total BindResources timer stays exact. Sample only nested breakdowns
+// using a non-periodic sequence to avoid locking onto a vertex/fragment pair.
+inline bool SampleNestedBinds() {
+    static const bool enabled = [] {
+        const auto* env = std::getenv("BB_ELDEN_SAMPLE_BINDS");
+        return !env || *env != '0';
+    }();
+    return enabled;
+}
+struct BindDetailTimer {
+    std::atomic<std::uint64_t>& total;
+    unsigned weight = 0;
+    std::chrono::steady_clock::time_point start{};
+    BindDetailTimer(std::atomic<std::uint64_t>& counter, bool elden) : total{counter} {
+        if (!Enabled()) return;
+        if (elden && SampleNestedBinds()) {
+            static thread_local std::uint32_t rng = 0x9365a1b7;
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            if (rng & 15) return;
+            weight = 16;
+        } else {
+            weight = 1;
+        }
+        start = std::chrono::steady_clock::now();
+    }
+    ~BindDetailTimer() {
+        if (!weight) return;
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        total.fetch_add(weight * ns, std::memory_order_relaxed);
+    }
+};
 struct Timer {
     std::atomic<std::uint64_t>& total;
     std::chrono::steady_clock::time_point start =

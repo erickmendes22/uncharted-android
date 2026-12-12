@@ -647,6 +647,15 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
         colors[2].data_format == DataFormat::Format8_8_8_8 &&
         colors[2].num_format == NumberFormat::Srgb;
 
+    if (Shader::EldenExpandedRate() && instance.IsEldenVrsEnabled() &&
+        instance.GetLimits().standardSampleLocations && !EmulatorSettings.IsPatchShaders() &&
+        key.depth_samples == 1 && regs.aa_config.NumSamples() == 1 &&
+        key.logic_op == AmdGpu::ColorControl::LogicOp::Copy &&
+        colors[0].data_format == DataFormat::Format10_11_11 &&
+        colors[0].num_format == NumberFormat::Float) {
+        sel.allow_coarse_fragment_rate = true;
+    }
+
     // Compile and bind shader stages
     if (!RefreshGraphicsStages(sel)) {
         return false;
@@ -906,7 +915,7 @@ bool PipelineCache::RefreshComputeKey() {
 }
 
 static void ResolveCoarseAttachments(Shader::RuntimeInfo& runtime,
-                                     const PipelineSelection& selection, u32 exports) {
+                                     const PipelineSelection& selection, u32 exports, u64 hash) {
     if (!selection.allow_coarse_fragment_rate) {
         runtime.hw.fs.allow_coarse_fragment_rate = false;
         return;
@@ -920,8 +929,15 @@ static void ResolveCoarseAttachments(Shader::RuntimeInfo& runtime,
         attachments[cb] = {true, buffer.NumSamples() == 1,
                            !regs.blend_control[cb].enable || buffer.info.blend_bypass};
     }
-    runtime.hw.fs.allow_coarse_fragment_rate =
-        Shader::CoarseAttachmentsCompatible(true, exports, attachments);
+    if (regs.color_buffers[0].GetDataFmt() == AmdGpu::DataFormat::Format10_11_11) {
+        runtime.hw.fs.allow_coarse_fragment_rate =
+            Shader::HdrAttachmentsCompatible(hash, exports, attachments) &&
+            (exports == 1 || (regs.color_buffers[1].GetDataFmt() == AmdGpu::DataFormat::Format10_11_11 &&
+                              regs.color_buffers[1].GetNumberFmt() == AmdGpu::NumberFormat::Float));
+    } else {
+        runtime.hw.fs.allow_coarse_fragment_rate =
+            Shader::CoarseAttachmentsCompatible(true, exports, attachments);
+    }
 }
 
 std::tuple<vk::ShaderModule, bool, bool> PipelineCache::CompileModule(
@@ -933,7 +949,7 @@ std::tuple<vk::ShaderModule, bool, bool> PipelineCache::CompileModule(
     CompileTimer timer;
 
     const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
-    if (info.hw_stage == HwStage::Fragment) ResolveCoarseAttachments(runtime_info, selection, info.mrt_mask);
+    if (info.hw_stage == HwStage::Fragment) ResolveCoarseAttachments(runtime_info, selection, info.mrt_mask, info.pgm_hash);
     auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
     if (BbSettings::Get().elden_ring && info.hw_stage == HwStage::Compute &&
         info.pgm_hash == Shader::EldenStartupCompute) {
@@ -1016,6 +1032,12 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                                                 const Shader::ShaderParams& params,
                                                 Shader::Backend::Bindings& binding) {
     auto runtime_info = BuildRuntimeInfo(sel, hw_stage, sw_stage);
+    if (hw_stage == HwStage::Fragment && sel.allow_coarse_fragment_rate &&
+        sel.regs->color_buffers[0].GetDataFmt() == AmdGpu::DataFormat::Format10_11_11 &&
+        !Shader::EldenHdrShader(params.hash, 1) && !Shader::EldenHdrShader(params.hash, 3)) {
+        runtime_info.hw.fs.constant_sample_index = false;
+        runtime_info.hw.fs.allow_coarse_fragment_rate = false;
+    }
     if (sel.worker) {
         // bbport: draw-preparation worker: look up only, with the worker's own Info copy.
         auto& worker = *sel.worker;
@@ -1027,7 +1049,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         }
         const Program* program = found_program->second.get();
         if (hw_stage == HwStage::Fragment)
-            ResolveCoarseAttachments(runtime_info, sel, program->info_template->mrt_mask);
+            ResolveCoarseAttachments(runtime_info, sel, program->info_template->mrt_mask, params.hash);
         auto [it_info, new_info] = worker.infos.try_emplace(program, *program->info_template);
         auto& info = it_info->second;
         info.pgm_base = params.Base();
@@ -1096,7 +1118,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         program->info_template = std::make_unique<Shader::Info>(program->info);
     }
     auto& info = program->info;
-    if (hw_stage == HwStage::Fragment) ResolveCoarseAttachments(runtime_info, sel, info.mrt_mask);
+    if (hw_stage == HwStage::Fragment) ResolveCoarseAttachments(runtime_info, sel, info.mrt_mask, params.hash);
     info.pgm_base = params.Base(); // Needs to be actualized for inline cbuffer address fixup
     info.user_data = params.user_data;
     info.RefreshFlatBuf();
