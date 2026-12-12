@@ -38,6 +38,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <bit>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -128,6 +129,8 @@ struct Engine {
     uint64_t image_hash = 0;
     uintptr_t base = 0;
     uint64_t size = 0;
+    UnitFn* aligned_targets = nullptr;
+    size_t aligned_count = 0;
     // vaddr -> unit: open addressing, key = vaddr + 1 (0: empty, ~0: removed).
     struct Slot {
         std::atomic<uint32_t> key;
@@ -136,8 +139,6 @@ struct Engine {
     };
     Slot* table = nullptr;
     uint32_t mask = 0, shift = 0;
-    UnitFn* aligned_targets = nullptr;
-    size_t aligned_count = 0;
     // units sorted by host address, for guest_cpu_signal_regs.
     struct Where { uintptr_t fn; uint32_t vaddr; };
     std::vector<Where> by_address;
@@ -252,10 +253,18 @@ void StatsThread() {
 // ---------------------------------------------------------------------------------------------- table ----
 constexpr unsigned UnitAlignment = 16;
 
+inline uint64_t DirectSlot(uint64_t offset) {
+    // Rotating the low nibble into the high bits excludes unaligned
+    // entries with the same unsigned bounds check. Only BuildTable sets
+    // a positive count, after the direct table allocation succeeds.
+    static_assert(UnitAlignment == 16);
+    return std::rotr(offset, 4);
+}
+
 inline UnitFn* AlignedTarget(uint64_t offset) {
-    const uint64_t slot = offset / UnitAlignment;
-    return offset % UnitAlignment == 0 && slot < E.aligned_count
-               ? &E.aligned_targets[slot] : nullptr;
+    const uint64_t slot = DirectSlot(offset);
+    if (slot >= E.aligned_count) return nullptr;
+    return &E.aligned_targets[slot];
 }
 
 inline Engine::Slot* LookupSlot(uint64_t offset) {
@@ -270,8 +279,8 @@ inline Engine::Slot* LookupSlot(uint64_t offset) {
 }
 
 inline UnitFn Lookup(uint64_t offset) {
-    if (const auto* target = AlignedTarget(offset)) {
-        return __atomic_load_n(target, __ATOMIC_ACQUIRE);
+    if (const auto index = DirectSlot(offset); index < E.aligned_count) [[likely]] {
+        return __atomic_load_n(&E.aligned_targets[index], __ATOMIC_ACQUIRE);
     }
     const auto* slot = LookupSlot(offset);
     return slot ? __atomic_load_n(&slot->fn, __ATOMIC_ACQUIRE) : nullptr;

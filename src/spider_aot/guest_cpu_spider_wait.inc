@@ -302,7 +302,7 @@ struct WaitState {
 
 thread_local WaitState render_wait, main_wait;
 
-std::string SampleLocation(uintptr_t pc) {
+std::string SampleLocation(uintptr_t pc, std::unordered_map<uintptr_t, unsigned>& cpu_bins) {
     char label[144];
     if (InRenderWakeText(pc)) {
         std::snprintf(label, sizeof(label), "render-wake:+0x%x", RenderEntry);
@@ -328,6 +328,11 @@ std::string SampleLocation(uintptr_t pc) {
     if (const char* slash = std::strrchr(name, '/')) {
         name = slash + 1;
     }
+    // dladdr may report the preceding export for a hidden helper. Retain
+    // module-relative buckets so the unstripped build can disambiguate it.
+    if (std::strcmp(name, "libbbcpu.so") == 0) {
+        ++cpu_bins[(pc - reinterpret_cast<uintptr_t>(info.dli_fbase)) & ~uintptr_t{63}];
+    }
     if (info.dli_sname && info.dli_saddr && pc - reinterpret_cast<uintptr_t>(info.dli_saddr) < 4096) {
         std::snprintf(label, sizeof(label), "%s:%s", name, info.dli_sname);
     } else {
@@ -346,9 +351,10 @@ void ReportCpuSamples(SpiderCpuSamples::Role role, const char* name) {
         return;
     }
     std::unordered_map<std::string, unsigned> hits;
+    std::unordered_map<uintptr_t, unsigned> cpu_bins;
     std::array<unsigned, CPU_SETSIZE> cores{};
     for (size_t i = 0; i < count; ++i) {
-        ++hits[SampleLocation(samples[i].pc)];
+        ++hits[SampleLocation(samples[i].pc, cpu_bins)];
         if (samples[i].cpu >= 0 && samples[i].cpu < CPU_SETSIZE) {
             ++cores[samples[i].cpu];
         }
@@ -368,6 +374,19 @@ void ReportCpuSamples(SpiderCpuSamples::Role role, const char* name) {
         top += location;
     }
     std::printf("Spider-Man CPU samples %s: %zu samples%s\n", name, count, top.c_str());
+    if (!cpu_bins.empty()) {
+        std::vector<std::pair<unsigned, uintptr_t>> bins;
+        for (const auto& [offset, n] : cpu_bins) bins.emplace_back(n, offset);
+        std::ranges::sort(bins, std::greater{});
+        std::string line;
+        for (size_t i = 0; i < std::min(size_t{12}, bins.size()); ++i) {
+            char entry[64];
+            std::snprintf(entry, sizeof(entry), " +0x%llx=%u",
+                          static_cast<unsigned long long>(bins[i].second), bins[i].first);
+            line += entry;
+        }
+        std::printf("Spider-Man libbbcpu.so %s (64-byte PC buckets):%s\n", name, line.c_str());
+    }
     std::string placement;
     for (size_t cpu = 0; cpu < cores.size(); ++cpu) {
         if (cores[cpu]) {
