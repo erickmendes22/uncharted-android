@@ -16,6 +16,7 @@
 #include "video_core/amdgpu/pm4_stream.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
 #include "video_core/renderer_vulkan/elden_work_reduction.h"
+#include "video_core/renderer_vulkan/elden_cpu_sync.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include <xxhash.h>
 
@@ -197,10 +198,17 @@ std::shared_ptr<DrawPreparation::Submission> DrawPreparation::Build(
     }
     auto submission = std::make_shared<Submission>();
     submission->commands.assign(commands.begin(), commands.end());
-    ForEachPacket(submission->commands, [&](auto, const AmdGpu::PM4Header* header) {
-        submission->num_draws += IsDirectDraw(header);
-    });
-    submission->draws = std::make_unique<PreparedDraw[]>(submission->num_draws);
+    static const bool lazy = [] {
+        const auto* env = std::getenv("BB_ELDEN_LAZY_PREP");
+        return !env || *env != '0';
+    }();
+    submission->lazy_draws = lazy && BbSettings::Get().elden_ring;
+    if (!submission->lazy_draws) {
+        ForEachPacket(submission->commands, [&](auto, const AmdGpu::PM4Header* header) {
+            submission->num_draws += IsDirectDraw(header);
+        });
+        submission->draws = std::make_unique<PreparedDraw[]>(submission->num_draws);
+    }
     return submission;
 }
 
@@ -254,7 +262,8 @@ void DrawPreparation::BeginSubmission(u64 seq, const AmdGpu::Regs& regs, u64 reg
 
 void DrawPreparation::EndSubmission() {
     if (current) {
-        current->progress.ConsumeThrough(current->num_draws);
+        current->progress.ConsumeThrough(current->lazy_draws ? EldenCpu::FinishedOrdinal
+                                                             : current->num_draws);
         current->gpu_done.store(true, std::memory_order_release);
         current.reset();
     }
@@ -264,9 +273,14 @@ void DrawPreparation::EndSubmission() {
 }
 
 const PreparedDraw* DrawPreparation::NextDraw() {
-    if (!current || current_draw >= current->num_draws) {
+    if (!current) return nullptr;
+    // Preserve the actual ordinal even when the scanner has not published yet.
+    // No waiting on the GPU command thread, and no read of unpublished count/pointer.
+    if (current->lazy_draws && !current->scanned.load(std::memory_order_acquire)) {
+        ++current_draw;
         return nullptr;
     }
+    if (current_draw >= current->num_draws || !current->draws) return nullptr;
     const PreparedDraw* draw = &current->draws[current_draw++];
     if (BbToggle::Disabled(BbToggle::DrawPreparation)) {
         current->progress.ConsumeThrough(current_draw);
@@ -318,6 +332,7 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
         next_seq = baseline_seq;
     }
     AmdGpu::RegDirty dirty;
+    std::vector<u64> stamps;
     while (!stop.stop_requested()) {
         std::shared_ptr<Submission> submission;
         {
@@ -342,12 +357,22 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
         submission->start_checksum = checksum;
         dirty.Clear();
         u32 ordinal = 0;
+        stamps.clear();
         ForEachPacket(submission->commands, [&](std::span<const u32> packet, const auto* header) {
             AmdGpu::Liverpool::ApplyGraphicsRegisterPacket(*regs, packet, checksum, &dirty);
-            if (IsDirectDraw(header) && ordinal < submission->num_draws) {
+            if (!IsDirectDraw(header)) return;
+            if (submission->lazy_draws) {
+                stamps.push_back(checksum);
+            } else if (ordinal < submission->num_draws) {
                 submission->draws[ordinal++].reg_checksum = checksum;
             }
         });
+        if (submission->lazy_draws) {
+            submission->num_draws = static_cast<u32>(stamps.size());
+            const bool obsolete = submission->gpu_done.load(std::memory_order_acquire) ||
+                submission->progress.AllConsumed(submission->num_draws);
+            submission->draws = EldenCpu::BuildStampedDraws<PreparedDraw>(stamps, obsolete);
+        }
         submission->delta.Capture(*regs, dirty);
         submission->end_checksum = checksum;
         {
@@ -379,6 +404,7 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
         for (const auto& submission : submissions) {
             if (submission->seq >= gpu && submission->seq >= tail_seq &&
                 submission->scanned.load(std::memory_order_acquire) &&
+                submission->draws && !submission->gpu_done.load(std::memory_order_acquire) &&
                 !submission->claimed.load(std::memory_order_relaxed) &&
                 !submission->progress.AllConsumed(submission->num_draws)) {
                 return submission;

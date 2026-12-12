@@ -9,6 +9,7 @@
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/ring_binding_lookup.h"
 #include "video_core/renderer_vulkan/elden_draw_policy.h"
+#include "video_core/renderer_vulkan/elden_cpu_sync.h"
 #include "video_core/renderer_vulkan/vk_bind_helper.h"
 #include "video_core/renderer_vulkan/vk_camera_motion.h"
 #include "video_core/renderer_vulkan/vk_constant_ring.h"
@@ -408,6 +409,7 @@ private:
     };
     boost::container::static_vector<BoundBuffer, Shader::NUM_BUFFERS> bound_buffers;
 
+    EldenCpu::SamplerMemo<vk::Sampler> elden_sampler_memo;
     u32 set_write_index{};
     Pipeline::DescriptorWrites set_writes;
     Shader::PushData push_data;
@@ -532,7 +534,9 @@ private:
     u32 elden_geometry = 0, elden_next_probe = 384;
     u32 elden_closed_probe = 192;
     bool elden_submitted = false, elden_advance = false;
-    std::atomic<unsigned> feed_total{}, feed_draws{}, feed_draining{}, feed_open{};
+    u32 elden_first_feed = 0, elden_second_probe = 384;
+    bool elden_refed = false;
+    std::atomic<unsigned> feed_total{}, feed_draws{}, feed_draining{}, feed_open{}, feed_second{};
     const AmdGpu::Regs* stage_regs = nullptr;
     const AmdGpu::ComputeProgram* stage_cs = nullptr;
     AmdGpu::Regs pipe_regs{};

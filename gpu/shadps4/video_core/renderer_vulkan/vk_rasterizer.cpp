@@ -1595,6 +1595,29 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         const auto* forced = std::getenv("BB_MIDFRAME_FLUSH");
         return (!env || *env != '0') && (!forced || !std::atoi(forced));
     }();
+    // One extra feed, only on a naturally closed scope and an empty GPU queue.
+    // Never split another rendering pass or bypass the normal submission path.
+    static const bool refeed = [] {
+        const auto* env = std::getenv("BB_ELDEN_SECOND_CLOSED_FEED");
+        return !env || *env != '0';
+    }();
+    if (feed && BbSettings::Get().elden_ring && self.elden_submitted &&
+        self.elden_advance && refeed && !self.elden_refed) {
+        if (packet.kind == PacketKind::Draw &&
+            static_cast<const GraphicsPipeline*>(packet.pipeline)->IsEldenGbuffer())
+            ++self.elden_geometry;
+        if (EldenCpu::ProbeSecond(self.elden_geometry, self.elden_first_feed,
+                                  self.elden_second_probe, !self.scheduler.IsRendering(),
+                                  true, self.elden_refed) && !FrameCapture::Active()) {
+            self.elden_second_probe = self.elden_geometry + 64;
+            if (EldenCpu::FeedSecond(self.PendingSubmissions())) {
+                self.elden_refed = true;
+                if (BbStats::Enabled()) self.feed_second.fetch_add(1, std::memory_order_relaxed);
+                self.scheduler.Flush();
+                BbStats::midframe_flushes.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
     if (feed && BbSettings::Get().elden_ring && !self.elden_submitted) {
         if (packet.kind == PacketKind::Draw &&
             static_cast<const GraphicsPipeline*>(packet.pipeline)->IsEldenGbuffer())
@@ -1640,6 +1663,7 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
                                : EldenPerf::FeedGeometry(self.elden_geometry, pending))
                     : EldenPerf::FeedEmptyQueue(pending, legacy))) return;
             self.elden_submitted = true;
+            self.elden_first_feed = self.elden_geometry;
             if (BbStats::Enabled()) {
                 self.feed_total.fetch_add(1, std::memory_order_relaxed);
                 self.feed_draws.fetch_add(self.elden_geometry, std::memory_order_relaxed);
@@ -1700,6 +1724,8 @@ void Rasterizer::PrintPipeStats() {
         std::printf("Elden geometry over %.1f s: %u submissions, %u draining, %u open, %.1f draws at feed\n",
                     seconds, feeds, feed_draining.exchange(0), feed_open.exchange(0),
                     feeds ? double(draws) / feeds : 0.);
+        std::printf("Elden closed refeed over %.1f s: %u submissions\n",
+                    seconds, feed_second.exchange(0));
     }
     std::printf("  drains by reason/s:");
     for (u32 r = 0; r < DrawPipe::NumReasons; ++r) {
@@ -3448,6 +3474,9 @@ void Rasterizer::OnSubmit() {
     elden_next_probe = old_window ? 384 : 288;
     elden_closed_probe = 192;
     elden_submitted = false;
+    elden_refed = false;
+    elden_first_feed = 0;
+    elden_second_probe = 384;
     if (fault_process_pending) {
         fault_process_pending = false;
         buffer_cache.ProcessFaultBuffer();
@@ -5160,8 +5189,13 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
 
 void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* prepared,
                               Shader::Backend::Bindings& binding, u32& write_index) {
-    // Same binding call, same border base and sampler lifetime. Never retain
-    // a sampler handle across draws, across garbage collection or on disk.
+    // Only cache non-custom samplers in the Elden single-owner binding path.
+    // Every new GC epoch performs the normal lookup/LRU touch again.
+    static const bool memo = [] {
+        const auto* env = std::getenv("BB_ELDEN_SAMPLER_MEMO");
+        return !env || *env != '0';
+    }();
+    const bool epoch_memo = memo && BbSettings::Get().elden_ring && !FrameCapture::Active();
     AmdGpu::Sampler prev{};
     vk::Sampler last_handle{};
     float last_bias = 0;
@@ -5183,8 +5217,16 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
         if (!elden_material || !last_handle || last_depth != sampler.is_depth ||
             last_bias != bias || !(prev == ssharp) ||
             ssharp.border_color_type.Value() == AmdGpu::BorderColor::Custom) {
-            last_handle = texture_cache.GetSampler(
-                ssharp, Regs().ta_bc_base, sampler.is_depth, bias);
+            const auto resolve = [&] {
+                return texture_cache.GetSampler(ssharp, Regs().ta_bc_base, sampler.is_depth, bias);
+            };
+            if (epoch_memo && ssharp.border_color_type.Value() != AmdGpu::BorderColor::Custom) {
+                last_handle = elden_sampler_memo.Get(
+                    {ssharp.raw0, ssharp.raw1, std::bit_cast<u32>(bias), bool(sampler.is_depth)},
+                    texture_cache.SamplerEpoch(), resolve);
+            } else {
+                last_handle = resolve();
+            }
             last_depth = sampler.is_depth;
             last_bias = bias;
             prev = ssharp;

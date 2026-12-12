@@ -128,6 +128,7 @@ public:
         std::vector<u32> commands;
         std::unique_ptr<PreparedDraw[]> draws;
         u32 num_draws{};
+        bool lazy_draws{}; ///< immutable after enqueue; draws/count published by scanned
         DrawPrep::Progress progress; ///< consumed ordinals, published only by the GPU thread
         std::vector<std::unique_ptr<u32[]>> flat_chunks; ///< from the claiming worker
         u64 start_checksum{}, end_checksum{}; ///< set by the scanner

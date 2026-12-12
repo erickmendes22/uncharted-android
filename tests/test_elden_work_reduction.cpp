@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "video_core/renderer_vulkan/elden_work_reduction.h"
+#include "video_core/renderer_vulkan/elden_cpu_sync.h"
 #include <cassert>
 #include <cstdio>
 #include <random>
@@ -20,6 +21,41 @@ struct Payload {
 
 int main() {
     using Vulkan::EldenWork::FlushBufferHistory;
+    {
+        using namespace EldenCpu;
+        std::mt19937_64 random(169);
+        SamplerMemo<std::uint64_t, 4> memo;
+        for (std::uint64_t i = 0; i < 1000000; ++i) {
+            const SamplerKey key{random() % 32, random() % 16,
+                static_cast<std::uint32_t>(random() % 4), bool(random() % 2)};
+            const auto epoch = i / 333;
+            const auto resolve = [&] { return (key.raw0 ^ std::rotl(key.raw1, 13) ^
+                key.bias ^ key.depth) + epoch; };
+            assert(memo.Get(key, epoch, resolve) == resolve());
+        }
+        for (unsigned d = 0; d <= 1500; ++d)
+            for (unsigned first : {192u, 256u, 384u, 448u, 608u, 768u})
+                for (unsigned next : {0u, 384u, 576u, 736u})
+                    for (bool closed : {false, true})
+                        for (bool enabled : {false, true})
+                            for (bool done : {false, true}) {
+                                assert(ProbeSecond(d, first, next, closed, enabled, done) ==
+                                    (closed && enabled && !done && d >= 384 && d <= 768 &&
+                                     d >= first + 192 && d >= next));
+                                for (unsigned pending = 0; pending < 3; ++pending)
+                                    assert(FeedSecond(pending) == (pending == 0));
+                            }
+        struct Draw { std::uint64_t reg_checksum{}; unsigned state{}; };
+        std::vector<std::uint64_t> stamps(1536);
+        for (auto& stamp : stamps) stamp = random();
+        auto draws = BuildStampedDraws<Draw>(stamps, false);
+        assert(draws);
+        for (std::size_t i = 0; i < stamps.size(); ++i)
+            assert(draws[i].reg_checksum == stamps[i] && draws[i].state == 0);
+        assert(!BuildStampedDraws<Draw>(stamps, true));
+        assert(!BuildStampedDraws<Draw>({}, false));
+        assert(FinishedOrdinal > stamps.size());
+    }
     static_assert(!FlushBufferHistory(true,false,true,false,0));
     static_assert(!FlushBufferHistory(true,false,true,false,15));
     static_assert(FlushBufferHistory(true,false,true,false,16));

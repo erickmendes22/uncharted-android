@@ -375,6 +375,9 @@ public:
         return false;
     }
 
+    /// Samplers touched this epoch cannot be evicted until the next GC epoch.
+    [[nodiscard]] u64 SamplerEpoch() const noexcept { return gc_tick; }
+
     /// Runs the garbage collector.
     void RunGarbageCollector();
 
