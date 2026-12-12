@@ -45,6 +45,24 @@ private:
     std::uint64_t started = 0;
 };
 
+// A timed out render wait returns through the guest job helper before
+// reaching the same PAUSE again. Reuse the completed spin only on that
+// immediate retry. A wake, a state change or queued work ends the streak.
+class RenderRetry {
+public:
+    bool Due(std::uint32_t state, std::uint64_t now) {
+        const auto last = timeout_at;
+        timeout_at = 0;
+        return state == 1 && last && now - last < SpinNs;
+    }
+    void Completed(int error, std::uint64_t now) {
+        timeout_at = error == ETIMEDOUT ? now : 0;
+    }
+    bool Pending() const { return timeout_at != 0; }
+private:
+    std::uint64_t timeout_at = 0;
+};
+
 inline int Park(const std::uint32_t* word, std::uint32_t expected, long timeout_ns = PollNs) {
     const timespec timeout{0, timeout_ns};
     // The kernel compares the word before parking, so a signal between the guest's

@@ -64,11 +64,28 @@ public:
         return static_cast<size_t>(std::max<s64>(static_cast<s64>(address), 0LL));
     }
 
+    static bool MultiRegion() {
+        static const bool enabled = [] {
+            const auto* value = std::getenv("BB_SPIDER_CUMULATIVE");
+            return value && value[0] == '1' && value[1] == 0;
+        }();
+        return enabled;
+    }
+
+    void ResetProofs() {
+        synchronized_end = 0;
+        if (MultiRegion()) proofs.Clear();
+    }
+
     // Only while holding lock. The last synchronized GPU write had no
     // outstanding CPU uploads in these pages. A later writer clears the proof.
     bool AlreadySynchronizedForWrite(u64 offset, u64 size) const noexcept {
-        return synchronized_end != 0 && offset / TRACKER_BYTES_PER_PAGE >= synchronized_start &&
-               Common::DivCeil(offset + size, TRACKER_BYTES_PER_PAGE) <= synchronized_end;
+        if (!MultiRegion()) {
+            return synchronized_end && offset / TRACKER_BYTES_PER_PAGE >= synchronized_start &&
+                   Common::DivCeil(offset + size, TRACKER_BYTES_PER_PAGE) <= synchronized_end;
+        }
+        return proofs.AllInRange(offset / TRACKER_BYTES_PER_PAGE,
+                                 Common::DivCeil(offset + size, TRACKER_BYTES_PER_PAGE));
     }
 
     template <Type type>
@@ -108,7 +125,7 @@ public:
 
         RegionBits& bits = GetRegionBits<type>();
         if constexpr (type == Type::CPU && enable) {
-            synchronized_end = 0;
+            ResetProofs();
             CountWriteFaults(start_page, end_page);
             cpu_dirty.store(true, std::memory_order_relaxed);
         }
@@ -117,9 +134,11 @@ public:
                 const bool track_frames = g_track_gpu_write_frames.load(std::memory_order_relaxed);
                 const u64 tick = g_gpu_write_done_tick ? g_gpu_write_done_tick() : 0;
                 const bool relaxed = EmulatorSettings.GetReadbacksMode() == GpuReadbacksMode::Relaxed;
-                if (relaxed && !track_frames && tick == last_tick_written &&
-                    synchronized_end != 0 && start_page >= synchronized_start &&
-                    end_page <= synchronized_end) {
+                if (relaxed && !track_frames &&
+                    (MultiRegion() ? tick == proof_tick && proofs.AllInRange(start_page, end_page)
+                                   : tick == last_tick_written && synchronized_end &&
+                                         start_page >= synchronized_start &&
+                                         end_page <= synchronized_end)) {
                     return;
                 }
                 bits.SetRange(start_page, end_page);
@@ -137,16 +156,22 @@ public:
                     last_tick_end = static_cast<u32>(end_page);
                 }
                 DropHotPages(start_page, end_page);
-                if (relaxed) {
+                if (relaxed && !MultiRegion()) {
                     synchronized_start = static_cast<u32>(start_page);
                     synchronized_end = static_cast<u32>(end_page);
+                } else if (relaxed) {
+                    if (tick != proof_tick) {
+                        ResetProofs();
+                        proof_tick = tick;
+                    }
+                    proofs.SetRange(start_page, end_page);
                 }
             } else {
                 bits.SetRange(start_page, end_page);
             }
         } else {
             if constexpr (type == Type::GPU) {
-                synchronized_end = 0;
+                ResetProofs();
             }
             bits.UnsetRange(start_page, end_page);
         }
@@ -206,7 +231,7 @@ public:
             return;
         }
         cpu_dirty.store(true, std::memory_order_relaxed);
-        synchronized_end = 0;
+        ResetProofs();
         cpu |= add;
         UpdateProtection<false, false>();
     }
@@ -264,7 +289,7 @@ public:
                 cpu_dirty.store(cpu.Any(), std::memory_order_relaxed);
                 UpdateProtection<true, false>();
             } else {
-                synchronized_end = 0;
+                ResetProofs();
                 if (EmulatorSettings.GetReadbacksMode() != GpuReadbacksMode::Disabled) {
                     UpdateProtection<false, true>();
                 }
@@ -464,8 +489,9 @@ private:
     u64 last_tick_written = 0;
     u32 last_tick_start = 0;
     u32 last_tick_end = 0;
-    u32 synchronized_start = 0;
-    u32 synchronized_end = 0;
+    u32 synchronized_start = 0, synchronized_end = 0;
+    RegionBits proofs{};
+    u64 proof_tick = 0;
 };
 
 } // namespace VideoCore

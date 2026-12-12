@@ -21,6 +21,7 @@
 #include "video_core/texture_cache/texture_cache.h"
 
 namespace AmdGpu {
+struct Buffer;
 struct Liverpool;
 }
 
@@ -273,7 +274,7 @@ private:
     float DofBlurScale(const Shader::Info& stage) const;
     void CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
                              boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out,
-                             std::span<u32> mapped_sizes);
+                             std::span<u32> mapped_sizes, std::span<AmdGpu::Buffer> snapshots);
     void PrintPipeStats();
     /// The registers of the draw being recorded: stage B's copy there, else Liverpool's.
     const AmdGpu::Regs& Regs() const;
@@ -551,6 +552,7 @@ private:
         const Shader::Info* info;
         const RingBinding* bindings;
         const u32* buffer_sizes;
+        const AmdGpu::Buffer* snapshots;
         u32 count;
     };
     std::array<RingStage, Shader::MaxStageTypes> ring_stages{};

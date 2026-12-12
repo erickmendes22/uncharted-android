@@ -186,6 +186,21 @@ public class GameActivity extends SDLActivity {
                 Os.setenv("BB_AOT_MISS_LOG", SpiderAot.missLog(this).getAbsolutePath(), true);
                 Os.setenv("BB_AOT_PARTS", SpiderAot.repairPath(this), true);
                 Os.setenv("BB_READBACK_LINEAR", "1", true);
+                // One opt-in profile for paired runs. Keep ReadbackLinear at 1.
+                if ("1".equals(System.getenv("BB_SPIDER_CUMULATIVE"))) {
+                    Os.setenv("BB_SPIDERMAN_CPU_AFFINITY", "1", true);
+                    Os.setenv("BB_SPIDERMAN_READBACK_OVERLAP", "1", true);
+                    Os.setenv("BB_SPIDER_SCENE_SUBMIT", "1", true);
+                    Os.setenv("BB_SPIDER_BUFFER_SNAPSHOTS", "1", true);
+                    Os.setenv("BB_SPIDER_PREPARE_DISPLAY", "1", true);
+                    Os.setenv("BB_SPIDER_GRAPHICS_PREFIX", "1", true);
+                    Os.setenv("BB_SPIDER_ASYNC_PREFIX", "1", true);
+                    Os.setenv("BB_SPIDER_REUSE_BUFFER_RANGES", "1", true);
+                    Os.setenv("BB_SPIDER_RESERVE_PRIMES", "0", true);
+                    Os.setenv("BB_PIPE_SPIN_US", "8", true);
+                    Os.setenv("BB_SPIDER_RENDER_WAIT", "1", true);
+                    Os.setenv("BB_SPIDER_QUERY_WAIT", "1", true);
+                }
             }
             Os.setenv("BB_LANGUAGE",Integer.toString(GameLanguage.id(AppLanguage.code(),android.content.res.Resources.getSystem().getConfiguration().getLocales().get(0))),true);
         } catch (Exception e) {

@@ -182,6 +182,8 @@ bool EnableRenderWake() {
     return true;
 }
 
+bool short_render_retry = false;
+
 bool RenderJobsPending() {
     // These are the early-out comparisons in the job helper called before
     // each Render Thread pause. Keep servicing it while its queue has work.
@@ -248,6 +250,8 @@ void Install() {
     if (enabled == 0) {
         return;
     }
+    const auto* cumulative = std::getenv("BB_SPIDER_CUMULATIVE");
+    short_render_retry = cumulative && std::strcmp(cumulative, "1") == 0;
     wait_stats = Enabled("BB_SPIDER_WAIT_STATS");
     cpu_samples = Enabled("BB_SPIDER_CPU_SAMPLES");
     // Direct calls in the existing cache also pass through its dirty-entry check.
@@ -294,6 +298,7 @@ struct WaitStats {
 
 struct WaitState {
     SpiderCpuWait::Backoff backoff;
+    SpiderCpuWait::RenderRetry retry;
     WaitStats stats;
     uint64_t imports_at_report = 0;
     bool unavailable = false;
@@ -464,7 +469,9 @@ void MaybePark(WaitState& wait, Role role) {
     }
     const auto state = Load<uint32_t>(RenderState);
     const bool still_waiting = role == Render ? state == 1 : state == 2 || state == 3;
-    if (!still_waiting || !wait.backoff.ShouldPark(state) ||
+    const bool retry = role == Render && wait.retry.Pending() &&
+                       wait.retry.Due(state, SpiderCpuWait::MonotonicNs());
+    if (!still_waiting || (!retry && !wait.backoff.ShouldPark(state)) ||
         (role == Render && RenderJobsPending())) {
         return;
     }
@@ -477,6 +484,9 @@ void MaybePark(WaitState& wait, Role role) {
     }
     if (wait_stats) {
         NotePark(wait, role, begin, error);
+    }
+    if (short_render_retry && role == Render && error == ETIMEDOUT) {
+        wait.retry.Completed(error, SpiderCpuWait::MonotonicNs());
     }
 }
 

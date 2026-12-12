@@ -650,6 +650,7 @@ struct PacketStage {
     u32 flat_size;
     u32 num_ring;
     u32 num_buffer_sizes;
+    u64 snapshot_bytes;
 };
 constexpr u32 AlignPacket(u32 size) {
     return (size + 7) & ~7u;
@@ -910,7 +911,7 @@ float Rasterizer::DofBlurScale(const Shader::Info& stage) const {
 
 void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
                            boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out,
-                           std::span<u32> mapped_sizes) {
+                           std::span<u32> mapped_sizes, std::span<AmdGpu::Buffer> snapshots) {
     const PreparedStage* prepared_stage = nullptr;
     if (prepared && !BbToggle::Disabled(BbToggle::PreparedResources)) {
         for (u32 i = 0; i < prepared->num_stages; ++i) {
@@ -1001,6 +1002,9 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
         }
         const auto vsharp = prepared_stage ? prepared_stage->buffer_sharps[index]
                                            : desc.GetSharp(binding_view);
+        if (!snapshots.empty()) {
+            snapshots[index] = vsharp;
+        }
         const VAddr address = vsharp.base_address;
         if (address == 0 || vsharp.GetSize() == 0) {
             continue;
@@ -1082,6 +1086,15 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         rings;
     std::array<std::array<u32, Shader::NUM_BUFFERS>, Shader::MaxStageTypes> buffer_sizes;
     std::array<u32, Shader::MaxStageTypes> buffer_size_counts{};
+    static const bool snapshot_buffers = [] {
+        const auto* value = std::getenv("BB_SPIDER_BUFFER_SNAPSHOTS");
+        return BbSettings::Get().spider_man && value && value[0] == '1';
+    }();
+    // Stage A already resolves these descriptors for stream eligibility.
+    // Stage B reads only immutable resource values, never host buffer handles.
+    std::array<std::array<AmdGpu::Buffer, Shader::NUM_BUFFERS>, Shader::MaxStageTypes>
+        snapshots;
+    std::array<u32, Shader::MaxStageTypes> snapshot_bytes{};
     const bool collect_ring = constant_ring && !BbToggle::Disabled(BbToggle::ConstantRing);
     static const bool retain_buffer_sizes = [] {
         const char* value = std::getenv("BB_SPIDER_REUSE_BUFFER_RANGES");
@@ -1107,7 +1120,13 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                 auto sizes = (mapping_epoch & 1) == 0 && count <= Shader::NUM_BUFFERS
                                  ? std::span{buffer_sizes[num_stages]}.first(count)
                                  : std::span<u32>{};
-                CollectRingBindings(*stage, used_prepared, ring, sizes);
+                auto saved = snapshot_buffers && !used_prepared && !sizes.empty()
+                                 ? std::span{snapshots[num_stages]}.first(count)
+                                 : std::span<AmdGpu::Buffer>{};
+                std::ranges::fill(saved, AmdGpu::Buffer{});
+                CollectRingBindings(*stage, used_prepared, ring, sizes, saved);
+                snapshot_bytes[num_stages] = static_cast<u32>(saved.size_bytes());
+                size += AlignPacket(snapshot_bytes[num_stages]);
                 buffer_size_counts[num_stages] = static_cast<u32>(sizes.size());
                 size += AlignPacket(static_cast<u32>(sizes.size_bytes()));
             }
@@ -1171,13 +1190,17 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                   static_cast<u32>(stage->user_data.size()),
                   static_cast<u32>(stage->flattened_ud_buf.size()),
                   static_cast<u32>(ring.size()),
-                  num_buffer_sizes};
+                  num_buffer_sizes, snapshot_bytes[stage_index]};
         out += sizeof(PacketStage);
         std::memcpy(out, ring.data(), ring.size() * sizeof(RingBinding));
         out += ring.size() * sizeof(RingBinding);
         if (num_buffer_sizes != 0) {
             const u32 bytes = num_buffer_sizes * sizeof(u32);
             std::memcpy(out, buffer_sizes[stage_index].data(), bytes);
+            out += AlignPacket(bytes);
+        }
+        if (const auto bytes = snapshot_bytes[stage_index]) {
+            std::memcpy(out, snapshots[stage_index].data(), bytes);
             out += AlignPacket(bytes);
         }
         ++stage_index;
@@ -1401,12 +1424,17 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         const auto& stage = *reinterpret_cast<const PacketStage*>(in);
         in += sizeof(PacketStage);
         auto& ring = self.ring_stages[i];
-        ring = {stage.info, reinterpret_cast<const RingBinding*>(in), nullptr, stage.num_ring};
+        ring = {stage.info, reinterpret_cast<const RingBinding*>(in), nullptr, nullptr, stage.num_ring};
         in += stage.num_ring * sizeof(RingBinding);
         if (stage.num_buffer_sizes != 0) {
             ASSERT(stage.num_buffer_sizes == stage.info->buffers.size());
             ring.buffer_sizes = reinterpret_cast<const u32*>(in);
             in += AlignPacket(stage.num_buffer_sizes * sizeof(u32));
+        }
+        if (stage.snapshot_bytes) {
+            ASSERT(stage.snapshot_bytes == stage.num_buffer_sizes * sizeof(AmdGpu::Buffer));
+            ring.snapshots = reinterpret_cast<const AmdGpu::Buffer*>(in);
+            in += AlignPacket(static_cast<u32>(stage.snapshot_bytes));
         }
         const auto* words = reinterpret_cast<const u32*>(in);
         Shader::Info::ud_snapshots[i] = {stage.info, words, stage.ud_size, words + stage.ud_size,
@@ -3906,7 +3934,9 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             }
         } else {
             const auto vsharp =
-                prepared ? prepared->buffer_sharps[buffer_index] : desc.GetSharp(binding_view);
+                prepared ? prepared->buffer_sharps[buffer_index]
+                         : mapped_sizes && ring->snapshots ? ring->snapshots[buffer_index]
+                                                           : desc.GetSharp(binding_view);
             if (vsharp.GetSize() == 864 && gbuffer_draw &&
                 memory->IsValidGpuMapping(vsharp.base_address, 0)) {
                 camera_motion->OnConstants(reinterpret_cast<const float*>(vsharp.base_address));
