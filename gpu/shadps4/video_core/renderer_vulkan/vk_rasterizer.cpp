@@ -5380,13 +5380,45 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         // Stencil writes can be enabled while depth writes are off.
         const bool stencil_write =
             has_stencil && regs.depth_control.stencil_enable && !desc.view_info.is_storage;
-        const auto new_layout = desc.view_info.is_storage
-                                    ? has_stencil ? vk::ImageLayout::eDepthStencilAttachmentOptimal
-                                                  : vk::ImageLayout::eDepthAttachmentOptimal
-                                : stencil_write
-                                    ? vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal
-                                : has_stencil ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
-                                              : vk::ImageLayout::eDepthReadOnlyOptimal;
+        const auto writable_layout = has_stencil ? vk::ImageLayout::eDepthStencilAttachmentOptimal
+                                                 : vk::ImageLayout::eDepthAttachmentOptimal;
+        auto new_layout = desc.view_info.is_storage
+                              ? writable_layout
+                          : stencil_write
+                              ? vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal
+                          : has_stencil ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                                        : vk::ImageLayout::eDepthReadOnlyOptimal;
+        state.width = std::min<u32>(state.width, image.info.size.width);
+        state.height = std::min<u32>(state.height, image.info.size.height);
+        state.num_layers = std::min<u32>(state.num_layers, image_view.info.range.extent.layers);
+
+        auto& attachment = state.depth_stencil_attachment;
+        attachment = {};
+        attachment.image_view = *image_view.image_view;
+        attachment.has_depth = regs.depth_buffer.DepthValid();
+        attachment.has_stencil = regs.depth_buffer.StencilValid();
+        attachment.depth_clear = attachment.has_depth && is_depth_clear;
+        attachment.stencil_clear = attachment.has_stencil && is_stencil_clear;
+        if (attachment.depth_clear) attachment.clear_value[0] = std::bit_cast<u32>(regs.depth_clear);
+        if (attachment.stencil_clear) attachment.clear_value[1] = regs.stencil_clear;
+
+        static const bool continue_depth = [] {
+            const char* env = std::getenv("BB_ELDEN_KEEP_DEPTH_SCOPE");
+            return !env || env[0] != '0';
+        }();
+        // A read-only depth test may still use the attachment layout of the open
+        // render instance. Keep its existing STORE operation and the tile data.
+        // BindTextures has already identified any use of this image as a descriptor.
+        if (continue_depth && pipeline->IsEldenGbuffer() && !reduced && !upscaler->Enabled() &&
+            !attachment_feedback_loop && !image.binding.is_bound && !image.binding.force_general &&
+            !needs_barrier && !needs_image_barrier && !runtime.HasImageBarriers() &&
+            !is_depth_clear && !is_stencil_clear && attachment.has_depth &&
+            VideoCore::ImageBarrierState::ReadOnlyDepthLayout(new_layout) &&
+            image.backing->subresource_states.empty() && image.backing->state.layout == writable_layout) {
+            attachment.image_layout = writable_layout;
+            if (scheduler.IsRenderingWith(state)) new_layout = writable_layout;
+        }
+
         auto stages = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
                       vk::PipelineStageFlagBits2::eLateFragmentTests;
         const bool store_none = VideoCore::ImageBarrierState::UseStoreNone(
@@ -5420,26 +5452,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
                 bool(regs.depth_control.stencil_enable)).c_str());
         }
 
-        state.width = std::min<u32>(state.width, image.info.size.width);
-        state.height = std::min<u32>(state.height, image.info.size.height);
-        state.num_layers = std::min<u32>(state.num_layers, image_view.info.range.extent.layers);
-
-        auto& attachment = state.depth_stencil_attachment;
-        attachment.image_view = *image_view.image_view;
         attachment.image_layout = image.backing->state.layout;
-        attachment.clear_value = {};
-        attachment.is_clear = 0;
-
-        if (regs.depth_buffer.DepthValid()) {
-            attachment.clear_value[0] = is_depth_clear ? std::bit_cast<u32>(regs.depth_clear) : 0u;
-            attachment.has_depth = true;
-            attachment.depth_clear = is_depth_clear;
-        }
-        if (regs.depth_buffer.StencilValid()) {
-            attachment.clear_value[1] = is_stencil_clear ? regs.stencil_clear : 0u;
-            attachment.has_stencil = true;
-            attachment.stencil_clear = is_stencil_clear;
-        }
 
         if (reduced) {
             const auto target = scene_targets->Attachment(image_id, desc.view_info);
