@@ -346,7 +346,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
             std::memset(trail_buffer->mapped_data.data(), 0, Trail::Bytes);
             Trail::mapped = trail_buffer->mapped_data.data();
         }
-        std::printf("ER81 base=0.1.80 trace=%s stride=%u natural boundaries only\n",
+        std::printf("ER82 base=0.1.81 trace=%s stride=%u natural boundaries only\n",
                     !Trail::mapped ? "CPU" : Trail::amd ? "AMD" : "transfer", Trail::stride);
         Trail::owner.store(&scheduler, std::memory_order_release);
     }
@@ -2896,7 +2896,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         checkpoint = NoteCheckpoint(atlas ? "atlas-direct" : "draw", vs_info.pgm_hash,
                                     ps ? ps->pgm_hash : 0, num_indices, num_instances, 0, 0,
                                     atlas ? depth->guest_address : 0, atlas ? depth->guest_size : 0,
-                                    indices, atlas && is_indexed ? num_indices * stride_bytes : 0, extent, ops);
+                                    indices, atlas && is_indexed ? num_indices * stride_bytes : 0, extent, ops,
+                                    atlas && Trail::collecting_inputs ? &Trail::inputs : nullptr);
     }
     // g2-arm64 experiment: BB_NO_FRAGMENTS_PS=<hash>: draws with that pixel shader get an empty
     // scissor (the geometry stages run, no fragment does).
@@ -3102,7 +3103,8 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
                                     pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
                                     ps ? ps->pgm_hash : 0, max_count, stride,
                                     count_address != 0, indirect.args, atlas ? depth->guest_address : 0,
-                                    atlas ? depth->guest_size : 0, 0, 0, extent, ops);
+                                    atlas ? depth->guest_size : 0, 0, 0, extent, ops,
+                                    atlas && Trail::collecting_inputs ? &Trail::inputs : nullptr);
     }
     const bool bind_graphics = ShouldBindEldenGraphics(handle);
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
@@ -3918,6 +3920,9 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
     const auto& regs = Regs();
     auto& v = vertex_binds;
     draw_reads.clear();
+    Trail::collecting_inputs = Trail::Active(scheduler) &&
+                               pipeline->GetGraphicsKey().num_color_attachments == 0;
+    if (Trail::collecting_inputs) Trail::inputs.count = 0;
     v.num_buffers = 0;
     v.host_buffers.clear();
     v.host_offsets.clear();
@@ -4035,6 +4040,11 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
         std::tie(range.buffer, range.offset) =
             buffer_cache.ObtainBuffer(range.base_address, size, false, false, false,
                 !force_this_draw && size == range.GetSize() && (pipeline->IsEldenGbuffer() || color));
+        if (Trail::collecting_inputs) {
+            // Merged vertex ranges as resolved by the existing cache. No guest reads.
+            Trail::inputs.Add({range.base_address, range.GetSize(), range.offset, size,
+                               range.buffer->SizeBytes(), 0, Trail::inputs.count, 0, false});
+        }
         needs_barrier |= runtime.IsBufferAccessed(range.buffer, range.offset, size);
         if (TrackEldenInputs() && size)
             draw_reads.push_back({range.buffer, range.offset, size});
@@ -4125,6 +4135,11 @@ void Rasterizer::ResolveIndexBuffer(u32 index_offset) {
     needs_barrier |= runtime.IsBufferAccessed(buffer, offset, index_buffer_size);
     if (TrackEldenInputs() && index_buffer_size)
         draw_reads.push_back({buffer, offset, index_buffer_size});
+    if (Trail::collecting_inputs) {
+        // Slot 32 denotes the index buffer, distinct from the merged vertex ranges.
+        Trail::inputs.Add({index_address, u64(regs.num_indices) * index_size, offset,
+                           index_buffer_size, buffer->SizeBytes(), 0, 32, index_size, false});
+    }
     index_bind = {buffer->Handle(), offset, index_type};
 }
 

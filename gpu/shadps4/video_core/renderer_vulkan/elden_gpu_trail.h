@@ -152,6 +152,107 @@ inline Wide first_atlas_tick{};
 inline std::mutex gate;
 inline Journal journal;
 inline ComputeTrace::History compute;
+// A successful counter read can coexist with missing marker writes on loss.
+// Keep the candidate tick separate from the pending-only ER81 statistics.
+inline ComputeTrace::History shadow_inputs;
+inline thread_local ComputeTrace::Sample inputs;
+inline thread_local bool collecting_inputs{};
+
+struct Coverage {
+    Id expected{}, sampled{}, ranges{}, omitted{}, invalid{}, shortened{}, hits{}, details{};
+    void Scan(const ComputeTrace::History& h, const Journal& j, const BindSnapshot& binds,
+              Wide tick, Id oldest, const char* category) {
+        const auto n = std::min<Id>(h.cursor, h.items.size());
+        for (Id i = 0; i < n; ++i) {
+            const auto& s = h.items[(h.cursor - 1 - i) % h.items.size()];
+            if (!s.id || s.id < oldest) break;
+            const auto& e = j.items[s.id % History];
+            if (e.tick != tick) continue;
+            ++sampled;
+            ranges += s.Size();
+            omitted += s.count - s.Size();
+            for (Id k = 0; k < s.Size(); ++k) {
+                const auto& b = s.ranges[k];
+                const bool hit = tick == binds.tick && b.guest && binds.Intersects(b.guest, b.bytes);
+                const bool cut = b.bytes < b.requested;
+                invalid += b.Invalid();
+                shortened += cut;
+                hits += hit;
+                if (!hit && !cut && !b.Invalid()) continue;
+                ++details;
+                if (details > 12 || (details > 6 && !cut && !b.Invalid())) continue;
+                std::printf("ER82 #%u %s %s hash=%llx slot=%u %c guest=%llx requested=%llu "
+                            "bytes=%llu offset=%llu capacity=%llu sparse=%u invalid=%u\n",
+                            s.id, category, e.kind, e.a, b.slot, b.write ? 'W' : 'R',
+                            b.guest, b.requested, b.bytes, b.offset, b.capacity,
+                            unsigned(hit), unsigned(b.Invalid()));
+                if (hit) binds.Describe(s.id, b.slot, b.guest, b.bytes);
+            }
+        }
+        std::printf("ER82 tick=%llu %s sampled=%u/%u ranges=%u omitted=%u invalid=%u "
+                    "shortened=%u sparse_checked=%u sparse_hits=%u\n", tick, category, sampled,
+                    expected, ranges, omitted, invalid, shortened, unsigned(tick == binds.tick), hits);
+    }
+};
+
+inline void AuditTick(const Journal& j, const BindSnapshot& binds, Wide tick, Wide observed,
+                      Wide submitted, const void* memory) {
+    if (!tick || tick > submitted) return;
+    const Id oldest = j.count >= History ? j.count - History + 1 : 1;
+    Coverage transfers{}, shadows{};
+    Id first{}, last{}, end{}, missing{}, written{}, first_missing{}, after_gap{};
+    for (Id i = oldest; i <= j.count; ++i) {
+        const auto& e = j.items[i % History];
+        if (e.tick != tick || !e.kind) continue;
+        if (!first) first = i;
+        last = i;
+        if (!std::strcmp(e.kind, "copy") || !std::strcmp(e.kind, "dispatch")) ++transfers.expected;
+        if (e.atlas_size) ++shadows.expected;
+        if (!std::strcmp(e.kind, "submit-end")) end = i;
+    }
+    if (!first) {
+        std::printf("ER82 tick=%llu history_unavailable\n", tick);
+        return;
+    }
+    const Id start = j.marks >= Slots ? j.marks - Slots + 1 : 1;
+    // Bit 0 refers to the previous tick. Only compare end markers still retained
+    // in both rings, never treat an overwritten slot as a missing write.
+    Id prior_checked{}, prior_visible{};
+    bool end_visible = false;
+    for (Id m = start; memory && m <= j.marks; ++m) {
+        const Id slot = m % Slots;
+        const Id id = j.ends[slot];
+        if (id < oldest || id > j.count) continue;
+        const auto& item = j.items[id % History];
+        if (item.tick > tick || tick - item.tick > 8) continue;
+        Id value{};
+        std::memcpy(&value, static_cast<const unsigned char*>(memory) + slot * sizeof(Id), sizeof(Id));
+        if (item.tick < tick) {
+            if (item.kind && !std::strcmp(item.kind, "submit-end")) {
+                const Id bit = 1u << (tick - item.tick - 1);
+                prior_checked |= bit;
+                if (value == m) prior_visible |= bit;
+            }
+            continue;
+        }
+        if (value == m) {
+            ++written;
+            if (id == end) end_visible = true;
+            if (first_missing) ++after_gap;
+        } else {
+            if (!first_missing) first_missing = id;
+            ++missing;
+        }
+    }
+    std::printf("ER82 tick=%llu timeline_reached=%u commands=%u..%u partial_start=%u "
+                "mapped=%u visible=%u missing=%u first_missing_end=%u later_visible=%u "
+                "submit_end=%u submit_visible=%u prior_checked=%x prior_visible=%x\n", tick, unsigned(tick <= observed), first, last,
+                unsigned(first == oldest && oldest != 1), unsigned(memory != nullptr), written,
+                missing, first_missing, after_gap, end, unsigned(end_visible), prior_checked, prior_visible);
+    transfers.Scan(compute, j, binds, tick, oldest, "copy_compute");
+    shadows.Scan(shadow_inputs, j, binds, tick, oldest, "shadow_inputs");
+}
+
 inline const void* mapped{};
 inline Id stride = 8;
 inline bool amd = false;
@@ -162,7 +263,7 @@ inline void Note(Entry e, const ComputeTrace::Sample* sample = nullptr) {
     std::lock_guard lock{gate};
     if (e.atlas_size && ++atlas_total == 1) first_atlas_tick = e.tick;
     journal.Add(e);
-    if (sample) compute.Add(journal.count, *sample);
+    if (sample) (e.atlas_size ? shadow_inputs : compute).Add(journal.count, *sample);
 }
 void Boundary(Scheduler& s, bool force = false);
 inline void Report(Wide known) {
@@ -196,6 +297,15 @@ inline void Report(Wide known) {
     std::printf("ER74 GPU marker (best effort)=%u recorded=%u commands=%u interval=%u..%u bounded=%u\n",
                 seen, j.marks, j.count, span.first, span.last, unsigned(span.bounded));
     const Id oldest = j.count >= History ? j.count - History + 1 : 1;
+    const Wide marker_tick = span.bounded && span.first && span.first <= span.last
+                                 ? j.items[span.first % History].tick : 0;
+    const std::array<Wide, 4> candidates{marker_tick, latest.tick, submitted,
+                                       pending_span.first ? j.items[pending_span.first % History].tick : 0};
+    for (Id i = 0; i < candidates.size(); ++i) {
+        if (std::find(candidates.begin(), candidates.begin() + i, candidates[i]) ==
+            candidates.begin() + i)
+            AuditTick(j, latest, candidates[i], observed, submitted, mapped);
+    }
     latest.ReportBacking();
     compute.Report(j, latest, oldest, span.bounded ? span.first : pending_span.first,
                    submitted, observed);
@@ -262,6 +372,10 @@ inline void Report(Wide known) {
             else if (i - lo == 24) std::printf("ER74 omitted=%u\n", hi - lo + 1 - 32);
         }
     };
+    if (!in_flight && marker_tick && marker_tick <= submitted) {
+        std::printf("ER82 raw marker context only, outside pending window\n");
+        dump(span.first, span.last);
+    }
     if (in_flight) {
         dump(std::max(oldest, span.first > 3 ? span.first - 3 : 1u),
              std::min(j.count, span.last + 3));
