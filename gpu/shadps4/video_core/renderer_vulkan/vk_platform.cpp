@@ -37,6 +37,8 @@
 #include <adrenotools/driver.h>
 #endif
 
+#include "video_core/renderer_vulkan/elden_loss.h"
+
 namespace Vulkan {
 
 #ifndef _WIN32
@@ -357,6 +359,9 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
 
     const auto layers = GetInstanceLayers(enable_validation, enable_crash_diagnostic);
     auto extensions = GetLayerExtensions(GetInstanceExtensions(window_type, true), layers);
+    Loss::utils_enabled = std::any_of(extensions.begin(), extensions.end(), [](const char* name) {
+        return std::string_view{name} == VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+    });
     // bbport: DLSS (optional bridge DLL) needs its own instance extensions.
     if (Dlss* dlss = Dlss::Get()) {
         dlss->AppendInstanceExtensions(extensions);

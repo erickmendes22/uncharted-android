@@ -77,6 +77,10 @@ public:
         return image_count;
     }
 
+    u32 AcquiredImageIndex() const {
+        return image_index;
+    }
+
     u32 GetFrameIndex() const {
         return frame_index;
     }

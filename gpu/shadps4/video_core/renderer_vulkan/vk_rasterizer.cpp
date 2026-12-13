@@ -346,7 +346,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
             std::memset(trail_buffer->mapped_data.data(), 0, Trail::Bytes);
             Trail::mapped = trail_buffer->mapped_data.data();
         }
-        std::printf("ER79 base=0.1.78 trace=%s stride=%u natural boundaries only\n",
+        std::printf("ER80 base=0.1.79 trace=%s stride=%u natural boundaries only\n",
                     !Trail::mapped ? "CPU" : Trail::amd ? "AMD" : "transfer", Trail::stride);
         Trail::owner.store(&scheduler, std::memory_order_release);
     }

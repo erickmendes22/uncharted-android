@@ -48,6 +48,8 @@
 #undef MemoryBarrier // bbport: winnt.h macro (through fmt), clashes with vk::MemoryBarrier
 #endif
 
+#include "video_core/renderer_vulkan/elden_loss.h"
+
 namespace Vulkan {
 
 bool CanBlitToSwapchain(const vk::PhysicalDevice physical_device, vk::Format format) {
@@ -153,6 +155,7 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
         auto fence = Check<"create present done fence">(
             device.createFence({.flags = vk::FenceCreateFlagBits::eSignaled}));
         frame.present_done = fence;
+        Loss::Note("created-signaled", fence, 0);
         free_queue.push(&frame);
     }
 
@@ -324,8 +327,10 @@ Frame* Presenter::PrepareLastFrame() {
     Frame* frame = last_submit_frame;
 
     while (true) {
+        Loss::Note("last-wait-begin", frame->present_done, 0);
         vk::Result result = instance.GetDevice().waitForFences(frame->present_done, false,
                                                                std::numeric_limits<u64>::max());
+        Loss::Note("last-wait-end", frame->present_done, int(result));
         if (result == vk::Result::eSuccess) {
             break;
         }
@@ -823,6 +828,8 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool orig
     // the frame's present fence and future GetRenderFrame() call will hang waiting for this frame.
     if (last) {
         const auto reset_result = instance.GetDevice().resetFences(frame->present_done);
+        Loss::Note("reset", frame->present_done, int(reset_result), frame->ready_tick, 0,
+                   int(swapchain.AcquiredImageIndex()));
         ASSERT_MSG(reset_result == vk::Result::eSuccess,
                    "Unexpected error resetting present done fence: {}",
                    vk::to_string(reset_result));
@@ -1096,7 +1103,9 @@ Frame* Presenter::GetRenderFrame() {
     vk::Result result{};
 
     const auto wait = [&]() {
+        Loss::Note("reuse-wait-begin", frame->present_done, 0);
         result = device.waitForFences(frame->present_done, false, std::numeric_limits<u64>::max());
+        Loss::Note("reuse-wait-end", frame->present_done, int(result));
         return result;
     };
 

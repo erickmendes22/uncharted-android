@@ -20,6 +20,8 @@
 
 #include <vk_mem_alloc.h>
 
+#include "video_core/renderer_vulkan/elden_loss.h"
+
 namespace Vulkan {
 
 bool g_device_fault_ext = false;
@@ -123,6 +125,31 @@ Instance::Instance(const Frontend::WindowSystemInfo& window_info, s32 physical_d
       physical_devices{EnumeratePhysicalDevices(instance)} {
     if (enable_validation) {
         debug_callback = CreateDebugCallback(*instance);
+    } else if (BbSettings::Get().elden_ring && Loss::utils_enabled &&
+               VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateDebugUtilsMessengerEXT &&
+               VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyDebugUtilsMessengerEXT) {
+        const vk::DebugUtilsMessengerCreateInfoEXT ci{
+            .messageSeverity = vk::DebugUtilsMessageSeverityFlagBitsEXT::eError |
+                               vk::DebugUtilsMessageSeverityFlagBitsEXT::eWarning,
+            .messageType = vk::DebugUtilsMessageTypeFlagBitsEXT::eGeneral |
+                           vk::DebugUtilsMessageTypeFlagBitsEXT::eValidation |
+                           vk::DebugUtilsMessageTypeFlagBitsEXT::ePerformance,
+            .pfnUserCallback = [](vk::DebugUtilsMessageSeverityFlagBitsEXT severity,
+                                  vk::DebugUtilsMessageTypeFlagsEXT type,
+                                  const vk::DebugUtilsMessengerCallbackDataEXT* data, void*) {
+                return Loss::Capture(unsigned(severity), unsigned(type),
+                                     data ? data->messageIdNumber : 0,
+                                     data ? data->pMessage : nullptr);
+            },
+        };
+        auto [rc, listener] = instance->createDebugUtilsMessengerEXTUnique(ci);
+        if (rc == vk::Result::eSuccess) debug_callback = std::move(listener);
+        Loss::messenger = int(rc);
+    }
+    if (BbSettings::Get().elden_ring) {
+        Loss::active.store(true);
+        std::printf("ER80 diagnostic only messenger=%d validation=%d\n",
+                    Loss::messenger, int(enable_validation));
     }
     if (AddressReportEnabled()) {
         address_report_callback = CreateAddressReportCallback(*instance);

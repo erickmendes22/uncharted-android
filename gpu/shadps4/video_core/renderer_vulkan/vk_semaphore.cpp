@@ -21,6 +21,8 @@
 #include <unwind.h>
 #endif
 
+#include "video_core/renderer_vulkan/elden_loss.h"
+
 namespace Vulkan {
 
 #ifndef _WIN32
@@ -61,6 +63,7 @@ extern bool g_device_fault_ext;
 namespace VideoCore {
 void DumpBuffersNear(u64 address);
 }
+
 namespace Vulkan {
 
 // bbport: the GPU crashed (device lost). The driver's description of the fault is printed and
@@ -76,6 +79,7 @@ namespace Vulkan {
         std::_Exit(5);
     }
     std::printf("GPU crash: the graphics device was lost\n");
+    Loss::Report();
     auto* tracked = Trail::owner.load(std::memory_order_acquire);
     if (tracked) Trail::Report(tracked->GetWorkSemaphore()->KnownGpuTick());
 #ifndef _WIN32

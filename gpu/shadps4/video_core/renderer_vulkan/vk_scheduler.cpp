@@ -30,6 +30,8 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "bbport_threads.h"
 
+#include "video_core/renderer_vulkan/elden_loss.h"
+
 namespace Vulkan {
 
 std::mutex Scheduler::submit_mutex;
@@ -903,7 +905,10 @@ void Scheduler::QueueSubmit(vk::CommandBuffer cmdbuf, SubmitInfo& info, u64 sign
                                  : std::chrono::steady_clock::time_point{};
     const bool tracked = Trail::Active(*this);
     if (tracked) Trail::attempted.store(signal_value);
+    const auto ready_tick = info.fence && info.num_wait_semas == 2 ? info.wait_ticks[1] : 0;
+    if (info.fence) Loss::Note("submit-begin", info.fence, 0, ready_tick, signal_value);
     auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
+    if (info.fence) Loss::Note("submit-end", info.fence, int(submit_result), ready_tick, signal_value);
     if (tracked && submit_result == vk::Result::eSuccess) Trail::accepted.store(signal_value);
     if (submit_result == vk::Result::eErrorDeviceLost) {
         std::printf("Device lost during submit scheduler=%p tick=%llu draw=%u\n",

@@ -13,6 +13,8 @@
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 
+#include "video_core/renderer_vulkan/elden_loss.h"
+
 namespace Vulkan {
 
 static constexpr vk::SurfaceFormatKHR SURFACE_FORMAT_HDR = {
@@ -135,6 +137,8 @@ bool Swapchain::AcquireNextImage() {
 #endif
     vk::Result result = device.acquireNextImageKHR(swapchain, timeout, image_acquired[frame_index],
                                                    VK_NULL_HANDLE, &image_index);
+    const bool acquired = result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR;
+    Loss::Note("acquire", VK_NULL_HANDLE, int(result), 0, 0, acquired ? int(image_index) : -1);
 
     switch (result) {
     case vk::Result::eErrorDeviceLost:
@@ -182,7 +186,9 @@ bool Swapchain::Present() {
         .pImageIndices = &image_index,
     };
 
+    Loss::Note("present-begin", VK_NULL_HANDLE, 0, 0, 0, int(image_index));
     auto result = instance.GetPresentQueue().presentKHR(present_info);
+    Loss::Note("present-end", VK_NULL_HANDLE, int(result), 0, 0, int(image_index));
     if (result == vk::Result::eErrorDeviceLost) DeviceLost(instance.GetDevice());
 #ifdef __ANDROID__
     if (result == vk::Result::eSuboptimalKHR) {
