@@ -113,9 +113,10 @@ vk::Buffer trail_handle;
 const void* NoteCheckpoint(const char* kind, u64 hash0, u64 hash1, u32 a, u32 b, u32 c,
                            VAddr args, u64 depth = 0, u64 depth_size = 0,
                            u64 index = 0, u64 index_bytes = 0, u32 depth_extent = 0,
-                           u32 depth_ops = 0, const ComputeTrace::Sample* sample = nullptr) {
+                           u32 depth_ops = 0, const ComputeTrace::Sample* sample = nullptr,
+                           const Trail::DepthCase* depth_case = nullptr) {
     if (auto* s = Trail::owner.load(std::memory_order_acquire)) {
-        Trail::Note({kind, hash0, hash1, args, s->CurrentTick(), a, b, c, depth, depth_size, index, index_bytes, depth_extent, depth_ops}, sample);
+        Trail::Note({kind, hash0, hash1, args, s->CurrentTick(), a, b, c, depth, depth_size, index, index_bytes, depth_extent, depth_ops}, sample, depth_case);
     }
     if (!g_gpu_checkpoints) {
         return nullptr;
@@ -346,7 +347,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
             std::memset(trail_buffer->mapped_data.data(), 0, Trail::Bytes);
             Trail::mapped = trail_buffer->mapped_data.data();
         }
-        std::printf("ER82 base=0.1.81 trace=%s stride=%u natural boundaries only\n",
+        std::printf("ER83 base=0.1.82 trace=%s stride=%u natural boundaries only\n",
                     !Trail::mapped ? "CPU" : Trail::amd ? "AMD" : "transfer", Trail::stride);
         Trail::owner.store(&scheduler, std::memory_order_release);
     }
@@ -2475,7 +2476,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // commands are recorded after BeginRendering, as before).
     draw_inputs = {pipeline, draw_prepared, index_offset, is_indexed, true, false};
     current_vs_hash = u32(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash);
+    Trail::collect_resources = Trail::Active(scheduler) && regs.num_indices == 4 &&
+                               pipeline->GetGraphicsKey().num_color_attachments == 0;
+    if (Trail::collect_resources) {
+        Trail::direct_resources.count = 0;
+        Trail::direct_resources.nulls = 0;
+    }
     const bool bound = BindResources(pipeline);
+    Trail::collect_resources = false;
     bind_prepared = nullptr; // indirect draws and dispatches bind without prepared sharps
     const bool inputs_resolved = draw_inputs.resolved;
     draw_inputs.pending = false;
@@ -2893,11 +2901,33 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         const u64 stride_bytes = regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16 ? 2 : 4;
         const u64 indices = atlas && is_indexed
             ? regs.index_base_address.Address<VAddr>() + u64(index_offset) * stride_bytes : 0;
+        static thread_local Trail::DepthCase detail;
+        const bool inspect = d16 && !atlas && (!ps || !ps->pgm_hash) && num_indices == 4 &&
+                             regs.num_indices == 4 && Trail::Active(scheduler);
+        if (inspect) {
+            const auto& ds = scheduler.GetDynamicState();
+            const auto rect = ds.scissors.empty() ? vk::Rect2D{} : ds.scissors.front();
+            detail.image = depth->guest_address;
+            detail.bytes = depth->guest_size;
+            detail.layers = state.num_layers;
+            detail.x = rect.offset.x;
+            detail.y = rect.offset.y;
+            detail.w = rect.extent.width;
+            detail.h = rect.extent.height;
+            detail.first = first_vertex;
+            detail.flags = u32(is_indexed) | (u32(ds.depth_test_enabled) << 1) |
+                           (u32(ds.depth_write_enabled) << 2) | (u32(ds.depth_compare_op) << 3) |
+                           (u32(ds.depth_bias_enabled) << 6) | (u32(ds.scissors.size()) << 8);
+            detail.epoch = runtime.TraceAccessEpoch();
+            detail.mesh = Trail::inputs;
+            detail.descriptors = Trail::direct_resources;
+        }
         checkpoint = NoteCheckpoint(atlas ? "atlas-direct" : "draw", vs_info.pgm_hash,
                                     ps ? ps->pgm_hash : 0, num_indices, num_instances, 0, 0,
                                     atlas ? depth->guest_address : 0, atlas ? depth->guest_size : 0,
                                     indices, atlas && is_indexed ? num_indices * stride_bytes : 0, extent, ops,
-                                    atlas && Trail::collecting_inputs ? &Trail::inputs : nullptr);
+                                    atlas && Trail::collecting_inputs ? &Trail::inputs : nullptr,
+                                    inspect ? &detail : nullptr);
     }
     // g2-arm64 experiment: BB_NO_FRAGMENTS_PS=<hash>: draws with that pixel shader get an empty
     // scissor (the geometry stages run, no fragment does).
@@ -4636,6 +4666,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             const bool trace_cs = stage.sw_stage == Shader::SwStage::Compute && Trail::Active(scheduler);
             if (vsharp.base_address == 0 || vsharp.GetSize() == 0) {
                 if (trace_cs) ++ComputeTrace::current.nulls;
+                if (Trail::collect_resources) ++Trail::direct_resources.nulls;
                 buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
             } else {
                 const u64 size = memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
@@ -4671,6 +4702,11 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 push_data.AddOffset(binding.buffer, adjust);
                 buffer_infos.emplace_back(buffer->Handle(), offset_aligned, size + adjust);
                 bound_buffers.emplace_back(buffer, offset, size, desc.is_written);
+                if (Trail::collect_resources) {
+                    Trail::direct_resources.Add({vsharp.base_address, vsharp.GetSize(), offset,
+                        size, buffer->SizeBytes(), 0, binding.buffer, u32(vsharp.GetStride()),
+                        bool(desc.is_written)});
+                }
                 if (trace_cs) {
                     ComputeTrace::current.Add({vsharp.base_address, vsharp.GetSize(), offset, size,
                         buffer->SizeBytes(), reinterpret_cast<u64>(buffer), buffer_index,

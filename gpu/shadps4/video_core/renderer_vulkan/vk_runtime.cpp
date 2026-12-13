@@ -117,6 +117,8 @@ void Runtime::TickFrame() {
     if (BbSettings::Get().elden_ring && ++input_frames == 300) {
         std::printf("ER77 previously untracked input conflicts over 300 frames: %llu\n",
                     static_cast<unsigned long long>(input_conflicts));
+        if (Trail::Active(scheduler))
+            Trail::PeriodicDepth(scheduler.GetWorkSemaphore()->KnownGpuTick());
         input_frames = 0;
         input_conflicts = 0;
     }

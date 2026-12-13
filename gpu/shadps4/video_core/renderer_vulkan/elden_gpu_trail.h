@@ -259,10 +259,169 @@ inline bool amd = false;
 inline bool Active(const Scheduler& s) {
     return owner.load(std::memory_order_acquire) == &s;
 }
-inline void Note(Entry e, const ComputeTrace::Sample* sample = nullptr) {
+// Compare small direct D16 draws against earlier occurrences whose draw
+// boundary AND submit-end were visible. No new GPU commands or waits.
+struct DepthCase {
+    Wide tick{}, vs{}, image{}, bytes{};
+    Id id{}, extent{}, ops{}, flags{}, layers{}, first{}, instances{}, epoch{};
+    int x{}, y{};
+    Id w{}, h{}, before{}, after{};
+    ComputeTrace::Sample mesh{}, descriptors{};
+    bool Matches(const DepthCase& b) const {
+        return vs == b.vs && extent == b.extent && instances == b.instances &&
+               (flags & 1u) == (b.flags & 1u);
+    }
+    void Print(const char* label) const {
+        std::printf("ER83 %s #%u tick=%llu vs=%llx extent=%ux%u image=%llx+%llu layers=%u "
+                    "scissor=%d,%d,%u,%u ops=%u flags=%x first=%u instances=%u epoch=%u "
+                    "copy_before=%u copy_after=%u mesh=%u descriptors=%u null=%u\n",
+                    label, id, tick, vs, extent >> 16, extent & 65535, image, bytes, layers,
+                    x, y, w, h, ops, flags, first, instances, epoch, before, after,
+                    mesh.count, descriptors.count, descriptors.nulls);
+        for (const auto* sample : {&mesh, &descriptors}) {
+            for (Id k = 0; k < sample->Size(); ++k) {
+                const auto& r = sample->ranges[k];
+                std::printf("ER83 #%u %s slot=%u %c guest=%llx requested=%llu bound=%llu "
+                            "offset=%llu capacity=%llu invalid=%u stride=%u\n",
+                            id, sample == &mesh ? "input" : "resource", r.slot,
+                            r.write ? 'W' : 'R', r.guest, r.requested, r.bytes, r.offset,
+                            r.capacity, unsigned(r.Invalid()), r.stride);
+            }
+        }
+    }
+};
+
+inline thread_local ComputeTrace::Sample direct_resources;
+inline thread_local bool collect_resources{};
+struct DepthControls {
+    std::array<DepthCase, 256> records{};
+    Id cursor{}, last_period{};
+    void Add(const DepthCase& source, const Journal& j) {
+        auto& item = records[cursor++ % records.size()];
+        item = source;
+        item.id = j.count;
+        const auto& e = j.items[j.count % History];
+        item.tick = e.tick;
+        item.vs = e.a;
+        item.extent = e.depth_extent;
+        item.ops = e.depth_ops;
+        item.instances = e.y;
+    }
+    // Only inspect the marker slots for still retained commands, and in
+    // normal operation only for ticks the host has already seen complete.
+    void Report(const Journal& j, const void* data, Wide known, Wide submitted,
+                Span window, bool loss) {
+        if (!cursor || (!loss && cursor == last_period)) return;
+        if (!loss) last_period = cursor;
+        const Id oldest = j.count >= History ? j.count - History + 1 : 1;
+        const auto retained = std::min<Id>(cursor, records.size());
+        const auto get = [&](Id i) -> const DepthCase& {
+            return records[(cursor - 1 - i) % records.size()];
+        };
+        const auto bracket = [&](Id id, Wide tick) {
+            if (id <= oldest || id >= j.count) return false;
+            const auto& a = j.items[(id - 1) % History];
+            const auto& b = j.items[(id + 1) % History];
+            return a.kind && b.kind && a.tick == b.tick && a.tick == tick &&
+                   !std::strcmp(a.kind, "copy") && !std::strcmp(b.kind, "copy") &&
+                   b.x == 1 && b.y == 4096;
+        };
+        const DepthCase* focus{};
+        for (Id i = 0; i < retained; ++i) {
+            const auto& r = get(i);
+            if (r.id < oldest) break;
+            if (r.tick > submitted || (!loss && r.tick > known)) continue;
+            if (!focus) focus = &r;
+            if (!loss && bracket(r.id, r.tick)) {
+                focus = &r;
+                break;
+            }
+            if (loss && window.bounded && r.id >= window.first && r.id <= window.last) {
+                focus = &r;
+                break;
+            }
+        }
+        if (!focus) {
+            std::printf("ER83 no eligible retained draw total=%u\n", cursor);
+            return;
+        }
+        const auto describe = [&](const DepthCase& r, const char* label) {
+            auto detail = r;
+            const auto copy_size = [&](Id id) -> Id {
+                if (id < oldest || id > j.count) return 0;
+                const auto& e = j.items[id % History];
+                return e.kind && !std::strcmp(e.kind, "copy") && e.tick == r.tick ? e.y : 0;
+            };
+            detail.before = copy_size(r.id - 1);
+            detail.after = copy_size(r.id + 1);
+            detail.Print(label);
+        };
+        const bool inside = loss && window.bounded && focus->id >= window.first && focus->id <= window.last;
+        describe(*focus, inside ? "marker-window" : loss ? "nearby-only" : "periodic");
+        Id matches{}, checked{}, visible{}, missing{}, same_state{}, same_sequence{};
+        Id best{};
+        const DepthCase* reference{};
+        Id m = j.marks;
+        const auto visible_at = [&](Id seq) {
+            Id value{};
+            std::memcpy(&value, static_cast<const unsigned char*>(data) +
+                        (seq % Slots) * sizeof(Id), sizeof(Id));
+            return value == seq;
+        };
+        Wide end_tick{};
+        bool end_visible{};
+        for (Id i = 0; i < retained; ++i) {
+            const auto& r = get(i);
+            if (r.id < oldest) break;
+            if (r.tick > known || r.tick > submitted || (loss && r.tick >= focus->tick) ||
+                !focus->Matches(r)) continue;
+            ++matches;
+            if (!data) continue;
+            while (m && j.marks - m < Slots && j.ends[m % Slots] > r.id) {
+                const auto& e = j.items[j.ends[m % Slots] % History];
+                if (e.tick <= known && e.tick <= submitted && e.kind &&
+                    !std::strcmp(e.kind, "submit-end")) {
+                    end_tick = e.tick;
+                    end_visible = visible_at(m);
+                }
+                --m;
+            }
+            if (!m || j.marks - m >= Slots || j.ends[m % Slots] != r.id ||
+                end_tick != r.tick) continue;
+            ++checked;
+            if (!end_visible || !visible_at(m)) { ++missing; continue; }
+            ++visible;
+            const bool same = r.flags == focus->flags && r.ops == focus->ops &&
+                              r.x == focus->x && r.y == focus->y && r.w == focus->w &&
+                              r.h == focus->h && r.layers == focus->layers;
+            same_state += same;
+            const bool sequence = bracket(r.id, r.tick);
+            same_sequence += sequence;
+            const Id score = (same ? 2u : 0u) + unsigned(sequence);
+            if (!reference || score > best) {
+                reference = &r;
+                best = score;
+            }
+        }
+        std::printf("ER83 comparison vs=%llx inside=%u matched=%u checked=%u both_visible=%u "
+                    "missing=%u same_state=%u copy_draw_copy4k=%u total_recorded=%u\n",
+                    focus->vs, unsigned(inside), matches, checked, visible, missing,
+                    same_state, same_sequence, cursor);
+        if (reference && reference != focus) describe(*reference, "visible-control");
+    }
+};
+inline DepthControls controls;
+inline void PeriodicDepth(Wide known) {
+    std::lock_guard lock{gate};
+    controls.Report(journal, mapped, known, accepted.load(), {}, false);
+}
+
+inline void Note(Entry e, const ComputeTrace::Sample* sample = nullptr,
+                 const DepthCase* depth_case = nullptr) {
     std::lock_guard lock{gate};
     if (e.atlas_size && ++atlas_total == 1) first_atlas_tick = e.tick;
     journal.Add(e);
+    if (depth_case) controls.Add(*depth_case, journal);
     if (sample) (e.atlas_size ? shadow_inputs : compute).Add(journal.count, *sample);
 }
 void Boundary(Scheduler& s, bool force = false);
@@ -306,6 +465,7 @@ inline void Report(Wide known) {
             candidates.begin() + i)
             AuditTick(j, latest, candidates[i], observed, submitted, mapped);
     }
+    controls.Report(j, mapped, observed, submitted, span, true);
     latest.ReportBacking();
     compute.Report(j, latest, oldest, span.bounded ? span.first : pending_span.first,
                    submitted, observed);
