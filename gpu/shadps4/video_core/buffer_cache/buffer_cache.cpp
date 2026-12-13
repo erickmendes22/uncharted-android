@@ -956,7 +956,12 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     const bool recurrent = reuse_scene_stream && scene_candidate && !is_texel_buffer &&
         scene_stream_cache.Observe(device_addr, size);
     const bool dirty_candidate = scene_candidate && IsRegionCpuModified(device_addr, size);
-    const bool snapshot_eligible = recurrent && !stream_buffer.mapped_data.empty() &&
+    // Check GPU ownership before looking up a CPU snapshot, including
+    // snapshots created earlier in the same submission.
+    const bool scene_owned = EldenCpu::SceneRead(dirty_candidate,
+        [&] { return IsRangeGpuWritten(device_addr, size); },
+        [&] { return texture_cache.HasImageOrMetadataInRange(device_addr, size); });
+    const bool snapshot_eligible = recurrent && scene_owned && !stream_buffer.mapped_data.empty() &&
         dirty_candidate && !IsRegionGpuModified(device_addr, size) &&
         memory->IsHostMapped(device_addr, size);
     const auto guest_bytes = snapshot_eligible
@@ -989,7 +994,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     const u64 spill_budget = EldenPerf::SpillLimit(scene_stream_budget, extended);
     // Formatted buffers are still ordinary storage bindings when they have no
     // image/metadata alias. Reject actual aliases, not the format bit alone.
-    const bool spill = dirty_candidate && !budget_ok && scene_stream_budget && spill_ab &&
+    const bool spill = scene_owned && !budget_ok && scene_stream_budget && spill_ab &&
         (between_passes || scheduler.IsRendering()) &&
         EldenPerf::FitsSceneStream(scene_stream_bytes, size, spill_budget) &&
         (!is_texel_buffer || stream_inputs);
@@ -1000,9 +1005,9 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     const bool depth = depth_input && EldenCpu::CanStreamDepth(depth_stream_bytes, size) &&
         IsRegionCpuModified(device_addr, size);
     if ((mesh || spill || depth) && !stream_buffer.mapped_data.empty() &&
-        !IsRegionGpuModified(device_addr, size) && !IsRangeGpuWritten(device_addr, size) &&
-        memory->IsHostMapped(device_addr, size) &&
-        !texture_cache.HasImageOrMetadataInRange(device_addr, size)) {
+        !IsRegionGpuModified(device_addr, size) && memory->IsHostMapped(device_addr, size) &&
+        (spill || (!IsRangeGpuWritten(device_addr, size) &&
+                   !texture_cache.HasImageOrMetadataInRange(device_addr, size)))) {
         const u64 alignment = std::max(instance.UniformMinAlignment(), instance.StorageMinAlignment());
         if (const auto offset = stream_buffer.Reserve(size, alignment, false)) {
             if (depth) {
@@ -1030,14 +1035,16 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             return {&stream_buffer, *offset};
         }
     }
-    const bool large_scene_stream = dirty_candidate && budget_ok;
-    if (dirty_candidate && !large_scene_stream) {
+    const bool large_scene_stream = scene_owned && budget_ok;
+    if (dirty_candidate && !budget_ok) {
         BbStats::scene_stream_budget_denied.fetch_add(1,std::memory_order_relaxed);
         BbStats::scene_stream_budget_bytes.fetch_add(size,std::memory_order_relaxed);
     }
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
     if (!is_written && (size <= STREAM_THRESHOLD || large_scene_stream) &&
         !IsRegionGpuModified(device_addr, size) &&
+        (!is_texel_buffer || !BbSettings::Get().elden_ring ||
+         !texture_cache.HasImageOrMetadataInRange(device_addr, size)) &&
         (!is_texel_buffer || (!texture_cache.IsMeta(device_addr) &&
                               !texture_cache.FindImageFromRange(device_addr, size)))) {
         if (ClobberCheckEnabled() && gpu_modified_ranges.Intersects(device_addr, size)) {
@@ -1058,7 +1065,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                             size);
             }
         }
-        const u64 alignment = large_scene_stream
+        const u64 alignment = (large_scene_stream || BbSettings::Get().elden_ring)
             ? std::max(instance.UniformMinAlignment(), instance.StorageMinAlignment())
             : instance.UniformMinAlignment();
         if (large_scene_stream && snapshot_eligible && scene_stream_cache.CanRemember(size)) {

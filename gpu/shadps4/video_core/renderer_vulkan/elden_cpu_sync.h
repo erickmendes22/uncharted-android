@@ -9,6 +9,16 @@
 #include <span>
 
 namespace EldenCpu {
+// Formatted data may be an image. Only stage B can inspect live image aliases.
+constexpr bool RingRead(bool formatted, std::uint64_t available, std::uint64_t requested) {
+    return !formatted && available && available == requested;
+}
+// Never consult a CPU snapshot before proving ownership of the whole range.
+template<class Written, class Aliased>
+constexpr bool SceneRead(bool dirty, Written written, Aliased aliased) {
+    return dirty && !written() && !aliased();
+}
+
 // One front-end owner. Each epoch starts with the ordinary sampler lookup,
 // which touches the LRU before the handle may be reused during that epoch.
 struct SamplerKey {

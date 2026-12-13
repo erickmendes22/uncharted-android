@@ -1115,6 +1115,12 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
         }
         // The stream path of BufferCache::ObtainBuffer, taken here: small, read-only, not
         // written by the GPU (now or by work still queued for the recording thread).
+        // Only stage B owns the image registry. A formatted read may need
+        // the tiled GPU image, even if the buffer tracker reports clean.
+        if (BbSettings::Get().elden_ring &&
+            !EldenCpu::RingRead(desc.is_formatted, size, vsharp.GetSize())) {
+            continue;
+        }
         if (!size || size > VideoCore::BufferCache::STREAM_THRESHOLD) {
             continue;
         }
@@ -1593,7 +1599,7 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
     static const bool feed = [] {
         const auto* env = std::getenv("BB_ELDEN_EARLY_SUBMIT");
         const auto* forced = std::getenv("BB_MIDFRAME_FLUSH");
-        return (!env || *env != '0') && (!forced || !std::atoi(forced));
+        return env && *env != '0' && (!forced || !std::atoi(forced));
     }();
     // One early submission at most. Both device-loss traces reported
     // failure in the former second flush from this worker.
@@ -5188,7 +5194,7 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
     // Every new GC epoch performs the normal lookup/LRU touch again.
     static const bool memo = [] {
         const auto* env = std::getenv("BB_ELDEN_SAMPLER_MEMO");
-        return !env || *env != '0';
+        return env && *env == '1';
     }();
     const bool epoch_memo = memo && BbSettings::Get().elden_ring && !FrameCapture::Active();
     AmdGpu::Sampler prev{};

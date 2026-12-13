@@ -21,6 +21,18 @@ struct Payload {
 };
 
 int main() {
+    static_assert(EldenCpu::RingRead(false, 864, 864));
+    static_assert(!EldenCpu::RingRead(true, 864, 864));
+    static_assert(!EldenCpu::RingRead(false, 128, 864));
+    static_assert(!EldenCpu::RingRead(false, 0, 0));
+    for (unsigned mask = 0; mask != 8; ++mask) {
+        unsigned calls = 0;
+        const bool eligible = EldenCpu::SceneRead(mask & 1,
+            [&] { ++calls; return mask & 2; },
+            [&] { ++calls; return mask & 4; });
+        assert(eligible == (mask == 1));
+        assert(calls == (!(mask & 1) ? 0u : (mask & 2) ? 1u : 2u));
+    }
     using Vulkan::EldenWork::FlushBufferHistory;
     {
         struct Key {

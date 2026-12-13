@@ -374,7 +374,7 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
     };
     static const bool expedited = [] {
         const auto* env = std::getenv("BB_ELDEN_ORDERED_COPY_SIGNAL");
-        return !env || *env != '0';
+        return env && *env == '1';
     }();
     if (expedited && BbSettings::Get().elden_ring &&
         !BbToggle::Disabled(BbToggle::OrderedGuestWrites) &&
