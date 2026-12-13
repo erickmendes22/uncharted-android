@@ -1654,6 +1654,8 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
         Vulkan::Trail::sparse_bytes.store(snapshot.bytes);
         Vulkan::Trail::sparse_issued.store(snapshot.tick);
     }
+    if (Vulkan::Trail::Active(scheduler))
+        scheduler.ProbeBeforeSparse(memory_semaphore.Handle(), memory_semaphore.CurrentTick() - 1);
     if (sparse_split == 0) {
         std::vector<vk::SparseBufferMemoryBindInfo> buffer_binds;
         buffer_binds.reserve(pending_binds.size());

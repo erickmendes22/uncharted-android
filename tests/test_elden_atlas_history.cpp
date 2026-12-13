@@ -34,5 +34,28 @@ int main() {
     Note({"atlas-indirect", 1, 2, 0, 22, 3, 1, 0, 0x40000, 32768});
     Note({"draw", 1, 2, 0, 22, 3, 1, 0});
     accepted.store(21);
+    const auto pending = journal.Pending(20, 21);
+    assert(pending.first == 2 && pending.last == 2 && pending.bounded);
+    assert(journal.InFlight(pending, 20, 21));
+    assert(!journal.InFlight(pending, 21, 21));
+    assert(!journal.InFlight(pending, 19, 20));
+    assert(!journal.Pending(21, 21).first);
     Report(20);
+
+    // A marker may be valid yet refer to a tick that has already retired.
+    const auto delayed = journal.Seal(true, 1);
+    Note({"draw", 0, 0, 0, 22, 3, 1, 0});
+    journal.Seal(true, 1);
+    Note({"submit-end", 0, 0, 0, 23, 0, 0, 0});
+    Note({"draw", 0, 0, 0, 24, 3, 1, 0});
+    const auto stale = journal.Window(delayed);
+    assert(stale.bounded && !journal.InFlight(stale, 22, 23));
+    const auto live = journal.Pending(22, 23);
+    assert(live.first == 6 && live.last == 6 && live.bounded);
+    assert(!journal.Pending(23, 23).first);
+    for (Id i = 0; i < History; ++i)
+        journal.Add({"draw", 0, 0, 0, 25, 3, 1, 0});
+    assert(!journal.Pending(22, 23).first);
+    assert(!journal.Pending(24, 25).bounded);
+    assert(!journal.Window(delayed).bounded);
 }

@@ -35,6 +35,12 @@ struct Span {
     Id first, last;
     bool bounded;
 };
+struct Probe {
+    Wide tick{}, draw{}, present{}, present_target{}, frame{}, sparse{}, sparse_target{};
+    int draw_result{1}, present_result{1}, sparse_result{1};
+};
+inline Probe before_bind;
+
 struct Journal {
     std::array<Entry, History> items{};
     std::array<Id, Slots> ends{};
@@ -57,6 +63,24 @@ struct Journal {
             if (value == i) return i;
         }
         return 0;
+    }
+    // A device loss can leave old marker bytes in coherent memory. Select
+    // the oldest accepted, unconfirmed tick independently of marker visibility.
+    Span Pending(Wide known, Wide submitted) const {
+        if (known >= submitted) return {};
+        const Id oldest = count >= History ? count - History + 1 : 1;
+        Id first = oldest;
+        while (first <= count && items[first % History].tick <= known) ++first;
+        if (first > count || items[first % History].tick > submitted) return {};
+        const auto tick = items[first % History].tick;
+        Id last = first;
+        while (last < count && items[(last + 1) % History].tick == tick) ++last;
+        return {first, last, tick == known + 1 && (first != oldest || oldest == 1)};
+    }
+    bool InFlight(Span span, Wide known, Wide submitted) const {
+        return span.bounded && span.first && span.first <= span.last && span.last <= count &&
+               items[span.first % History].tick > known &&
+               items[span.last % History].tick <= submitted;
     }
     Span Window(Id seen) const {
         const Id oldest = count >= History ? count - History + 1 : 1;
@@ -113,6 +137,17 @@ inline void Report(Wide known) {
     const auto& j = journal;
     const auto seen = j.Observe(mapped);
     const auto span = j.Window(seen);
+    const auto& probe = before_bind;
+    const auto submitted = accepted.load();
+    const Wide observed = probe.draw_result == 0 ? std::max(known, probe.draw) : known;
+    const auto pending_span = j.Pending(observed, submitted);
+    const bool in_flight = j.InFlight(span, observed, submitted);
+    std::printf("ER78 prebind tick=%llu draw=%llu rc=%d present=%llu/%llu rc=%d frame=%llu sparse=%llu/%llu rc=%d\n",
+                probe.tick, probe.draw, probe.draw_result, probe.present, probe.present_target,
+                probe.present_result, probe.frame, probe.sparse, probe.sparse_target, probe.sparse_result);
+    std::printf("ER78 timeline=%llu accepted=%llu marker_in_flight=%u pending=%u..%u complete_start=%u\n",
+                observed, submitted, unsigned(in_flight), pending_span.first, pending_span.last,
+                unsigned(pending_span.bounded));
     std::printf("ER74 draw ticks confirmed=%llu accepted=%llu attempted=%llu sparse_attempt=%llu sparse_queued=%llu bytes=%llu\n",
                 known, accepted.load(), attempted.load(), sparse_issued.load(),
                 sparse_tick.load(), sparse_bytes.load());
@@ -132,16 +167,15 @@ inline void Report(Wide known) {
                     i, e.tick, e.kind, e.a, e.b, e.x, e.y, e.z, e.arg);
     };
     // Count only the retained portion of the draw journal. A marker can be stale.
-    const auto submitted = accepted.load();
     AtlasCounts atlas{};
     Id completed{}, pending{}, recorded{}, marked{}, image_hits{}, index_hits{};
     const Id marked_end = seen ? j.ends[seen % Slots] : 0;
     for (Id i = oldest; i <= j.count; ++i) {
         const auto& e = j.items[i % History];
         if (!e.kind || std::strncmp(e.kind, "atlas-", 6) != 0) continue;
-        atlas.Add(i, e.tick, known, submitted);
+        atlas.Add(i, e.tick, observed, submitted);
         if (i <= marked_end) ++marked;
-        if (e.tick <= known) completed = i;
+        if (e.tick <= observed) completed = i;
         else if (e.tick <= submitted) {
             if (!pending) pending = i;
         } else if (!recorded) recorded = i;
@@ -161,18 +195,46 @@ inline void Report(Wide known) {
         std::printf("ER76 #%u depth=%llx+%llu direct_index=%llx+%llu\n",
                     id, e.atlas_base, e.atlas_size, e.index_base, e.index_size);
     }
-    Id lo = std::max(oldest, span.first > 3 ? span.first - 3 : 1u);
-    Id hi = std::min(j.count, span.last + 3);
-    if (!span.bounded) {
-        // A lost device may not preserve mapped bytes. Fall back to the
-        // oldest unconfirmed submission, never to unrelated recent records.
-        lo = oldest;
-        while (lo <= j.count && j.items[lo % History].tick <= known) ++lo;
-        hi = std::min(j.count, lo + 31);
+    // Keep the raw marker as evidence even when the timeline has advanced.
+    if (span.bounded && !in_flight && span.first <= span.last && span.first) {
+        std::printf("ER78 marker_outside_pending ticks=%llu..%llu\n",
+                    j.items[span.first % History].tick, j.items[span.last % History].tick);
     }
-    for (Id i = lo; i <= hi; ++i) {
-        if (i - lo < 24 || hi - i < 8) print(i);
-        else if (i - lo == 24) std::printf("ER74 omitted=%u\n", hi - lo + 1 - 32);
+    if (pending_span.first) {
+        const auto& first = j.items[pending_span.first % History];
+        Id draws{}, copies{}, dispatches{}, shadows{};
+        for (Id i = pending_span.first; i <= pending_span.last; ++i) {
+            const auto& e = j.items[i % History];
+            if (!e.kind) continue;
+            if (e.atlas_size) ++shadows;
+            if (e.atlas_size || std::strstr(e.kind, "draw")) ++draws;
+            if (std::strstr(e.kind, "dispatch")) ++dispatches;
+            if (std::strcmp(e.kind, "copy") == 0) ++copies;
+        }
+        std::printf("ER78 pending_tick=%llu draws=%u atlas=%u dispatches=%u copies=%u\n",
+                    first.tick, draws, shadows, dispatches, copies);
+    }
+    const auto dump = [&](Id lo, Id hi) {
+        if (!lo || lo > hi) return;
+        for (Id i = lo; i <= hi; ++i) {
+            if (i - lo < 24 || hi - i < 8) print(i);
+            else if (i - lo == 24) std::printf("ER74 omitted=%u\n", hi - lo + 1 - 32);
+        }
+    };
+    if (in_flight) {
+        dump(std::max(oldest, span.first > 3 ? span.first - 3 : 1u),
+             std::min(j.count, span.last + 3));
+        if (pending_span.first && j.items[pending_span.first % History].tick !=
+                                      j.items[span.first % History].tick)
+            dump(pending_span.first, pending_span.last);
+    } else {
+        dump(pending_span.first, pending_span.last);
+        if (!pending_span.first) {
+            std::printf("ER78 no retained pending draw commands; recording context only\n");
+            Id lo = oldest;
+            while (lo <= j.count && j.items[lo % History].tick <= observed) ++lo;
+            dump(lo, std::min(j.count, lo + 7));
+        }
     }
     std::fflush(stdout);
 }

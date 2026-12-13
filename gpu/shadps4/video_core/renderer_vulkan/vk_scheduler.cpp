@@ -58,6 +58,52 @@ u64 g_recent_count;
 std::vector<std::pair<const Scheduler*, const Instance*>> g_schedulers;
 } // namespace
 
+// Diagnostic only. Query raw counters without advancing the scheduler's cached
+// ticks, adding queue dependencies or waiting on the CPU. The submit lock is held.
+void Scheduler::ProbeBeforeSparse(vk::Semaphore mapping, u64 mapping_tick) const {
+    Trail::Probe sample{};
+    sample.tick = CurrentTick() - 1;
+    sample.sparse_target = mapping_tick;
+    const auto device = instance.GetDevice();
+    const VkSemaphore draw = work_semaphore.Handle();
+    bool lost = false;
+    const auto read = [&](vk::Semaphore timeline, Trail::Wide& value, int& status) {
+        if (lost) return;
+        const auto [result, counter] = device.getSemaphoreCounterValue(timeline);
+        status = static_cast<int>(result);
+        if (result == vk::Result::eSuccess) value = counter;
+        lost = result == vk::Result::eErrorDeviceLost;
+    };
+    read(draw, sample.draw, sample.draw_result);
+    if (!lost) {
+        // Locate a live presentation submission by its wait on our draw
+        // timeline. The registration lock keeps its semaphore alive.
+        std::scoped_lock lock{g_recent_mutex};
+        const auto n = std::min<u64>(g_recent_count, g_recent.size());
+        for (u64 i = 0; i < n && !sample.present_target; ++i) {
+            const auto& rec = g_recent[(g_recent_count - 1 - i) % g_recent.size()];
+            if (rec.scheduler == this || rec.waits != 2 || rec.wait_semaphore[1] != draw) continue;
+            for (const auto& [other, inst] : g_schedulers) {
+                if (inst != &instance || other != rec.scheduler ||
+                    other->work_semaphore.Handle() != rec.timeline) continue;
+                sample.present_target = rec.signal;
+                sample.frame = rec.wait_value[1];
+                read(rec.timeline, sample.present, sample.present_result);
+                break;
+            }
+        }
+    }
+    read(mapping, sample.sparse, sample.sparse_result);
+    {
+        std::lock_guard lock{Trail::gate};
+        Trail::before_bind = sample;
+    }
+    if (lost) {
+        std::printf("ER78 device loss observed BEFORE vkQueueBindSparse, tick=%llu\n", sample.tick);
+        DeviceLost(device);
+    }
+}
+
 void Scheduler::ReportStall() {
     std::scoped_lock lk{g_recent_mutex};
     for (const auto& [scheduler, inst] : g_schedulers) {

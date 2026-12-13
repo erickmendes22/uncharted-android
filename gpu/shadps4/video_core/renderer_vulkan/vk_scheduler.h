@@ -737,6 +737,7 @@ public:
 
     /// bbport: prints every scheduler's timeline and the last queue submissions (GPU stall).
     static void ReportStall();
+    void ProbeBeforeSparse(vk::Semaphore mapping, u64 mapping_tick) const;
 
     /// Attempts to execute operations whose tick the GPU has caught up with.
     void PopPendingOperations();
