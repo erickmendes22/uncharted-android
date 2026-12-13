@@ -22,6 +22,7 @@
 #endif
 
 #include "video_core/renderer_vulkan/elden_loss.h"
+#include "video_core/renderer_vulkan/elden_shadow_probe.h"
 
 namespace Vulkan {
 
@@ -80,6 +81,7 @@ namespace Vulkan {
     }
     std::printf("GPU crash: the graphics device was lost\n");
     Loss::Report();
+    ShadowProbe::LossReport();
     auto* tracked = Trail::owner.load(std::memory_order_acquire);
     if (tracked) Trail::Report(tracked->GetWorkSemaphore()->KnownGpuTick());
 #ifndef _WIN32

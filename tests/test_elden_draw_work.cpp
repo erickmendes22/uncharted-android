@@ -4,7 +4,61 @@
 #include <cstdio>
 #include "video_core/renderer_vulkan/elden_draw_work.h"
 
+#include "video_core/renderer_vulkan/elden_shadow_probe.h"
+
+static void CheckShadowProbe() {
+    using namespace Vulkan::ShadowProbe;
+    static_assert(Atlas(true,0,true,true,4096,4096));
+    static_assert(!Atlas(true,0,true,true,3072,2048));
+    static_assert(!Atlas(true,1,true,true,4096,4096));
+    static_assert(!Atlas(false,0,true,true,4096,4096));
+    static_assert(!Atlas(true,0,false,true,4096,4096));
+    static_assert(!Atlas(true,0,true,false,4096,4096));
+    constexpr Draw setup{0xdc8cd6bd,0x9b4c8ae2,3,1,false,false};
+    constexpr Draw a{0x05e95f5f,0,1024,3,true,false};
+    constexpr Draw b{0x004e11d3,0xb927fe9c,12,1,true,false};
+    constexpr Draw c{0x42ce6b82,0x4e76b84d,1,0,true,true};
+    static_assert(Select(6,a)==Action::Omit && Select(6,b)==Action::Normal);
+    static_assert(Select(7,b)==Action::Omit && Select(7,c)==Action::Normal);
+    static_assert(Select(8,c)==Action::Omit && Select(8,a)==Action::Normal);
+    static_assert(Select(4,a)==Action::Omit && Select(4,c)==Action::Normal);
+    static_assert(Select(5,c)==Action::Omit && Select(5,a)==Action::Normal);
+    static_assert(Select(99,a)==Action::Normal);
+    struct Cmd {
+        bool& discard;
+        bool& write;
+        void setDepthWriteEnable(bool on) { write=on; }
+        void setRasterizerDiscardEnable(bool on) { discard=on; }
+    };
+    for (unsigned mode=0;mode<=8;++mode) {
+        assert(Select(mode,setup)==Action::Normal);
+        for (unsigned n : {2u, 128u, 384u, 768u}) {
+            Counts stats{};
+            unsigned emitted=0;
+            for (unsigned j=0;j<n;++j) {
+                const Draw d=j<2?setup:(j%3==0?a:j%3==1?b:c);
+                const Action action=Select(mode,d);
+                bool kill=j%11==0,write=j%5!=0;
+                const bool orig_kill=kill,orig_write=write;
+                stats.Add(d,action,write,kill);
+                Execute(Cmd{kill,write},action,kill,write,[&]{
+                    ++emitted;
+                    assert(kill==(orig_kill || action==Action::Discard));
+                    assert(write==(orig_write && action!=Action::ReadOnly));
+                });
+                assert(kill==orig_kill && write==orig_write);
+            }
+            assert(stats.setup==2 && stats.mesh==n-2);
+            assert(emitted+stats.omitted==n);
+            if (mode==1) assert(emitted==2);
+            if (mode==0 || mode==2 || mode==3) assert(emitted==n);
+        }
+    }
+    std::puts("PASS: shadow scope, setup, mesh subsets and state restoration");
+}
+
 int main() {
+    CheckShadowProbe();
     using namespace Vulkan::EldenWork;
     for (unsigned mask = 0; mask < 128; ++mask) {
         const DepthTestDrawProof proof{bool(mask & 1), bool(mask & 2), bool(mask & 4),

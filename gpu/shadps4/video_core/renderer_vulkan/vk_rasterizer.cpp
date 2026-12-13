@@ -334,6 +334,8 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     memory->SetRasterizer(this);
 
     GpuProfiler::Init(instance, scheduler);
+    if (BbSettings::Get().elden_ring)
+        std::printf("ER85 shadow test=%u atlas=D16/4096x4096\n", ShadowProbe::Mode());
     const char* trail = std::getenv("BB_ELDEN_GPU_TRAIL");
     if (BbSettings::Get().elden_ring && !std::getenv("BB_GPU_CHECKPOINTS") &&
         (trail && (*trail == '1' || *trail == '2'))) {
@@ -1776,6 +1778,7 @@ void Rasterizer::PrintPipeStats() {
                 100.0 * (draw_pipe->drain_cycles - last_drain_cycles) / cycles,
                 100.0 * (busy - last_busy) / cycles);
     if (BbSettings::Get().elden_ring) {
+        ShadowProbe::Periodic();
         const auto feeds = feed_total.exchange(0);
         const auto draws = feed_draws.exchange(0);
         std::printf("Elden geometry over %.1f s: %u submissions, %u draining, %u open, %.1f draws at feed\n",
@@ -2313,6 +2316,22 @@ bool Rasterizer::TryElideEldenDepthTestDraw(const GraphicsPipeline* pipeline) {
         }
     }
     return enabled;
+}
+
+ShadowProbe::Action Rasterizer::ShadowTest(const GraphicsPipeline* pipeline, const RenderState& state,
+                                           bool indexed, bool indirect, u32 count, u32 instances) {
+    if (!BbSettings::Get().elden_ring || !db_desc.first || state.num_color_attachments ||
+        !state.depth_stencil_attachment.has_depth || pipeline->GetGraphicsKey().num_color_attachments)
+        return ShadowProbe::Action::Normal;
+    const auto& info = texture_cache.GetImage(db_desc.first).info;
+    if (!ShadowProbe::Atlas(true, state.num_color_attachments, true,
+            info.pixel_format == vk::Format::eD16Unorm, info.size.width, info.size.height))
+        return ShadowProbe::Action::Normal;
+    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    const auto& dyn = scheduler.GetDynamicState();
+    return ShadowProbe::Record(scheduler.CurrentTick(),
+        {u32(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash), ps ? u32(ps->pgm_hash) : 0u,
+         count, instances, indexed, indirect}, dyn.depth_write_enabled, dyn.rasterizer_discard_enable);
 }
 
 void Rasterizer::CountEldenDrawWork(const GraphicsPipeline* pipeline) {
@@ -2945,6 +2964,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const auto* draw_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     const bool no_fragments = no_fragments_ps && draw_ps && u32(draw_ps->pgm_hash) == no_fragments_ps;
     const bool no_draw = no_draw_ps && draw_ps && u32(draw_ps->pgm_hash) == no_draw_ps;
+    const auto shadow_action = ShadowTest(pipeline, state, is_indexed, false, num_indices, num_instances);
+    const bool shadow_discard = scheduler.GetDynamicState().rasterizer_discard_enable;
+    const bool shadow_write = scheduler.GetDynamicState().depth_write_enabled;
     const bool bind_graphics = ShouldBindEldenGraphics(handle);
     scheduler.RecordGuest([=](vk::CommandBuffer cmdbuf) {
         if (checkpoint) {
@@ -2960,11 +2982,13 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         if (no_draw) {
             return;
         }
-        if (is_indexed) {
-            cmdbuf.drawIndexed(num_indices, num_instances, 0, s32(first_vertex), first_instance);
-        } else {
-            cmdbuf.draw(num_indices, num_instances, first_vertex, first_instance);
-        }
+        ShadowProbe::Execute(cmdbuf, shadow_action, shadow_discard, shadow_write, [&] {
+            if (is_indexed) {
+                cmdbuf.drawIndexed(num_indices, num_instances, 0, s32(first_vertex), first_instance);
+            } else {
+                cmdbuf.draw(num_indices, num_instances, first_vertex, first_instance);
+            }
+        });
     });
     if (!no_draw) PublishDrawReads();
     else draw_reads.clear();
@@ -3138,6 +3162,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
                                     atlas ? depth->guest_size : 0, 0, 0, extent, ops,
                                     atlas && Trail::collecting_inputs ? &Trail::inputs : nullptr);
     }
+    const auto shadow_action = ShadowTest(pipeline, state, is_indexed, true, max_count, 0);
+    const bool shadow_discard = scheduler.GetDynamicState().rasterizer_discard_enable;
+    const bool shadow_write = scheduler.GetDynamicState().depth_write_enabled;
     const bool bind_graphics = ShouldBindEldenGraphics(handle);
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         if (checkpoint) {
@@ -3146,18 +3173,20 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         if (bind_graphics) {
             BindEldenGraphicsProfiled(cmdbuf, handle);
         }
-        if (is_indexed) {
-            if (counts) {
-                cmdbuf.drawIndexedIndirectCount(args, args_offset, counts, counts_offset, max_count,
-                                                stride);
+        ShadowProbe::Execute(cmdbuf, shadow_action, shadow_discard, shadow_write, [&] {
+            if (is_indexed) {
+                if (counts) {
+                    cmdbuf.drawIndexedIndirectCount(args, args_offset, counts, counts_offset, max_count,
+                                                    stride);
+                } else {
+                    cmdbuf.drawIndexedIndirect(args, args_offset, max_count, stride);
+                }
+            } else if (counts) {
+                cmdbuf.drawIndirectCount(args, args_offset, counts, counts_offset, max_count, stride);
             } else {
-                cmdbuf.drawIndexedIndirect(args, args_offset, max_count, stride);
+                cmdbuf.drawIndirect(args, args_offset, max_count, stride);
             }
-        } else if (counts) {
-            cmdbuf.drawIndirectCount(args, args_offset, counts, counts_offset, max_count, stride);
-        } else {
-            cmdbuf.drawIndirect(args, args_offset, max_count, stride);
-        }
+        });
     });
     PublishDrawReads();
     DebugState.IncDrawCall();

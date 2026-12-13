@@ -505,6 +505,28 @@ public class Launcher extends Activity {
             for (PatchRecipe.EldenEffect effect : PatchRecipe.EldenEffect.values()) {
                 check(effects, effect.label, effect.preference, false);
             }
+            final boolean shadowPt = "pt".equals(AppLanguage.code());
+            final String[] shadowModes = shadowPt ? new String[]{
+                "0 · Normal", "1 · Omitir draws das malhas", "2 · Sem rasterização",
+                "3 · Sem escrita de profundidade", "4 · Omitir malhas sem PS", "5 · Omitir malhas com PS",
+                "6 · Omitir VS 05e95f5f sem PS", "7 · Omitir 004e11d3 + b927fe9c", "8 · Omitir PS 4e76b84d"
+            } : new String[]{
+                "0 · Normal", "1 · Skip mesh draws", "2 · Discard rasterization",
+                "3 · Disable depth writes", "4 · Skip meshes without PS", "5 · Skip meshes with PS",
+                "6 · Skip VS 05e95f5f without PS", "7 · Skip 004e11d3 + b927fe9c", "8 · Skip PS 4e76b84d"
+            };
+            final String shadowTitle = shadowPt ? "Teste de sombras" : "Shadow test";
+            LinearLayout shadowCard = card(patches, shadowTitle);
+            Button shadowMode = button(shadowCard, shadowModes[shadowModeIndex()], null);
+            shadowMode.setOnClickListener(v -> new ExpeditionDialog(this).setTitle(shadowTitle)
+                .setSingleChoiceItems(shadowModes, shadowModeIndex(), (dialog, which) -> {
+                    prefs.edit().putInt("elden_shadow_test_85", which).apply();
+                    shadowMode.setText(shadowModes[which]);
+                    dialog.dismiss();
+                }).setNegativeButton("Cancel",null).show());
+            note(shadowCard, shadowPt
+                ? "O patch de desativar sombras dinâmicas tem prioridade. Desmarque-o para testar o atlas 4096 × 4096. Os modos de teste podem ocultar sombras. Reinicie o jogo após mudar o modo."
+                : "Disable dynamic mesh shadows takes priority. Uncheck it to test the 4096 × 4096 atlas. Test modes may hide shadows. Restart the game after changing modes.");
             note(options, "Changes apply on the next game start.");
             note(options, "Elden Ring 01.00 · verified executable only.");
         }
@@ -1339,6 +1361,11 @@ public class Launcher extends Activity {
         }
     }
 
+    private int shadowModeIndex() {
+        int mode = prefs.getInt("elden_shadow_test_85", 1);
+        return mode >= 0 && mode <= 8 ? mode : 0;
+    }
+
     private void launchGame() {
         if(!Environment.isExternalStorageManager()){requestStorageAccess();return;}
         if (standaloneApp()) {
@@ -1496,6 +1523,8 @@ public class Launcher extends Activity {
         if (uncapped.isChecked()) e.append("BB_VBLANK_HZ=0\n");
         if (spiderMan60Hz && spiderman) e.append("BB_SPIDERMAN_FRAME_PACING=1\n");
         if (elden) {
+            boolean noMeshes = prefs.getBoolean(PatchRecipe.EldenEffect.DYNAMIC_SHADOWS.preference, false);
+            e.append("BB_ELDEN_SHADOW_TEST=").append(noMeshes ? 0 : shadowModeIndex()).append('\n');
             boolean cutoutVrs = prefs.getBoolean("elden_vrs_cutout", false);
             e.append("BB_ELDEN_VRS=").append(cutoutVrs || prefs.getBoolean("elden_vrs", false) ? 1 : 0).append('\n');
             e.append("BB_ELDEN_VRS_CUTOUT=").append(cutoutVrs ? 1 : 0).append('\n');
