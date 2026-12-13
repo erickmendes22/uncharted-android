@@ -480,6 +480,13 @@ private:
         return CachedImageDescEntry(sharp, res).desc;
     }
     boost::container::static_vector<ImageBindingInfo, Shader::NUM_IMAGES> image_bindings;
+    struct InputRange {
+        const VideoCore::Buffer* buffer;
+        u64 offset, bytes;
+    };
+    // One merged range per vertex binding at most, plus one index buffer.
+    boost::container::static_vector<InputRange, MaxVertexBufferCount + 1> draw_reads;
+    void PublishDrawReads();
     struct VertexBinds {
         VertexInputs<vk::VertexInputAttributeDescription2EXT> attributes;
         VertexInputs<vk::VertexInputBindingDescription2EXT> bindings;

@@ -91,6 +91,7 @@ struct BindSnapshot {
     }
 };
 inline BindSnapshot latest;
+inline std::atomic<Wide> input_hits{}, input_tick{}, input_size{};
 inline Wide atlas_total{};
 inline Wide first_atlas_tick{};
 inline std::mutex gate;
@@ -115,6 +116,8 @@ inline void Report(Wide known) {
     std::printf("ER74 draw ticks confirmed=%llu accepted=%llu attempted=%llu sparse_attempt=%llu sparse_queued=%llu bytes=%llu\n",
                 known, accepted.load(), attempted.load(), sparse_issued.load(),
                 sparse_tick.load(), sparse_bytes.load());
+    std::printf("ER77 input conflicts=%llu last_tick=%llu write_bytes=%llu\n",
+                input_hits.load(), input_tick.load(), input_size.load());
     std::printf("ER76 binds tick=%llu queued=%llu bytes=%llu ranges=%u truncated=%u invalid=%u\n",
                 latest.tick, sparse_tick.load(), latest.bytes, latest.count,
                 unsigned(latest.count > latest.ranges.size()), latest.invalid);

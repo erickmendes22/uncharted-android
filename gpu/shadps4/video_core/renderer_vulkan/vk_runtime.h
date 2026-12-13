@@ -6,6 +6,7 @@
 #include "common/types.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/vk_barrier_tracker.h"
+#include "video_core/renderer_vulkan/elden_input_reads.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/texture_cache/image.h"
 #include "video_core/texture_cache/types.h"
@@ -95,6 +96,13 @@ public:
     bool IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
                           bool check_read_access = false);
 
+    void InputRead(const VideoCore::Buffer* buffer, u64 offset, u64 size) {
+        if (!size) return;
+        input_reads.Add(reinterpret_cast<u64>(buffer), offset, size);
+        // WAR needs an execution dependency only. FlushBarriers targets ALL_COMMANDS.
+        memory_barrier.srcStageMask |= vk::PipelineStageFlagBits2::eVertexInput;
+    }
+
     void FlushBarriers(bool buffer_dependency = true);
     /// g2-arm64: image barriers are waiting for the next FlushBarriers.
     [[nodiscard]] bool HasImageBarriers() const noexcept {
@@ -121,6 +129,9 @@ private:
     std::unique_ptr<VideoCore::BlitHelper> blit_helper;
     StagingBufferPool staging_pool;
     BarrierTracker barrier_tracker;
+    EldenInputReads input_reads;
+    u64 input_conflicts{};
+    u32 input_frames{};
     VideoCore::Image::Barriers image_barriers;
     vk::MemoryBarrier2 memory_barrier{};
     // bbport: ranges inserted into barrier_tracker since its last Clear(); re-inserting a

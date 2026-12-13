@@ -114,6 +114,12 @@ Runtime::Runtime(const Instance& instance_, Scheduler& scheduler_)
 
 void Runtime::TickFrame() {
     staging_pool.TickFrame();
+    if (BbSettings::Get().elden_ring && ++input_frames == 300) {
+        std::printf("ER77 previously untracked input conflicts over 300 frames: %llu\n",
+                    static_cast<unsigned long long>(input_conflicts));
+        input_frames = 0;
+        input_conflicts = 0;
+    }
 }
 
 void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* dst,
@@ -745,6 +751,15 @@ bool Runtime::IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 
     bool has_access = barrier_tracker.FindRange(range, Access::Write);
     if (check_read_access && !has_access) {
         has_access |= barrier_tracker.FindRange(range, Access::Read);
+        if (!has_access && size && input_reads.Overlaps(range)) {
+            ++input_conflicts;
+            if (Trail::Active(scheduler)) {
+                Trail::input_tick.store(scheduler.CurrentTick(), std::memory_order_relaxed);
+                Trail::input_size.store(size, std::memory_order_relaxed);
+                Trail::input_hits.fetch_add(1, std::memory_order_relaxed);
+            }
+            return true;
+        }
     }
     return has_access;
 }
@@ -847,6 +862,7 @@ void Runtime::FlushBarriers(bool buffer_dependency) {
         memory_barrier.srcStageMask = vk::PipelineStageFlagBits2::eNone;
         memory_barrier.srcAccessMask = vk::AccessFlagBits2::eNone;
         barrier_tracker.Clear();
+        input_reads.Clear();
         ++access_epoch;
         retained_image_flushes = 0;
     } else {

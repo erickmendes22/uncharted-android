@@ -345,7 +345,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
             std::memset(trail_buffer->mapped_data.data(), 0, Trail::Bytes);
             Trail::mapped = trail_buffer->mapped_data.data();
         }
-        std::printf("ER76 base=0.1.69 trace=%s stride=%u natural boundaries only\n",
+        std::printf("ER77 base=0.1.76 trace=%s stride=%u natural boundaries only\n",
                     !Trail::mapped ? "CPU" : Trail::amd ? "AMD" : "transfer", Trail::stride);
         Trail::owner.store(&scheduler, std::memory_order_release);
     }
@@ -2931,6 +2931,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             cmdbuf.draw(num_indices, num_instances, first_vertex, first_instance);
         }
     });
+    if (!no_draw) PublishDrawReads();
+    else draw_reads.clear();
     if (no_fragments) {
         scheduler.GetDynamicState().dirty_state.scissors = true;
     }
@@ -3120,6 +3122,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
             cmdbuf.drawIndirect(args, args_offset, max_count, stride);
         }
     });
+    PublishDrawReads();
     DebugState.IncDrawCall();
 
     ResetBindings(false);
@@ -3881,10 +3884,27 @@ void Rasterizer::EmitVertexBuffers() {
     });
 }
 
+static bool TrackEldenInputs() {
+    static const bool enabled = [] {
+        const auto* value = std::getenv("BB_ELDEN_INPUT_WAR");
+        return !value || value[0] != '0';
+    }();
+    return enabled && BbSettings::Get().elden_ring;
+}
+
+void Rasterizer::PublishDrawReads() {
+    // Do this after recording the draw. Input resolution may run early and
+    // upload resources, flushing the previous reads before this draw starts.
+    for (const auto& range : draw_reads)
+        runtime.InputRead(range.buffer, range.offset, range.bytes);
+    draw_reads.clear();
+}
+
 void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
                                       const PreparedDraw* prepared) {
     const auto& regs = Regs();
     auto& v = vertex_binds;
+    draw_reads.clear();
     v.num_buffers = 0;
     v.host_buffers.clear();
     v.host_offsets.clear();
@@ -4003,6 +4023,8 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
             buffer_cache.ObtainBuffer(range.base_address, size, false, false, false,
                 !force_this_draw && size == range.GetSize() && (pipeline->IsEldenGbuffer() || color));
         needs_barrier |= runtime.IsBufferAccessed(range.buffer, range.offset, size);
+        if (TrackEldenInputs() && size)
+            draw_reads.push_back({range.buffer, range.offset, size});
     }
 
     // Bind vertex buffers
@@ -4088,6 +4110,8 @@ void Rasterizer::ResolveIndexBuffer(u32 index_offset) {
             index_buffer_size > VideoCore::BufferCache::STREAM_THRESHOLD &&
             memory->ClampRangeSize(index_address, index_buffer_size) == index_buffer_size);
     needs_barrier |= runtime.IsBufferAccessed(buffer, offset, index_buffer_size);
+    if (TrackEldenInputs() && index_buffer_size)
+        draw_reads.push_back({buffer, offset, index_buffer_size});
     index_bind = {buffer->Handle(), offset, index_type};
 }
 
