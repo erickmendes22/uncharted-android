@@ -22,6 +22,7 @@
 #include "video_core/buffer_cache/memory_tracker.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/elden_perf.h"
+#include "video_core/renderer_vulkan/elden_cpu_sync.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -890,7 +891,8 @@ void BufferCache::CheckStableBindings() {
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
                                                         bool is_written, bool is_texel_buffer,
-                                                        bool stream_scene_data, bool mesh_input) {
+                                                        bool stream_scene_data, bool mesh_input,
+                                                        bool depth_input) {
     const bool stats = BufferStatsEnabled();
     if (stats) {
         PrintBufferStats();
@@ -908,12 +910,19 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     }();
     mesh_input = mesh_input && stream_inputs && !is_written && !is_texel_buffer &&
                  BbSettings::Get().elden_ring;
-    if (stream_scene_data || mesh_input) {
+    static const bool depth_uploads = [] {
+        const auto* env = std::getenv("BB_ELDEN_DEPTH_STREAM");
+        return !env || *env != '0';
+    }();
+    depth_input = depth_input && depth_uploads && stream_inputs && !mesh_input &&
+        !stream_scene_data && !is_written && !is_texel_buffer && BbSettings::Get().elden_ring;
+    if (stream_scene_data || mesh_input || depth_input) {
         const u32 frame = g_guest_frames.load(std::memory_order_relaxed);
         if (scene_stream_frame != frame) {
             scene_stream_frame = frame;
             scene_stream_bytes = 0;
             mesh_stream_bytes = 0;
+            depth_stream_bytes = 0;
             scene_stream_cache.NewFrame();
         }
     }
@@ -973,7 +982,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     // Image aliases and GPU-owned data must go through the coherency path as before.
     static const bool extended = [] {
         const char* env = std::getenv("BB_ELDEN_EXTEND_SPILL");
-        return env && *env == '1';
+        return !env || *env != '0';
     }();
     const u64 spill_budget = EldenPerf::SpillLimit(scene_stream_budget, extended);
     // Formatted buffers are still ordinary storage bindings when they have no
@@ -984,13 +993,19 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         (!is_texel_buffer || stream_inputs);
     const bool mesh = mesh_input && EldenPerf::CanStreamMesh(
         mesh_stream_bytes, size, scheduler.IsRendering()) && IsRegionCpuModified(device_addr, size);
-    if ((mesh || spill) && !stream_buffer.mapped_data.empty() &&
+    // Keep depth uploads out of the material and index budgets. No waiting
+    // for ring space; retain arena coherency for aliases and GPU writes.
+    const bool depth = depth_input && EldenCpu::CanStreamDepth(depth_stream_bytes, size) &&
+        IsRegionCpuModified(device_addr, size);
+    if ((mesh || spill || depth) && !stream_buffer.mapped_data.empty() &&
         !IsRegionGpuModified(device_addr, size) && !IsRangeGpuWritten(device_addr, size) &&
         memory->IsHostMapped(device_addr, size) &&
         !texture_cache.HasImageOrMetadataInRange(device_addr, size)) {
         const u64 alignment = std::max(instance.UniformMinAlignment(), instance.StorageMinAlignment());
         if (const auto offset = stream_buffer.Reserve(size, alignment, false)) {
-            if (mesh) {
+            if (depth) {
+                depth_stream_bytes += size;
+            } else if (mesh) {
                 mesh_stream_bytes += size;
             } else {
                 scene_stream_bytes += size;
@@ -1254,7 +1269,13 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     vk::DeviceMemory device_memory = sparse_pool_memory;
     if (plan.allocate) {
         BbStats::Timer allocation_timer{BbStats::t_sparse_alloc};
+        // These physical pages back SHADER_DEVICE_ADDRESS arenas. Unlike
+        // ordinary buffers they bypass the allocator that supplies this flag.
+        const vk::MemoryAllocateFlagsInfo bda_flags{
+            .flags = vk::MemoryAllocateFlagBits::eDeviceAddress,
+        };
         const vk::MemoryAllocateInfo alloc_info = {
+            .pNext = &bda_flags,
             .allocationSize = plan.allocate << block_shift,
             .memoryTypeIndex = arena_memory_type_index,
         };

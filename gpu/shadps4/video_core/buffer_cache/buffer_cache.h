@@ -108,7 +108,7 @@ public:
                                                              bool is_written,
                                                              bool is_texel_buffer = false,
                                                              bool stream_scene_data = false,
-                                                             bool mesh_input = false);
+                                                             bool mesh_input = false, bool depth_input = false);
 
     /// bbport diagnosis (BB_STABLE_CHECK=1): at an end-of-pipe fence, reports read-only
     /// bindings since the last one whose guest data changed meanwhile.
@@ -211,7 +211,7 @@ private:
     void ShadowGpuData(VAddr page, u64 length);
     u32 scene_stream_frame = ~u32{0};
     u32 scene_stream_bytes = 0;
-    u32 mesh_stream_bytes = 0;
+    u32 mesh_stream_bytes = 0, depth_stream_bytes = 0;
     SceneStreamCache scene_stream_cache;
 
     /// bbport: GPU data a guest write lands on, written by GPU work that has completed: read

@@ -988,8 +988,8 @@ public:
     }
 
     /// bbport: runs `signal` once the guest memory copies issued so far are done, without
-    /// waiting here: the recording thread reaches it after the copies queued before it and hands
-    /// it to the copy threads' completion (BbCopy::AfterCopies).
+    /// waiting here. AfterCopies is queued through the recorder if an earlier
+    /// recorder copy or ordered signal may still be pending.
     void SignalAfterHostCopies(std::function<void()> signal);
 
     /// bbport: before a guest-visible write that is not deferred (WriteData, end-of-shader

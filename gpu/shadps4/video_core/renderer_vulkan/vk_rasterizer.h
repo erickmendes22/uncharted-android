@@ -286,7 +286,8 @@ private:
     void BindBuffers(const Shader::Info& stage, const PreparedStage* prepared,
                      Shader::Backend::Bindings& binding,
                      Shader::PushData& push_data, u32& write_index, u32 copy_records = 0,
-                     u32 copy_slot = ~0u, bool stream_scene_data = false);
+                     u32 copy_slot = ~0u, bool stream_scene_data = false,
+                     bool stream_depth = false);
     u32 BoundEldenCopyDestination(const Shader::Info& stage, const PreparedStage* prepared,
                                   u32& destination_slot);
     /// `on_helper`: run by the texture binding helper; out-of-date images are not refreshed.
@@ -534,9 +535,8 @@ private:
     u32 elden_geometry = 0, elden_next_probe = 384;
     u32 elden_closed_probe = 192;
     bool elden_submitted = false, elden_advance = false;
-    u32 elden_first_feed = 0, elden_second_probe = 384;
-    bool elden_refed = false;
-    std::atomic<unsigned> feed_total{}, feed_draws{}, feed_draining{}, feed_open{}, feed_second{};
+    u32 elden_depth = 0, elden_depth_probe = 64;
+    std::atomic<unsigned> feed_total{}, feed_draws{}, feed_draining{}, feed_open{}, feed_lead{};
     const AmdGpu::Regs* stage_regs = nullptr;
     const AmdGpu::ComputeProgram* stage_cs = nullptr;
     AmdGpu::Regs pipe_regs{};

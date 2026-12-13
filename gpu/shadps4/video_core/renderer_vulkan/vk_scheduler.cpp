@@ -17,6 +17,7 @@
 #include <functional>
 
 #include "bbport_copy.h"
+#include "video_core/renderer_vulkan/elden_cpu_sync.h"
 #include "bbport_settings.h"
 #include "bbport_owner_wait.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
@@ -366,12 +367,27 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
         return;
     }
     BbCopy::FlushBatch();
-    deferred_signals_issued.fetch_add(1, std::memory_order_relaxed);
-    Record([signal = std::move(signal), done = deferred_signals_done](vk::CommandBuffer) mutable {
-        BbCopy::AfterCopies([signal = std::move(signal), done = std::move(done)] {
-            signal();
-            done->CompleteOne();
-        });
+    const auto prior = deferred_signals_issued.fetch_add(1, std::memory_order_relaxed);
+    auto deliver = [signal = std::move(signal), done = deferred_signals_done] {
+        signal();
+        done->CompleteOne();
+    };
+    static const bool expedited = [] {
+        const auto* env = std::getenv("BB_ELDEN_ORDERED_COPY_SIGNAL");
+        return !env || *env != '0';
+    }();
+    if (expedited && BbSettings::Get().elden_ring &&
+        !BbToggle::Disabled(BbToggle::OrderedGuestWrites) &&
+        EldenCpu::RecorderCaughtUp(host_copies_done.Load(), host_copies_issued,
+                                  deferred_signals_done->Load(), prior)) {
+        // Both the scheduler batch and the caller's thread-local batch have
+        // been published. Do not wait for unrelated Vulkan commands.
+        KickRecording(true);
+        BbCopy::AfterCopies(std::move(deliver));
+        return;
+    }
+    Record([deliver = std::move(deliver)](vk::CommandBuffer) mutable {
+        BbCopy::AfterCopies(std::move(deliver));
     });
     KickRecording(true);
 }
