@@ -21,6 +21,15 @@ struct Entry {
     Wide a, b, arg, tick;
     Id x, y, z;
 };
+struct AtlasCounts {
+    Id confirmed{}, pending{}, recorded{}, last{};
+    void Add(Id id, Wide tick, Wide completed, Wide submitted) {
+        if (tick <= completed) ++confirmed;
+        else if (tick <= submitted) ++pending;
+        else ++recorded;
+        last = id;
+    }
+};
 struct Span {
     Id first, last;
     bool bounded;
@@ -60,6 +69,8 @@ inline bool FirstReporter() { return !reporting.test_and_set(std::memory_order_a
 inline std::atomic<Scheduler*> owner{};
 inline std::atomic<Wide> accepted{}, attempted{};
 inline std::atomic<Wide> sparse_tick{}, sparse_bytes{}, sparse_issued{};
+inline std::atomic<Wide> prior_signal{}, prior_completed{}, prior_draw{};
+inline std::atomic<Wide> first_address{}, first_length{}, batches{};
 inline std::mutex gate;
 inline Journal journal;
 inline const void* mapped{};
@@ -81,6 +92,9 @@ inline void Report(Wide known) {
     std::printf("ER74 draw ticks confirmed=%llu accepted=%llu attempted=%llu sparse_attempt=%llu sparse_queued=%llu bytes=%llu\n",
                 known, accepted.load(), attempted.load(), sparse_issued.load(),
                 sparse_tick.load(), sparse_bytes.load());
+    std::printf("ER75 sparse batches=%llu prior_draw=%llu prior_tick=%llu observed=%llu first=%llx size=%llu\n",
+                batches.load(), prior_draw.load(),
+                prior_signal.load(), prior_completed.load(), first_address.load(), first_length.load());
     std::printf("ER74 GPU marker (best effort)=%u recorded=%u commands=%u interval=%u..%u bounded=%u\n",
                 seen, j.marks, j.count, span.first, span.last, unsigned(span.bounded));
     const Id oldest = j.count >= History ? j.count - History + 1 : 1;
@@ -89,6 +103,17 @@ inline void Report(Wide known) {
         std::printf("ER74 #%u tick=%llu %s a=%llx b=%llx dims=%u,%u,%u arg=%llx\n",
                     i, e.tick, e.kind, e.a, e.b, e.x, e.y, e.z, e.arg);
     };
+    // Count only the retained portion of the draw journal. A marker can be stale.
+    const auto submitted = accepted.load();
+    AtlasCounts atlas{};
+    for (Id i = oldest; i <= j.count; ++i) {
+        const auto& e = j.items[i % History];
+        if (!e.kind || std::strncmp(e.kind, "atlas-", 6) != 0) continue;
+        atlas.Add(i, e.tick, known, submitted);
+    }
+    std::printf("ER75 D16-4096 history=%u..%u confirmed=%u submitted_pending=%u unsubmitted=%u last=%u\n",
+                oldest, j.count, atlas.confirmed, atlas.pending, atlas.recorded, atlas.last);
+    if (atlas.last) print(atlas.last);
     Id lo = std::max(oldest, span.first > 3 ? span.first - 3 : 1u);
     Id hi = std::min(j.count, span.last + 3);
     if (!span.bounded) {

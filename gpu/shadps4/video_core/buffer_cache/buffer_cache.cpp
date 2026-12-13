@@ -1255,7 +1255,12 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     vk::DeviceMemory device_memory = sparse_pool_memory;
     if (plan.allocate) {
         BbStats::Timer allocation_timer{BbStats::t_sparse_alloc};
+        // These blocks back buffers created with SHADER_DEVICE_ADDRESS.
+        const vk::MemoryAllocateFlagsInfo flags{
+            .flags = vk::MemoryAllocateFlagBits::eDeviceAddress,
+        };
         const vk::MemoryAllocateInfo alloc_info = {
+            .pNext = &flags,
             .allocationSize = plan.allocate << block_shift,
             .memoryTypeIndex = arena_memory_type_index,
         };
@@ -1649,6 +1654,24 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
         Vulkan::Trail::sparse_bytes.store(bytes);
         Vulkan::Trail::sparse_issued.store(scheduler.CurrentTick() - 1);
     }
+    Vulkan::SubmitInfo prior{};
+    static const bool ordered = [] {
+        const char* value = std::getenv("BB_ELDEN_SPARSE_ORDER");
+        return !value || *value != '0';
+    }();
+    if (ordered && BbSettings::Get().elden_ring) {
+        scheduler.SparsePredecessor(prior);
+    }
+    if (Vulkan::Trail::Active(scheduler)) {
+        ++Vulkan::Trail::batches;
+        for (const auto& group : pending_binds) {
+            if (group.binds.empty()) continue;
+            const auto& first = group.binds.front();
+            Vulkan::Trail::first_address.store(group.arena->cpu_addr + first.resourceOffset);
+            Vulkan::Trail::first_length.store(first.size);
+            break;
+        }
+    }
     if (sparse_split == 0) {
         std::vector<vk::SparseBufferMemoryBindInfo> buffer_binds;
         buffer_binds.reserve(pending_binds.size());
@@ -1662,11 +1685,15 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
         const u64 signal_tick = memory_semaphore.NextTick();
         const auto signal_sema = memory_semaphore.Handle();
         const vk::TimelineSemaphoreSubmitInfo timeline_si = {
+            .waitSemaphoreValueCount = prior.num_wait_semas,
+            .pWaitSemaphoreValues = prior.wait_ticks.data(),
             .signalSemaphoreValueCount = 1u,
             .pSignalSemaphoreValues = &signal_tick,
         };
         const vk::BindSparseInfo sparse_info = {
             .pNext = &timeline_si,
+            .waitSemaphoreCount = prior.num_wait_semas,
+            .pWaitSemaphores = prior.wait_semas.data(),
             .bufferBindCount = static_cast<u32>(buffer_binds.size()),
             .pBufferBinds = buffer_binds.data(),
             .signalSemaphoreCount = 1u,
@@ -1678,6 +1705,7 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
             std::printf("Device lost during a sparse bind\n");
             Vulkan::DeviceLost(instance.GetDevice());
         }
+        Vulkan::Check(submit_result);
         // g2-arm64 diagnosis: BB_SPARSE_CHECK=1 waits for the bind itself (does it break the
         // queue, or the work after it?).
         static const bool sparse_check = std::getenv("BB_SPARSE_CHECK") != nullptr;
@@ -1713,7 +1741,8 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
         return;
     }
     const auto signal_sema = memory_semaphore.Handle();
-    u64 wait_tick = 0;
+    u64 wait_tick = prior.num_wait_semas ? prior.wait_ticks[0] : 0;
+    auto wait_sema = prior.num_wait_semas ? prior.wait_semas[0] : signal_sema;
     struct Op {
         const ArenaBinds* binds;
         u32 first, count;
@@ -1745,7 +1774,7 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
         const vk::BindSparseInfo sparse_info = {
             .pNext = &timeline_si,
             .waitSemaphoreCount = wait_tick ? 1u : 0u,
-            .pWaitSemaphores = &signal_sema,
+            .pWaitSemaphores = &wait_sema,
             .bufferBindCount = 1u,
             .pBufferBinds = &buffer_bind,
             .signalSemaphoreCount = 1u,
@@ -1756,6 +1785,8 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
             std::printf("Device lost during a sparse bind\n");
             Vulkan::DeviceLost(instance.GetDevice());
         }
+        Vulkan::Check(submit_result);
+        wait_sema = signal_sema;
         wait_tick = signal_tick;
         for (u32 i = op.first; i < op.first + op.count; ++i) {
             const auto& bind = binds.binds[i];
