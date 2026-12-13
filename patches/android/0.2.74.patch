@@ -1,0 +1,74 @@
+diff --git a/src/spider_aot/guest_cpu_aot.cpp b/src/spider_aot/guest_cpu_aot.cpp
+index 3973fcc..b4e2be0 100644
+--- a/src/spider_aot/guest_cpu_aot.cpp
++++ b/src/spider_aot/guest_cpu_aot.cpp
+@@ -388 +388 @@ SpiderCpuWait::Event job_unlock;
+-thread_local bool busy_job;
++thread_local uint32_t job_error;
+@@ -413 +413 @@ inline void HostCall(GuestState* s, void* fn, Thread* t) {
+-            SpiderWait::busy_job = uint32_t(s->gregs[RAX]) == 0x80020010u;
++            SpiderWait::job_error = uint32_t(s->gregs[RAX]);
+diff --git a/src/spider_aot/guest_cpu_spider_wait.inc b/src/spider_aot/guest_cpu_spider_wait.inc
+index 659e905..912755f 100644
+--- a/src/spider_aot/guest_cpu_spider_wait.inc
++++ b/src/spider_aot/guest_cpu_spider_wait.inc
+@@ -294,0 +295 @@ struct WaitStats {
++    unsigned posix_busy = 0, sce_busy = 0, job_parks = 0, job_timeouts = 0;
+@@ -458,0 +460,4 @@ void NotePark(WaitState& wait, Role role, uint64_t begin, int error) {
++        if (role == Render) {
++            std::printf("Spider-Man Render job mutex: posix_busy=%u sce_busy=%u parks=%u timeouts=%u\n",
++                        stats.posix_busy, stats.sce_busy, stats.job_parks, stats.job_timeouts);
++        }
+@@ -533,4 +538,9 @@ bool PauseIfKnown(GuestState* s, uint64_t vaddr) {
+-        static thread_local unsigned misses;
+-        const bool busy = std::exchange(busy_job, false);
+-        if (!busy) misses = 0;
+-        if (short_render_retry && busy && ++misses >= 3 && Load<uint32_t>(RenderState) == 1) {
++        static thread_local SpiderCpuWait::JobRetry retry;
++        const auto result = std::exchange(job_error, 0u);
++        const bool busy = SpiderCpuWait::JobBusy(result);
++        if (busy && wait_stats) {
++            if (result == 16) ++render_wait.stats.posix_busy;
++            else ++render_wait.stats.sce_busy;
++        }
++        if (short_render_retry && !render_wait.unavailable &&
++            retry.ShouldPark(busy, busy && Load<uint32_t>(RenderState) == 1)) {
+@@ -539,2 +549,8 @@ bool PauseIfKnown(GuestState* s, uint64_t vaddr) {
+-            if (wait_stats) NotePark(render_wait, Render, begin, error);
+-            if (error != ETIMEDOUT) misses = 0;
++            if (wait_stats) {
++                ++render_wait.stats.job_parks;
++                render_wait.stats.job_timeouts += error == ETIMEDOUT;
++                NotePark(render_wait, Render, begin, error);
++            }
++            retry.Completed(error);
++            if (error == ENOSYS || error == EPERM || error == EINVAL || error == EFAULT)
++                render_wait.unavailable = true;
+diff --git a/src/spider_aot/spider_cpu_wait.h b/src/spider_aot/spider_cpu_wait.h
+index f406d8d..d952a7c 100644
+--- a/src/spider_aot/spider_cpu_wait.h
++++ b/src/spider_aot/spider_cpu_wait.h
+@@ -25,0 +26,23 @@ inline std::uint64_t MonotonicNs() {
++// POSIX pthread_mutex_trylock returns positive guest errno. The sce
++// wrapper returns the encoded error. Leave the actual guest result intact.
++inline constexpr bool JobBusy(std::uint32_t result) {
++    return result == 16u || result == 0x80020010u;
++}
++
++class JobRetry {
++public:
++    bool ShouldPark(bool busy, bool waiting) {
++        if (!busy || !waiting) {
++            misses = 0;
++            return false;
++        }
++        if (misses < 3) ++misses;
++        return misses == 3;
++    }
++    void Completed(int error) {
++        if (error != ETIMEDOUT) misses = 0;
++    }
++private:
++    unsigned misses = 0;
++};
++
