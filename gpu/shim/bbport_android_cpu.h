@@ -150,6 +150,27 @@ inline RenderExchange PlanRenderExchange(
             (best.displaced == RenderRoleCount ||
              load.cpu[plan.displaced].run < load.cpu[best.displaced].run))) best = plan;
     }
+    // If two workers shared a prime while its peer was unused by these
+    // roles, leave the heavier worker on that prime. Only the lighter
+    // worker moves to the previous render CPU. Respect restricted masks.
+    if (best.displaced != RenderRoleCount) {
+        const int peer = best.target == a ? b : a;
+        if (std::count(last.begin(), last.end(), best.target) > 1 &&
+            std::find(last.begin(), last.end(), peer) == last.end() &&
+            CPU_ISSET(peer, &allowed[GuestRender])) {
+            auto revised = best;
+            revised.target = peer;
+            CPU_ZERO(&revised.masks[GuestRender]);
+            CPU_SET(peer, &revised.masks[GuestRender]);
+            for (auto role : {Main, Command, Recorder}) {
+                if (role == best.displaced) continue;
+                revised.masks[role] = allowed[role];
+                CPU_CLR(peer, &revised.masks[role]);
+                if (!CPU_COUNT(&revised.masks[role])) return best;
+            }
+            return revised;
+        }
+    }
     return best;
 }
 

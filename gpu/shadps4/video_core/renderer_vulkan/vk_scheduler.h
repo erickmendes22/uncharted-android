@@ -972,7 +972,7 @@ public:
         }
     }
 
-    void TrySubmitScenePass(const std::function<void()>& prepare_readback, bool idle_only = false);
+    void TrySubmitScenePass(const std::function<bool()>& prepare_readback, bool idle_only = false);
 
     void TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame, bool pass_boundary,
                                   bool scene_dispatch, bool readback_producer,

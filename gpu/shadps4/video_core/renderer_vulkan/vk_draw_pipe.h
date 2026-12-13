@@ -219,9 +219,13 @@ private:
     }
 
     void WaitForSpace(u64 at, u64 size) {
-        for (u64 run = consumed.load(std::memory_order_acquire); at + size - run > Capacity;
-             run = consumed.load(std::memory_order_acquire)) {
-            bb_wait_word(&consumed, run);
+        // A previous acquire already covers this space. A stale cursor
+        // can only underestimate free space, including across ring wrap.
+        while (at + size - known_consumed > Capacity) {
+            known_consumed = consumed.load(std::memory_order_acquire);
+            if (at + size - known_consumed > Capacity) {
+                bb_wait_word(&consumed, known_consumed);
+            }
         }
     }
 
@@ -369,6 +373,7 @@ private:
     std::unique_ptr<u8[]> ring;
     IdleHandler idle_handler = nullptr;
     alignas(64) u64 head = 0; ///< stage A's write position
+    u64 known_consumed = 0; ///< lower bound acquired by stage A only
     u32 pending_size = 0;
     // Stage A writes this line, stage B waits on it.
     alignas(64) std::atomic<u64> published{0};

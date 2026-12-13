@@ -610,28 +610,39 @@ void Scheduler::Flush() {
     Flush(info);
 }
 
-void Scheduler::TrySubmitScenePass(const std::function<void()>& prepare_readback, bool idle_only) {
-    if (!scene_submit.NeedsTimeCheck() || !scene_submit.CanTry(SceneSubmit::Clock::now())) {
-        return;
-    }
+void Scheduler::TrySubmitScenePass(const std::function<bool()>& prepare_readback, bool idle_only) {
+    if (!scene_submit.NeedsTimeCheck()) return;
+    const auto now = SceneSubmit::Clock::now();
+    static const bool reserve_last = [] {
+        const char* value = std::getenv("BB_SPIDER_CUMULATIVE");
+        return value && value[0] == '1' && value[1] == 0;
+    }();
+    const bool copy_prefix = idle_only && bool(prepare_readback);
+    const bool copy_only = copy_prefix || (reserve_last && scene_submit.ReserveLastPrefix());
+    if (copy_only && !prepare_readback) return;
+    if (!copy_only && !scene_submit.CanTry(now)) return;
     const u64 current_tick = CurrentTick();
     u64 completed_tick = work_semaphore.KnownGpuTick();
-    const auto can_queue = [current_tick, idle_only](u64 completed) {
-        return ReadbackOverlap::CanQueuePrefix(current_tick, completed, !idle_only);
-    };
-    if (!can_queue(completed_tick)) {
+    const auto ready = [&] {
+        if (ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, !idle_only)) return true;
         work_semaphore.Refresh();
         completed_tick = work_semaphore.KnownGpuTick();
-        if (!can_queue(completed_tick)) {
-            BbStats::spider_overlap_backlog_skips.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
+        if (ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, !idle_only)) return true;
+        BbStats::spider_overlap_backlog_skips.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    };
+    if (copy_only) {
+        if (!scene_submit.TryPrefixCopy(now, ready, [&] {
+                BbStats::WaitTimer timer{BbStats::spider_overlap_submit_ns};
+                return prepare_readback();
+            })) return;
+        if (copy_prefix) BbStats::spider_graphics_copy_submits.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        if (!ready()) return;
+        scene_submit.Split();
     }
-    scene_submit.Split();
     BbStats::WaitTimer timer{BbStats::spider_overlap_submit_ns};
-    if (prepare_readback) {
-        prepare_readback();
-    }
+    if (!copy_only && prepare_readback) prepare_readback();
     static const bool defer_prefix = [] {
         const char* setting = std::getenv("BB_SPIDER_ASYNC_PREFIX");
         return !setting || setting[0] == '1';

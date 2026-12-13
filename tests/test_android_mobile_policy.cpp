@@ -30,10 +30,14 @@ static void TestRenderCpuPlacement() {
     }
     const auto lanes = SplitRenderLanes(cores, 4);
     const auto shared = PlanRenderExchange(w, lanes, {5,7,4,7}, allowed);
-    assert(shared.target == 7 && shared.source == 4 && shared.displaced == Command);
-    assert(CPU_COUNT(&shared.masks[GuestRender]) == 1 && CPU_ISSET(7,&shared.masks[GuestRender]));
+    assert(shared.target == 6 && shared.source == 4 && shared.displaced == Command);
+    assert(CPU_COUNT(&shared.masks[GuestRender]) == 1 && CPU_ISSET(6,&shared.masks[GuestRender]));
     assert(CPU_COUNT(&shared.masks[Command]) == 1 && CPU_ISSET(4,&shared.masks[Command]));
-    assert(!CPU_ISSET(7,&shared.masks[Recorder]) && CPU_ISSET(6,&shared.masks[Recorder]));
+    assert(!CPU_ISSET(6,&shared.masks[Recorder]) && CPU_ISSET(7,&shared.masks[Recorder]));
+    auto blocked = allowed;
+    CPU_CLR(6, &blocked[GuestRender]);
+    assert(PlanRenderExchange(w, lanes, {5,7,4,7}, blocked).target == 7);
+    assert(PlanRenderExchange(w, lanes, {6,7,4,7}, allowed).target == 7);
     const auto draw = PlanRenderExchange(w, lanes, {5,2,4,7}, allowed);
     assert(draw.displaced == Recorder && CPU_ISSET(4,&draw.masks[Recorder]));
     const auto both = PlanRenderExchange(w, lanes, {6,7,4,0}, allowed);

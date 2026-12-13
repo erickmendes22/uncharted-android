@@ -858,7 +858,7 @@ void NotePresentedFrame(bool original, bool generated) {
             u64 readback_gpu_copy_samples = 0;
             u64 overlap_submits = 0;
             u64 scene_pass_submits = 0;
-            u64 graphics_pass_submits = 0;
+            u64 graphics_pass_submits = 0, graphics_copy_submits = 0;
             u64 overlap_submit_ns = 0;
             u64 overlap_backlog_skips = 0;
             u64 overlap_queued_behind = 0;
@@ -932,6 +932,8 @@ void NotePresentedFrame(bool original, bool generated) {
             current.overlap_submits = BbStats::spider_overlap_submits.load(std::memory_order_relaxed);
             current.scene_pass_submits =
                 BbStats::spider_scene_pass_submits.load(std::memory_order_relaxed);
+            current.graphics_copy_submits =
+                BbStats::spider_graphics_copy_submits.load(std::memory_order_relaxed);
             current.graphics_pass_submits =
                 BbStats::spider_graphics_pass_submits.load(std::memory_order_relaxed);
             current.overlap_submit_ns =
@@ -1091,7 +1093,7 @@ void NotePresentedFrame(bool original, bool generated) {
                     std::printf("Spider-Man readback overlap: %.2f early GPU submissions/frame "
                                 "(%.2f progressive); %.2f ms/frame CPU submit; "
                                 "%.2f queued behind one tick/frame, "
-                                "%.2f backlog skips/frame; %.2f graphics prefixes/frame\n",
+                                "%.2f backlog skips/frame; %.2f graphics prefixes/frame, %.2f with linear copy/frame\n",
                                 double(current.overlap_submits - previous.overlap_submits) / frames,
                                 double(current.scene_pass_submits - previous.scene_pass_submits) /
                                     frames,
@@ -1102,7 +1104,9 @@ void NotePresentedFrame(bool original, bool generated) {
                                 double(current.overlap_backlog_skips -
                                        previous.overlap_backlog_skips) / frames,
                                 double(current.graphics_pass_submits -
-                                       previous.graphics_pass_submits) / frames);
+                                       previous.graphics_pass_submits) / frames,
+                                double(current.graphics_copy_submits -
+                                       previous.graphics_copy_submits) / frames);
                 }
                 if (current.fenced_readbacks != previous.fenced_readbacks ||
                     current.guest_fence_wait_ns != previous.guest_fence_wait_ns) {

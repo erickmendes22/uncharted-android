@@ -45,8 +45,30 @@ public:
         return true;
     }
 
+    // A pass that wrote a linear image can share a reserved prefix
+    // only if its copy is actually recorded. A refused attempt must leave
+    // the next compute pass eligible at the same draw count.
+    template <class Ready, class Prepare>
+    bool TryPrefixCopy(Clock::time_point now, Ready ready, Prepare prepare) {
+        const auto previous = last_attempt_draw;
+        if (!CanTry(now)) return false;
+        if (!ready() || !prepare()) {
+            last_attempt_draw = previous;
+            return false;
+        }
+        Split();
+        return true;
+    }
+
     void Split() noexcept {
         ++splits;
+    }
+
+    // Ordinary prefixes must not consume the final heavy-scene slot
+    // before half of the previous scene's draw count. Producer copies
+    // can still use it immediately.
+    bool ReserveLastPrefix() const noexcept {
+        return heavy && splits == 6 && recorded_draws - boundary_draw < previous_scene_draws / 2;
     }
 
     bool Heavy() const noexcept {

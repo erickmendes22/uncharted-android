@@ -1942,11 +1942,23 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             (pipeline->GetGraphicsKey().mrt_mask & 1) ? regs.color_buffers[0].Address() : 0,
             regs.depth_control.depth_enable ? regs.depth_buffer.DepthAddress() : 0,
         };
-        if (targets != std::exchange(spider_pass_targets, targets) &&
-            spider_graphics_readback_tick != scheduler.CurrentTick()) {
-            // Only the previous draw's commands are in the batch. New attachments
-            // and descriptors will be resolved after a possible submission.
-            scheduler.TrySubmitScenePass({}, true);
+        if (targets != std::exchange(spider_pass_targets, targets)) {
+            // No attachment or descriptor for the next draw has been bound yet.
+            // Stage only the recognized image. EOP still owns publication, and
+            // a later write invalidates the staged copy via the backing watch.
+            if (spider_graphics_readback_tick != scheduler.CurrentTick()) {
+                scheduler.TrySubmitScenePass({}, true);
+            } else {
+                static const bool cumulative = [] {
+                    const char* value = std::getenv("BB_SPIDER_CUMULATIVE");
+                    return value && std::strcmp(value, "1") == 0;
+                }();
+                if (cumulative) {
+                    scheduler.TrySubmitScenePass([this] {
+                        return texture_cache.PrepareSpiderSceneReadback(true);
+                    }, true);
+                }
+            }
         }
     }
     // bbport: the pass copying a finished frame to a display buffer; the previous draw's
@@ -2994,7 +3006,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         dim_z != 0) {
         // All resources for this dispatch are recorded and unbound before a submit rotates
         // the command buffer. The next dispatch or draw will acquire resources on the new tick.
-        scheduler.TrySubmitScenePass([this] { texture_cache.PrepareSpiderSceneReadback(true); });
+        scheduler.TrySubmitScenePass([this] { return texture_cache.PrepareSpiderSceneReadback(true); });
     }
     scheduler.KickRecording();
     SyncCheckpoint(scheduler);
