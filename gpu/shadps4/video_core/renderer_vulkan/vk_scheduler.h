@@ -621,7 +621,7 @@ struct DynamicState {
     }
 };
 
-using SubmitFunc = Common::UniqueFunction<void, SubmitInfo&>;
+using SubmitFunc = Common::UniqueFunction<void, SubmitInfo&, u64>;
 
 /// bbport: a block of deferred Vulkan commands. Commands are closures placed in
 /// fixed storage (no allocation per command) and run in order on the recording thread.

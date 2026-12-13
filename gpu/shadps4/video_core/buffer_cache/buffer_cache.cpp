@@ -153,6 +153,8 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
                                                    blocks_per_arena_page * num_arena_pages);
     bda_pagetable_buffer = std::make_unique<Buffer>(
         instance, 0, bda_pagetable_size, MemoryType::DeviceLocal, "BDA Page Table Buffer");
+    auto* faults = fault_manager->GetFaultBuffer();
+    runtime.FillBuffer(faults, 0, faults->size_bytes, 0);
     runtime.FillBuffer(bda_pagetable_buffer.get(), 0u, bda_pagetable_size, 0u);
     static BufferCache* crash_report_cache;
     crash_report_cache = this;
@@ -1636,7 +1638,7 @@ void BufferCache::DumpArenas() const {
     std::printf("GPU crash: %llu resident ranges\n", static_cast<unsigned long long>(ranges));
 }
 
-void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
+void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info, u64 signal_value) {
     if (pending_binds.empty()) {
         return;
     }
@@ -1662,6 +1664,16 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
         const char* env = std::getenv("BB_SPARSE_SPLIT");
         return env ? std::atoi(env) : 0;
     }();
+    // Queue order alone does not order sparse mappings against commands.
+    // Chain prior draw -> mapping(s) -> consuming draw without a CPU idle.
+    static const bool ordered = [] {
+        const auto* env = std::getenv("BB_ELDEN_ORDERED_BINDS");
+        return !env || *env != '0';
+    }();
+    auto* work = scheduler.GetWorkSemaphore();
+    const u64 previous = ordered && BbSettings::Get().elden_ring
+        ? EldenSparse::PriorDraw(signal_value, work->KnownGpuTick()) : 0;
+    const auto draw_sema = work->Handle();
     if (sparse_split == 0) {
         std::vector<vk::SparseBufferMemoryBindInfo> buffer_binds;
         buffer_binds.reserve(pending_binds.size());
@@ -1675,11 +1687,15 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
         const u64 signal_tick = memory_semaphore.NextTick();
         const auto signal_sema = memory_semaphore.Handle();
         const vk::TimelineSemaphoreSubmitInfo timeline_si = {
+            .waitSemaphoreValueCount = previous ? 1u : 0u,
+            .pWaitSemaphoreValues = &previous,
             .signalSemaphoreValueCount = 1u,
             .pSignalSemaphoreValues = &signal_tick,
         };
         const vk::BindSparseInfo sparse_info = {
             .pNext = &timeline_si,
+            .waitSemaphoreCount = previous ? 1u : 0u,
+            .pWaitSemaphores = &draw_sema,
             .bufferBindCount = static_cast<u32>(buffer_binds.size()),
             .pBufferBinds = buffer_binds.data(),
             .signalSemaphoreCount = 1u,
@@ -1725,7 +1741,8 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
         return;
     }
     const auto signal_sema = memory_semaphore.Handle();
-    u64 wait_tick = 0;
+    u64 wait_tick = previous;
+    auto wait_sema = draw_sema;
     struct Op {
         const ArenaBinds* binds;
         u32 first, count;
@@ -1757,7 +1774,7 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
         const vk::BindSparseInfo sparse_info = {
             .pNext = &timeline_si,
             .waitSemaphoreCount = wait_tick ? 1u : 0u,
-            .pWaitSemaphores = &signal_sema,
+            .pWaitSemaphores = &wait_sema,
             .bufferBindCount = 1u,
             .pBufferBinds = &buffer_bind,
             .signalSemaphoreCount = 1u,
@@ -1769,6 +1786,7 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
             Vulkan::DeviceLost(instance.GetDevice());
         }
         wait_tick = signal_tick;
+        wait_sema = signal_sema;
         for (u32 i = op.first; i < op.first + op.count; ++i) {
             const auto& bind = binds.binds[i];
             if (!arena_log) {

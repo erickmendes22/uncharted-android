@@ -141,7 +141,7 @@ public:
     void SynchronizeDmaBuffers();
 
     /// Commits pending sparse buffer memory binds. Must be called before every scheduler submit.
-    void SubmitPendingArenaBinds(Vulkan::SubmitInfo& info);
+    void SubmitPendingArenaBinds(Vulkan::SubmitInfo& info, u64 signal_value);
 
     /// bbport: the arenas' guest and GPU address ranges and the resident block ranges (GPU
     /// crash report).

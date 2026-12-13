@@ -764,7 +764,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
 #endif
 
     if (on_submit) {
-        on_submit(info);
+        on_submit(info, u64{signal_value});
     }
 
     EndRendering(BbStats::RenderBreak::Submit);

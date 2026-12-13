@@ -320,10 +320,10 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     }
     // bbport: this thread joins the texture binding helper before it changes image state.
     runtime.SetImageAccessHook(&JoinBindHelper, this);
-    scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
+    scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info, u64 signal_value) {
         FlushSkinBatchForSubmit(); // g2-arm64
         runtime.FlushBarriers();
-        buffer_cache.SubmitPendingArenaBinds(info);
+        buffer_cache.SubmitPendingArenaBinds(info, signal_value);
     });
     scheduler.SetQueueWorkCheck([this] { return buffer_cache.HasPendingArenaBinds(); });
     static Rasterizer* busy_check;
