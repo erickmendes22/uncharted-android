@@ -92,13 +92,24 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
                 const auto* env = std::getenv("BB_ELDEN_PARTIAL_DESCRIPTORS");
                 return env && *env == '1'; // opt-in: compare driver cost to full templates
             }();
+            static const bool packed_enabled = [] {
+                const auto* env = std::getenv("BB_ELDEN_PACKED_PUSH");
+                return !env || *env != '0';
+            }();
+            const bool packed = packed_enabled && !partial_enabled;
             std::optional<std::uint64_t> delta;
             if (delta_enabled && !IsCompute() && BbSettings::Get().elden_ring &&
                 scheduler.IsRendering() && set_writes.size() == push_template_types.size()) {
-                delta = scheduler.GuestDescriptorMemo().Update(layout, set_writes.size(),
-                    [&](size_t i) {
-                        return DescriptorRecording::ReadScalar(set_writes[i], push_template_types[i], i);
-                    });
+                if (packed) {
+                    delta = scheduler.GuestDescriptorMemo().packed.Update(layout,
+                        std::span<const vk::WriteDescriptorSet>{set_writes.data(), set_writes.size()},
+                        push_template_types);
+                } else {
+                    delta = scheduler.GuestDescriptorMemo().Update(layout, set_writes.size(),
+                        [&](size_t i) {
+                            return DescriptorRecording::ReadScalar(set_writes[i], push_template_types[i], i);
+                        });
+                }
             } else {
                 scheduler.GuestDescriptorMemo().Invalidate();
             }
@@ -152,10 +163,19 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
                 });
                 return;
             }
-            const auto* data = DescriptorRecording::PackTemplate(
-                set_writes, push_template_types, [this](size_t bytes, size_t alignment) {
-                    return scheduler.AllocateRecordData(bytes, alignment);
-                });
+            const void* data = nullptr;
+            if (packed && delta) {
+                static_assert(DescriptorRecording::PackedPush::Stride == DescriptorRecording::TemplateStride);
+                const auto bytes = set_writes.size() * DescriptorRecording::TemplateStride;
+                auto* owned = scheduler.AllocateRecordData(bytes, DescriptorRecording::Alignment);
+                std::memcpy(owned, scheduler.GuestDescriptorMemo().packed.Data(), bytes);
+                data = owned;
+            } else {
+                data = DescriptorRecording::PackTemplate(
+                    set_writes, push_template_types, [this](size_t bytes, size_t alignment) {
+                        return scheduler.AllocateRecordData(bytes, alignment);
+                    });
+            }
             if (data) {
                 if (BbStats::Enabled()) {
                     BbStats::descriptor_deferred_calls.fetch_add(1, std::memory_order_relaxed);

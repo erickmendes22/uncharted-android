@@ -336,7 +336,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     GpuProfiler::Init(instance, scheduler);
     const char* trail = std::getenv("BB_ELDEN_GPU_TRAIL");
     if (BbSettings::Get().elden_ring && !std::getenv("BB_GPU_CHECKPOINTS") &&
-        (!trail || *trail != '0')) {
+        (trail && (*trail == '1' || *trail == '2'))) {
         trail_buffer = std::make_unique<VideoCore::Buffer>(
             instance, 0, Trail::Bytes, VideoCore::MemoryType::HostCached, "Elden progress");
         Trail::amd = Trail::amd && VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdWriteBufferMarkerAMD;
@@ -347,9 +347,11 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
             std::memset(trail_buffer->mapped_data.data(), 0, Trail::Bytes);
             Trail::mapped = trail_buffer->mapped_data.data();
         }
-        std::printf("ER83 base=0.1.82 trace=%s stride=%u natural boundaries only\n",
+        std::printf("ER84 trace=%s stride=%u natural boundaries only\n",
                     !Trail::mapped ? "CPU" : Trail::amd ? "AMD" : "transfer", Trail::stride);
         Trail::owner.store(&scheduler, std::memory_order_release);
+    } else if (BbSettings::Get().elden_ring) {
+        std::printf("ER84 trail off, loss events enabled, acquire retirement enabled\n");
     }
     if (g_gpu_checkpoints) {
         checkpoint_ring = std::make_unique<CheckpointRecord[]>(CheckpointRingSize);

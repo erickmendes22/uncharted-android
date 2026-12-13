@@ -804,7 +804,9 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
 }
 
 bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool original) {
+    const bool track_acquire = BbSettings::Get().elden_ring;
     const auto acquire_image = [&] {
+        if (track_acquire) swapchain.RetireAcquire(present_scheduler);
         if (original && BbSettings::Get().spider_man) {
             BbStats::WaitTimer timer{BbStats::game_present_acquire_ns};
             return swapchain.AcquireNextImage();
@@ -1059,7 +1061,9 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool orig
         // Also covers the generated frames' submissions before it on this queue.
         info.AddSignal(frame->present_done);
     }
+    const u64 consumer = scheduler.CurrentTick();
     scheduler.Flush(info);
+    if (track_acquire) swapchain.NoteAcquireConsumer(consumer);
 
     // Present to swapchain.
     {

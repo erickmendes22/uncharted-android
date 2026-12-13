@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <limits>
+#include <chrono>
+#include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "bbport_settings.h"
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -119,6 +121,26 @@ void Swapchain::SetHDR(bool hdr) {
     Recreate(width, height);
     ImGui::Core::OnSurfaceFormatChange(needs_hdr ? SURFACE_FORMAT_HDR.format
                                                  : surface_format.format);
+}
+
+void Swapchain::RetireAcquire(Scheduler& scheduler) {
+    if (!swapchain || surface_lost) return;
+    using Clock = std::chrono::steady_clock;
+    static thread_local auto window = Clock::now();
+    static thread_local unsigned checks{}, waits{};
+    static thread_local std::chrono::nanoseconds elapsed{};
+    const auto start = Clock::now();
+    waits += retirement.Retire(frame_index, scheduler);
+    ++checks;
+    const auto end = Clock::now();
+    elapsed += std::chrono::duration_cast<std::chrono::nanoseconds>(end - start);
+    if (end - window >= std::chrono::seconds(5)) {
+        std::printf("ER84 acquire checks=%u waits=%u check_us=%.2f per attempt\n",
+                    checks, waits, elapsed.count() / (1000.0 * checks));
+        window = end;
+        checks = waits = 0;
+        elapsed = {};
+    }
 }
 
 bool Swapchain::AcquireNextImage() {
@@ -417,6 +439,7 @@ void Swapchain::Destroy() {
 
     if (swapchain) {
         device.destroySwapchainKHR(swapchain);
+        swapchain = nullptr;
     }
 
     for (const auto& sem : image_acquired) {
@@ -426,12 +449,15 @@ void Swapchain::Destroy() {
         device.destroySemaphore(sem);
     }
 
+    frame_index = image_index = 0;
+    retirement.Reset(0);
     image_acquired.clear();
     present_ready.clear();
 }
 
 void Swapchain::RefreshSemaphores() {
     const vk::Device device = instance.GetDevice();
+    retirement.Reset(image_count);
     image_acquired.resize(image_count);
     present_ready.resize(image_count);
 

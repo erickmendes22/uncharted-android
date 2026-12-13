@@ -4,6 +4,7 @@
 #pragma once
 
 #include <mutex>
+#include "elden_acquire.h"
 #include <vector>
 #include "common/types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
@@ -79,6 +80,11 @@ public:
 
     u32 AcquiredImageIndex() const {
         return image_index;
+    }
+
+    void RetireAcquire(Scheduler& scheduler);
+    void NoteAcquireConsumer(u64 tick) {
+        retirement.Submitted(frame_index, tick);
     }
 
     u32 GetFrameIndex() const {
@@ -161,6 +167,7 @@ private:
     u32 height = 0;
     u32 image_count = 0;
     u32 image_index = 0;
+    AcquireRetirement retirement;
     u32 frame_index = 0;
     bool needs_recreation = true;
     void* surface_window = nullptr; ///< g2-arm64: the native window the surface was made from

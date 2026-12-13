@@ -32,6 +32,7 @@
 #include "video_core/renderer_vulkan/elden_draw_work.h"
 #include "video_core/renderer_vulkan/elden_work_reduction.h"
 #include "video_core/renderer_vulkan/elden_descriptor_delta.h"
+#include "video_core/renderer_vulkan/elden_packed_push.h"
 #include "video_core/renderer_vulkan/vk_descriptor_recording.h"
 #include "bbport_copy.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
@@ -1123,7 +1124,13 @@ private:
     RenderState render_state;
     bool is_rendering = false;
     EldenWork::GraphicsBindMemo<vk::Pipeline> guest_graphics_bind;
-    EldenCpu::DescriptorDelta<vk::PipelineLayout, DescriptorRecording::ScalarKey> guest_descriptor_memo;
+    struct GuestMemo : EldenCpu::DescriptorDelta<vk::PipelineLayout, DescriptorRecording::ScalarKey> {
+        DescriptorRecording::PackedPush packed;
+        void Invalidate() {
+            EldenCpu::DescriptorDelta<vk::PipelineLayout, DescriptorRecording::ScalarKey>::Invalidate();
+            packed.Invalidate();
+        }
+    } guest_descriptor_memo;
     // bbport: threaded recording
     EldenCopyBatch scene_copies;
     std::unique_ptr<RecordChunk> record_chunk;

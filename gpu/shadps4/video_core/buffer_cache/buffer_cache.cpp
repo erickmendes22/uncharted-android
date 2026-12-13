@@ -974,9 +974,25 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     // Image aliases and GPU-owned data must go through the coherency path as before.
     static const bool extended = [] {
         const char* env = std::getenv("BB_ELDEN_EXTEND_SPILL");
-        return env && *env == '1';
+        return BbSettings::Get().elden_ring && (!env || *env != '0');
     }();
     const u64 spill_budget = EldenPerf::SpillLimit(scene_stream_budget, extended);
+    // Only count allocations that actually crossed the former limit, after
+    // residency, ownership, alias, and nonblocking ring checks.
+    struct SpillStats {
+        u64 count{}, bytes{};
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    };
+    static thread_local SpillStats spill_stats;
+    if (extended && dirty_candidate && !budget_ok && BbStats::Enabled()) {
+        const auto now = std::chrono::steady_clock::now();
+        const double seconds = std::chrono::duration<double>(now - spill_stats.start).count();
+        if (seconds >= 5.0) {
+            std::printf("ER84 extended stream over %.2f s: %llu bindings, %.1f KiB\n", seconds,
+                        static_cast<unsigned long long>(spill_stats.count), spill_stats.bytes / 1024.0);
+            spill_stats = {};
+        }
+    }
     // Formatted buffers are still ordinary storage bindings when they have no
     // image/metadata alias. Reject actual aliases, not the format bit alone.
     const bool spill = dirty_candidate && !budget_ok && scene_stream_budget && spill_ab &&
@@ -994,6 +1010,11 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             if (mesh) {
                 mesh_stream_bytes += size;
             } else {
+                if (extended && !EldenPerf::FitsSceneStream(scene_stream_bytes, size,
+                        EldenPerf::SpillLimit(scene_stream_budget, false))) {
+                    ++spill_stats.count;
+                    spill_stats.bytes += size;
+                }
                 scene_stream_bytes += size;
                 BbStats::scene_stream_count.fetch_add(1, std::memory_order_relaxed);
                 BbStats::scene_stream_size.fetch_add(size, std::memory_order_relaxed);
