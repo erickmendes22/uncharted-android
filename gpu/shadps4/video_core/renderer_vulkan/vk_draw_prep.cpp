@@ -200,7 +200,7 @@ std::shared_ptr<DrawPreparation::Submission> DrawPreparation::Build(
     submission->commands.assign(commands.begin(), commands.end());
     static const bool lazy = [] {
         const auto* env = std::getenv("BB_ELDEN_LAZY_PREP");
-        return env && *env == '1';
+        return !env || *env != '0';
     }();
     submission->lazy_draws = lazy && BbSettings::Get().elden_ring;
     if (!submission->lazy_draws) {

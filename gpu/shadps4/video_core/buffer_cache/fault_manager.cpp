@@ -16,7 +16,7 @@
 
 namespace VideoCore {
 
-static constexpr size_t MaxPageFaults = EldenSparse::FaultSlots;
+static constexpr size_t MaxPageFaults = 1024;
 static constexpr size_t PageFaultAreaSize = MaxPageFaults * sizeof(u64);
 
 FaultManager::FaultManager(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler_,
@@ -95,15 +95,13 @@ void FaultManager::ProcessFaultBuffer() {
 
     const u32 offset = current_area * PageFaultAreaSize;
     u8* mapped = download_buffer.mapped_data.data() + offset;
-    // Reset the count and its padding. The shader overwrites all live slots.
-    std::memset(mapped, 0, sizeof(u64));
-    download_buffer.Flush(offset, sizeof(u64));
+    std::memset(mapped, 0, PageFaultAreaSize);
 
     const vk::BufferMemoryBarrier2 pre_barrier = {
         .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
         .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
         .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-        .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
+        .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
         .buffer = fault_buffer.Handle(),
         .offset = 0,
         .size = fault_buffer_size,
@@ -112,7 +110,7 @@ void FaultManager::ProcessFaultBuffer() {
         .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
         .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
         .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-        .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
+        .dstAccessMask = vk::AccessFlagBits2::eShaderWrite,
         .buffer = fault_buffer.Handle(),
         .offset = 0,
         .size = fault_buffer_size,
@@ -160,26 +158,16 @@ void FaultManager::ProcessFaultBuffer() {
     const u32 num_workgroups = Common::DivCeil(num_threads, 64u);
     cmdbuf.dispatch(num_workgroups, 1, 1);
 
-    const vk::BufferMemoryBarrier2 readback = {
-        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-        .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
-        .dstStageMask = vk::PipelineStageFlagBits2::eHost,
-        .dstAccessMask = vk::AccessFlagBits2::eHostRead,
-        .buffer = download_buffer.Handle(),
-        .offset = offset,
-        .size = PageFaultAreaSize,
-    };
-    const std::array barriers{post_barrier, readback};
     cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-        .bufferMemoryBarrierCount = 2,
-        .pBufferMemoryBarriers = barriers.data(),
+        .dependencyFlags = vk::DependencyFlagBits::eByRegion,
+        .bufferMemoryBarrierCount = 1,
+        .pBufferMemoryBarriers = &post_barrier,
     });
 
     scheduler.DeferOperation([this, mapped, area = current_area] {
-        download_buffer.Invalidate(area * PageFaultAreaSize, PageFaultAreaSize);
         fault_ranges.Clear();
         const u64* fault_buf = std::bit_cast<const u64*>(mapped);
-        const u32 fault_count = EldenSparse::PageCount(static_cast<u32>(fault_buf[0]));
+        const u32 fault_count = fault_buf[0];
         // bbport diagnosis: BB_FAULT_LOG=1 prints the pages shaders read through a pointer
         // before they were in the GPU cache (those reads returned zeros).
         static const bool log_faults = [] {
@@ -191,9 +179,7 @@ void FaultManager::ProcessFaultBuffer() {
                         static_cast<unsigned long long>(fault_buf[1]));
         }
         for (u32 i = 1; i <= fault_count; ++i) {
-            if (EldenSparse::ValidPage(fault_buf[i], sparse_pagesize, sparse_num_pages)) {
-                fault_ranges.Add(fault_buf[i], sparse_pagesize);
-            }
+            fault_ranges.Add(fault_buf[i], sparse_pagesize);
             LOG_INFO(Render_Vulkan, "Accessed non-GPU cached memory at {:#x}", fault_buf[i]);
         }
         fault_ranges.ForEach([&](VAddr start, VAddr end) {

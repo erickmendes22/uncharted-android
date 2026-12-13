@@ -11,6 +11,7 @@
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
+#include "video_core/renderer_vulkan/vk_semaphore.h"
 
 namespace Vulkan {
 
@@ -136,6 +137,8 @@ bool Swapchain::AcquireNextImage() {
                                                    VK_NULL_HANDLE, &image_index);
 
     switch (result) {
+    case vk::Result::eErrorDeviceLost:
+        DeviceLost(device);
     case vk::Result::eSuccess:
         break;
 #ifdef __ANDROID__
@@ -180,6 +183,7 @@ bool Swapchain::Present() {
     };
 
     auto result = instance.GetPresentQueue().presentKHR(present_info);
+    if (result == vk::Result::eErrorDeviceLost) DeviceLost(instance.GetDevice());
 #ifdef __ANDROID__
     if (result == vk::Result::eSuboptimalKHR) {
         // A reverse-landscape turn can keep exactly the same pixel dimensions.
@@ -407,7 +411,6 @@ void Swapchain::Destroy() {
 
     if (swapchain) {
         device.destroySwapchainKHR(swapchain);
-        swapchain = nullptr;
     }
 
     for (const auto& sem : image_acquired) {
@@ -417,16 +420,12 @@ void Swapchain::Destroy() {
         device.destroySemaphore(sem);
     }
 
-    // A recreated surface may expose fewer slots than the previous one.
-    frame_index = image_index = 0;
-    acquire_ticks.clear();
     image_acquired.clear();
     present_ready.clear();
 }
 
 void Swapchain::RefreshSemaphores() {
     const vk::Device device = instance.GetDevice();
-    acquire_ticks.assign(image_count, 0);
     image_acquired.resize(image_count);
     present_ready.resize(image_count);
 

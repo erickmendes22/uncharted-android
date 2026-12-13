@@ -9,16 +9,6 @@
 #include <span>
 
 namespace EldenCpu {
-// Formatted data may be an image. Only stage B can inspect live image aliases.
-constexpr bool RingRead(bool formatted, std::uint64_t available, std::uint64_t requested) {
-    return !formatted && available && available == requested;
-}
-// Never consult a CPU snapshot before proving ownership of the whole range.
-template<class Written, class Aliased>
-constexpr bool SceneRead(bool dirty, Written written, Aliased aliased) {
-    return dirty && !written() && !aliased();
-}
-
 // One front-end owner. Each epoch starts with the ordinary sampler lookup,
 // which touches the LRU before the handle may be reused during that epoch.
 struct SamplerKey {
@@ -43,25 +33,14 @@ public:
         return value;
     }
 };
-// A signal can join the copy pool directly only if no earlier copy or
-// signal still depends on the Vulkan recorder. Pool tasks keep their order
-// through AfterCopies, including tasks already in flight.
-constexpr bool RecorderCaughtUp(std::uint64_t host_done, std::uint64_t host_issued,
-                                std::uint64_t signals_done, std::uint64_t prior) {
-    return host_done == host_issued && signals_done == prior;
+// An additional submission only at an existing closed scope, with enough
+// recorded geometry and no earlier queued work. No mid-pass split is added.
+constexpr bool ProbeSecond(unsigned draws, unsigned first, unsigned next, bool closed,
+                           bool enabled, bool done) {
+    return enabled && closed && !done && first != 0 && draws >= 384 && draws <= 768 &&
+           draws >= first && draws - first >= 192 && draws >= next;
 }
-
-// A long depth prepass can occupy most of the first half of a frame.
-// Move the single geometry feed forward, never add another submit.
-constexpr bool DepthLead(unsigned depth, unsigned geometry, bool closed,
-                         bool draining, bool submitted) {
-    return !submitted && closed && draining && depth >= 256 &&
-           geometry >= 64 && geometry < 192;
-}
-constexpr bool CanStreamDepth(std::uint64_t used, std::uint64_t size) {
-    constexpr auto cap = 3ULL << 20;
-    return size > 16384 && size <= 262144 && used <= cap && size <= cap - used;
-}
+constexpr bool FeedSecond(std::uint64_t pending) { return pending == 0; }
 
 // Scanner-only allocation, published by Submission::scanned release. The
 // completed submission still needs its register delta, but not draw payloads.

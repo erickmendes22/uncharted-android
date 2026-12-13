@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/renderer_vulkan/elden_gpu_trail.h"
 #include <map>
 #include "core/libraries/videoout/driver.h"
 #include <xxhash.h>
@@ -107,9 +108,13 @@ thread_local u32 num_checkpoint_buffers = 0;
 constexpr u64 CheckpointRingSize = 1u << 16;
 std::unique_ptr<CheckpointRecord[]> checkpoint_ring;
 std::atomic<u64> checkpoint_seq{0};
+vk::Buffer trail_handle;
 
 const void* NoteCheckpoint(const char* kind, u64 hash0, u64 hash1, u32 a, u32 b, u32 c,
                            VAddr args) {
+    if (auto* s = Trail::owner.load(std::memory_order_acquire)) {
+        Trail::Note({kind, hash0, hash1, args, s->CurrentTick(), a, b, c});
+    }
     if (!g_gpu_checkpoints) {
         return nullptr;
     }
@@ -142,8 +147,33 @@ u64 LatestCheckpoint() {
     return checkpoint_seq.load(std::memory_order_relaxed);
 }
 
+// Never split a render pass, wait on the CPU, or invalidate descriptor state
+// to write a diagnostic point. Only the draw scheduler owns this sequence.
+void Trail::Boundary(Scheduler& s, bool force) {
+    if (!Active(s) || s.IsRendering() || !mapped) return;
+    Id seq;
+    {
+        std::lock_guard lock{gate};
+        seq = journal.Seal(force, stride);
+    }
+    if (!seq) return;
+    s.RecordGuest([buffer = trail_handle, seq](vk::CommandBuffer cmd) {
+        const vk::DeviceSize offset = (seq % Slots) * sizeof(Id);
+        if (amd) {
+            VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdWriteBufferMarkerAMD(
+                cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, buffer, offset, seq);
+        } else {
+            // Execution dependency only. The transfer writes its own slot.
+            cmd.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                                vk::PipelineStageFlagBits::eTransfer, {}, {}, {}, {});
+            cmd.fillBuffer(buffer, offset, sizeof(Id), seq);
+        }
+    });
+}
+
 namespace {
 void SyncCheckpoint(Scheduler& scheduler) {
+    if (Trail::Active(scheduler) && !scheduler.IsRendering()) Trail::Boundary(scheduler);
     if (g_gpu_marker) {
         const u32 seq = static_cast<u32>(checkpoint_seq.load(std::memory_order_relaxed));
         const vk::Buffer buffer = marker_buffer->Handle();
@@ -301,6 +331,23 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     memory->SetRasterizer(this);
 
     GpuProfiler::Init(instance, scheduler);
+    const char* trail = std::getenv("BB_ELDEN_GPU_TRAIL");
+    if (BbSettings::Get().elden_ring && !std::getenv("BB_GPU_CHECKPOINTS") &&
+        (!trail || *trail != '0')) {
+        trail_buffer = std::make_unique<VideoCore::Buffer>(
+            instance, 0, Trail::Bytes, VideoCore::MemoryType::HostCached, "Elden progress");
+        Trail::amd = Trail::amd && VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdWriteBufferMarkerAMD;
+        Trail::stride = Trail::amd ? 1 : 8;
+        if (trail && *trail == '2') Trail::stride = 1;
+        if (trail_buffer->is_coherent && trail_buffer->mapped_data.size() >= Trail::Bytes) {
+            trail_handle = trail_buffer->Handle();
+            std::memset(trail_buffer->mapped_data.data(), 0, Trail::Bytes);
+            Trail::mapped = trail_buffer->mapped_data.data();
+        }
+        std::printf("ER74 base=0.1.69 trace=%s stride=%u natural boundaries only\n",
+                    !Trail::mapped ? "CPU" : Trail::amd ? "AMD" : "transfer", Trail::stride);
+        Trail::owner.store(&scheduler, std::memory_order_release);
+    }
     if (g_gpu_checkpoints) {
         checkpoint_ring = std::make_unique<CheckpointRecord[]>(CheckpointRingSize);
         g_gpu_checkpoint_report = &ReportCheckpoints;
@@ -320,10 +367,10 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     }
     // bbport: this thread joins the texture binding helper before it changes image state.
     runtime.SetImageAccessHook(&JoinBindHelper, this);
-    scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info, u64 signal_value) {
+    scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
         FlushSkinBatchForSubmit(); // g2-arm64
         runtime.FlushBarriers();
-        buffer_cache.SubmitPendingArenaBinds(info, signal_value);
+        buffer_cache.SubmitPendingArenaBinds(info);
     });
     scheduler.SetQueueWorkCheck([this] { return buffer_cache.HasPendingArenaBinds(); });
     static Rasterizer* busy_check;
@@ -336,7 +383,12 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     };
 }
 
-Rasterizer::~Rasterizer() = default;
+Rasterizer::~Rasterizer() {
+    if (Trail::Active(scheduler)) {
+        Trail::owner.store(nullptr, std::memory_order_release);
+        Trail::mapped = nullptr;
+    }
+}
 
 inline const AmdGpu::Regs& Rasterizer::Regs() const {
     return DrawPipe::OnStageB() && stage_regs ? *stage_regs : liverpool->regs;
@@ -1115,12 +1167,6 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
         }
         // The stream path of BufferCache::ObtainBuffer, taken here: small, read-only, not
         // written by the GPU (now or by work still queued for the recording thread).
-        // Only stage B owns the image registry. A formatted read may need
-        // the tiled GPU image, even if the buffer tracker reports clean.
-        if (BbSettings::Get().elden_ring &&
-            !EldenCpu::RingRead(desc.is_formatted, size, vsharp.GetSize())) {
-            continue;
-        }
         if (!size || size > VideoCore::BufferCache::STREAM_THRESHOLD) {
             continue;
         }
@@ -1599,23 +1645,42 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
     static const bool feed = [] {
         const auto* env = std::getenv("BB_ELDEN_EARLY_SUBMIT");
         const auto* forced = std::getenv("BB_MIDFRAME_FLUSH");
-        return env && *env != '0' && (!forced || !std::atoi(forced));
+        return (!env || *env != '0') && (!forced || !std::atoi(forced));
     }();
-    // One early submission at most. Both device-loss traces reported
-    // failure in the former second flush from this worker.
-    if (feed && BbSettings::Get().elden_ring && !self.elden_submitted) {
-        if (packet.kind == PacketKind::Draw) {
-            const auto* graphics = static_cast<const GraphicsPipeline*>(packet.pipeline);
-            if (graphics->IsEldenGbuffer()) ++self.elden_geometry;
-            else if (!graphics->GetGraphicsKey().num_color_attachments) ++self.elden_depth;
+    // One extra feed, only on a naturally closed scope and an empty GPU queue.
+    // Never split another rendering pass or bypass the normal submission path.
+    static const bool refeed = [] {
+        const auto* env = std::getenv("BB_ELDEN_SECOND_CLOSED_FEED");
+        return !env || *env != '0';
+    }();
+    if (feed && BbSettings::Get().elden_ring && self.elden_submitted &&
+        self.elden_advance && refeed && !self.elden_refed) {
+        if (packet.kind == PacketKind::Draw &&
+            static_cast<const GraphicsPipeline*>(packet.pipeline)->IsEldenGbuffer())
+            ++self.elden_geometry;
+        if (EldenCpu::ProbeSecond(self.elden_geometry, self.elden_first_feed,
+                                  self.elden_second_probe, !self.scheduler.IsRendering(),
+                                  true, self.elden_refed) && !FrameCapture::Active()) {
+            self.elden_second_probe = self.elden_geometry + 64;
+            if (EldenCpu::FeedSecond(self.PendingSubmissions())) {
+                self.elden_refed = true;
+                if (BbStats::Enabled()) self.feed_second.fetch_add(1, std::memory_order_relaxed);
+                self.scheduler.Flush();
+                BbStats::midframe_flushes.fetch_add(1, std::memory_order_relaxed);
+            }
         }
+    }
+    if (feed && BbSettings::Get().elden_ring && !self.elden_submitted) {
+        if (packet.kind == PacketKind::Draw &&
+            static_cast<const GraphicsPipeline*>(packet.pipeline)->IsEldenGbuffer())
+            ++self.elden_geometry;
         static const bool old_window = [] {
             const char* env = std::getenv("BB_ELDEN_QUEUE_WINDOW");
             return env && *env == '0';
         }();
         static const bool feed_stored = [] {
             const auto* env = std::getenv("BB_ELDEN_FEED_STORED");
-            return env && *env == '1';
+            return !env || *env != '0';
         }();
         const bool open = self.scheduler.IsRendering();
         // Extra probes at closed scopes never postpone a regular probe.
@@ -1623,16 +1688,7 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
                                                     old_window);
         const bool advance = self.elden_advance && !open &&
             self.elden_geometry >= self.elden_closed_probe && self.elden_geometry <= 608;
-        static const bool early_depth = [] {
-            const auto* env = std::getenv("BB_ELDEN_DEPTH_LEAD");
-            return !env || *env != '0';
-        }();
-        const bool lead = self.elden_advance && early_depth && !open &&
-            self.elden_geometry >= self.elden_depth_probe &&
-            EldenCpu::DepthLead(self.elden_depth, self.elden_geometry, true,
-                                self.draw_pipe->ProducerDraining(), self.elden_submitted);
-        if ((regular || advance || lead) && !FrameCapture::Active()) {
-            if (lead) self.elden_depth_probe = self.elden_geometry + 48;
+        if ((regular || advance) && !FrameCapture::Active()) {
             if (open && (!feed_stored || old_window ||
                 !EldenDraw::CanFeed(self.elden_geometry, 0, self.scheduler.StoredGeometry(),
                     packet.kind == PacketKind::Draw &&
@@ -1654,15 +1710,14 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
             const bool drain = self.draw_pipe->ProducerDraining();
             // One split at most, only after a complete stored draw on an empty queue.
             if (open && pending != 0) return;
-            if (lead && pending != 0) return;
-            if (!lead && !(paced && !legacy && !old_window
+            if (!(paced && !legacy && !old_window
                     ? (self.elden_advance && !open ? EldenDraw::FeedClosed(self.elden_geometry, pending, drain)
                                : EldenPerf::FeedGeometry(self.elden_geometry, pending))
                     : EldenPerf::FeedEmptyQueue(pending, legacy))) return;
             self.elden_submitted = true;
+            self.elden_first_feed = self.elden_geometry;
             if (BbStats::Enabled()) {
                 self.feed_total.fetch_add(1, std::memory_order_relaxed);
-                if (lead) self.feed_lead.fetch_add(1, std::memory_order_relaxed);
                 self.feed_draws.fetch_add(self.elden_geometry, std::memory_order_relaxed);
                 if (drain) self.feed_draining.fetch_add(1, std::memory_order_relaxed);
                 if (open) self.feed_open.fetch_add(1, std::memory_order_relaxed);
@@ -1721,8 +1776,8 @@ void Rasterizer::PrintPipeStats() {
         std::printf("Elden geometry over %.1f s: %u submissions, %u draining, %u open, %.1f draws at feed\n",
                     seconds, feeds, feed_draining.exchange(0), feed_open.exchange(0),
                     feeds ? double(draws) / feeds : 0.);
-        std::printf("Elden single depth lead over %.1f s: %u submissions\n",
-                    seconds, feed_lead.exchange(0));
+        std::printf("Elden closed refeed over %.1f s: %u submissions\n",
+                    seconds, feed_second.exchange(0));
     }
     std::printf("  drains by reason/s:");
     for (u32 r = 0; r < DrawPipe::NumReasons; ++r) {
@@ -2826,7 +2881,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const u32 first_vertex = vertex_offset;
     const u32 first_instance = instance_offset;
     const void* checkpoint = nullptr;
-    if (g_gpu_checkpoints) {
+    if (g_gpu_checkpoints || Trail::Active(scheduler)) {
         const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         checkpoint = NoteCheckpoint("draw", vs_info.pgm_hash, ps ? ps->pgm_hash : 0, num_indices,
                                     num_instances, 0, 0);
@@ -3020,7 +3075,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     const vk::Buffer counts = count_address != 0 ? count_buffer->Handle() : vk::Buffer{};
     const u64 counts_offset = count_address != 0 ? count_offset : 0;
     const void* checkpoint = nullptr;
-    if (g_gpu_checkpoints) {
+    if (g_gpu_checkpoints || Trail::Active(scheduler)) {
         const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         checkpoint = NoteCheckpoint(is_indexed ? "indexed indirect draw" : "indirect draw",
                                     pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
@@ -3471,8 +3526,9 @@ void Rasterizer::OnSubmit() {
     elden_next_probe = old_window ? 384 : 288;
     elden_closed_probe = 192;
     elden_submitted = false;
-    elden_depth = 0;
-    elden_depth_probe = 64;
+    elden_refed = false;
+    elden_first_feed = 0;
+    elden_second_probe = 384;
     if (fault_process_pending) {
         fault_process_pending = false;
         buffer_cache.ProcessFaultBuffer();
@@ -3669,8 +3725,6 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, bool direct_compute) {
         const auto* graphics = pipeline->IsCompute() ? nullptr
                                                      : static_cast<const GraphicsPipeline*>(pipeline);
         const bool stream_scene_data = graphics && IsEldenGbufferDraw(graphics);
-        const bool stream_depth = graphics && !graphics->GetGraphicsKey().num_color_attachments &&
-            BbSettings::Get().elden_ring && !FrameCapture::Active() && !stream_scene_data;
         ++helper_serial;
         for (const auto* stage : pipeline->GetStages()) {
             if (!stage) {
@@ -3695,7 +3749,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, bool direct_compute) {
             const u32 copy_records = direct_compute
                 ? BoundEldenCopyDestination(*stage, prepared, copy_slot) : 0;
             BindBuffers(*stage, prepared, binding, push_data, set_write_index, copy_records,
-                        copy_slot, stream_scene_data, stream_depth);
+                        copy_slot, stream_scene_data);
             if (!stage->images.empty() || !stage->samplers.empty())
                 BindTextures(*stage, prepared, binding, set_write_index, needs_image_barrier);
             uses_dma |= stage->uses_dma;
@@ -3930,9 +3984,7 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
             (pipeline->GetGraphicsKey().mrt_mask & 0xff) && !FrameCapture::Active();
         std::tie(range.buffer, range.offset) =
             buffer_cache.ObtainBuffer(range.base_address, size, false, false, false,
-                !force_this_draw && size == range.GetSize() && (pipeline->IsEldenGbuffer() || color),
-                !force_this_draw && size == range.GetSize() && !FrameCapture::Active() &&
-                    !pipeline->GetGraphicsKey().num_color_attachments);
+                !force_this_draw && size == range.GetSize() && (pipeline->IsEldenGbuffer() || color));
         needs_barrier |= runtime.IsBufferAccessed(range.buffer, range.offset, size);
     }
 
@@ -4339,7 +4391,7 @@ u32 Rasterizer::BoundEldenCopyDestination(const Shader::Info& stage,
 void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* prepared,
                              Shader::Backend::Bindings& binding,
                              Shader::PushData& push_data, u32& write_index, u32 copy_records,
-                             u32 copy_slot, bool stream_scene_data, bool stream_depth) {
+                             u32 copy_slot, bool stream_scene_data) {
     BbStats::BindDetailTimer binding_timer{BbStats::t_bind_buffers, BbSettings::Get().elden_ring};
     const u64 alignment = instance.StorageMinAlignment();
     // bbport diagnosis: BB_TRACE_BUFFERS=<hash> prints the V# of every buffer binding of that
@@ -4538,8 +4590,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 }
                 const auto [buffer, offset] = buffer_cache.ObtainBuffer(
                     vsharp.base_address, size, desc.is_written, desc.is_formatted,
-                    stream_scene_data && size == vsharp.GetSize(), false,
-                    stream_depth && !force_upload && size == vsharp.GetSize());
+                    stream_scene_data && size == vsharp.GetSize());
                 const u64 offset_aligned = Common::AlignDown(offset, alignment);
                 const u64 adjust = offset - offset_aligned;
                 if (adjust % 4 != 0) {
@@ -5194,7 +5245,7 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
     // Every new GC epoch performs the normal lookup/LRU touch again.
     static const bool memo = [] {
         const auto* env = std::getenv("BB_ELDEN_SAMPLER_MEMO");
-        return env && *env == '1';
+        return !env || *env != '0';
     }();
     const bool epoch_memo = memo && BbSettings::Get().elden_ring && !FrameCapture::Active();
     AmdGpu::Sampler prev{};
@@ -6489,10 +6540,9 @@ void Rasterizer::PrepareEldenRendering(const GraphicsPipeline* pipeline, RenderS
     scheduler.ContinueClearedRendering(state);
     static const bool enabled = [] {
         const char* env = std::getenv("BB_ELDEN_SHADOW_AREA");
-        return !env || env[0] != '0';
+        return env && env[0] == '1';
     }();
-    if (!enabled || FrameCapture::Active() || state.depth_store_op != vk::AttachmentStoreOp::eStore ||
-        state.width != 4096 || state.height != 4096 ||
+    if (!enabled || state.width != 4096 || state.height != 4096 ||
         state.num_color_attachments != 0 || state.num_layers != 1 ||
         !state.depth_stencil_attachment.has_depth ||
         state.depth_stencil_attachment.has_stencil ||

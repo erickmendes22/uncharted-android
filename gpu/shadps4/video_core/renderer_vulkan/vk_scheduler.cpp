@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/renderer_vulkan/elden_gpu_trail.h"
 #include <thread>
 #include <chrono>
 #include <algorithm>
@@ -17,7 +18,6 @@
 #include <functional>
 
 #include "bbport_copy.h"
-#include "video_core/renderer_vulkan/elden_cpu_sync.h"
 #include "bbport_settings.h"
 #include "bbport_owner_wait.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
@@ -73,7 +73,9 @@ void Scheduler::ReportStall() {
                     vk::to_string(result).c_str());
     }
     const u64 count = std::min<u64>(g_recent_count, g_recent.size());
-    for (u64 i = g_recent_count - count; i < g_recent_count; ++i) {
+    // Print the newest submit first in case the Android log is truncated.
+    for (u64 n = 0; n < count; ++n) {
+        const auto i = g_recent_count - 1 - n;
         const auto& r = g_recent[i % g_recent.size()];
         std::printf("GPU stall: submit #%llu scheduler %p signals %p=%llu, waits",
                     static_cast<unsigned long long>(i), static_cast<const void*>(r.scheduler),
@@ -136,29 +138,7 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     if (is_rendering && render_state == new_state) {
         return;
     }
-    const bool resume_atlas = is_rendering && render_state.shadow_area.Restricted() &&
-        new_state.depth_stencil_attachment.has_depth &&
-        render_state.depth_stencil_attachment.image_view ==
-            new_state.depth_stencil_attachment.image_view;
     EndRendering(BbStats::RenderBreak::State);
-    if (resume_atlas) {
-        // A wider scissor may have ended a restricted scope while the
-        // attachment memo still considers the whole depth image current.
-        Record([](vk::CommandBuffer cmd) {
-            constexpr auto tests = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
-                                   vk::PipelineStageFlagBits2::eLateFragmentTests;
-            const vk::MemoryBarrier2 store_to_load{
-                .srcStageMask = tests,
-                .srcAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
-                .dstStageMask = tests,
-                .dstAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
-                                 vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
-            };
-            cmd.pipelineBarrier2(vk::DependencyInfo{
-                .memoryBarrierCount = 1, .pMemoryBarriers = &store_to_load,
-            });
-        });
-    }
     is_rendering = true;
     render_state = new_state;
 
@@ -267,6 +247,7 @@ void Scheduler::EndRendering(BbStats::RenderBreak reason) {
     if (BbStats::Enabled())
         BbStats::render_breaks[static_cast<unsigned>(reason)].fetch_add(1, std::memory_order_relaxed);
     Record([](vk::CommandBuffer cmdbuf) { cmdbuf.endRendering(); });
+    if (Trail::Active(*this)) Trail::Boundary(*this);
 }
 
 void Scheduler::TraceDirectRecording(void* caller) {
@@ -367,27 +348,12 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
         return;
     }
     BbCopy::FlushBatch();
-    const auto prior = deferred_signals_issued.fetch_add(1, std::memory_order_relaxed);
-    auto deliver = [signal = std::move(signal), done = deferred_signals_done] {
-        signal();
-        done->CompleteOne();
-    };
-    static const bool expedited = [] {
-        const auto* env = std::getenv("BB_ELDEN_ORDERED_COPY_SIGNAL");
-        return env && *env == '1';
-    }();
-    if (expedited && BbSettings::Get().elden_ring &&
-        !BbToggle::Disabled(BbToggle::OrderedGuestWrites) &&
-        EldenCpu::RecorderCaughtUp(host_copies_done.Load(), host_copies_issued,
-                                  deferred_signals_done->Load(), prior)) {
-        // Both the scheduler batch and the caller's thread-local batch have
-        // been published. Do not wait for unrelated Vulkan commands.
-        KickRecording(true);
-        BbCopy::AfterCopies(std::move(deliver));
-        return;
-    }
-    Record([deliver = std::move(deliver)](vk::CommandBuffer) mutable {
-        BbCopy::AfterCopies(std::move(deliver));
+    deferred_signals_issued.fetch_add(1, std::memory_order_relaxed);
+    Record([signal = std::move(signal), done = deferred_signals_done](vk::CommandBuffer) mutable {
+        BbCopy::AfterCopies([signal = std::move(signal), done = std::move(done)] {
+            signal();
+            done->CompleteOne();
+        });
     });
     KickRecording(true);
 }
@@ -764,10 +730,14 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
 #endif
 
     if (on_submit) {
-        on_submit(info, u64{signal_value});
+        on_submit(info);
     }
 
     EndRendering(BbStats::RenderBreak::Submit);
+    if (Trail::Active(*this)) {
+        Trail::Note({"submit-end", 0, 0, 0, signal_value, info.num_wait_semas, 0, 0});
+        Trail::Boundary(*this, true);
+    }
     if (auto* profiler = GpuProfiler::Get(); profiler && profiler->Records(this)) {
         // Until the next submission's first timestamp: mostly the GPU waiting for it.
         profiler->Mark(GpuProfiler::IdleKey,
@@ -831,7 +801,10 @@ void Scheduler::QueueSubmit(vk::CommandBuffer cmdbuf, SubmitInfo& info, u64 sign
     const vk::Semaphore timeline = work_semaphore.Handle();
     info.AddSignal(timeline, signal_value);
 
-    static constexpr auto wait_stage_masks = SubmitInfo::WaitStages();
+    static constexpr std::array<vk::PipelineStageFlags, 2> wait_stage_masks = {
+        vk::PipelineStageFlagBits::eAllCommands,
+        vk::PipelineStageFlagBits::eColorAttachmentOutput,
+    };
 
     const vk::TimelineSemaphoreSubmitInfo timeline_si = {
         .waitSemaphoreValueCount = info.num_wait_semas,
@@ -865,9 +838,14 @@ void Scheduler::QueueSubmit(vk::CommandBuffer cmdbuf, SubmitInfo& info, u64 sign
     static const bool submit_stats = std::getenv("BB_SYNC_STATS") != nullptr; // g2-arm64
     const auto t0 = submit_stats ? std::chrono::steady_clock::now()
                                  : std::chrono::steady_clock::time_point{};
+    const bool tracked = Trail::Active(*this);
+    if (tracked) Trail::attempted.store(signal_value);
     auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
+    if (tracked && submit_result == vk::Result::eSuccess) Trail::accepted.store(signal_value);
     if (submit_result == vk::Result::eErrorDeviceLost) {
-        std::printf("Device lost during submit\n");
+        std::printf("Device lost during submit scheduler=%p tick=%llu draw=%u\n",
+                    static_cast<void*>(this), static_cast<unsigned long long>(signal_value),
+                    unsigned(tracked));
         DeviceLost(instance.GetDevice());
     }
     const auto t1 = submit_stats ? std::chrono::steady_clock::now() : t0;

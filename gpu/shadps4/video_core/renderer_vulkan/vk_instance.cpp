@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/renderer_vulkan/elden_gpu_trail.h"
 #include <cstdlib>
 #include "bbport_settings.h"
 #include <boost/container/static_vector.hpp>
@@ -421,6 +422,9 @@ bool Instance::CreateDevice() {
         TRACY_GPU_ENABLED ? add_extension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) : false;
     // bbport: what the GPU touched when the device is lost (reported by vk_semaphore.cpp).
     g_device_fault_ext = add_extension(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+    if (BbSettings::Get().elden_ring && !std::getenv("BB_GPU_CHECKPOINTS")) {
+        Trail::amd = add_extension(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
+    }
     if (const char* env = std::getenv("BB_GPU_CHECKPOINTS"); env && env[0] == '1') {
         g_gpu_checkpoints = add_extension(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
         g_gpu_checkpoints_nv = g_gpu_checkpoints;

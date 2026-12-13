@@ -2,6 +2,8 @@
 #include "video_core/renderer_vulkan/elden_work_reduction.h"
 #include "video_core/renderer_vulkan/elden_cpu_sync.h"
 #include "video_core/renderer_vulkan/elden_descriptor_delta.h"
+#include "video_core/renderer_vulkan/elden_gpu_trail.h"
+#include <thread>
 #include <cassert>
 #include <cstdio>
 #include <random>
@@ -21,17 +23,35 @@ struct Payload {
 };
 
 int main() {
-    static_assert(EldenCpu::RingRead(false, 864, 864));
-    static_assert(!EldenCpu::RingRead(true, 864, 864));
-    static_assert(!EldenCpu::RingRead(false, 128, 864));
-    static_assert(!EldenCpu::RingRead(false, 0, 0));
-    for (unsigned mask = 0; mask != 8; ++mask) {
-        unsigned calls = 0;
-        const bool eligible = EldenCpu::SceneRead(mask & 1,
-            [&] { ++calls; return mask & 2; },
-            [&] { ++calls; return mask & 4; });
-        assert(eligible == (mask == 1));
-        assert(calls == (!(mask & 1) ? 0u : (mask & 2) ? 1u : 2u));
+    {
+        using namespace Vulkan::Trail;
+        std::atomic<unsigned> reports{};
+        std::vector<std::thread> observers;
+        for (int i = 0; i < 16; ++i) {
+            observers.emplace_back([&] { if (FirstReporter()) ++reports; });
+        }
+        for (auto& t : observers) t.join();
+        assert(reports.load() == 1);
+        auto& log = journal;
+        std::array<Id, Slots> gpu{};
+        assert(!log.Observe(nullptr) && !log.Seal(true, 1));
+        for (Id i = 1; i <= 3 * History; ++i) {
+            log.Add({"draw", i, 0, 0, i, 0, 0, 0});
+            const auto marker = log.Seal(false, 8);
+            assert(bool(marker) == (i % 8 == 0));
+            if (!marker) continue;
+            const auto seen = log.Observe(gpu.data());
+            assert(seen == marker - 1);
+            const auto span = log.Window(seen);
+            assert(span.bounded == (marker > 1));
+            assert(span.first == i - 7 && span.last == i);
+            gpu[marker % Slots] = marker;
+        }
+        gpu.fill(0);
+        assert(!log.Observe(gpu.data()));
+        log.Add({"submit", 0, 0, 0, 0, 0, 0, 0});
+        assert(log.Seal(true, 8));
+        assert(!log.Seal(true, 8));
     }
     using Vulkan::EldenWork::FlushBufferHistory;
     {
@@ -81,31 +101,18 @@ int main() {
                 key.bias ^ key.depth) + epoch; };
             assert(memo.Get(key, epoch, resolve) == resolve());
         }
-        for (unsigned depth : {0u, 255u, 256u, 490u, 640u}) {
-            for (bool draining : {false, true}) {
-                for (bool closed : {false, true}) {
-                    unsigned feeds = 0;
-                    for (unsigned g = 0; g <= 1500; ++g) {
-                        assert(!DepthLead(depth, g, closed, draining, true));
-                        assert(DepthLead(depth, g, closed, draining, false) ==
-                            (closed && draining && depth >= 256 && g >= 64 && g < 192));
-                        if (DepthLead(depth, g, closed, draining, feeds != 0)) ++feeds;
-                    }
-                    assert(feeds == unsigned(depth >= 256 && draining && closed));
-                }
-            }
-        }
-        static_assert(RecorderCaughtUp(0, 0, 0, 0));
-        static_assert(RecorderCaughtUp(5000, 5000, 1000, 1000));
-        static_assert(!RecorderCaughtUp(4999, 5000, 1000, 1000));
-        static_assert(!RecorderCaughtUp(5000, 5000, 999, 1000));
-        static_assert(!RecorderCaughtUp(4999, 5000, 999, 1000));
-        constexpr auto cap = 3u << 20;
-        static_assert(!CanStreamDepth(0, 16384) && CanStreamDepth(0, 16385));
-        static_assert(CanStreamDepth(cap - 262144, 262144));
-        static_assert(!CanStreamDepth(cap - 262143, 262144));
-        static_assert(!CanStreamDepth(UINT64_MAX, 32768));
-        static_assert(!CanStreamDepth(0, 262145));
+        for (unsigned d = 0; d <= 1500; ++d)
+            for (unsigned first : {192u, 256u, 384u, 448u, 608u, 768u})
+                for (unsigned next : {0u, 384u, 576u, 736u})
+                    for (bool closed : {false, true})
+                        for (bool enabled : {false, true})
+                            for (bool done : {false, true}) {
+                                assert(ProbeSecond(d, first, next, closed, enabled, done) ==
+                                    (closed && enabled && !done && d >= 384 && d <= 768 &&
+                                     d >= first + 192 && d >= next));
+                                for (unsigned pending = 0; pending < 3; ++pending)
+                                    assert(FeedSecond(pending) == (pending == 0));
+                            }
         struct Draw { std::uint64_t reg_checksum{}; unsigned state{}; };
         std::vector<std::uint64_t> stamps(1536);
         for (auto& stamp : stamps) stamp = random();

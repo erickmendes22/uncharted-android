@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/renderer_vulkan/elden_gpu_trail.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -275,6 +276,11 @@ void TileManager::RecordTilingDispatch(vk::Pipeline pipeline, const vk::Descript
         }
         write_marker();
     });
+    if (Vulkan::Trail::Active(scheduler)) {
+        Vulkan::Trail::Note({"tile", tiled.offset, linear.offset, params.offset,
+                             scheduler.CurrentTick(), dim_x, max_groups, 0});
+        Vulkan::Trail::Boundary(scheduler);
+    }
 }
 
 std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* in_buffer,

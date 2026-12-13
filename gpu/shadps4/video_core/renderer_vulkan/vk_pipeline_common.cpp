@@ -86,7 +86,7 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
             // and raw command-buffer access invalidate this front-end memo.
             static const bool delta_enabled = [] {
                 const auto* env = std::getenv("BB_ELDEN_DELTA_DESCRIPTORS");
-                return env && *env == '1';
+                return !env || *env != '0';
             }();
             static const bool partial_enabled = [] {
                 const auto* env = std::getenv("BB_ELDEN_PARTIAL_DESCRIPTORS");

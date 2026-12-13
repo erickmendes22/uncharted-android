@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/renderer_vulkan/elden_gpu_trail.h"
 #include <cstdlib>
 #include <boost/container/small_vector.hpp>
 #include "bbport_settings.h"
@@ -134,6 +135,11 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
                       regions = scheduler.RecordData(copies)](vk::CommandBuffer cmdbuf) {
         cmdbuf.copyBuffer(src_handle, dst_handle, regions.size(), regions.data());
     });
+    if (Trail::Active(scheduler)) {
+        Trail::Note({"copy", src->cpu_addr, dst->cpu_addr, copies.front().dstOffset,
+                     scheduler.CurrentTick(), u32(copies.size()), u32(copies.front().size), 0});
+        Trail::Boundary(scheduler);
+    }
 
     EldenWork::VisitCopySide<false>(copies, plan.source, [&](u64 offset, u64 size) {
         AccessBuffer(src, offset, size, vk::PipelineStageFlagBits2::eCopy,

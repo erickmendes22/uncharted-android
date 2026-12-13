@@ -154,8 +154,8 @@ private:
     VideoCore::TextureCache& texture_cache;
     vk::UniqueCommandPool command_pool;
     std::vector<Frame> present_frames;
-    std::deque<Frame*> free_queue;
-    Frame* last_submit_frame = nullptr; // protected by free_mutex
+    std::queue<Frame*> free_queue;
+    Frame* last_submit_frame;
     std::mutex free_mutex;
     std::condition_variable free_cv;
     std::condition_variable_any frame_cv;

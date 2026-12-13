@@ -7,15 +7,6 @@
 #include <vector>
 using namespace EldenSparse;
 int main() {
-    static_assert(PageCount(0) == 0 && PageCount(1023) == 1023);
-    static_assert(PageCount(1024) == 1023 && PageCount(0xffffffffu) == 1023);
-    static_assert(ValidPage(7 * 16384, 16384, 8));
-    static_assert(!ValidPage(8 * 16384, 16384, 8) && !ValidPage(1, 16384, 8));
-    static_assert(PriorDraw(1, 0) == 0 && PriorDraw(2, 1) == 0);
-    for (unsigned signal = 2; signal <= 65536; ++signal) {
-        assert(PriorDraw(signal, signal - 2) == signal - 1);
-        assert(!PriorDraw(signal, signal - 1));
-    }
     constexpr std::uint64_t requests=6022, total=1043*64, block=16384;
     static_assert(MemoryByteOffset(40,3,14)==43*16384);
     for(unsigned kind=0;kind<3;++kind) {

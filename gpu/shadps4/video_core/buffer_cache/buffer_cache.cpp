@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/renderer_vulkan/elden_gpu_trail.h"
 #include <chrono>
 #include <array>
 #include <map>
@@ -22,7 +23,6 @@
 #include "video_core/buffer_cache/memory_tracker.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/elden_perf.h"
-#include "video_core/renderer_vulkan/elden_cpu_sync.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -153,8 +153,6 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
                                                    blocks_per_arena_page * num_arena_pages);
     bda_pagetable_buffer = std::make_unique<Buffer>(
         instance, 0, bda_pagetable_size, MemoryType::DeviceLocal, "BDA Page Table Buffer");
-    auto* faults = fault_manager->GetFaultBuffer();
-    runtime.FillBuffer(faults, 0, faults->size_bytes, 0);
     runtime.FillBuffer(bda_pagetable_buffer.get(), 0u, bda_pagetable_size, 0u);
     static BufferCache* crash_report_cache;
     crash_report_cache = this;
@@ -893,8 +891,7 @@ void BufferCache::CheckStableBindings() {
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
                                                         bool is_written, bool is_texel_buffer,
-                                                        bool stream_scene_data, bool mesh_input,
-                                                        bool depth_input) {
+                                                        bool stream_scene_data, bool mesh_input) {
     const bool stats = BufferStatsEnabled();
     if (stats) {
         PrintBufferStats();
@@ -912,19 +909,12 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     }();
     mesh_input = mesh_input && stream_inputs && !is_written && !is_texel_buffer &&
                  BbSettings::Get().elden_ring;
-    static const bool depth_uploads = [] {
-        const auto* env = std::getenv("BB_ELDEN_DEPTH_STREAM");
-        return !env || *env != '0';
-    }();
-    depth_input = depth_input && depth_uploads && stream_inputs && !mesh_input &&
-        !stream_scene_data && !is_written && !is_texel_buffer && BbSettings::Get().elden_ring;
-    if (stream_scene_data || mesh_input || depth_input) {
+    if (stream_scene_data || mesh_input) {
         const u32 frame = g_guest_frames.load(std::memory_order_relaxed);
         if (scene_stream_frame != frame) {
             scene_stream_frame = frame;
             scene_stream_bytes = 0;
             mesh_stream_bytes = 0;
-            depth_stream_bytes = 0;
             scene_stream_cache.NewFrame();
         }
     }
@@ -956,12 +946,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     const bool recurrent = reuse_scene_stream && scene_candidate && !is_texel_buffer &&
         scene_stream_cache.Observe(device_addr, size);
     const bool dirty_candidate = scene_candidate && IsRegionCpuModified(device_addr, size);
-    // Check GPU ownership before looking up a CPU snapshot, including
-    // snapshots created earlier in the same submission.
-    const bool scene_owned = EldenCpu::SceneRead(dirty_candidate,
-        [&] { return IsRangeGpuWritten(device_addr, size); },
-        [&] { return texture_cache.HasImageOrMetadataInRange(device_addr, size); });
-    const bool snapshot_eligible = recurrent && scene_owned && !stream_buffer.mapped_data.empty() &&
+    const bool snapshot_eligible = recurrent && !stream_buffer.mapped_data.empty() &&
         dirty_candidate && !IsRegionGpuModified(device_addr, size) &&
         memory->IsHostMapped(device_addr, size);
     const auto guest_bytes = snapshot_eligible
@@ -989,30 +974,24 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     // Image aliases and GPU-owned data must go through the coherency path as before.
     static const bool extended = [] {
         const char* env = std::getenv("BB_ELDEN_EXTEND_SPILL");
-        return !env || *env != '0';
+        return env && *env == '1';
     }();
     const u64 spill_budget = EldenPerf::SpillLimit(scene_stream_budget, extended);
     // Formatted buffers are still ordinary storage bindings when they have no
     // image/metadata alias. Reject actual aliases, not the format bit alone.
-    const bool spill = scene_owned && !budget_ok && scene_stream_budget && spill_ab &&
+    const bool spill = dirty_candidate && !budget_ok && scene_stream_budget && spill_ab &&
         (between_passes || scheduler.IsRendering()) &&
         EldenPerf::FitsSceneStream(scene_stream_bytes, size, spill_budget) &&
         (!is_texel_buffer || stream_inputs);
     const bool mesh = mesh_input && EldenPerf::CanStreamMesh(
         mesh_stream_bytes, size, scheduler.IsRendering()) && IsRegionCpuModified(device_addr, size);
-    // Keep depth uploads out of the material and index budgets. No waiting
-    // for ring space; retain arena coherency for aliases and GPU writes.
-    const bool depth = depth_input && EldenCpu::CanStreamDepth(depth_stream_bytes, size) &&
-        IsRegionCpuModified(device_addr, size);
-    if ((mesh || spill || depth) && !stream_buffer.mapped_data.empty() &&
-        !IsRegionGpuModified(device_addr, size) && memory->IsHostMapped(device_addr, size) &&
-        (spill || (!IsRangeGpuWritten(device_addr, size) &&
-                   !texture_cache.HasImageOrMetadataInRange(device_addr, size)))) {
+    if ((mesh || spill) && !stream_buffer.mapped_data.empty() &&
+        !IsRegionGpuModified(device_addr, size) && !IsRangeGpuWritten(device_addr, size) &&
+        memory->IsHostMapped(device_addr, size) &&
+        !texture_cache.HasImageOrMetadataInRange(device_addr, size)) {
         const u64 alignment = std::max(instance.UniformMinAlignment(), instance.StorageMinAlignment());
         if (const auto offset = stream_buffer.Reserve(size, alignment, false)) {
-            if (depth) {
-                depth_stream_bytes += size;
-            } else if (mesh) {
+            if (mesh) {
                 mesh_stream_bytes += size;
             } else {
                 scene_stream_bytes += size;
@@ -1035,16 +1014,14 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             return {&stream_buffer, *offset};
         }
     }
-    const bool large_scene_stream = scene_owned && budget_ok;
-    if (dirty_candidate && !budget_ok) {
+    const bool large_scene_stream = dirty_candidate && budget_ok;
+    if (dirty_candidate && !large_scene_stream) {
         BbStats::scene_stream_budget_denied.fetch_add(1,std::memory_order_relaxed);
         BbStats::scene_stream_budget_bytes.fetch_add(size,std::memory_order_relaxed);
     }
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
     if (!is_written && (size <= STREAM_THRESHOLD || large_scene_stream) &&
         !IsRegionGpuModified(device_addr, size) &&
-        (!is_texel_buffer || !BbSettings::Get().elden_ring ||
-         !texture_cache.HasImageOrMetadataInRange(device_addr, size)) &&
         (!is_texel_buffer || (!texture_cache.IsMeta(device_addr) &&
                               !texture_cache.FindImageFromRange(device_addr, size)))) {
         if (ClobberCheckEnabled() && gpu_modified_ranges.Intersects(device_addr, size)) {
@@ -1065,7 +1042,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                             size);
             }
         }
-        const u64 alignment = (large_scene_stream || BbSettings::Get().elden_ring)
+        const u64 alignment = large_scene_stream
             ? std::max(instance.UniformMinAlignment(), instance.StorageMinAlignment())
             : instance.UniformMinAlignment();
         if (large_scene_stream && snapshot_eligible && scene_stream_cache.CanRemember(size)) {
@@ -1278,13 +1255,7 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     vk::DeviceMemory device_memory = sparse_pool_memory;
     if (plan.allocate) {
         BbStats::Timer allocation_timer{BbStats::t_sparse_alloc};
-        // These physical pages back SHADER_DEVICE_ADDRESS arenas. Unlike
-        // ordinary buffers they bypass the allocator that supplies this flag.
-        const vk::MemoryAllocateFlagsInfo bda_flags{
-            .flags = vk::MemoryAllocateFlagBits::eDeviceAddress,
-        };
         const vk::MemoryAllocateInfo alloc_info = {
-            .pNext = &bda_flags,
             .allocationSize = plan.allocate << block_shift,
             .memoryTypeIndex = arena_memory_type_index,
         };
@@ -1645,7 +1616,7 @@ void BufferCache::DumpArenas() const {
     std::printf("GPU crash: %llu resident ranges\n", static_cast<unsigned long long>(ranges));
 }
 
-void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info, u64 signal_value) {
+void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
     if (pending_binds.empty()) {
         return;
     }
@@ -1671,16 +1642,13 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info, u64 signal_v
         const char* env = std::getenv("BB_SPARSE_SPLIT");
         return env ? std::atoi(env) : 0;
     }();
-    // Queue order alone does not order sparse mappings against commands.
-    // Chain prior draw -> mapping(s) -> consuming draw without a CPU idle.
-    static const bool ordered = [] {
-        const auto* env = std::getenv("BB_ELDEN_ORDERED_BINDS");
-        return !env || *env != '0';
-    }();
-    auto* work = scheduler.GetWorkSemaphore();
-    const u64 previous = ordered && BbSettings::Get().elden_ring
-        ? EldenSparse::PriorDraw(signal_value, work->KnownGpuTick()) : 0;
-    const auto draw_sema = work->Handle();
+    if (Vulkan::Trail::Active(scheduler)) {
+        u64 bytes = 0;
+        for (const auto& group : pending_binds)
+            for (const auto& bind : group.binds) bytes += bind.size;
+        Vulkan::Trail::sparse_bytes.store(bytes);
+        Vulkan::Trail::sparse_issued.store(scheduler.CurrentTick() - 1);
+    }
     if (sparse_split == 0) {
         std::vector<vk::SparseBufferMemoryBindInfo> buffer_binds;
         buffer_binds.reserve(pending_binds.size());
@@ -1694,15 +1662,11 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info, u64 signal_v
         const u64 signal_tick = memory_semaphore.NextTick();
         const auto signal_sema = memory_semaphore.Handle();
         const vk::TimelineSemaphoreSubmitInfo timeline_si = {
-            .waitSemaphoreValueCount = previous ? 1u : 0u,
-            .pWaitSemaphoreValues = &previous,
             .signalSemaphoreValueCount = 1u,
             .pSignalSemaphoreValues = &signal_tick,
         };
         const vk::BindSparseInfo sparse_info = {
             .pNext = &timeline_si,
-            .waitSemaphoreCount = previous ? 1u : 0u,
-            .pWaitSemaphores = &draw_sema,
             .bufferBindCount = static_cast<u32>(buffer_binds.size()),
             .pBufferBinds = buffer_binds.data(),
             .signalSemaphoreCount = 1u,
@@ -1744,12 +1708,12 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info, u64 signal_v
                             vk::to_string(submit_result).c_str());
             }
         }
+        if (Vulkan::Trail::Active(scheduler)) Vulkan::Trail::sparse_tick.store(scheduler.CurrentTick() - 1);
         pending_binds.clear();
         return;
     }
     const auto signal_sema = memory_semaphore.Handle();
-    u64 wait_tick = previous;
-    auto wait_sema = draw_sema;
+    u64 wait_tick = 0;
     struct Op {
         const ArenaBinds* binds;
         u32 first, count;
@@ -1781,7 +1745,7 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info, u64 signal_v
         const vk::BindSparseInfo sparse_info = {
             .pNext = &timeline_si,
             .waitSemaphoreCount = wait_tick ? 1u : 0u,
-            .pWaitSemaphores = &wait_sema,
+            .pWaitSemaphores = &signal_sema,
             .bufferBindCount = 1u,
             .pBufferBinds = &buffer_bind,
             .signalSemaphoreCount = 1u,
@@ -1793,7 +1757,6 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info, u64 signal_v
             Vulkan::DeviceLost(instance.GetDevice());
         }
         wait_tick = signal_tick;
-        wait_sema = signal_sema;
         for (u32 i = op.first; i < op.first + op.count; ++i) {
             const auto& bind = binds.binds[i];
             if (!arena_log) {
@@ -1812,6 +1775,7 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info, u64 signal_v
         }
     }
     info.AddWait(signal_sema, wait_tick);
+    if (Vulkan::Trail::Active(scheduler)) Vulkan::Trail::sparse_tick.store(scheduler.CurrentTick() - 1);
 
     pending_binds.clear();
 }

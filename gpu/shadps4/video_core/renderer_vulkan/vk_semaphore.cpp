@@ -1,7 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2020 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/renderer_vulkan/elden_gpu_trail.h"
 #include <cstdio>
+#include <chrono>
+#include <thread>
+#include "video_core/renderer_vulkan/vk_scheduler.h"
 #include <cstdlib>
 #include <iterator>
 #include <limits>
@@ -63,7 +67,17 @@ namespace Vulkan {
 // the game ends: every later GPU wait would fail the same way (it used to wait forever).
 // Also called where a submission or present reports the loss (vk_semaphore.h).
 [[noreturn]] void DeviceLost(vk::Device device) {
+    // A counter query on another thread can fail before the submitting
+    // thread finishes its report. Never let a second assertion truncate it.
+    if (!Trail::FirstReporter()) {
+        for (unsigned i = 0; i < 500; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        std::_Exit(5);
+    }
     std::printf("GPU crash: the graphics device was lost\n");
+    auto* tracked = Trail::owner.load(std::memory_order_acquire);
+    if (tracked) Trail::Report(tracked->GetWorkSemaphore()->KnownGpuTick());
 #ifndef _WIN32
     PrintHostBacktrace("GPU crash: found at");
 #endif
@@ -111,7 +125,9 @@ namespace Vulkan {
     if (g_gpu_checkpoint_report) {
         g_gpu_checkpoint_report();
     }
-    if (g_gpu_crash_context) {
+    // The arena registry belongs to the draw thread and may be mutating.
+    // The trail already includes the sparse submit and allocation summary.
+    if (g_gpu_crash_context && !tracked) {
         g_gpu_crash_context();
     }
     if (g_gpu_stall_report) {
@@ -144,6 +160,12 @@ void Semaphore::Refresh() {
     do {
         this_tick = gpu_tick.load(std::memory_order_acquire);
         auto [counter_result, cntr] = instance.GetDevice().getSemaphoreCounterValue(*semaphore);
+        if (counter_result == vk::Result::eErrorDeviceLost) {
+            std::printf("GPU loss observed on timeline %p, last confirmed %llu\n",
+                        static_cast<void*>(static_cast<VkSemaphore>(*semaphore)),
+                        static_cast<unsigned long long>(this_tick));
+            DeviceLost(instance.GetDevice());
+        }
         ASSERT_MSG(counter_result == vk::Result::eSuccess,
                    "Failed to get master semaphore value: {}", vk::to_string(counter_result));
         counter = cntr;

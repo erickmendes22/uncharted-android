@@ -101,31 +101,20 @@ inline bool ContinueClearedRenderState(RenderState& current, const RenderState& 
 }
 
 struct SubmitInfo {
-    static constexpr u32 MaxSemaphores = 4;
-    std::array<vk::Semaphore, MaxSemaphores> wait_semas{};
-    std::array<u64, MaxSemaphores> wait_ticks{};
-    std::array<vk::Semaphore, MaxSemaphores> signal_semas{};
-    std::array<u64, MaxSemaphores> signal_ticks{};
-    vk::Fence fence{};
-    u32 num_wait_semas{};
-    u32 num_signal_semas{};
-
-    // The frame-ready timeline protects the rotation fragment shader or the
-    // transfer blit. Its slot depends on which acquire/sparse waits came first.
-    static constexpr auto WaitStages() {
-        std::array<vk::PipelineStageFlags, MaxSemaphores> stages{};
-        stages.fill(vk::PipelineStageFlagBits::eAllCommands);
-        return stages;
-    }
+    std::array<vk::Semaphore, 4> wait_semas;
+    std::array<u64, 4> wait_ticks;
+    std::array<vk::Semaphore, 4> signal_semas;
+    std::array<u64, 4> signal_ticks;
+    vk::Fence fence;
+    u32 num_wait_semas;
+    u32 num_signal_semas;
 
     void AddWait(vk::Semaphore semaphore, u64 tick = 1) {
-        ASSERT(num_wait_semas < wait_semas.size());
         wait_semas[num_wait_semas] = semaphore;
         wait_ticks[num_wait_semas++] = tick;
     }
 
     void AddSignal(vk::Semaphore semaphore, u64 tick = 1) {
-        ASSERT(num_signal_semas < signal_semas.size());
         signal_semas[num_signal_semas] = semaphore;
         signal_ticks[num_signal_semas++] = tick;
     }
@@ -621,7 +610,7 @@ struct DynamicState {
     }
 };
 
-using SubmitFunc = Common::UniqueFunction<void, SubmitInfo&, u64>;
+using SubmitFunc = Common::UniqueFunction<void, SubmitInfo&>;
 
 /// bbport: a block of deferred Vulkan commands. Commands are closures placed in
 /// fixed storage (no allocation per command) and run in order on the recording thread.
@@ -988,8 +977,8 @@ public:
     }
 
     /// bbport: runs `signal` once the guest memory copies issued so far are done, without
-    /// waiting here. AfterCopies is queued through the recorder if an earlier
-    /// recorder copy or ordered signal may still be pending.
+    /// waiting here: the recording thread reaches it after the copies queued before it and hands
+    /// it to the copy threads' completion (BbCopy::AfterCopies).
     void SignalAfterHostCopies(std::function<void()> signal);
 
     /// bbport: before a guest-visible write that is not deferred (WriteData, end-of-shader

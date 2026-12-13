@@ -153,7 +153,7 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
         auto fence = Check<"create present done fence">(
             device.createFence({.flags = vk::FenceCreateFlagBits::eSignaled}));
         frame.present_done = fence;
-        free_queue.push_back(&frame);
+        free_queue.push(&frame);
     }
 
     fsr_settings.enable = EmulatorSettings.IsFsrEnabled();
@@ -317,17 +317,11 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
 }
 
 Frame* Presenter::PrepareLastFrame() {
-    Frame* frame;
-    {
-        // Replaying the last image owns it just like a normal flip. The draw
-        // thread may already have claimed it for a new frame.
-        std::scoped_lock lock{free_mutex};
-        if (!last_submit_frame || free_queue.empty() || free_queue.back() != last_submit_frame)
-            return nullptr;
-        frame = last_submit_frame;
-        last_submit_frame = nullptr;
-        free_queue.pop_back();
+    if (last_submit_frame == nullptr) {
+        return nullptr;
     }
+
+    Frame* frame = last_submit_frame;
 
     while (true) {
         vk::Result result = instance.GetDevice().waitForFences(frame->present_done, false,
@@ -338,12 +332,43 @@ Frame* Presenter::PrepareLastFrame() {
         if (result == vk::Result::eTimeout) {
             continue;
         }
-        ASSERT_MSG(result != vk::Result::eErrorDeviceLost,
-                   "Device lost during waiting for a frame");
+        if (result == vk::Result::eErrorDeviceLost) {
+            DeviceLost(instance.GetDevice());
+        }
     }
 
-    // Both presentation paths restore GENERAL. Reuse the original ready
-    // timeline point instead of transitioning from a fictitious read layout.
+    auto& scheduler = flip_scheduler;
+    scheduler.EndRendering();
+    const auto cmdbuf = scheduler.CommandBuffer();
+
+    const auto frame_subresources = vk::ImageSubresourceRange{
+        .aspectMask = vk::ImageAspectFlagBits::eColor,
+        .baseMipLevel = 0,
+        .levelCount = 1,
+        .baseArrayLayer = 0,
+        .layerCount = VK_REMAINING_ARRAY_LAYERS,
+    };
+
+    const auto pre_barrier =
+        vk::ImageMemoryBarrier2{.srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                                .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentRead,
+                                .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                                .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                                .oldLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                                .newLayout = vk::ImageLayout::eGeneral,
+                                .image = frame->image,
+                                .subresourceRange{frame_subresources}};
+
+    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+        .imageMemoryBarrierCount = 1,
+        .pImageMemoryBarriers = &pre_barrier,
+    });
+
+    // Flush frame creation commands.
+    frame->ready_semaphore = scheduler.GetWorkSemaphore()->Handle();
+    frame->ready_tick = scheduler.CurrentTick();
+    SubmitInfo info{};
+    scheduler.Flush(info);
     return frame;
 }
 
@@ -679,23 +704,13 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
 
 void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame) {
     // Free the frame for reuse
-    const auto free_frame = [&](bool presented = false) {
-        if (!presented && !is_reusing_frame) {
-            // An acquire timeout, minimized window or lost surface skips
-            // PresentImage's final fence. Retire the producer AND any earlier
-            // generated frames on this queue before allowing image reuse.
-            const auto result = instance.GetDevice().resetFences(frame->present_done);
-            ASSERT_MSG(result == vk::Result::eSuccess, "Failed to reset skipped frame fence: {}",
-                       vk::to_string(result));
-            SubmitInfo retire{};
-            retire.AddWait(frame->ready_semaphore, frame->ready_tick);
-            retire.AddSignal(frame->present_done);
-            present_scheduler.Flush(retire);
+    const auto free_frame = [&] {
+        if (!is_reusing_frame) {
+            last_submit_frame = frame;
+            std::scoped_lock fl{free_mutex};
+            free_queue.push(frame);
+            free_cv.notify_one();
         }
-        std::scoped_lock fl{free_mutex};
-        free_queue.push_back(frame);
-        last_submit_frame = frame;
-        free_cv.notify_one();
     };
 
     // bbport: a minimized window has no pixels on Windows (0x0); keep the swapchain and skip
@@ -777,7 +792,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         return;
     }
 
-    free_frame(true);
+    free_frame();
     if (!is_reusing_frame && is_game_frame) {
         DebugState.IncFlipFrameNum();
     }
@@ -785,12 +800,6 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
 
 bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool original) {
     const auto acquire_image = [&] {
-        // Do not re-signal a binary semaphore until its prior wait retired.
-        // This only waits for the recycled slot, never for the whole device.
-        if (const u64 tick = swapchain.AcquireWaitTick();
-            tick && !present_scheduler.IsFree(tick)) {
-            present_scheduler.Wait(tick);
-        }
         if (original && BbSettings::Get().spider_man) {
             BbStats::WaitTimer timer{BbStats::game_present_acquire_ns};
             return swapchain.AcquireNextImage();
@@ -1043,9 +1052,7 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool orig
         // Also covers the generated frames' submissions before it on this queue.
         info.AddSignal(frame->present_done);
     }
-    const auto acquire_tick = scheduler.CurrentTick();
     scheduler.Flush(info);
-    swapchain.MarkAcquireWait(acquire_tick);
 
     // Present to swapchain.
     {
@@ -1082,8 +1089,7 @@ Frame* Presenter::GetRenderFrame() {
 
         // Take the frame from the queue
         frame = free_queue.front();
-        free_queue.pop_front();
-        if (frame == last_submit_frame) last_submit_frame = nullptr;
+        free_queue.pop();
     }
 
     const vk::Device device = instance.GetDevice();
@@ -1096,8 +1102,9 @@ Frame* Presenter::GetRenderFrame() {
 
     // Wait for the presentation to be finished so all frame resources are free
     while (wait() != vk::Result::eSuccess) {
-        ASSERT_MSG(result != vk::Result::eErrorDeviceLost,
-                   "Device lost during waiting for a frame");
+        if (result == vk::Result::eErrorDeviceLost) {
+            DeviceLost(instance.GetDevice());
+        }
         // Retry if the waiting times out
         if (result == vk::Result::eTimeout) {
             continue;
