@@ -103,6 +103,7 @@ public:
         memory_barrier.srcStageMask |= vk::PipelineStageFlagBits2::eVertexInput;
     }
 
+    u32 TraceAccessEpoch() const { return access_epoch; }
     void FlushBarriers(bool buffer_dependency = true);
     /// g2-arm64: image barriers are waiting for the next FlushBarriers.
     [[nodiscard]] bool HasImageBarriers() const noexcept {

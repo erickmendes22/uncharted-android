@@ -1648,7 +1648,8 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
         for (const auto& group : pending_binds)
             for (const auto& bind : group.binds)
                 snapshot.Add(group.arena->cpu_addr, group.arena->size_bytes,
-                             bind.resourceOffset, bind.size);
+                             bind.resourceOffset, bind.size,
+                             std::bit_cast<u64>(VkDeviceMemory(bind.memory)), bind.memoryOffset);
         std::lock_guard lock{Vulkan::Trail::gate};
         Vulkan::Trail::latest = snapshot;
         Vulkan::Trail::sparse_bytes.store(snapshot.bytes);

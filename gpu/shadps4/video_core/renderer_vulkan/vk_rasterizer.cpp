@@ -113,9 +113,9 @@ vk::Buffer trail_handle;
 const void* NoteCheckpoint(const char* kind, u64 hash0, u64 hash1, u32 a, u32 b, u32 c,
                            VAddr args, u64 depth = 0, u64 depth_size = 0,
                            u64 index = 0, u64 index_bytes = 0, u32 depth_extent = 0,
-                           u32 depth_ops = 0) {
+                           u32 depth_ops = 0, const ComputeTrace::Sample* sample = nullptr) {
     if (auto* s = Trail::owner.load(std::memory_order_acquire)) {
-        Trail::Note({kind, hash0, hash1, args, s->CurrentTick(), a, b, c, depth, depth_size, index, index_bytes, depth_extent, depth_ops});
+        Trail::Note({kind, hash0, hash1, args, s->CurrentTick(), a, b, c, depth, depth_size, index, index_bytes, depth_extent, depth_ops}, sample);
     }
     if (!g_gpu_checkpoints) {
         return nullptr;
@@ -346,7 +346,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
             std::memset(trail_buffer->mapped_data.data(), 0, Trail::Bytes);
             Trail::mapped = trail_buffer->mapped_data.data();
         }
-        std::printf("ER80 base=0.1.79 trace=%s stride=%u natural boundaries only\n",
+        std::printf("ER81 base=0.1.80 trace=%s stride=%u natural boundaries only\n",
                     !Trail::mapped ? "CPU" : Trail::amd ? "AMD" : "transfer", Trail::stride);
         Trail::owner.store(&scheduler, std::memory_order_release);
     }
@@ -3238,6 +3238,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         }
     }
 
+    const bool capture_buffers = Trail::Active(scheduler);
+    if (capture_buffers) ComputeTrace::current = {};
     bool skin_bound = false;
     if (skin_job && AddSkinJob(pipeline, cs_program, skin_bound)) {
         return;
@@ -3429,7 +3431,15 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         const char* env = std::getenv("BB_FULL_BARRIER");
         return env ? std::atoi(env) : 0;
     }();
-    const void* checkpoint = NoteCheckpoint("dispatch", cs.pgm_hash, 0, dim_x, dim_y, dim_z, 0);
+    if (capture_buffers) {
+        auto& trace = ComputeTrace::current;
+        trace.epoch = runtime.TraceAccessEpoch();
+        trace.host_x = host_dim_x;
+        trace.expected = u32(bound_buffers.size());
+        trace.requested_barrier = needs_barrier;
+    }
+    const void* checkpoint = NoteCheckpoint("dispatch", cs.pgm_hash, 0, dim_x, dim_y, dim_z, 0,
+        0, 0, 0, 0, 0, 0, capture_buffers ? &ComputeTrace::current : nullptr);
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         const vk::MemoryBarrier2 barrier = {
             .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
@@ -4608,7 +4618,9 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                                      reinterpret_cast<const void*>(vsharp.base_address),
                                      memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize()));
             }
+            const bool trace_cs = stage.sw_stage == Shader::SwStage::Compute && Trail::Active(scheduler);
             if (vsharp.base_address == 0 || vsharp.GetSize() == 0) {
+                if (trace_cs) ++ComputeTrace::current.nulls;
                 buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
             } else {
                 const u64 size = memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
@@ -4644,6 +4656,11 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 push_data.AddOffset(binding.buffer, adjust);
                 buffer_infos.emplace_back(buffer->Handle(), offset_aligned, size + adjust);
                 bound_buffers.emplace_back(buffer, offset, size, desc.is_written);
+                if (trace_cs) {
+                    ComputeTrace::current.Add({vsharp.base_address, vsharp.GetSize(), offset, size,
+                        buffer->SizeBytes(), reinterpret_cast<u64>(buffer), buffer_index,
+                        u32(vsharp.GetStride()), bool(desc.is_written)});
+                }
                 if (g_gpu_checkpoints && num_checkpoint_buffers < std::size(checkpoint_buffers)) {
                     checkpoint_buffers[num_checkpoint_buffers++] = {
                         vsharp.base_address, static_cast<u32>(size), desc.is_written};

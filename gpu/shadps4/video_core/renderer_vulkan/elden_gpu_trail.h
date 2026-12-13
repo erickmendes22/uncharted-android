@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include "elden_compute_trace.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -96,20 +97,48 @@ inline std::atomic<Scheduler*> owner{};
 inline std::atomic<Wide> accepted{}, attempted{};
 inline std::atomic<Wide> sparse_tick{}, sparse_bytes{}, sparse_issued{};
 struct BindSnapshot {
-    struct Region { Wide start, size; };
+    struct Region { Wide start, size, allocation, offset; };
     std::array<Region, 16> ranges{};
     Wide tick{}, bytes{};
     Id count{}, invalid{};
-    void Add(Wide base, Wide limit, Wide offset, Wide length) {
+    void Add(Wide base, Wide limit, Wide offset, Wide length,
+             Wide allocation = 0, Wide memory_offset = 0) {
         if (!length || offset >= limit || length > limit - offset) ++invalid;
-        if (count < ranges.size()) ranges[count] = {base + offset, length};
+        if (count < ranges.size()) ranges[count] = {base + offset, length, allocation, memory_offset};
         ++count;
         bytes += length;
+    }
+    static Wide Shared(Wide a, Wide n, Wide b, Wide m) {
+        if (b < a) return Shared(b, m, a, n);
+        return b - a >= n ? 0 : std::min(n - (b - a), m);
+    }
+    void Describe(Id id, Id slot, Wide addr, Wide bytes) const {
+        for (Id i = 0; i < count && i < ranges.size(); ++i) {
+            const auto& r = ranges[i];
+            if (const auto n = Shared(addr, bytes, r.start, r.size))
+                std::printf("ER81 #%u slot=%u range=%u offset_in_access=%llu bytes=%llu\n",
+                            id, slot, i, std::max(addr, r.start) - addr, n);
+        }
+    }
+    void ReportBacking() const {
+        for (Id i = 0; i < count && i < ranges.size(); ++i) {
+            const auto& a = ranges[i];
+            Id token = i, guest_alias = 0, backing_alias = 0;
+            for (Id k = 0; k < i; ++k) {
+                const auto& b = ranges[k];
+                if (Shared(a.start, a.size, b.start, b.size)) guest_alias |= 1u << k;
+                if (!a.allocation || a.allocation != b.allocation) continue;
+                token = std::min(token, k);
+                if (Shared(a.offset, a.size, b.offset, b.size)) backing_alias |= 1u << k;
+            }
+            std::printf("ER81 range=%u alloc=%u memory_offset=%llu virtual_overlap=%x backing_overlap=%x\n",
+                        i, a.allocation ? token + 1 : 0, a.offset, guest_alias, backing_alias);
+        }
     }
     bool Intersects(Wide address, Wide size) const {
         if (!size) return false;
         for (Id i = 0; i < count && i < ranges.size(); ++i) {
-            const auto [a, n] = ranges[i];
+            const Wide a = ranges[i].start, n = ranges[i].size;
             if (n && (a <= address ? address - a < n : a - address < size)) return true;
         }
         return false;
@@ -122,16 +151,18 @@ inline Wide atlas_total{};
 inline Wide first_atlas_tick{};
 inline std::mutex gate;
 inline Journal journal;
+inline ComputeTrace::History compute;
 inline const void* mapped{};
 inline Id stride = 8;
 inline bool amd = false;
 inline bool Active(const Scheduler& s) {
     return owner.load(std::memory_order_acquire) == &s;
 }
-inline void Note(Entry e) {
+inline void Note(Entry e, const ComputeTrace::Sample* sample = nullptr) {
     std::lock_guard lock{gate};
     if (e.atlas_size && ++atlas_total == 1) first_atlas_tick = e.tick;
     journal.Add(e);
+    if (sample) compute.Add(journal.count, *sample);
 }
 void Boundary(Scheduler& s, bool force = false);
 inline void Report(Wide known) {
@@ -165,6 +196,9 @@ inline void Report(Wide known) {
     std::printf("ER74 GPU marker (best effort)=%u recorded=%u commands=%u interval=%u..%u bounded=%u\n",
                 seen, j.marks, j.count, span.first, span.last, unsigned(span.bounded));
     const Id oldest = j.count >= History ? j.count - History + 1 : 1;
+    latest.ReportBacking();
+    compute.Report(j, latest, oldest, span.bounded ? span.first : pending_span.first,
+                   submitted, observed);
     const auto print = [&](Id i) {
         const auto& e = j.items[i % History];
         std::printf("ER74 #%u tick=%llu %s a=%llx b=%llx dims=%u,%u,%u arg=%llx\n",

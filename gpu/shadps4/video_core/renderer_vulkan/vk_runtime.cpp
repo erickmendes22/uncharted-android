@@ -142,8 +142,20 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
         cmdbuf.copyBuffer(src_handle, dst_handle, regions.size(), regions.data());
     });
     if (Trail::Active(scheduler)) {
+        ComputeTrace::Sample trace{};
+        trace.epoch = access_epoch;
+        for (u32 i = 0; i < copies.size() && i < trace.ranges.size() / 2; ++i) {
+            const auto& region = copies[i];
+            for (const bool write : {false, true}) {
+                const auto* buf = write ? dst : src;
+                const auto off = write ? region.dstOffset : region.srcOffset;
+                trace.Add({buf->cpu_addr ? buf->cpu_addr + off : 0, region.size, off, region.size,
+                           buf->SizeBytes(), reinterpret_cast<u64>(buf), i, 0, write});
+            }
+        }
+        trace.expected = trace.count = u32(copies.size()) * 2;
         Trail::Note({"copy", src->cpu_addr, dst->cpu_addr, copies.front().dstOffset,
-                     scheduler.CurrentTick(), u32(copies.size()), u32(copies.front().size), 0});
+                     scheduler.CurrentTick(), u32(copies.size()), u32(copies.front().size), 0}, &trace);
         Trail::Boundary(scheduler);
     }
 
