@@ -1,0 +1,349 @@
+diff --git a/android/scripts/g2/game_app/GameActivity.java b/android/scripts/g2/game_app/GameActivity.java
+index 304a02d..033f458 100755
+--- a/android/scripts/g2/game_app/GameActivity.java
++++ b/android/scripts/g2/game_app/GameActivity.java
+@@ -187,0 +188 @@ public class GameActivity extends SDLActivity {
++                Os.setenv("BB_READBACKS", "0", true);
+diff --git a/gpu/shadps4/video_core/buffer_cache/region_manager.h b/gpu/shadps4/video_core/buffer_cache/region_manager.h
+index d1e27e0..58cd4ce 100644
+--- a/gpu/shadps4/video_core/buffer_cache/region_manager.h
++++ b/gpu/shadps4/video_core/buffer_cache/region_manager.h
+@@ -136,2 +136,2 @@ public:
+-                const bool relaxed = EmulatorSettings.GetReadbacksMode() == GpuReadbacksMode::Relaxed;
+-                if (relaxed && !track_frames &&
++                const bool reuse_marks = EmulatorSettings.GetReadbacksMode() != GpuReadbacksMode::Precise;
++                if (reuse_marks && !track_frames &&
+@@ -159 +159 @@ public:
+-                if (relaxed && !MultiRegion()) {
++                if (reuse_marks && !MultiRegion()) {
+@@ -162 +162 @@ public:
+-                } else if (relaxed) {
++                } else if (reuse_marks) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_draw_pipe.h b/gpu/shadps4/video_core/renderer_vulkan/vk_draw_pipe.h
+index e44a379..dd74c0d 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_draw_pipe.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_draw_pipe.h
+@@ -14,0 +15,6 @@
++#if defined(__linux__)
++#include <cerrno>
++#include <linux/futex.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++#endif
+@@ -51 +57 @@ public:
+-        wake.notify_one();
++        NotifySequence(wake);
+@@ -96 +102 @@ public:
+-            wake.notify_one();
++            NotifySequence(wake);
+@@ -150 +156 @@ public:
+-                    drain_wake.wait(seen, std::memory_order_seq_cst);
++                    ParkSequence(drain_wake, seen, true);
+@@ -220,0 +227,32 @@ private:
++    // This pipe has one consumer and a 32-bit wake sequence. After the
++    // bounded poll, avoid another library spin/yield phase. Preserve the
++    // SC publication check and re-read the cursor on every return.
++    void ParkSequence(std::atomic<u32>& word, u32 seen, bool draining) {
++#if defined(__linux__)
++        if (private_park) {
++            static_assert(sizeof(wake) == sizeof(u32) && decltype(wake)::is_always_lock_free);
++            const int saved = errno;
++            // A drain has outstanding work. Recheck its completion periodically,
++            // without timing out an idle recorder or retiring a pending packet.
++            constexpr timespec limit{0, 2000000};
++            syscall(SYS_futex, &word, FUTEX_WAIT_PRIVATE, seen,
++                    draining ? &limit : nullptr, nullptr, 0);
++            errno = saved;
++            return;
++        }
++#endif
++        word.wait(seen, std::memory_order_seq_cst);
++    }
++
++    void NotifySequence(std::atomic<u32>& word) {
++#if defined(__linux__)
++        if (private_park) {
++            const int saved = errno;
++            syscall(SYS_futex, &word, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
++            errno = saved;
++            return;
++        }
++#endif
++        word.notify_one();
++    }
++
+@@ -292 +330 @@ private:
+-                const BbSpinDeadline spin_until{short_poll ? std::min<u64>(2, spin_us) : spin_us};
++                const BbSpinDeadline spin_until{short_poll ? std::min<u64>(private_park ? 4 : 2, spin_us) : spin_us};
+@@ -321 +359 @@ private:
+-                            wake.wait(seen, std::memory_order_seq_cst);
++                            ParkSequence(wake, seen, false);
+@@ -368 +406 @@ private:
+-            drain_wake.notify_one();
++            NotifySequence(drain_wake);
+@@ -383,0 +422 @@ private:
++    const bool private_park = short_poll && !std::getenv("BB_PIPE_STD_WAIT");
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 0ea34bc..35450d2 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -929,0 +930,3 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
++    // Each non-special binding below has just been clamped. Reuse
++    // that proof only while the table is unchanged and has no writer.
++    const u64 checked_epoch = mapped_sizes.empty() ? 1 : memory->MappingEpoch();
+@@ -934 +937,3 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
+-        if (!source && dedupe && StreamDedupeEnabled() && memory->IsHostMapped(address, size)) {
++        if (!source && dedupe && StreamDedupeEnabled() &&
++            (((checked_epoch & 1) == 0 && memory->MappingEpoch() == checked_epoch) ||
++             memory->IsHostMapped(address, size))) {
+@@ -995,0 +1001 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
++            if (!snapshots.empty()) snapshots[index] = AmdGpu::Buffer{};
+@@ -1126 +1131,0 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
+-                std::ranges::fill(saved, AmdGpu::Buffer{});
+@@ -1246,0 +1252,2 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
++    static const bool report_packets = std::getenv("BB_FRAME_STATS") != nullptr;
++    if (!report_packets) return;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+index 3e64382..76c5380 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -691 +691,3 @@ void Scheduler::TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame, bo
+-    const bool long_tail = !direct && (learned_producer || learned_scene);
++    // A verified producer may queue one submission behind, just as a
++    // learned one does. Preparation still checks the exact image and lease.
++    const bool long_tail = direct || learned_producer || learned_scene;
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+index 38e6792..2a6cb6a 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+@@ -161,0 +162,11 @@ static bool IsSpiderFenceImage(const Image& image) {
++// The other recurring linear download is independent of the 256x128
++// fence surface. Only the Vulkan transfer can run ahead of publication.
++static bool SpiderResultSurface(const Image& image) {
++    const auto& info = image.info;
++    return info.guest_address && !image.scene_proxy && !info.props.is_tiled &&
++           info.pixel_format == vk::Format::eR32Sfloat && info.size.width == 384 &&
++           info.size.height == 208 && info.pitch == 384 && info.size.depth == 1 &&
++           info.resources.layers == 1 && info.resources.levels == 1 &&
++           info.num_samples == 1 && info.guest_size >= 384u * 208 * sizeof(float);
++}
++
+@@ -306 +317,8 @@ void TextureCache::ProcessDownloadImages(bool before_deferred_fence) {
+-            scheduler.WaitGuestReadbackSignals();
++            static const bool overlap_result = [] {
++                const auto flag = std::getenv("BB_SPIDER_CUMULATIVE");
++                return flag && flag[0] == '1' && !flag[1];
++            }();
++            const bool overlap = overlap_result && spider_gameplay_frames >= 4 &&
++                pending.size() == 1 && SpiderResultSurface(slot_images[pending.front().id]) &&
++                SpiderFencedReadbackEnabled();
++            if (!overlap) scheduler.WaitGuestReadbackSignals();
+@@ -341,0 +360,12 @@ void TextureCache::ProcessDownloadImages(bool before_deferred_fence) {
++                // The device writes only the private staging slice. Keep the
++                // CPU copy, invalidate and guest-visible writes in original order.
++                auto wait_start = submitted;
++                if (overlap) {
++                    scheduler.WaitGuestReadbackSignals();
++                    wait_start = std::chrono::steady_clock::now();
++                    timer.start += wait_start - submitted; // already charged to guest fence
++
++                    static std::atomic<bool> reported{false};
++                    if (!reported.exchange(true, std::memory_order_relaxed))
++                        std::puts("Spider-Man R32 transfer submitted before publication barrier");
++                }
+@@ -345 +375 @@ void TextureCache::ProcessDownloadImages(bool before_deferred_fence) {
+-                                      std::chrono::steady_clock::now() - submitted).count();
++                                      std::chrono::steady_clock::now() - wait_start).count();
+@@ -1142 +1172,2 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, Vi
+-        if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8) &&
++        if (readback_linear_images && (!image.info.props.is_tiled ||
++            (image.info.size.width <= 8 && !BbSettings::Get().spider_man)) &&
+@@ -1178 +1209,2 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
+-    if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8)) {
++    if (readback_linear_images && (!image.info.props.is_tiled ||
++            (image.info.size.width <= 8 && !BbSettings::Get().spider_man))) {
+diff --git a/gpu/shim/bbgpu.cpp b/gpu/shim/bbgpu.cpp
+index 9024a79..eab6123 100644
+--- a/gpu/shim/bbgpu.cpp
++++ b/gpu/shim/bbgpu.cpp
+@@ -289 +289,6 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
+-#ifdef _WIN32
++#if defined(__ANDROID__)
++        // The two settings are cached independently on first use.
++        setenv("BB_READBACKS", "0", 1);
++        setenv("BB_READBACK_LINEAR", "1", 1);
++        setenv("BB_TINY_READBACK", "0", 1);
++#elif defined(_WIN32)
+diff --git a/gpu/shim/bbport_adpf.cpp b/gpu/shim/bbport_adpf.cpp
+index 6c3e4e7..00ceec7 100644
+--- a/gpu/shim/bbport_adpf.cpp
++++ b/gpu/shim/bbport_adpf.cpp
+@@ -70,0 +71,4 @@ struct Probe {
++    u64 slices = 0, last_slices = 0, window_slices = 0, worst_queue = 0;
++    u64 queue_over_10 = 0;
++    u64 voluntary = 0, forced = 0;
++    bool switches_valid = false;
+@@ -768,0 +773,29 @@ i64 TargetNs() {
++// schedstat reports runnable delay but cannot distinguish voluntary
++// handoffs from preemption. Read counters at the reporting cadence only.
++void ReadThreadSwitches(Probe& p, const char* role) {
++    char path[96];
++    std::snprintf(path, sizeof(path), "/proc/self/task/%d/status", p.tid);
++    auto* file = std::fopen(path, "r");
++    if (!file) {
++        p.switches_valid = false;
++        return;
++    }
++    char line[256];
++    unsigned long long voluntary = 0, forced = 0;
++    bool v = false, f = false;
++    while (std::fgets(line, sizeof(line), file)) {
++        if (line[0] == 'v' && std::sscanf(line, "voluntary_ctxt_switches: %llu", &voluntary) == 1) v = true;
++        if (line[0] == 'n' && std::sscanf(line, "nonvoluntary_ctxt_switches: %llu", &forced) == 1) f = true;
++    }
++    std::fclose(file);
++    if (role && v && f && p.switches_valid && p.window_frames &&
++        voluntary >= p.voluntary && forced >= p.forced) {
++        std::printf("Spider-Man switches %s: voluntary/frame=%.2f involuntary/frame=%.2f\n",
++                    role, double(voluntary - p.voluntary) / p.window_frames,
++                    double(forced - p.forced) / p.window_frames);
++    }
++    p.switches_valid = v && f;
++    p.voluntary = voluntary;
++    p.forced = forced;
++}
++
+@@ -770,0 +804 @@ void OpenProbe(Probe& p, int tid) {
++    ReadThreadSwitches(p, nullptr);
+@@ -789 +823,2 @@ bool Sample(Probe& p, u64& run_ns, u64& wait_ns) {
+-            wait_ns = std::strtoull(end, nullptr, 10);
++            wait_ns = std::strtoull(end, &end, 10);
++            p.slices = std::strtoull(end, nullptr, 10);
+@@ -1065,0 +1101,3 @@ void FrameSubmitted() {
++                if (p->slices >= p->last_slices) p->window_slices += p->slices - p->last_slices;
++                p->worst_queue = std::max(p->worst_queue, wait_delta);
++                p->queue_over_10 += wait_delta > 10'000'000;
+@@ -1078,0 +1117 @@ void FrameSubmitted() {
++        p->last_slices = p->slices;
+@@ -1090,0 +1130,14 @@ void FrameSubmitted() {
++            for (auto* p : {&s.render_probe, &s.draw_probe, &s.gpu_probe, &s.main_probe}) {
++                if (p->fd < 0 || !p->window_frames) continue;
++                const char* role_name = p == &s.render_probe ? "Render" : p == &s.draw_probe ? "DrawRec" :
++                                        p == &s.gpu_probe ? "GpuComm" : "Main";
++                ReadThreadSwitches(*p, role_name);
++                std::printf("Spider-Man runqueue %s: nice=%d slices/frame=%.2f "
++                            "wait/slice=%.3f ms max/frame=%.3f ms over10=%llu/%llu\n",
++                            role_name, getpriority(PRIO_PROCESS, p->tid),
++                            double(p->window_slices) / p->window_frames,
++                            p->window_slices ? p->window_wait * 1e-6 / p->window_slices : 0.,
++                            p->worst_queue * 1e-6, (unsigned long long)p->queue_over_10,
++                            (unsigned long long)p->window_frames);
++                p->window_slices = p->worst_queue = p->queue_over_10 = 0;
++            }
+diff --git a/src/spider_aot/guest_cpu_spider_work_wait.inc b/src/spider_aot/guest_cpu_spider_work_wait.inc
+index b08158c..6400491 100644
+--- a/src/spider_aot/guest_cpu_spider_work_wait.inc
++++ b/src/spider_aot/guest_cpu_spider_work_wait.inc
+@@ -24 +24,2 @@ struct WorkRetry {
+-    uint64_t last_report = 0;
++    uint64_t last_report = 0, parked_ns = 0, max_park_ns = 0;
++    unsigned timeouts = 0;
+@@ -52,0 +54 @@ void WaitAfterWorkRetry(WorkRetry& retry, SpiderCpuWait::Event& event, std::uint
++    const auto start = SpiderCpuWait::MonotonicNs();
+@@ -53,0 +56,4 @@ void WaitAfterWorkRetry(WorkRetry& retry, SpiderCpuWait::Event& event, std::uint
++    const auto elapsed = SpiderCpuWait::MonotonicNs() - start;
++    retry.parked_ns += elapsed;
++    retry.max_park_ns = std::max(retry.max_park_ns, elapsed);
++    retry.timeouts += error == ETIMEDOUT;
+@@ -61,8 +67,9 @@ void WaitAfterWorkRetry(WorkRetry& retry, SpiderCpuWait::Event& event, std::uint
+-    if ((retry.parks & 511u) == 0) {
+-        const uint64_t now = SpiderCpuWait::MonotonicNs();
+-        if (now - retry.last_report >= 5'000'000'000ull) {
+-            std::printf("Spider-Man %s: %u parks, %u notified\n",
+-                        name, retry.parks, retry.wakes);
+-            retry.last_report = now;
+-            retry.parks = retry.wakes = 0;
+-        }
++    if (!retry.last_report) retry.last_report = start;
++    if (start - retry.last_report >= 5'000'000'000ull) {
++        std::printf("Spider-Man %s: %u parks, %u notified, %u timed out, %.3f ms parked "
++                    "over %.3f s, max %.3f ms\n", name, retry.parks, retry.wakes,
++                    retry.timeouts, retry.parked_ns * 1e-6,
++                    (start - retry.last_report) * 1e-9, retry.max_park_ns * 1e-6);
++        retry.last_report = start;
++        retry.parks = retry.wakes = retry.timeouts = 0;
++        retry.parked_ns = retry.max_park_ns = 0;
+@@ -92,0 +100,5 @@ uint64_t StreamPublishHook(GuestState* s, uint64_t) {
++    // The Main result loop pumps the streaming queues. Allow an extended
++    // retry only while progress can notify the registered waiter.
++    if (stream_poll_enabled.load(std::memory_order_relaxed)) {
++        stream_poll_event.PublishAll();
++    }
+@@ -130 +142,2 @@ bool EnterStreamScan(GuestState* state, size_t part_index) {
+-                           std::exchange(stream_poll_progress, false), "Main result polling");
++                           std::exchange(stream_poll_progress, false), "Main result polling",
++                           SpiderCpuWait::ResultRetryNs);
+diff --git a/src/spider_aot/spider_cpu_wait.h b/src/spider_aot/spider_cpu_wait.h
+index 9728a1c..f406d8d 100644
+--- a/src/spider_aot/spider_cpu_wait.h
++++ b/src/spider_aot/spider_cpu_wait.h
+@@ -15,0 +16 @@ constexpr std::uint64_t ResetGapNs = 250'000;
++constexpr long ResultRetryNs = 150'000;
+diff --git a/tests/test_spider_result_wait.cpp b/tests/test_spider_result_wait.cpp
+new file mode 100644
+index 0000000..fc4c43d
+--- /dev/null
++++ b/tests/test_spider_result_wait.cpp
+@@ -0,0 +1,52 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#include "spider_cpu_wait.h"
++#include "video_core/renderer_vulkan/vk_draw_pipe.h"
++#include <cassert>
++#include <chrono>
++#include <thread>
++#include <cstring>
++#include <cstdio>
++
++struct Stream {
++    SpiderCpuWait::Event event;
++    std::atomic<unsigned> serial{0};
++    static void handle(void* self, const u8* payload, u32 size) {
++        auto& stream = *static_cast<Stream*>(self);
++        unsigned index;
++        assert(size == sizeof(index));
++        std::memcpy(&index, payload, sizeof(index));
++        assert(index == stream.serial.load() + 1);
++        stream.serial.store(index, std::memory_order_release);
++        stream.event.PublishAll();
++    }
++};
++
++int main() {
++    using namespace SpiderCpuWait;
++    Stream stream;
++    // Publish before registering. A stale waiter must never sleep on a fresh sequence.
++    auto stale = stream.event.Observe();
++    stream.event.PublishAll();
++    assert(stream.event.ParkAfter(1, stale, ResultRetryNs) == EAGAIN);
++    for (unsigned pass = 0; pass < 24; ++pass) {
++        Vulkan::DrawPipe pipe(Stream::handle, &stream, true);
++        for (unsigned j = 1; j <= 128; ++j) {
++            const unsigned index = 128 * pass + j;
++            if (!(j % 4)) std::this_thread::sleep_for(std::chrono::microseconds(50));
++            std::memcpy(pipe.Begin(sizeof(index)), &index, sizeof(index));
++            pipe.Commit(sizeof(index));
++            if (j % 5 == 0) pipe.Drain();
++            if (j % 3 == 0) {
++                for (unsigned retry = 0;; ++retry) {
++                    const auto seen = stream.event.Observe();
++                    if (stream.serial.load(std::memory_order_acquire) >= index) break;
++                    const auto err = stream.event.ParkAfter(index, seen, retry ? ResultRetryNs : PollNs);
++                    assert(err == 0 || err == EAGAIN || err == EINTR || err == ETIMEDOUT);
++                    assert(retry < 10000);
++                }
++            }
++        }
++    }
++    assert(stream.serial.load() == 3072);
++    std::puts("PASS 3072 packets, 24 stops, early publication and repeated wake");
++}
