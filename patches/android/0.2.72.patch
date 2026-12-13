@@ -1,0 +1,117 @@
+diff --git a/gpu/shim/bbport_adpf.cpp b/gpu/shim/bbport_adpf.cpp
+index 156cac3..d950dc7 100644
+--- a/gpu/shim/bbport_adpf.cpp
++++ b/gpu/shim/bbport_adpf.cpp
+@@ -24,0 +25 @@
++#include "bbport_spider_starvation.h"
+@@ -72 +73,2 @@ struct Probe {
+-    u64 queue_over_10 = 0;
++    u64 queue_over_10 = 0, delayed_frames = 0;
++    BbAndroidCpu::RecorderStarvation starvation;
+@@ -1106,0 +1109,47 @@ void FrameSubmitted() {
++                if (role == Recorder && FixedSpiderProfile()) {
++                    static const bool manual = [] {
++                        for (auto key : {"BB_NICE", "BB_HOST_NICE"}) {
++                            if (auto* value = std::getenv(key); value && *value) return true;
++                        }
++                        return false;
++                    }();
++                    if (p->starvation.Request(p->tid, run_delta, wait_delta, manual)) {
++                        errno = 0;
++                        const int before = getpriority(PRIO_PROCESS, p->tid);
++                        int error = errno;
++                        if (!error) {
++                            for (int target : {-18, -16, -14}) {
++                                if (target >= before) break;
++                                if (setpriority(PRIO_PROCESS, p->tid, target) == 0) {
++                                    error = 0;
++                                    break;
++                                }
++                                error = errno;
++                                if (error != EACCES && error != EPERM) break;
++                            }
++                        }
++                        std::printf("Spider-Man DrawRec starvation priority old=%d effective=%d error=%d\n",
++                                    before, getpriority(PRIO_PROCESS, p->tid), error);
++                    }
++                }
++                if (role == Recorder || role == GuestRender) {
++                    // A frame may cover many slices. Capture the first severe delay
++                    // immediately, before the five-second aggregate hides its onset.
++                    if (wait_delta > 50'000'000 && wait_delta > run_delta * 2) {
++                        if ((++p->delayed_frames % 16) == 1) {
++                            const int core = LastCpu(p->tid);
++                            cpu_set_t mask{};
++                            const int allowed = sched_getaffinity(p->tid, sizeof(mask), &mask)
++                                ? -1 : CPU_COUNT(&mask);
++                            const auto khz = core < 0 ? 0 : ReadCoreValue(core, "cpufreq/scaling_cur_freq");
++                            std::printf("Spider-Man CPU starvation %s cpu=%d allowed=%d kHz=%llu "
++                                        "run=%.2f wait=%.2f frame=%.2f streak=%llu\n",
++                                        role == Recorder ? "DrawRec" : "Render", core, allowed,
++                                        static_cast<unsigned long long>(khz), run_delta * 1e-6,
++                                        wait_delta * 1e-6, interval * 1e-6,
++                                        static_cast<unsigned long long>(p->delayed_frames));
++                        }
++                    } else {
++                        p->delayed_frames = 0;
++                    }
++                }
+diff --git a/gpu/shim/bbport_spider_starvation.h b/gpu/shim/bbport_spider_starvation.h
+new file mode 100644
+index 0000000..2307f2d
+--- /dev/null
++++ b/gpu/shim/bbport_spider_starvation.h
+@@ -0,0 +1,26 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include <cstdint>
++
++namespace BbAndroidCpu {
++struct RecorderStarvation {
++    int owner = -1;
++    unsigned consecutive = 0;
++    bool requested = false;
++
++    bool Request(int tid, std::uint64_t run, std::uint64_t wait, bool manual) {
++        if (tid != owner) {
++            owner = tid;
++            requested = false;
++            consecutive = 0;
++        }
++        if (tid <= 0 || manual || requested || !run || wait < 20'000'000 || wait <= run) {
++            consecutive = 0;
++            return false;
++        }
++        if (++consecutive < 2) return false;
++        requested = true;
++        return true;
++    }
++};
++} // namespace BbAndroidCpu
+diff --git a/tests/test_spider_starvation.cpp b/tests/test_spider_starvation.cpp
+new file mode 100644
+index 0000000..135e162
+--- /dev/null
++++ b/tests/test_spider_starvation.cpp
+@@ -0,0 +1,21 @@
++#include <cassert>
++#include <cstdio>
++#include "bbport_spider_starvation.h"
++int main() {
++    using BbAndroidCpu::RecorderStarvation;
++    constexpr unsigned run[]{11170000,11430000,9330000,9110000};
++    constexpr unsigned wait[]{372830000,396050000,341060000,334750000};
++    RecorderStarvation g;
++    for (unsigned i=0;i<4;i++) assert(g.Request(1,run[i],wait[i],false)==(i==1));
++    for(int i=0;i<10000;i++)assert(!g.Request(2,10000000,90000000,true));
++    for(int i=0;i<10000;i++){
++        assert(!g.Request(2,10000000,90000000,false));
++        assert(!g.Request(2,10000000,19999999,false));
++    }
++    assert(!g.Request(2,0,90000000,false));
++    assert(!g.Request(2,21000000,20000000,false));
++    assert(!g.Request(2,10000000,20000000,false));
++    assert(!g.Request(3,10000000,20000000,false));
++    assert(g.Request(3,10000000,20000000,false));
++    puts("PASS draw starvation trace, isolation, overrides, thresholds and new thread");
++}
