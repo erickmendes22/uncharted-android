@@ -36,6 +36,7 @@
 #include "bbport_copy.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
+#include "video_core/renderer_vulkan/elden_depth_reuse.h"
 
 namespace tracy {
 class VkCtxScope;
@@ -743,7 +744,7 @@ public:
     void PopPendingOperations();
 
     /// Starts a new rendering scope with provided state.
-    void BeginRendering(const RenderState& new_state);
+    void BeginRendering(const RenderState& new_state, vk::Image depth_target = {});
 
     /// Continue a pass after its load-op clear, provided every attachment and layout matches.
     bool ContinueClearedRendering(const RenderState& next);
@@ -1118,6 +1119,7 @@ private:
     std::mutex priority_pending_ops_mutex;
     std::condition_variable_any priority_pending_ops_cv;
     std::jthread priority_pending_ops_thread;
+    EldenDepth::Stores<vk::Image> depth_stores;
     RenderState render_state;
     bool is_rendering = false;
     EldenWork::GraphicsBindMemo<vk::Pipeline> guest_graphics_bind;

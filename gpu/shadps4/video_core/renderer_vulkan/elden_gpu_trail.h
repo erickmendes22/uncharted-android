@@ -21,6 +21,7 @@ struct Entry {
     Wide a, b, arg, tick;
     Id x, y, z;
     Wide atlas_base{}, atlas_size{}, index_base{}, index_size{};
+    Id depth_extent{}, depth_ops{};
 };
 struct AtlasCounts {
     Id confirmed{}, pending{}, recorded{}, last{};
@@ -115,6 +116,7 @@ struct BindSnapshot {
     }
 };
 inline BindSnapshot latest;
+inline std::atomic<Wide> depth_orders{}, depth_tick{};
 inline std::atomic<Wide> input_hits{}, input_tick{}, input_size{};
 inline Wide atlas_total{};
 inline Wide first_atlas_tick{};
@@ -142,6 +144,8 @@ inline void Report(Wide known) {
     const Wide observed = probe.draw_result == 0 ? std::max(known, probe.draw) : known;
     const auto pending_span = j.Pending(observed, submitted);
     const bool in_flight = j.InFlight(span, observed, submitted);
+    std::printf("ER79 D16 store dependencies=%llu latest_tick=%llu\n",
+                depth_orders.load(), depth_tick.load());
     std::printf("ER78 prebind tick=%llu draw=%llu rc=%d present=%llu/%llu rc=%d frame=%llu sparse=%llu/%llu rc=%d\n",
                 probe.tick, probe.draw, probe.draw_result, probe.present, probe.present_target,
                 probe.present_result, probe.frame, probe.sparse, probe.sparse_target, probe.sparse_result);
@@ -165,6 +169,9 @@ inline void Report(Wide known) {
         const auto& e = j.items[i % History];
         std::printf("ER74 #%u tick=%llu %s a=%llx b=%llx dims=%u,%u,%u arg=%llx\n",
                     i, e.tick, e.kind, e.a, e.b, e.x, e.y, e.z, e.arg);
+        if (e.depth_extent)
+            std::printf("ER79 #%u D16 %ux%u clear=%u store=%u\n", i, e.depth_extent >> 16,
+                        e.depth_extent & 65535u, e.depth_ops & 1u, e.depth_ops >> 1);
     };
     // Count only the retained portion of the draw journal. A marker can be stale.
     AtlasCounts atlas{};

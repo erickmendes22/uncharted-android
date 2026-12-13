@@ -112,9 +112,10 @@ vk::Buffer trail_handle;
 
 const void* NoteCheckpoint(const char* kind, u64 hash0, u64 hash1, u32 a, u32 b, u32 c,
                            VAddr args, u64 depth = 0, u64 depth_size = 0,
-                           u64 index = 0, u64 index_bytes = 0) {
+                           u64 index = 0, u64 index_bytes = 0, u32 depth_extent = 0,
+                           u32 depth_ops = 0) {
     if (auto* s = Trail::owner.load(std::memory_order_acquire)) {
-        Trail::Note({kind, hash0, hash1, args, s->CurrentTick(), a, b, c, depth, depth_size, index, index_bytes});
+        Trail::Note({kind, hash0, hash1, args, s->CurrentTick(), a, b, c, depth, depth_size, index, index_bytes, depth_extent, depth_ops});
     }
     if (!g_gpu_checkpoints) {
         return nullptr;
@@ -345,7 +346,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
             std::memset(trail_buffer->mapped_data.data(), 0, Trail::Bytes);
             Trail::mapped = trail_buffer->mapped_data.data();
         }
-        std::printf("ER78 base=0.1.77 trace=%s stride=%u natural boundaries only\n",
+        std::printf("ER79 base=0.1.78 trace=%s stride=%u natural boundaries only\n",
                     !Trail::mapped ? "CPU" : Trail::amd ? "AMD" : "transfer", Trail::stride);
         Trail::owner.store(&scheduler, std::memory_order_release);
     }
@@ -2862,9 +2863,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             }
         }
     }
-    PrepareEldenRendering(pipeline, state);
-    MarkPass(pipeline, state);
-    scheduler.BeginRendering(state);
+    BeginGuestRendering(pipeline, state);
 
     const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
     const auto& fetch_shader = pipeline->GetFetchShader();
@@ -2886,15 +2885,18 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         const auto* depth = db_desc.first && pipeline->GetGraphicsKey().num_color_attachments == 0
                                 ? &texture_cache.GetImage(db_desc.first).info : nullptr;
-        const bool atlas = depth && depth->size.width == 4096 && depth->size.height == 4096 &&
-                           depth->pixel_format == vk::Format::eD16Unorm;
+        const bool d16 = depth && depth->pixel_format == vk::Format::eD16Unorm;
+        const bool atlas = d16 && depth->size.width == 4096 && depth->size.height == 4096;
+        const u32 extent = d16 ? (u32(state.width) << 16) | state.height : 0;
+        const u32 ops = u32(state.depth_stencil_attachment.depth_clear) |
+                        (u32(state.depth_store_op == vk::AttachmentStoreOp::eStore) << 1);
         const u64 stride_bytes = regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16 ? 2 : 4;
         const u64 indices = atlas && is_indexed
             ? regs.index_base_address.Address<VAddr>() + u64(index_offset) * stride_bytes : 0;
         checkpoint = NoteCheckpoint(atlas ? "atlas-direct" : "draw", vs_info.pgm_hash,
                                     ps ? ps->pgm_hash : 0, num_indices, num_instances, 0, 0,
                                     atlas ? depth->guest_address : 0, atlas ? depth->guest_size : 0,
-                                    indices, atlas && is_indexed ? num_indices * stride_bytes : 0);
+                                    indices, atlas && is_indexed ? num_indices * stride_bytes : 0, extent, ops);
     }
     // g2-arm64 experiment: BB_NO_FRAGMENTS_PS=<hash>: draws with that pixel shader get an empty
     // scissor (the geometry stages run, no fragment does).
@@ -3075,9 +3077,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         draw_jitter = upscaler->Jitter();
     }
     UpdateDynamicState(pipeline, is_indexed);
-    PrepareEldenRendering(pipeline, state);
-    MarkPass(pipeline, state);
-    scheduler.BeginRendering(state);
+    BeginGuestRendering(pipeline, state);
 
     ASSERT(stride == (is_indexed ? sizeof(VkDrawIndexedIndirectCommand)
                                  : sizeof(VkDrawIndirectCommand)));
@@ -3091,15 +3091,18 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         const auto* depth = db_desc.first && pipeline->GetGraphicsKey().num_color_attachments == 0
                                 ? &texture_cache.GetImage(db_desc.first).info : nullptr;
-        const bool atlas = depth && depth->size.width == 4096 && depth->size.height == 4096 &&
-                           depth->pixel_format == vk::Format::eD16Unorm;
+        const bool d16 = depth && depth->pixel_format == vk::Format::eD16Unorm;
+        const bool atlas = d16 && depth->size.width == 4096 && depth->size.height == 4096;
+        const u32 extent = d16 ? (u32(state.width) << 16) | state.height : 0;
+        const u32 ops = u32(state.depth_stencil_attachment.depth_clear) |
+                        (u32(state.depth_store_op == vk::AttachmentStoreOp::eStore) << 1);
         const char* kind = atlas ? (is_indexed ? "atlas-indexed" : "atlas-indirect")
                                  : (is_indexed ? "indexed indirect draw" : "indirect draw");
         checkpoint = NoteCheckpoint(kind,
                                     pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
                                     ps ? ps->pgm_hash : 0, max_count, stride,
                                     count_address != 0, indirect.args, atlas ? depth->guest_address : 0,
-                                    atlas ? depth->guest_size : 0);
+                                    atlas ? depth->guest_size : 0, 0, 0, extent, ops);
     }
     const bool bind_graphics = ShouldBindEldenGraphics(handle);
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
@@ -6573,6 +6576,24 @@ u32 Rasterizer::GetGpuCommandProcessorThreadId() {
 } // namespace Vulkan
 
 namespace Vulkan {
+
+void Rasterizer::BeginGuestRendering(const GraphicsPipeline* pipeline, RenderState& state) {
+    PrepareEldenRendering(pipeline, state);
+    MarkPass(pipeline, state);
+    static const bool enabled = [] {
+        const auto* env = std::getenv("BB_ELDEN_D16_ORDER");
+        return !env || *env != '0';
+    }();
+    vk::Image target{};
+    if (enabled && BbSettings::Get().elden_ring && !state.num_color_attachments &&
+        state.depth_stencil_attachment.has_depth && db_desc.first &&
+        !upscaler->Enabled() && target_scale[0] == 1.0f && target_scale[1] == 1.0f &&
+        scheduler.WillBeginRendering(state)) {
+        const auto& image = texture_cache.GetImage(db_desc.first);
+        if (image.info.pixel_format == vk::Format::eD16Unorm) target = image.GetImage();
+    }
+    scheduler.BeginRendering(state, target);
+}
 
 void Rasterizer::PrepareEldenRendering(const GraphicsPipeline* pipeline, RenderState& state) {
     if (!BbSettings::Get().elden_ring || attachment_feedback_loop) return;

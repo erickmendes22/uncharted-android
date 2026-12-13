@@ -495,7 +495,46 @@ Counts Fragment(bool optimized, u32 draws, u32 eligible_percent, u32 run_length,
     return out;
 }
 
+static void D16StoreReuse() {
+    Vulkan::EldenDepth::Stores<vk::Image> stores;
+    const auto a = vk::Image{reinterpret_cast<VkImage>(std::uintptr_t{0x1000})};
+    const auto b = vk::Image{reinterpret_cast<VkImage>(std::uintptr_t{0x2000})};
+    assert(!stores.Begin({}, true));
+    assert(!stores.Begin(a, true));
+    assert(!stores.Begin(b, true));
+    assert(stores.Begin(a, true)); // same image across an intervening target
+    assert(stores.Begin(a, false)); // resume with a read, no further STORE
+    assert(!stores.Begin(a, false));
+    for (std::uintptr_t i = 1; i <= 16; ++i)
+        assert(!stores.Begin(vk::Image{reinterpret_cast<VkImage>(i)}, true));
+    assert(stores.Begin(b, true));
+    assert(stores.Begin(b, true));
+    const auto dep = Vulkan::EldenDepth::StoreDependency();
+    assert(dep.srcStageMask == DepthStages && dep.dstStageMask == DepthStages);
+    assert(dep.srcAccessMask == Access::eDepthStencilAttachmentWrite);
+    assert(dep.dstAccessMask == (Access::eDepthStencilAttachmentWrite |
+                                 Access::eDepthStencilAttachmentRead));
+
+    for (bool partial : {false, true}) {
+        Machine m;
+        m.resources = {1, partial ? 2u : 1u};
+        m.merge_layers = true;
+        Request req{Layout::eDepthAttachmentOptimal, dep.dstAccessMask, DepthStages,
+                    SubresourceRange{.base = {0, 0}, .extent = {1, 1}}};
+        Vulkan::EldenDepth::Stores<vk::Image> scopes;
+        m.New(req);
+        assert(!scopes.Begin(m.image, true));
+        m.barriers.clear();
+        // A buffer transfer ended rendering. The unchanged layout may
+        // produce no transition. The new scope must still see the STORE.
+        m.New(req);
+        const bool ordered = scopes.Begin(m.image, true);
+        assert(ordered || !m.barriers.empty());
+    }
+}
+
 int main() {
+    D16StoreReuse();
     PolicyAndRenderState();
     PendingAndHazards();
     const auto compared = Differential();

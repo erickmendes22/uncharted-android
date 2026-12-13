@@ -179,12 +179,29 @@ Scheduler::~Scheduler() {
 #endif
 }
 
-void Scheduler::BeginRendering(const RenderState& new_state) {
+void Scheduler::BeginRendering(const RenderState& new_state, vk::Image depth_target) {
     FrontCheck check{this, "BeginRendering"};
     if (is_rendering && render_state == new_state) {
         return;
     }
     EndRendering(BbStats::RenderBreak::State);
+    if (depth_target && depth_stores.Begin(depth_target,
+            new_state.depth_store_op == vk::AttachmentStoreOp::eStore)) {
+        // Both the direct and deferred paths record this outside rendering.
+        // A layout match alone does not order STORE against LOAD or CLEAR.
+        Record([](vk::CommandBuffer cmd) {
+            const auto barrier = EldenDepth::StoreDependency();
+            cmd.pipelineBarrier2(vk::DependencyInfo{
+                .dependencyFlags = vk::DependencyFlagBits::eByRegion,
+                .memoryBarrierCount = 1,
+                .pMemoryBarriers = &barrier,
+            });
+        });
+        if (Trail::Active(*this)) {
+            Trail::depth_orders.fetch_add(1, std::memory_order_relaxed);
+            Trail::depth_tick.store(CurrentTick(), std::memory_order_relaxed);
+        }
+    }
     is_rendering = true;
     render_state = new_state;
 
