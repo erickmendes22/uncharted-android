@@ -1,0 +1,166 @@
+diff --git a/gpu/shadps4/video_core/amdgpu/liverpool.cpp b/gpu/shadps4/video_core/amdgpu/liverpool.cpp
+index 7bdd158..0ea0301 100644
+--- a/gpu/shadps4/video_core/amdgpu/liverpool.cpp
++++ b/gpu/shadps4/video_core/amdgpu/liverpool.cpp
+@@ -14,0 +15,2 @@
++#include "bbport_owner_wait.h"
++#include "retirement_event.h"
+@@ -540 +542,2 @@ void Liverpool::Process(std::stop_token stoken) {
+-        if (submit_done) {
++        const bool closing_frame = submit_done.load(std::memory_order_acquire);
++        if (closing_frame) {
+@@ -564,0 +568,19 @@ void Liverpool::Process(std::stop_token stoken) {
++#ifdef __ANDROID__
++            if (event_wait && !closing_frame && rasterizer->DrawPipePending() >= 16) {
++                const auto start = SteadyNs();
++                const bool joined = rasterizer->JoinQueuedBatch(
++                    [&] { return submit_done || num_commands || stoken.stop_requested(); },
++                    [&] { return num_submits.load(std::memory_order_acquire) != 0; });
++                static thread_local u64 join_ns{};
++                static thread_local unsigned tries{}, resumed{};
++                join_ns += SteadyNs() - start;
++                resumed += joined;
++                if (++tries == 120) {
++                    std::printf("Spider-Man DrawRec event joins=%u/%u total_ms=%.3f\n",
++                                resumed, tries, join_ns / 1e6);
++                    tries = resumed = 0;
++                    join_ns = 0;
++                }
++                if (joined) continue;
++            }
++#endif
+@@ -570,0 +593,31 @@ void Liverpool::Process(std::stop_token stoken) {
++#ifdef __ANDROID__
++            // Both Stage B and host copies have drained. No idle notification
++            // until the actual completion counter catches up. Only new GPU
++            // batches can interrupt this probe, never a submit-done boundary.
++            if (event_wait && !closing_frame && rasterizer->HasPendingLinearSignal()) {
++                const auto begin = SteadyNs();
++                const BbOwnerWait::Scope owner;
++                rasterizer->KickLinearSignal();
++                BbCopy::FlushBatch();
++                const bool resume = BbRetire::progress.Resume(
++                    [&] { return rasterizer->HasPendingLinearSignal(); },
++                    [&] { return submit_done || num_commands || stoken.stop_requested(); },
++                    [&] { return num_submits.load(std::memory_order_acquire) != 0; });
++                const auto elapsed = SteadyNs() - begin;
++                BbStats::host_copies_wait_ns.fetch_add(elapsed, std::memory_order_relaxed);
++                BbStats::spider_guest_fence_wait_ns.fetch_add(elapsed, std::memory_order_relaxed);
++                BbStats::spider_guest_fence_site_ns[static_cast<std::size_t>(
++                    BbStats::GuestFenceWait::Retirement)].fetch_add(elapsed, std::memory_order_relaxed);
++                static thread_local unsigned count{}, joined{};
++                static thread_local u64 duration{};
++                joined += resume;
++                duration += elapsed;
++                if (++count == 120) {
++                    std::printf("Spider-Man linear waits resumed=%u/%u total_ms=%.3f\n",
++                                joined, count, duration / 1e6);
++                    joined = count = 0;
++                    duration = 0;
++                }
++                if (resume) continue;
++            }
++#endif
+@@ -2580,0 +2634 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
++    BbRetire::progress.Publish();
+@@ -2606,0 +2661 @@ void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
++    BbRetire::progress.Publish();
+diff --git a/gpu/shadps4/video_core/amdgpu/retirement_event.h b/gpu/shadps4/video_core/amdgpu/retirement_event.h
+new file mode 100644
+index 0000000..a00c5b8
+--- /dev/null
++++ b/gpu/shadps4/video_core/amdgpu/retirement_event.h
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include <atomic>
++#include <cstdint>
++
++namespace BbRetire {
++// The command processor is the sole consumer. The sequence is a wakeup,
++// never evidence of GPU completion. Revalidate the queue and signal counter
++// after every wake, including wakes from unrelated schedulers.
++class Event {
++    std::atomic<std::uint64_t> sequence{};
++public:
++    void Publish() {
++        sequence.fetch_add(1, std::memory_order_release);
++        sequence.notify_all();
++    }
++
++    template<class Pending, class Closing, class Ready>
++    bool Resume(Pending pending, Closing closing, Ready ready) {
++        for (;;) {
++            const auto observed = sequence.load(std::memory_order_acquire);
++            if (closing() || !pending()) return false;
++            if (ready()) return !closing();
++            sequence.wait(observed, std::memory_order_acquire);
++        }
++    }
++};
++inline Event progress;
++} // namespace BbRetire
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_draw_pipe.h b/gpu/shadps4/video_core/renderer_vulkan/vk_draw_pipe.h
+index dd74c0d..9e9c525 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_draw_pipe.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_draw_pipe.h
+@@ -21,0 +22 @@
++#include "video_core/amdgpu/retirement_event.h"
+@@ -120,0 +122,13 @@ public:
++    // For transient gaps only. There is still exactly one producer and
++    // Stage B keeps ownership. Leave held work to the ordinary drain.
++    template<class Closing, class Ready>
++    bool JoinQueuedBatch(Closing closing, Ready ready) {
++        if (PendingPackets() < 16 || closing()) return false;
++        join_target.store(head, std::memory_order_seq_cst);
++        const bool resume = BbRetire::progress.Resume(
++            [&]{ return consumed.load(std::memory_order_seq_cst) != head; },
++            closing, ready);
++        join_target.store(0, std::memory_order_seq_cst);
++        return resume;
++    }
++
+@@ -397,0 +412 @@ private:
++    std::atomic<u64> join_target{};
+@@ -398,0 +414,4 @@ private:
++        if (const u64 end = join_target.load(std::memory_order_seq_cst);
++            end && consumed.load(std::memory_order_relaxed) == end) {
++            BbRetire::progress.Publish();
++        }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 88a6c9d..a621530 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -133,0 +134,6 @@ public:
++    template<class Closing, class Ready>
++    bool JoinQueuedBatch(Closing closing, Ready ready) {
++        return draw_pipe && OnStageA() && draw_pipe->JoinQueuedBatch(closing, ready);
++    }
++    bool HasPendingLinearSignal() const { return scheduler.PendingGuestReadbackSignal(); }
++    void KickLinearSignal() { scheduler.KickRecording(true); }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+index 26625b8..e0a3a9d 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -20,0 +21 @@
++#include "video_core/amdgpu/retirement_event.h"
+@@ -342,0 +344 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
++                BbRetire::progress.Publish();
+@@ -362,0 +365 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
++                BbRetire::progress.Publish();
+@@ -379,0 +383 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
++            BbRetire::progress.Publish();
+@@ -640,0 +645,3 @@ void Scheduler::TrySubmitScenePass(const std::function<bool()>& prepare_readback
++    // A verified copy prefix can follow one submitted tick. Ordinary
++    // graphics splits retain the idle-only limit and the same split budget.
++    const bool allow_one = !idle_only || producer;
+@@ -642 +649 @@ void Scheduler::TrySubmitScenePass(const std::function<bool()>& prepare_readback
+-        if (ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, !idle_only)) return true;
++        if (ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, allow_one)) return true;
+@@ -645 +652 @@ void Scheduler::TrySubmitScenePass(const std::function<bool()>& prepare_readback
+-        if (ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, !idle_only)) return true;
++        if (ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, allow_one)) return true;
+@@ -704 +711,2 @@ void Scheduler::TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame, bo
+-    const bool long_tail = !direct && (learned_producer || learned_scene);
++    // Direct copies also verify the producer and reserve its single staging slot.
++    const bool long_tail = direct || learned_producer || learned_scene;
