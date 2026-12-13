@@ -58,41 +58,6 @@ u64 g_recent_count;
 std::vector<std::pair<const Scheduler*, const Instance*>> g_schedulers;
 } // namespace
 
-void Scheduler::SparsePredecessor(SubmitInfo& before) const {
-    // Presentation and draw work share the graphics queue but use different
-    // timelines. Only use the last actual queue submission, never CurrentTick()
-    // which already includes the consumer of these mappings.
-    vk::Semaphore timeline{};
-    u64 signal{};
-    bool draw{};
-    {
-        std::scoped_lock lock{g_recent_mutex};
-        if (!g_recent_count) return;
-        const auto& last = g_recent[(g_recent_count - 1) % g_recent.size()];
-        for (const auto& [s, inst] : g_schedulers) {
-            if (s == last.scheduler && inst == &instance &&
-                s->work_semaphore.Handle() == last.timeline) {
-                timeline = last.timeline;
-                signal = last.signal;
-                draw = s == this;
-                break;
-            }
-        }
-    }
-    if (!timeline) return;
-    Trail::prior_draw.store(draw);
-    Trail::prior_signal.store(signal);
-    const auto [result, done] = instance.GetDevice().getSemaphoreCounterValue(timeline);
-    if (result == vk::Result::eErrorDeviceLost) {
-        std::printf("ER75 device already lost before sparse bind, prior draw=%u tick=%llu\n",
-                    unsigned(draw), static_cast<unsigned long long>(signal));
-        DeviceLost(instance.GetDevice());
-    }
-    Check(result);
-    Trail::prior_completed.store(done);
-    if (done < signal) before.AddWait(timeline, signal);
-}
-
 void Scheduler::ReportStall() {
     std::scoped_lock lk{g_recent_mutex};
     for (const auto& [scheduler, inst] : g_schedulers) {

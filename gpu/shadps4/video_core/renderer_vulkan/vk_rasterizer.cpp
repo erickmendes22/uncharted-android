@@ -111,9 +111,10 @@ std::atomic<u64> checkpoint_seq{0};
 vk::Buffer trail_handle;
 
 const void* NoteCheckpoint(const char* kind, u64 hash0, u64 hash1, u32 a, u32 b, u32 c,
-                           VAddr args) {
+                           VAddr args, u64 depth = 0, u64 depth_size = 0,
+                           u64 index = 0, u64 index_bytes = 0) {
     if (auto* s = Trail::owner.load(std::memory_order_acquire)) {
-        Trail::Note({kind, hash0, hash1, args, s->CurrentTick(), a, b, c});
+        Trail::Note({kind, hash0, hash1, args, s->CurrentTick(), a, b, c, depth, depth_size, index, index_bytes});
     }
     if (!g_gpu_checkpoints) {
         return nullptr;
@@ -344,7 +345,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
             std::memset(trail_buffer->mapped_data.data(), 0, Trail::Bytes);
             Trail::mapped = trail_buffer->mapped_data.data();
         }
-        std::printf("ER75 base=0.1.74 trace=%s stride=%u natural boundaries only\n",
+        std::printf("ER76 base=0.1.69 trace=%s stride=%u natural boundaries only\n",
                     !Trail::mapped ? "CPU" : Trail::amd ? "AMD" : "transfer", Trail::stride);
         Trail::owner.store(&scheduler, std::memory_order_release);
     }
@@ -2883,13 +2884,17 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const void* checkpoint = nullptr;
     if (g_gpu_checkpoints || Trail::Active(scheduler)) {
         const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-        const bool atlas = state.width == 4096 && state.height == 4096 &&
-                           state.num_color_attachments == 0 && db_desc.first &&
-                           texture_cache.GetImage(db_desc.first).info.pixel_format ==
-                               vk::Format::eD16Unorm;
-        const char* kind = atlas ? "atlas-direct" : ("draw");
-        checkpoint = NoteCheckpoint(kind, vs_info.pgm_hash, ps ? ps->pgm_hash : 0, num_indices,
-                                    num_instances, 0, 0);
+        const auto* depth = db_desc.first && pipeline->GetGraphicsKey().num_color_attachments == 0
+                                ? &texture_cache.GetImage(db_desc.first).info : nullptr;
+        const bool atlas = depth && depth->size.width == 4096 && depth->size.height == 4096 &&
+                           depth->pixel_format == vk::Format::eD16Unorm;
+        const u64 stride_bytes = regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16 ? 2 : 4;
+        const u64 indices = atlas && is_indexed
+            ? regs.index_base_address.Address<VAddr>() + u64(index_offset) * stride_bytes : 0;
+        checkpoint = NoteCheckpoint(atlas ? "atlas-direct" : "draw", vs_info.pgm_hash,
+                                    ps ? ps->pgm_hash : 0, num_indices, num_instances, 0, 0,
+                                    atlas ? depth->guest_address : 0, atlas ? depth->guest_size : 0,
+                                    indices, atlas && is_indexed ? num_indices * stride_bytes : 0);
     }
     // g2-arm64 experiment: BB_NO_FRAGMENTS_PS=<hash>: draws with that pixel shader get an empty
     // scissor (the geometry stages run, no fragment does).
@@ -3082,15 +3087,17 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     const void* checkpoint = nullptr;
     if (g_gpu_checkpoints || Trail::Active(scheduler)) {
         const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-        const bool atlas = state.width == 4096 && state.height == 4096 &&
-                           state.num_color_attachments == 0 && db_desc.first &&
-                           texture_cache.GetImage(db_desc.first).info.pixel_format ==
-                               vk::Format::eD16Unorm;
-        const char* kind = atlas ? (is_indexed ? "atlas-indexed" : "atlas-indirect") : (is_indexed ? "indexed indirect draw" : "indirect draw");
+        const auto* depth = db_desc.first && pipeline->GetGraphicsKey().num_color_attachments == 0
+                                ? &texture_cache.GetImage(db_desc.first).info : nullptr;
+        const bool atlas = depth && depth->size.width == 4096 && depth->size.height == 4096 &&
+                           depth->pixel_format == vk::Format::eD16Unorm;
+        const char* kind = atlas ? (is_indexed ? "atlas-indexed" : "atlas-indirect")
+                                 : (is_indexed ? "indexed indirect draw" : "indirect draw");
         checkpoint = NoteCheckpoint(kind,
                                     pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
                                     ps ? ps->pgm_hash : 0, max_count, stride,
-                                    count_address != 0, indirect.args);
+                                    count_address != 0, indirect.args, atlas ? depth->guest_address : 0,
+                                    atlas ? depth->guest_size : 0);
     }
     const bool bind_graphics = ShouldBindEldenGraphics(handle);
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {

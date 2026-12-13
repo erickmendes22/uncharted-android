@@ -20,6 +20,7 @@ struct Entry {
     const char* kind;
     Wide a, b, arg, tick;
     Id x, y, z;
+    Wide atlas_base{}, atlas_size{}, index_base{}, index_size{};
 };
 struct AtlasCounts {
     Id confirmed{}, pending{}, recorded{}, last{};
@@ -69,8 +70,29 @@ inline bool FirstReporter() { return !reporting.test_and_set(std::memory_order_a
 inline std::atomic<Scheduler*> owner{};
 inline std::atomic<Wide> accepted{}, attempted{};
 inline std::atomic<Wide> sparse_tick{}, sparse_bytes{}, sparse_issued{};
-inline std::atomic<Wide> prior_signal{}, prior_completed{}, prior_draw{};
-inline std::atomic<Wide> first_address{}, first_length{}, batches{};
+struct BindSnapshot {
+    struct Region { Wide start, size; };
+    std::array<Region, 16> ranges{};
+    Wide tick{}, bytes{};
+    Id count{}, invalid{};
+    void Add(Wide base, Wide limit, Wide offset, Wide length) {
+        if (!length || offset >= limit || length > limit - offset) ++invalid;
+        if (count < ranges.size()) ranges[count] = {base + offset, length};
+        ++count;
+        bytes += length;
+    }
+    bool Intersects(Wide address, Wide size) const {
+        if (!size) return false;
+        for (Id i = 0; i < count && i < ranges.size(); ++i) {
+            const auto [a, n] = ranges[i];
+            if (n && (a <= address ? address - a < n : a - address < size)) return true;
+        }
+        return false;
+    }
+};
+inline BindSnapshot latest;
+inline Wide atlas_total{};
+inline Wide first_atlas_tick{};
 inline std::mutex gate;
 inline Journal journal;
 inline const void* mapped{};
@@ -81,6 +103,7 @@ inline bool Active(const Scheduler& s) {
 }
 inline void Note(Entry e) {
     std::lock_guard lock{gate};
+    if (e.atlas_size && ++atlas_total == 1) first_atlas_tick = e.tick;
     journal.Add(e);
 }
 void Boundary(Scheduler& s, bool force = false);
@@ -92,9 +115,11 @@ inline void Report(Wide known) {
     std::printf("ER74 draw ticks confirmed=%llu accepted=%llu attempted=%llu sparse_attempt=%llu sparse_queued=%llu bytes=%llu\n",
                 known, accepted.load(), attempted.load(), sparse_issued.load(),
                 sparse_tick.load(), sparse_bytes.load());
-    std::printf("ER75 sparse batches=%llu prior_draw=%llu prior_tick=%llu observed=%llu first=%llx size=%llu\n",
-                batches.load(), prior_draw.load(),
-                prior_signal.load(), prior_completed.load(), first_address.load(), first_length.load());
+    std::printf("ER76 binds tick=%llu queued=%llu bytes=%llu ranges=%u truncated=%u invalid=%u\n",
+                latest.tick, sparse_tick.load(), latest.bytes, latest.count,
+                unsigned(latest.count > latest.ranges.size()), latest.invalid);
+    for (Id i = 0; i < latest.count && i < latest.ranges.size(); ++i)
+        std::printf("ER76 range %u base=%llx bytes=%llu\n", i, latest.ranges[i].start, latest.ranges[i].size);
     std::printf("ER74 GPU marker (best effort)=%u recorded=%u commands=%u interval=%u..%u bounded=%u\n",
                 seen, j.marks, j.count, span.first, span.last, unsigned(span.bounded));
     const Id oldest = j.count >= History ? j.count - History + 1 : 1;
@@ -106,14 +131,33 @@ inline void Report(Wide known) {
     // Count only the retained portion of the draw journal. A marker can be stale.
     const auto submitted = accepted.load();
     AtlasCounts atlas{};
+    Id completed{}, pending{}, recorded{}, marked{}, image_hits{}, index_hits{};
+    const Id marked_end = seen ? j.ends[seen % Slots] : 0;
     for (Id i = oldest; i <= j.count; ++i) {
         const auto& e = j.items[i % History];
         if (!e.kind || std::strncmp(e.kind, "atlas-", 6) != 0) continue;
         atlas.Add(i, e.tick, known, submitted);
+        if (i <= marked_end) ++marked;
+        if (e.tick <= known) completed = i;
+        else if (e.tick <= submitted) {
+            if (!pending) pending = i;
+        } else if (!recorded) recorded = i;
+        if (e.tick == latest.tick) {
+            image_hits += latest.Intersects(e.atlas_base, e.atlas_size);
+            index_hits += latest.Intersects(e.index_base, e.index_size);
+        }
     }
-    std::printf("ER75 D16-4096 history=%u..%u confirmed=%u submitted_pending=%u unsubmitted=%u last=%u\n",
+    std::printf("ER76 D16-4096 history=%u..%u confirmed=%u submitted_pending=%u unsubmitted=%u last=%u\n",
                 oldest, j.count, atlas.confirmed, atlas.pending, atlas.recorded, atlas.last);
-    if (atlas.last) print(atlas.last);
+    std::printf("ER76 atlas total=%llu first_tick=%llu marked_in_history=%u same_tick_image_hits=%u direct_index_hits=%u\n",
+                atlas_total, first_atlas_tick, marked, image_hits, index_hits);
+    for (Id id : {completed, pending, recorded}) {
+        if (!id) continue;
+        const auto& e = j.items[id % History];
+        print(id);
+        std::printf("ER76 #%u depth=%llx+%llu direct_index=%llx+%llu\n",
+                    id, e.atlas_base, e.atlas_size, e.index_base, e.index_size);
+    }
     Id lo = std::max(oldest, span.first > 3 ? span.first - 3 : 1u);
     Id hi = std::min(j.count, span.last + 3);
     if (!span.bounded) {
