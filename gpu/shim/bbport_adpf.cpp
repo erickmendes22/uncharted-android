@@ -110,6 +110,8 @@ struct State {
     std::atomic<bool> dirty{false};  ///< a thread joined since the session was made
     Probe main_probe, gpu_probe, draw_probe, render_probe;
     DrawPlacement draw_placement;
+    BbAndroidCpu::FixedLayout fixed_layout{};
+    unsigned fixed_retry = 0;
     u64 next_cpu_report = 0;
     int recorders = 0, preparers = 0;
     bool have_main = false, have_gpu = false, have_draw = false, have_render = false;
@@ -159,7 +161,17 @@ bool ReserveRenderCores() {
     return enabled;
 }
 
+bool FixedSpiderProfile() {
+    static const bool fixed = [] {
+        const char* flag = std::getenv("BB_SPIDER_CUMULATIVE");
+        const char* manual = std::getenv("BB_RENDER_CPUS");
+        return flag && std::strcmp(flag, "1") == 0 && !(manual && *manual);
+    }();
+    return fixed;
+}
+
 void PrepareSpiderManAffinity(Probe& probe) {
+    if (FixedSpiderProfile()) return;
     const char* placement = std::getenv("BB_SPIDERMAN_CPU_AFFINITY");
     const char* explicit_mask = std::getenv("BB_RENDER_CPUS");
     if (probe.fd < 0 || !placement || std::strcmp(placement, "1") != 0 ||
@@ -215,6 +227,49 @@ int LastCpu(int tid) {
     char* end = nullptr;
     const long cpu = std::strtol(field, &end, 10);
     return end != field && cpu >= 0 && cpu < CPU_SETSIZE ? static_cast<int>(cpu) : -1;
+}
+
+// Called under State::lock. Scene transitions and frame times never change
+// placement. Recheck effective masks periodically, including after resume.
+void MaintainFixedPlacement(State& s) {
+    using namespace BbAndroidCpu;
+    if (s.fixed_retry) {
+        --s.fixed_retry;
+        return;
+    }
+    const std::array tids{s.main_probe.tid, s.gpu_probe.tid, s.render_probe.tid, s.draw_probe.tid};
+    for (int tid : tids) if (tid <= 0) return;
+    s.fixed_retry = 59;
+    std::array<cpu_set_t, RenderRoleCount> current{};
+    for (unsigned i = 0; i < RenderRoleCount; ++i) {
+        if (sched_getaffinity(tids[i], sizeof(cpu_set_t), &current[i]) != 0) return;
+    }
+    auto& plan = s.fixed_layout;
+    const bool first = plan.render < 0;
+    if (first) {
+        cpu_set_t shared{};
+        CPU_AND(&shared, &current[GuestRender], &current[Recorder]);
+        auto cores = ReadCores(shared);
+        plan = FixedRenderLayout(cores, current);
+        if (plan.render < 0) {
+            std::puts("Spider-Man CPU fixed: dual primes unavailable, retrying");
+            return;
+        }
+    }
+    bool updated = first;
+    for (auto role : {GuestRender, Recorder, Command, Main}) {
+        if (CPU_EQUAL(&current[role], &plan.masks[role])) continue;
+        if (!SetDrawMask(tids[role], plan.masks[role])) {
+            std::printf("Spider-Man CPU fixed: mask unavailable for role %u, retrying\n",
+                        unsigned(role));
+            return;
+        }
+        updated = true;
+    }
+    if (updated) {
+        std::printf("Spider-Man CPU fixed: Render=%d DrawRec=%d GpuComm=%d Main cores=%d verified\n",
+                    plan.render, plan.draw, plan.command, CPU_COUNT(&plan.masks[Main]));
+    }
 }
 
 bool RestoreDrawPlacement(State& s, const char* reason) {
@@ -982,7 +1037,7 @@ void FrameSubmitted() {
                 p->window_run += run_delta;
                 p->window_wait += wait_delta;
                 ++p->window_frames;
-                if (role == Command) {
+                if (role == Command && !FixedSpiderProfile()) {
                     CheckSpiderManAffinity(*p, run_delta, wait_delta);
                 }
                 if (p->fd >= 0) {
@@ -998,7 +1053,11 @@ void FrameSubmitted() {
     }
     if (spider) {
         frame.frame_ns = placement_samples == samples.size() ? interval : 0;
-        CheckDrawPlacement(s, frame);
+        if (FixedSpiderProfile()) {
+            MaintainFixedPlacement(s);
+        } else {
+            CheckDrawPlacement(s, frame);
+        }
         if (s.next_cpu_report == 0) {
             s.next_cpu_report = now + 5000000000ull;
         } else if (now >= s.next_cpu_report) {

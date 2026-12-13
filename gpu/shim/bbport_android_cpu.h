@@ -63,6 +63,39 @@ struct ThreadCost {
     std::uint64_t Demand() const { return run + wait; }
 };
 
+// Fixed Spider-Man AOT layout. Rank the two equal prime cores only once.
+// Keep both outside the main and command masks, without widening any cpuset.
+struct FixedLayout {
+    std::array<cpu_set_t, RenderRoleCount> masks{};
+    int render = -1, draw = -1, command = -1;
+};
+
+inline FixedLayout FixedRenderLayout(std::span<Core> cores,
+    const std::array<cpu_set_t, RenderRoleCount>& allowed) {
+    auto lanes = SplitRenderLanes(cores);
+    if (CPU_COUNT(&lanes.guest) == 0 || CPU_COUNT(&lanes.recorder) == 0) return {};
+    const auto a = lanes.guest_prime, b = lanes.recorder_prime;
+    if (!CPU_ISSET(a, &allowed[GuestRender]) || !CPU_ISSET(b, &allowed[Recorder])) return {};
+    FixedLayout result{};
+    result.render = int(a);
+    result.draw = int(b);
+    CPU_SET(a, &result.masks[GuestRender]);
+    CPU_SET(b, &result.masks[Recorder]);
+    for (auto role : {Main, Command}) {
+        result.masks[role] = allowed[role];
+        CPU_CLR(a, &result.masks[role]);
+        CPU_CLR(b, &result.masks[role]);
+        if (!CPU_COUNT(&result.masks[role])) return {};
+    }
+    if (a == 6 && b == 7 && CPU_ISSET(4, &result.masks[Command])) {
+        result.command = 4;
+        CPU_ZERO(&result.masks[Command]);
+        CPU_SET(4, &result.masks[Command]);
+        if (CPU_COUNT(&result.masks[Main]) > 1) CPU_CLR(4, &result.masks[Main]);
+    }
+    return result;
+}
+
 struct RenderLoad {
     std::uint64_t frame_ns{}, frame_p95_ns{};
     std::array<ThreadCost, RenderRoleCount> cpu{};
