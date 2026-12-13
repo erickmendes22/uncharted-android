@@ -1,0 +1,226 @@
+diff --git a/gpu/shadps4/video_core/amdgpu/liverpool.cpp b/gpu/shadps4/video_core/amdgpu/liverpool.cpp
+index 7bdd158..52eb1ec 100644
+--- a/gpu/shadps4/video_core/amdgpu/liverpool.cpp
++++ b/gpu/shadps4/video_core/amdgpu/liverpool.cpp
+@@ -14,0 +15,2 @@
++#include "bbport_owner_wait.h"
++#include "spider_retirement.h"
+@@ -540 +542,2 @@ void Liverpool::Process(std::stop_token stoken) {
+-        if (submit_done) {
++        const bool closing_frame = submit_done.load(std::memory_order_acquire);
++        if (closing_frame) {
+@@ -564,0 +568,23 @@ void Liverpool::Process(std::stop_token stoken) {
++#ifdef __ANDROID__
++            // Do not serialize two adjacent batches behind Stage B's entire tail.
++            // Only inspect the atomic consumer position here. Scheduler and guest
++            // memory ownership still require the normal drain below.
++            if (!closing_frame && event_wait && rasterizer->DrawPipePending() >= 16) {
++                const auto begin = SteadyNs();
++                const bool resume = BbRetirement::Resume(cp_progress,
++                    [&] { return rasterizer->DrawPipePending() != 0; },
++                    [&] { return submit_done || num_commands || stoken.stop_requested(); },
++                    [&] { return num_submits.load(std::memory_order_acquire) != 0; });
++                static thread_local u64 probe_ns{};
++                static thread_local unsigned probes{}, joined{};
++                probe_ns += SteadyNs() - begin;
++                joined += resume;
++                if (++probes == 180) {
++                    std::printf("Spider-Man DrawRec joined=%u/%u probe_ms=%.3f\n",
++                                joined, probes, probe_ns / 1e6);
++                    probes = joined = 0;
++                    probe_ns = 0;
++                }
++                if (resume) continue;
++            }
++#endif
+@@ -570,0 +597,29 @@ void Liverpool::Process(std::stop_token stoken) {
++#ifdef __ANDROID__
++            if (!closing_frame && event_wait && rasterizer->PendingSpiderRetirement()) {
++                const auto start = SteadyNs();
++                const BbOwnerWait::Scope owner_waits;
++                rasterizer->KickSpiderRetirement();
++                BbCopy::FlushBatch();
++                const bool resume = BbRetirement::Resume(cp_progress,
++                    [&] { return rasterizer->PendingSpiderRetirement(); },
++                    [&] { return submit_done || num_commands || stoken.stop_requested(); },
++                    [&] { return num_submits.load(std::memory_order_acquire) != 0; });
++                const auto elapsed = SteadyNs() - start;
++                BbStats::host_copies_wait_ns.fetch_add(elapsed, std::memory_order_relaxed);
++                BbStats::spider_guest_fence_wait_ns.fetch_add(elapsed, std::memory_order_relaxed);
++                BbStats::spider_guest_fence_site_ns[static_cast<std::size_t>(
++                    BbStats::GuestFenceWait::Retirement)].fetch_add(elapsed, std::memory_order_relaxed);
++                static thread_local unsigned probes{}, resumed{};
++                static thread_local u64 total_ns{};
++                resumed += resume;
++                total_ns += elapsed;
++                if (++probes == 180) {
++                    std::printf("Spider-Man retirement resumed=%u/%u probe_ms=%.3f\n",
++                                resumed, probes, total_ns / 1e6);
++                    probes = resumed = 0;
++                    total_ns = 0;
++                }
++                // No idle IRQ or work_retired until all deferred signals actually finish.
++                if (resume) continue;
++            }
++#endif
+diff --git a/gpu/shadps4/video_core/amdgpu/spider_retirement.h b/gpu/shadps4/video_core/amdgpu/spider_retirement.h
+new file mode 100644
+index 0000000..dfc4a33
+--- /dev/null
++++ b/gpu/shadps4/video_core/amdgpu/spider_retirement.h
+@@ -0,0 +1,16 @@
++#pragma once
++
++namespace BbRetirement {
++// Interrupt only the idle probe. Explicit barriers never come through here.
++// Observe before sampling the queue to avoid missing a concurrent publication.
++template <class Progress, class Pending, class Closing, class Queued>
++bool Resume(Progress& progress, Pending pending, Closing closing, Queued queued) {
++    for (unsigned i = 0; i < 96; ++i) {
++        const auto seq = progress.Observe();
++        if (!pending() || closing()) return false;
++        if (queued()) return !closing();
++        if (!progress.Park(seq)) break;
++    }
++    return false;
++}
++} // namespace BbRetirement
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 6565d48..5776b00 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -1958 +1958,3 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+-                if (cumulative) {
++                if (cumulative && !scheduler.TrySubmitSpiderResult(
++                        VideoCore::g_guest_frames.load(std::memory_order_relaxed),
++                        [this] { return texture_cache.PrepareSpiderSceneReadback(true, true); })) {
+@@ -3002,4 +3004,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+-        scheduler.TryOverlapBeforeReadback(cs.pgm_hash, guest_frame, overlap_boundary,
+-                                          scene_dispatch, readback_producer, [this] {
+-                                              return texture_cache.PrepareSpiderSceneReadback();
+-                                          });
++        if (!readback_producer || !scheduler.TrySubmitSpiderResult(guest_frame,
++                [this] { return texture_cache.PrepareSpiderSceneReadback(true, true); })) {
++            scheduler.TryOverlapBeforeReadback(cs.pgm_hash, guest_frame, overlap_boundary,
++                                              scene_dispatch, readback_producer, [this] {
++                                                  return texture_cache.PrepareSpiderSceneReadback();
++                                              });
++        }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 88a6c9d..ac8524c 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -133,0 +134,2 @@ public:
++    bool PendingSpiderRetirement() const { return scheduler.PendingGuestReadbackSignal(); }
++    void KickSpiderRetirement() { scheduler.KickRecording(true); }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+index 26625b8..556f433 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -394 +394,2 @@ void Scheduler::SubmitGuestReadback(Common::UniqueFunction<void>&& publish, u64
+-    Flush();
++    SubmitInfo info{};
++    SubmitExecution(info, readback_overlap_enabled && !submitted_tick);
+@@ -678,0 +680,20 @@ void Scheduler::TrySubmitScenePass(const std::function<bool()>& prepare_readback
++// R32 results can arrive after the scene pass has used the R16 producer slot.
++// Never rotate a command buffer without an actual leased transfer.
++bool Scheduler::TrySubmitSpiderResult(u32 frame, const std::function<bool()>& prepare) {
++    if (!readback_overlap_enabled || !scene_submit_enabled || frame == last_result_frame)
++        return false;
++    const auto tick = CurrentTick();
++    if (!ReadbackOverlap::CanQueuePrefix(tick, work_semaphore.KnownGpuTick(), true)) {
++        work_semaphore.Refresh();
++        if (!ReadbackOverlap::CanQueuePrefix(tick, work_semaphore.KnownGpuTick(), true))
++            return false;
++    }
++    if (!prepare()) return false;
++    last_result_frame = frame;
++    BbStats::WaitTimer timer{BbStats::spider_overlap_submit_ns};
++    SubmitInfo info{};
++    SubmitExecution(info, true);
++    BbStats::spider_overlap_submits.fetch_add(1, std::memory_order_relaxed);
++    return true;
++}
++
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
+index 0d57d7b..41fb7cf 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
+@@ -976,0 +977 @@ public:
++    bool TrySubmitSpiderResult(u32 frame, const std::function<bool()>& prepare);
+@@ -1077,0 +1079 @@ private:
++    u32 last_result_frame = ~u32{0};
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+index fb3053b..f93051e 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+@@ -207 +207 @@ static Vulkan::StagingBufferRef SpiderReadbackStaging(const std::shared_ptr<Buff
+-bool TextureCache::PrepareSpiderSceneReadback(bool replace_stale) {
++bool TextureCache::PrepareSpiderSceneReadback(bool replace_stale, bool result_only) {
+@@ -224,0 +225 @@ bool TextureCache::PrepareSpiderSceneReadback(bool replace_stale) {
++    if (result_only && !result) return false;
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.h b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+index e76834c..118bac1 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.h
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+@@ -126 +126 @@ public:
+-    bool PrepareSpiderSceneReadback(bool replace_stale = false);
++    bool PrepareSpiderSceneReadback(bool replace_stale = false, bool result_only = false);
+diff --git a/gpu/shim/bbport_adpf.cpp b/gpu/shim/bbport_adpf.cpp
+index a4fbad5..156cac3 100644
+--- a/gpu/shim/bbport_adpf.cpp
++++ b/gpu/shim/bbport_adpf.cpp
+@@ -261 +261 @@ void MaintainFixedPlacement(State& s) {
+-        plan = FixedRenderLayout(cores, current);
++        plan = FixedRenderLayout(cores, current, BbSettings::Get().spider_man);
+diff --git a/gpu/shim/bbport_android_cpu.h b/gpu/shim/bbport_android_cpu.h
+index bd0e3ef..f2f55cb 100644
+--- a/gpu/shim/bbport_android_cpu.h
++++ b/gpu/shim/bbport_android_cpu.h
+@@ -74 +74 @@ inline FixedLayout FixedRenderLayout(std::span<Core> cores,
+-    const std::array<cpu_set_t, RenderRoleCount>& allowed) {
++    const std::array<cpu_set_t, RenderRoleCount>& allowed, bool prefer_last_prime = false) {
+@@ -75,0 +76,6 @@ inline FixedLayout FixedRenderLayout(std::span<Core> cores,
++    // Fixed at startup. Only reverse the two equal top cores on a 6+2 layout.
++    if (prefer_last_prime && cores.size() == 8 && lanes.guest_prime == 6 &&
++        lanes.recorder_prime == 7 && CPU_ISSET(7, &allowed[GuestRender]) &&
++        CPU_ISSET(6, &allowed[Recorder])) {
++        lanes = SplitRenderLanes(cores, 7);
++    }
+diff --git a/src/spider_aot/guest_cpu_spider_work_wait.inc b/src/spider_aot/guest_cpu_spider_work_wait.inc
+index 6400491..a8ab53f 100644
+--- a/src/spider_aot/guest_cpu_spider_work_wait.inc
++++ b/src/spider_aot/guest_cpu_spider_work_wait.inc
+@@ -25 +25 @@ struct WorkRetry {
+-    unsigned timeouts = 0;
++    unsigned timeouts = 0, consecutive = 0;
+@@ -45,0 +46 @@ void WaitAfterWorkRetry(WorkRetry& retry, SpiderCpuWait::Event& event, std::uint
++        retry.consecutive = 0;
+@@ -64,0 +66 @@ void WaitAfterWorkRetry(WorkRetry& retry, SpiderCpuWait::Event& event, std::uint
++    retry.consecutive = retry.parked ? std::min(2u, retry.consecutive + 1) : 0;
+@@ -311 +313 @@ bool QueryPauseIfKnown(GuestState* s, uint64_t vaddr) {
+-                               SpiderCpuWait::OcclusionRetryNs);
++                               SpiderCpuWait::QueryWaitNs(query_retry.consecutive));
+diff --git a/src/spider_aot/spider_cpu_wait.h b/src/spider_aot/spider_cpu_wait.h
+index f406d8d..d6cf2d0 100644
+--- a/src/spider_aot/spider_cpu_wait.h
++++ b/src/spider_aot/spider_cpu_wait.h
+@@ -18,0 +19,4 @@ constexpr long OcclusionRetryNs = 250'000;
++// Only for the verified untimed ZPASS loop. Keep the short initial probe.
++constexpr long QueryWaitNs(unsigned consecutive_timeouts) {
++    return consecutive_timeouts >= 2 ? 1'000'000 : OcclusionRetryNs;
++}
+diff --git a/tests/test_android_mobile_policy.cpp b/tests/test_android_mobile_policy.cpp
+index 42edb13..d1f23f9 100644
+--- a/tests/test_android_mobile_policy.cpp
++++ b/tests/test_android_mobile_policy.cpp
+@@ -216,0 +217,4 @@ int main(){
++        auto fixed=FixedRenderLayout(cores,allowed,true);
++        assert(fixed.render==7 && fixed.draw==6);
++        for(auto r:{GuestRender,Recorder}) assert(CPU_COUNT(&fixed.masks[r])==1);
++        for(auto r:{Main,Command}) assert(CPU_EQUAL(&allowed[r],&fixed.masks[r]));
+@@ -222,0 +227,4 @@ int main(){
++    CPU_CLR(7,&allowed[GuestRender]);
++    assert(FixedRenderLayout(cores,allowed,true).render==6);
++    CPU_SET(7,&allowed[GuestRender]);
++    std::puts("Spider 6+2 fixed Render 7, DrawRec 6 with 255 original masks and fallback PASS");
