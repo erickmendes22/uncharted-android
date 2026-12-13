@@ -407,6 +407,7 @@ void Swapchain::Destroy() {
 
     if (swapchain) {
         device.destroySwapchainKHR(swapchain);
+        swapchain = nullptr;
     }
 
     for (const auto& sem : image_acquired) {
@@ -416,12 +417,16 @@ void Swapchain::Destroy() {
         device.destroySemaphore(sem);
     }
 
+    // A recreated surface may expose fewer slots than the previous one.
+    frame_index = image_index = 0;
+    acquire_ticks.clear();
     image_acquired.clear();
     present_ready.clear();
 }
 
 void Swapchain::RefreshSemaphores() {
     const vk::Device device = instance.GetDevice();
+    acquire_ticks.assign(image_count, 0);
     image_acquired.resize(image_count);
     present_ready.resize(image_count);
 

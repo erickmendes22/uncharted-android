@@ -6488,9 +6488,10 @@ void Rasterizer::PrepareEldenRendering(const GraphicsPipeline* pipeline, RenderS
     scheduler.ContinueClearedRendering(state);
     static const bool enabled = [] {
         const char* env = std::getenv("BB_ELDEN_SHADOW_AREA");
-        return env && env[0] == '1';
+        return !env || env[0] != '0';
     }();
-    if (!enabled || state.width != 4096 || state.height != 4096 ||
+    if (!enabled || FrameCapture::Active() || state.depth_store_op != vk::AttachmentStoreOp::eStore ||
+        state.width != 4096 || state.height != 4096 ||
         state.num_color_attachments != 0 || state.num_layers != 1 ||
         !state.depth_stencil_attachment.has_depth ||
         state.depth_stencil_attachment.has_stencil ||

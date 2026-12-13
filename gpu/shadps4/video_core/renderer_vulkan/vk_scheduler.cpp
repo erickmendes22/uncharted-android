@@ -135,7 +135,29 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     if (is_rendering && render_state == new_state) {
         return;
     }
+    const bool resume_atlas = is_rendering && render_state.shadow_area.Restricted() &&
+        new_state.depth_stencil_attachment.has_depth &&
+        render_state.depth_stencil_attachment.image_view ==
+            new_state.depth_stencil_attachment.image_view;
     EndRendering(BbStats::RenderBreak::State);
+    if (resume_atlas) {
+        // A wider scissor may have ended a restricted scope while the
+        // attachment memo still considers the whole depth image current.
+        Record([](vk::CommandBuffer cmd) {
+            constexpr auto tests = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                   vk::PipelineStageFlagBits2::eLateFragmentTests;
+            const vk::MemoryBarrier2 store_to_load{
+                .srcStageMask = tests,
+                .srcAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+                .dstStageMask = tests,
+                .dstAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                                 vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+            };
+            cmd.pipelineBarrier2(vk::DependencyInfo{
+                .memoryBarrierCount = 1, .pMemoryBarriers = &store_to_load,
+            });
+        });
+    }
     is_rendering = true;
     render_state = new_state;
 
@@ -793,10 +815,7 @@ void Scheduler::QueueSubmit(vk::CommandBuffer cmdbuf, SubmitInfo& info, u64 sign
     const vk::Semaphore timeline = work_semaphore.Handle();
     info.AddSignal(timeline, signal_value);
 
-    static constexpr std::array<vk::PipelineStageFlags, 2> wait_stage_masks = {
-        vk::PipelineStageFlagBits::eAllCommands,
-        vk::PipelineStageFlagBits::eColorAttachmentOutput,
-    };
+    static constexpr auto wait_stage_masks = SubmitInfo::WaitStages();
 
     const vk::TimelineSemaphoreSubmitInfo timeline_si = {
         .waitSemaphoreValueCount = info.num_wait_semas,

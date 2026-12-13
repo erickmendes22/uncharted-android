@@ -77,6 +77,15 @@ public:
         return image_count;
     }
 
+    // Binary acquire semaphores are indexed by frame slot, independently
+    // of the returned image. Track the submission that consumed each signal.
+    u64 AcquireWaitTick() const {
+        return frame_index < acquire_ticks.size() ? acquire_ticks[frame_index] : 0;
+    }
+    void MarkAcquireWait(u64 tick) {
+        acquire_ticks.at(frame_index) = tick;
+    }
+
     u32 GetFrameIndex() const {
         return frame_index;
     }
@@ -151,6 +160,7 @@ private:
     vk::CompositeAlphaFlagBitsKHR composite_alpha;
     std::vector<vk::Image> images;
     std::vector<vk::ImageView> images_view;
+    std::vector<u64> acquire_ticks;
     std::vector<vk::Semaphore> image_acquired;
     std::vector<vk::Semaphore> present_ready;
     u32 width = 0;

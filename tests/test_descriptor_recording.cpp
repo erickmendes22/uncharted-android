@@ -453,6 +453,22 @@ u32 Number(const char* text, u32 max) {
     return u32(value);
 }
 int main(int argc, char** argv) {
+    // The frame-ready timeline is the second wait when acquiring a display
+    // image. Both a transfer blit and a rotation shader consume it before
+    // color output. Sparse waits must not overrun a two-entry stage array.
+    {
+        Vulkan::SubmitInfo submit;
+        constexpr auto stages = Vulkan::SubmitInfo::WaitStages();
+        static_assert(stages.size() == submit.wait_semas.size());
+        static_assert(stages[1] == vk::PipelineStageFlagBits::eAllCommands);
+        assert(!submit.num_wait_semas && !submit.num_signal_semas);
+        for (unsigned i = 0; i < stages.size(); ++i) {
+            submit.AddWait(vk::Semaphore{}, i + 1);
+            assert(stages[i] == vk::PipelineStageFlagBits::eAllCommands);
+            assert(submit.wait_ticks[i] == i + 1);
+        }
+        assert(submit.num_wait_semas == stages.size());
+    }
     try {
         Config config; bool benchmark = false;
         for (int arg = 1; arg < argc; ++arg) {

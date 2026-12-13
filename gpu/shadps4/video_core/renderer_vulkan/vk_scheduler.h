@@ -101,20 +101,31 @@ inline bool ContinueClearedRenderState(RenderState& current, const RenderState& 
 }
 
 struct SubmitInfo {
-    std::array<vk::Semaphore, 4> wait_semas;
-    std::array<u64, 4> wait_ticks;
-    std::array<vk::Semaphore, 4> signal_semas;
-    std::array<u64, 4> signal_ticks;
-    vk::Fence fence;
-    u32 num_wait_semas;
-    u32 num_signal_semas;
+    static constexpr u32 MaxSemaphores = 4;
+    std::array<vk::Semaphore, MaxSemaphores> wait_semas{};
+    std::array<u64, MaxSemaphores> wait_ticks{};
+    std::array<vk::Semaphore, MaxSemaphores> signal_semas{};
+    std::array<u64, MaxSemaphores> signal_ticks{};
+    vk::Fence fence{};
+    u32 num_wait_semas{};
+    u32 num_signal_semas{};
+
+    // The frame-ready timeline protects the rotation fragment shader or the
+    // transfer blit. Its slot depends on which acquire/sparse waits came first.
+    static constexpr auto WaitStages() {
+        std::array<vk::PipelineStageFlags, MaxSemaphores> stages{};
+        stages.fill(vk::PipelineStageFlagBits::eAllCommands);
+        return stages;
+    }
 
     void AddWait(vk::Semaphore semaphore, u64 tick = 1) {
+        ASSERT(num_wait_semas < wait_semas.size());
         wait_semas[num_wait_semas] = semaphore;
         wait_ticks[num_wait_semas++] = tick;
     }
 
     void AddSignal(vk::Semaphore semaphore, u64 tick = 1) {
+        ASSERT(num_signal_semas < signal_semas.size());
         signal_semas[num_signal_semas] = semaphore;
         signal_ticks[num_signal_semas++] = tick;
     }
