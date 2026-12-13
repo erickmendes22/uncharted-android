@@ -96,6 +96,17 @@ inline FixedLayout FixedRenderLayout(std::span<Core> cores,
     return result;
 }
 
+// Only narrow the worker's current cpuset. A child may have inherited
+// a restricted mask or the app may be running in a background cpuset.
+inline cpu_set_t WorkerLayout(cpu_set_t allowed, int render, int draw) {
+    if (render < 0 || draw < 0 || render >= CPU_SETSIZE || draw >= CPU_SETSIZE ||
+        render == draw) return allowed;
+    auto other = allowed;
+    CPU_CLR(render, &other);
+    CPU_CLR(draw, &other);
+    return CPU_COUNT(&other) >= 2 ? other : allowed;
+}
+
 struct RenderLoad {
     std::uint64_t frame_ns{}, frame_p95_ns{};
     std::array<ThreadCost, RenderRoleCount> cpu{};

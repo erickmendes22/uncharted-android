@@ -207,6 +207,15 @@ int main(){
         cores[i]={i,i<6?800u:1024u,0};
         for(auto& mask:allowed) CPU_SET(i,&mask);
     }
+    for(unsigned bits=0;bits<256;++bits){
+        cpu_set_t original{};
+        for(unsigned i=0;i<8;++i) if(bits&(1u<<i)) CPU_SET(i,&original);
+        const auto placed=WorkerLayout(original,6,7);
+        const unsigned expected=__builtin_popcount(bits&63)>=2 ? (bits&63) : bits;
+        for(unsigned i=0;i<8;++i)
+            assert(bool(CPU_ISSET(i,&placed))==bool(expected&(1u<<i)));
+    }
+    std::puts("Worker cpusets: 256 restrictions PASS");
     auto p=FixedRenderLayout(cores,allowed);
     assert(p.render==6 && p.draw==7 && p.command==4);
     for(auto role:{GuestRender,Recorder,Command}) assert(CPU_COUNT(&p.masks[role])==1);

@@ -106,6 +106,7 @@ struct State {
     HintSession* session = nullptr;
     std::vector<std::int32_t> tids;
     std::vector<int> copy_tids;
+    std::vector<int> spider_workers;
     std::size_t session_threads = 0; ///< threads the session has now
     std::atomic<bool> dirty{false};  ///< a thread joined since the session was made
     Probe main_probe, gpu_probe, draw_probe, render_probe;
@@ -229,6 +230,39 @@ int LastCpu(int tid) {
     return end != field && cpu >= 0 && cpu < CPU_SETSIZE ? static_cast<int>(cpu) : -1;
 }
 
+bool SpiderWorker(const char* name) {
+    return !std::strncmp(name, "Job Thread Hi ", 14) ||
+           !std::strncmp(name, "Job Thread Lo ", 14) ||
+           !std::strncmp(name, "HavokWorkerThre", 15);
+}
+
+void CheckWorkerMasks(State& s, bool report) {
+    const auto& plan = s.fixed_layout;
+    unsigned isolated = 0, changed = 0;
+    for (int tid : s.spider_workers) {
+        cpu_set_t mask{};
+        if (sched_getaffinity(tid, sizeof(mask), &mask) != 0) continue;
+        const auto other = BbAndroidCpu::WorkerLayout(mask, plan.render, plan.draw);
+        if (CPU_ISSET(plan.render, &other) || CPU_ISSET(plan.draw, &other)) continue;
+        if (!CPU_EQUAL(&mask, &other)) {
+            // Verify the current name before changing a potentially reused TID.
+            char path[80], name[32]{};
+            std::snprintf(path, sizeof(path), "/proc/self/task/%d/comm", tid);
+            const int fd = open(path, O_RDONLY | O_CLOEXEC);
+            if (fd < 0) continue;
+            const auto n = read(fd, name, sizeof(name) - 1);
+            close(fd);
+            if (n <= 0 || !SpiderWorker(name) || !SetDrawMask(tid, other)) continue;
+            ++changed;
+        }
+        ++isolated;
+    }
+    if (report || changed) {
+        std::printf("Spider-Man CPU workers: %u/%zu outside Render %d and DrawRec %d, %u changed\n",
+                    isolated, s.spider_workers.size(), plan.render, plan.draw, changed);
+    }
+}
+
 // Called under State::lock. Scene transitions and frame times never change
 // placement. Recheck effective masks periodically, including after resume.
 void MaintainFixedPlacement(State& s) {
@@ -266,6 +300,7 @@ void MaintainFixedPlacement(State& s) {
         }
         updated = true;
     }
+    CheckWorkerMasks(s, updated);
     if (updated) {
         std::printf("Spider-Man CPU fixed: Render=%d DrawRec=%d GpuComm=%d Main cores=%d verified\n",
                     plan.render, plan.draw, plan.command, CPU_COUNT(&plan.masks[Main]));
@@ -941,12 +976,14 @@ void NoteThreadName(const char* name) {
     const bool copy = !std::strncmp(name, "bb:Copy", 7);
     const bool recorder = !std::strncmp(name, "bb:VkRecorder", 13);
     const bool spider_render = !std::strcmp(name, "Render Thread");
-    const bool match = gpu || draw || scan || prep || copy || recorder || spider_render ||
+    const bool worker = SpiderWorker(name);
+    const bool match = worker || gpu || draw || scan || prep || copy || recorder || spider_render ||
                        !std::strncmp(name, "GXRender", 8);
     if (!match) {
         return;
     }
     const bool spider = BbSettings::Get().spider_man;
+    if (worker && (!spider || !FixedSpiderProfile())) return;
     if ((spider && (scan || prep)) || (!spider && spider_render) ||
         (copy && (!spider || !ReserveRenderCores()))) {
         return;
@@ -958,6 +995,12 @@ void NoteThreadName(const char* name) {
     }
     const int tid = int(gettid());
     std::scoped_lock lk{s.lock};
+    if (worker) {
+        if (std::ranges::find(s.spider_workers, tid) == s.spider_workers.end())
+            s.spider_workers.push_back(tid);
+        s.fixed_retry = 0;
+        return;
+    }
     if (copy) {
         if (std::ranges::find(s.copy_tids, tid) == s.copy_tids.end()) {
             s.copy_tids.push_back(tid);
