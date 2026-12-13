@@ -20,6 +20,10 @@ constexpr bool Atlas(bool elden, unsigned colors, bool depth, bool d16,
                      unsigned w, unsigned h) {
     return elden && !colors && depth && d16 && w == 4096 && h == 4096;
 }
+constexpr bool OtherPS(Draw d) {
+    return d.ps && !d.Setup() && d.ps != 0x4e76b84d &&
+           !(d.vs == 0x004e11d3 && d.ps == 0xb927fe9c);
+}
 constexpr Action Select(unsigned mode, Draw d) {
     if (d.Setup()) return Action::Normal;
     switch (mode) {
@@ -28,7 +32,11 @@ constexpr Action Select(unsigned mode, Draw d) {
     case 3: return Action::ReadOnly;
     case 4: if (!d.ps) return Action::Omit; break;
     case 5: if (d.ps) return Action::Omit; break;
+    case 9:
+        if (OtherPS(d)) return Action::Omit;
+        [[fallthrough]];
     case 6: if (d.vs == 0x05e95f5f && !d.ps) return Action::Omit; break;
+    case 10: if (OtherPS(d)) return Action::Omit; break;
     case 7: if (d.vs == 0x004e11d3 && d.ps == 0xb927fe9c) return Action::Omit; break;
     case 8: if (d.ps == 0x4e76b84d) return Action::Omit; break;
     }
@@ -37,7 +45,8 @@ constexpr Action Select(unsigned mode, Draw d) {
 inline unsigned Mode() {
     static const unsigned mode = [] {
         const auto* s = std::getenv("BB_ELDEN_SHADOW_TEST");
-        return s && s[0] >= '0' && s[0] <= '8' && !s[1] ? unsigned(s[0]-'0') : 0u;
+        if (s && s[0] == '1' && s[1] == '0' && !s[2]) return 10u;
+        return s && s[0] >= '0' && s[0] <= '9' && !s[1] ? unsigned(s[0]-'0') : 0u;
     }();
     return mode;
 }
@@ -55,7 +64,27 @@ inline void Execute(Cmd cmd, Action a, bool discard, bool writes, Emit emit) {
 struct Counts {
     Wide tick{}, setup{}, mesh{}, indirect{}, no_ps{}, omitted{}, discard{}, readonly{},
          family_a{}, family_b{}, family_c{}, already_off{};
-    Draw last{};
+    Draw last{}, last_kept{};
+    struct Group {
+        unsigned vs{}, ps{};
+        Wide total{}, kept{}, indexed{}, indirect{}, direct_elements{};
+    };
+    std::array<Group, 10> groups{};
+    unsigned used{};
+    Wide other{}, overflow{};
+    void GroupPS(Draw d, bool keep) {
+        ++other;
+        unsigned i = 0;
+        while (i < used && (groups[i].vs != d.vs || groups[i].ps != d.ps)) ++i;
+        if (i == groups.size()) { ++overflow; return; }
+        if (i == used) groups[used++] = Group{d.vs, d.ps};
+        auto& g = groups[i];
+        ++g.total;
+        g.kept += keep;
+        g.indexed += d.indexed;
+        g.indirect += d.indirect;
+        if (!d.indirect) g.direct_elements += Wide(d.count) * d.instances;
+    }
     void Add(Draw d, Action action, bool writes, bool killed) {
         if (d.Setup()) { ++setup; return; }
         ++mesh;
@@ -69,23 +98,46 @@ struct Counts {
         family_b += d.vs == 0x004e11d3 && d.ps == 0xb927fe9c;
         family_c += d.ps == 0x4e76b84d;
         last = d;
+        if (action != Action::Omit) last_kept = d;
+        if (OtherPS(d)) GroupPS(d, action != Action::Omit);
     }
     void Print(const char* kind) const {
-        std::printf("ER85 shadow %s mode=%u tick=%llu setup=%llu mesh=%llu indirect=%llu no_ps=%llu "
+        std::printf("ER86 shadow %s mode=%u tick=%llu setup=%llu mesh=%llu indirect=%llu no_ps=%llu "
                     "omit=%llu discard=%llu write_off=%llu already_off=%llu "
-                    "vs05e95f5f=%llu pair004e11d3=%llu ps4e76b84d=%llu last=%08x/%08x\n",
+                    "vs05e95f5f=%llu pair004e11d3=%llu ps4e76b84d=%llu seen=%08x/%08x "
+                    "kept=%llu last_kept=%08x/%08x other_ps=%llu overflow=%llu\n",
                     kind,Mode(),tick,setup,mesh,indirect,no_ps,omitted,discard,readonly,already_off,
-                    family_a,family_b,family_c,last.vs,last.ps);
+                    family_a,family_b,family_c,last.vs,last.ps,mesh-omitted,
+                    last_kept.vs,last_kept.ps,other,overflow);
+        if (!used) return;
+        char line[1536]{};
+        int pos = std::snprintf(line, sizeof(line),
+            "ER86 other_ps %s tick=%llu vs/ps:total/kept/indexed/indirect/direct_elements",kind,tick);
+        for (unsigned i=0; i<used && pos>=0 && unsigned(pos)<sizeof(line); ++i) {
+            const auto& g = groups[i];
+            pos += std::snprintf(line+pos,sizeof(line)-pos," %08x/%08x:%llu/%llu/%llu/%llu/%llu",
+                                 g.vs,g.ps,g.total,g.kept,g.indexed,g.indirect,g.direct_elements);
+        }
+        std::puts(line);
     }
 };
 inline std::mutex gate;
-inline Counts window;
+inline Counts window, matched;
+inline Wide matches{};
 inline std::array<Counts,8> recent;
 inline unsigned cursor{};
 inline Action Record(Wide tick, Draw d, bool writes, bool killed) {
     const auto action = Select(Mode(),d);
     std::lock_guard lock{gate};
     if (!cursor || recent[(cursor-1)%recent.size()].tick != tick) {
+        if (cursor) {
+            const auto& prev = recent[(cursor-1)%recent.size()];
+            if (prev.setup == 2 && prev.mesh == 72 && prev.family_a == 62 &&
+                prev.other == 10 && !prev.indirect) {
+                ++matches;
+                matched = prev;
+            }
+        }
         auto& item = recent[cursor++%recent.size()];
         item = {};
         item.tick = tick;
@@ -96,16 +148,25 @@ inline Action Record(Wide tick, Draw d, bool writes, bool killed) {
     return action;
 }
 inline void Periodic() {
-    Counts sample;
+    Counts sample, control;
+    Wide hits;
     {
         std::lock_guard lock{gate};
+        hits = matches;
+        if (hits) control = matched;
+        matches = 0;
         sample = window;
         window = {};
+    }
+    if (hits) {
+        std::printf("ER86 shadow matched_ticks=%llu last_tick=%llu\n",hits,control.tick);
+        control.Print("matched");
     }
     if (sample.tick) sample.Print("window");
 }
 inline void LossReport() {
     std::lock_guard lock{gate};
+    if (matches) matched.Print("matched");
     for (unsigned i=0; i<cursor && i<recent.size(); ++i)
         recent[(cursor-1-i)%recent.size()].Print("recorded");
 }

@@ -24,13 +24,30 @@ static void CheckShadowProbe() {
     static_assert(Select(4,a)==Action::Omit && Select(4,c)==Action::Normal);
     static_assert(Select(5,c)==Action::Omit && Select(5,a)==Action::Normal);
     static_assert(Select(99,a)==Action::Normal);
+    constexpr Draw other{1,2,3,2,true,false};
+    static_assert(Select(9,a)==Action::Omit && Select(10,a)==Action::Normal);
+    for (unsigned m : {9u,10u}) {
+        assert(Select(m,b)==Action::Normal && Select(m,c)==Action::Normal);
+        assert(Select(m,other)==Action::Omit);
+        assert(Select(m,Draw{1,0,3,2,true,false})==Action::Normal);
+    }
+    Counts groups{};
+    groups.Add(other,Action::Normal,true,false);
+    groups.Add(other,Action::Omit,true,false);
+    groups.Add(a,Action::Omit,true,false);
+    assert(groups.last_kept.vs==1 && groups.last.vs==a.vs);
+    assert(groups.used==1 && groups.groups[0].kept==1 && groups.groups[0].total==2);
+    assert(groups.groups[0].direct_elements==12);
+    for (unsigned i=2;i<=11;++i) groups.Add({i,2,1,1,true,true},Action::Normal,true,false);
+    assert(groups.overflow==1 && groups.used==10 && groups.other==12);
+    assert(groups.groups[1].direct_elements==0);
     struct Cmd {
         bool& discard;
         bool& write;
         void setDepthWriteEnable(bool on) { write=on; }
         void setRasterizerDiscardEnable(bool on) { discard=on; }
     };
-    for (unsigned mode=0;mode<=8;++mode) {
+    for (unsigned mode=0;mode<=10;++mode) {
         assert(Select(mode,setup)==Action::Normal);
         for (unsigned n : {2u, 128u, 384u, 768u}) {
             Counts stats{};

@@ -509,11 +509,13 @@ public class Launcher extends Activity {
             final String[] shadowModes = shadowPt ? new String[]{
                 "0 · Normal", "1 · Omitir draws das malhas", "2 · Sem rasterização",
                 "3 · Sem escrita de profundidade", "4 · Omitir malhas sem PS", "5 · Omitir malhas com PS",
-                "6 · Omitir VS 05e95f5f sem PS", "7 · Omitir 004e11d3 + b927fe9c", "8 · Omitir PS 4e76b84d"
+                "6 · Omitir VS 05e95f5f sem PS", "7 · Omitir 004e11d3 + b927fe9c", "8 · Omitir PS 4e76b84d",
+                "9 · Modo 6 + omitir demais malhas com PS", "10 · Omitir demais malhas com PS"
             } : new String[]{
                 "0 · Normal", "1 · Skip mesh draws", "2 · Discard rasterization",
                 "3 · Disable depth writes", "4 · Skip meshes without PS", "5 · Skip meshes with PS",
-                "6 · Skip VS 05e95f5f without PS", "7 · Skip 004e11d3 + b927fe9c", "8 · Skip PS 4e76b84d"
+                "6 · Skip VS 05e95f5f without PS", "7 · Skip 004e11d3 + b927fe9c", "8 · Skip PS 4e76b84d",
+                "9 · Mode 6 + skip other PS meshes", "10 · Skip other PS meshes"
             };
             final String shadowTitle = shadowPt ? "Teste de sombras" : "Shadow test";
             LinearLayout shadowCard = card(patches, shadowTitle);
@@ -525,8 +527,8 @@ public class Launcher extends Activity {
                     dialog.dismiss();
                 }).setNegativeButton("Cancel",null).show());
             note(shadowCard, shadowPt
-                ? "O patch de desativar sombras dinâmicas tem prioridade. Desmarque-o para testar o atlas 4096 × 4096. Os modos de teste podem ocultar sombras. Reinicie o jogo após mudar o modo."
-                : "Disable dynamic mesh shadows takes priority. Uncheck it to test the 4096 × 4096 atlas. Test modes may hide shadows. Restart the game after changing modes.");
+                ? "O patch de desativar sombras dinâmicas tem prioridade. Desmarque-o para testar o atlas 4096 × 4096. Os modos de teste podem ocultar sombras. Nos modos 9 e 10, as demais malhas com PS excluem os grupos 7 e 8. Reinicie o jogo após mudar o modo."
+                : "Disable dynamic mesh shadows takes priority. Uncheck it to test the 4096 × 4096 atlas. Test modes may hide shadows. In modes 9 and 10, other PS meshes exclude groups 7 and 8. Restart the game after changing modes.");
             note(options, "Changes apply on the next game start.");
             note(options, "Elden Ring 01.00 · verified executable only.");
         }
@@ -1363,7 +1365,7 @@ public class Launcher extends Activity {
 
     private int shadowModeIndex() {
         int mode = prefs.getInt("elden_shadow_test_85", 1);
-        return mode >= 0 && mode <= 8 ? mode : 0;
+        return mode >= 0 && mode <= 10 ? mode : 0;
     }
 
     private void launchGame() {
