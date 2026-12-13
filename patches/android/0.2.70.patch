@@ -1,0 +1,248 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 35450d2..6565d48 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -930,3 +929,0 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
+-    // Each non-special binding below has just been clamped. Reuse
+-    // that proof only while the table is unchanged and has no writer.
+-    const u64 checked_epoch = mapped_sizes.empty() ? 1 : memory->MappingEpoch();
+@@ -937,3 +934 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
+-        if (!source && dedupe && StreamDedupeEnabled() &&
+-            (((checked_epoch & 1) == 0 && memory->MappingEpoch() == checked_epoch) ||
+-             memory->IsHostMapped(address, size))) {
++        if (!source && dedupe && StreamDedupeEnabled() && memory->IsHostMapped(address, size)) {
+@@ -1001 +995,0 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
+-            if (!snapshots.empty()) snapshots[index] = AmdGpu::Buffer{};
+@@ -1131,0 +1126 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
++                std::ranges::fill(saved, AmdGpu::Buffer{});
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+index 76c5380..26625b8 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -121,0 +122,7 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
++    // Start on the original process mask, before DrawRec is pinned and
++    // promoted. Lazy creation on DrawRec would inherit its single prime.
++    if (threaded_recording && BbSettings::Get().spider_man) {
++        guest_fence_ops.thread = std::jthread([this](std::stop_token stop) {
++            PriorityPendingOpsThread(stop, guest_fence_ops, "bb:Readback");
++        });
++    }
+@@ -388,8 +395,14 @@ void Scheduler::SubmitGuestReadback(Common::UniqueFunction<void>&& publish, u64
+-    QueuePriorityOperation(guest_fence_ops, tick,
+-                           [this, tick, publish = std::move(publish)]() mutable {
+-        publish();
+-        guest_readback_published.store(tick, std::memory_order_release);
+-        if (const auto notify = spider_readback_notify.load(std::memory_order_acquire)) {
+-            notify();
+-        }
+-    }, true);
++    // Prior guest fences are enqueued on the Vulkan recorder. Submit the
++    // publication from that same FIFO, even when the GPU tick is already
++    // complete, so it cannot overtake a guest write waiting on host copies.
++    Record([this, tick, publish = std::move(publish)](vk::CommandBuffer) mutable {
++        QueuePriorityOperation(guest_fence_ops, tick,
++                               [this, tick, publish = std::move(publish)]() mutable {
++            publish();
++            guest_readback_published.store(tick, std::memory_order_release);
++            if (const auto notify = spider_readback_notify.load(std::memory_order_acquire)) {
++                notify();
++            }
++        }, true);
++    });
++    KickRecording(true);
+@@ -691,3 +704 @@ void Scheduler::TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame, bo
+-    // A verified producer may queue one submission behind, just as a
+-    // learned one does. Preparation still checks the exact image and lease.
+-    const bool long_tail = direct || learned_producer || learned_scene;
++    const bool long_tail = !direct && (learned_producer || learned_scene);
+@@ -947 +958,3 @@ void Scheduler::QueueSubmit(vk::CommandBuffer cmdbuf, SubmitInfo& info, u64 sign
+-        vk::PipelineStageFlagBits::eColorAttachmentOutput,
++        // The second wait is frame->ready_semaphore. The presenter may
++        // sample or blit the source before color attachment output.
++        vk::PipelineStageFlagBits::eAllCommands,
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+index 2a6cb6a..fb3053b 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+@@ -150,0 +151 @@ void TextureCache::NoteGuestFlip(u32 frame, u64 draws) {
++static constexpr u64 SpiderResultBytes = 384 * 208 * sizeof(float);
+@@ -190 +191 @@ std::shared_ptr<Buffer> TextureCache::AcquireSpiderReadbackBuffer() {
+-        *slot = std::make_shared<Buffer>(instance, 0, SpiderFenceImageBytes, MemoryType::HostCached,
++        *slot = std::make_shared<Buffer>(instance, 0, SpiderResultBytes, MemoryType::HostCached,
+@@ -223 +224,2 @@ bool TextureCache::PrepareSpiderSceneReadback(bool replace_stale) {
+-    if (!IsSpiderFenceImage(image) || image.scene_proxy ||
++    const bool result = SpiderResultSurface(image);
++    if ((!IsSpiderFenceImage(image) && !result) || image.scene_proxy ||
+@@ -238 +240,3 @@ bool TextureCache::PrepareSpiderSceneReadback(bool replace_stale) {
+-        RecordImageDownload(runtime, image, SpiderReadbackStaging(buffer), 0, true);
++        auto transfer = SpiderReadbackStaging(buffer);
++        if (result) transfer.size = SpiderResultBytes;
++        RecordImageDownload(runtime, image, transfer, 0, true);
+@@ -250,0 +255 @@ bool TextureCache::TryDeferSpiderReadback(Image& image) {
++    const bool result = SpiderResultSurface(image);
+@@ -252 +257 @@ bool TextureCache::TryDeferSpiderReadback(Image& image) {
+-        !IsSpiderFenceImage(image) || False(image.flags & ImageFlagBits::GpuModified)) {
++        (!IsSpiderFenceImage(image) && !result) || False(image.flags & ImageFlagBits::GpuModified)) {
+@@ -268 +273,7 @@ bool TextureCache::TryDeferSpiderReadback(Image& image) {
+-    const auto download = SpiderReadbackStaging(buffer);
++    auto download = SpiderReadbackStaging(buffer);
++    if (result) {
++        download.size = SpiderResultBytes;
++        static std::atomic<bool> reported{false};
++        if (!reported.exchange(true, std::memory_order_relaxed))
++            std::puts("Spider-Man R32: ordered guest publication, dedicated staging");
++    }
+@@ -270 +281 @@ bool TextureCache::TryDeferSpiderReadback(Image& image) {
+-                                      true);
++                                      !result);
+@@ -282,0 +294,8 @@ bool TextureCache::TryDeferSpiderReadback(Image& image) {
++    if (result) {
++        static unsigned total, early;
++        early += staged;
++        if (++total == 180) {
++            std::printf("Spider-Man R32 ordered copies: %u early / %u deferred\n", early, total);
++            total = early = 0;
++        }
++    }
+@@ -317,8 +336 @@ void TextureCache::ProcessDownloadImages(bool before_deferred_fence) {
+-            static const bool overlap_result = [] {
+-                const auto flag = std::getenv("BB_SPIDER_CUMULATIVE");
+-                return flag && flag[0] == '1' && !flag[1];
+-            }();
+-            const bool overlap = overlap_result && spider_gameplay_frames >= 4 &&
+-                pending.size() == 1 && SpiderResultSurface(slot_images[pending.front().id]) &&
+-                SpiderFencedReadbackEnabled();
+-            if (!overlap) scheduler.WaitGuestReadbackSignals();
++            scheduler.WaitGuestReadbackSignals();
+@@ -360,12 +372 @@ void TextureCache::ProcessDownloadImages(bool before_deferred_fence) {
+-                // The device writes only the private staging slice. Keep the
+-                // CPU copy, invalidate and guest-visible writes in original order.
+-                auto wait_start = submitted;
+-                if (overlap) {
+-                    scheduler.WaitGuestReadbackSignals();
+-                    wait_start = std::chrono::steady_clock::now();
+-                    timer.start += wait_start - submitted; // already charged to guest fence
+-
+-                    static std::atomic<bool> reported{false};
+-                    if (!reported.exchange(true, std::memory_order_relaxed))
+-                        std::puts("Spider-Man R32 transfer submitted before publication barrier");
+-                }
++                const auto wait_start = submitted;
+@@ -1177 +1178 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, Vi
+-            if (image.info.pixel_format == vk::Format::eR16Unorm && IsSpiderFenceImage(image) &&
++            if ((IsSpiderFenceImage(image) || SpiderResultSurface(image)) &&
+@@ -1213 +1214 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
+-        if (image.info.pixel_format == vk::Format::eR16Unorm && IsSpiderFenceImage(image) &&
++        if ((IsSpiderFenceImage(image) || SpiderResultSurface(image)) &&
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.h b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+index c302b3e..e76834c 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.h
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+@@ -464 +464,3 @@ private:
+-    std::array<std::shared_ptr<Buffer>, 3> spider_readback_buffers{};
++    // Two linear surfaces for two frames in flight, plus two leases for
++    // superseded early copies. Allocation stays lazy, with synchronous fallback.
++    std::array<std::shared_ptr<Buffer>, 6> spider_readback_buffers{};
+diff --git a/gpu/shim/bbport_adpf.cpp b/gpu/shim/bbport_adpf.cpp
+index 00ceec7..a4fbad5 100644
+--- a/gpu/shim/bbport_adpf.cpp
++++ b/gpu/shim/bbport_adpf.cpp
+@@ -117,0 +118 @@ struct State {
++    int recorder_priority_tid = -1;
+@@ -276,15 +277,16 @@ void MaintainFixedPlacement(State& s) {
+-    // The guest render producer has the longest runnable delays. Only
+-    // boost this thread, once per TID. Respect explicit user priorities.
+-    const int tid = tids[GuestRender];
+-    if (tid != s.priority_tid) {
+-        s.priority_tid = tid;
+-        const char* manual = std::getenv("BB_NICE");
+-        errno = 0;
+-        const int before = getpriority(PRIO_PROCESS, tid);
+-        int error = errno;
+-        if (!error && !(manual && *manual) && before > -12) {
+-            for (const int value : {-12, -10, -8, -6, -4}) {
+-                if (value >= before) break;
+-                if (setpriority(PRIO_PROCESS, tid, value) == 0) {
+-                    error = 0;
+-                    break;
++    const auto boost = [&](int tid, int& last_tid, const char* role) {
++        if (tid != last_tid) {
++            last_tid = tid;
++            const char* manual = std::getenv("BB_NICE");
++            errno = 0;
++            const int before = getpriority(PRIO_PROCESS, tid);
++            int error = errno;
++            if (!error && !(manual && *manual) && before > -12) {
++                for (const int value : {-12, -10, -8, -6, -4}) {
++                    if (value >= before) break;
++                    if (setpriority(PRIO_PROCESS, tid, value) == 0) {
++                        error = 0;
++                        break;
++                    }
++                    error = errno;
++                    if (error != EACCES && error != EPERM) break;
+@@ -292,2 +293,0 @@ void MaintainFixedPlacement(State& s) {
+-                error = errno;
+-                if (error != EACCES && error != EPERM) break;
+@@ -294,0 +295,3 @@ void MaintainFixedPlacement(State& s) {
++            const int actual = getpriority(PRIO_PROCESS, tid);
++            std::printf("Spider-Man %s priority: tid=%d nice=%d effective=%d error=%d\n",
++                        role, tid, before, actual, error);
+@@ -296,4 +299,3 @@ void MaintainFixedPlacement(State& s) {
+-        const int actual = getpriority(PRIO_PROCESS, tid);
+-        std::printf("Spider-Man Render priority: tid=%d nice=%d effective=%d error=%d\n",
+-                    tid, before, actual, error);
+-    }
++    };
++    boost(tids[GuestRender], s.priority_tid, "Render");
++    boost(tids[Recorder], s.recorder_priority_tid, "DrawRec");
+diff --git a/src/spider_aot/guest_cpu_aot.cpp b/src/spider_aot/guest_cpu_aot.cpp
+index 6aae972..3973fcc 100644
+--- a/src/spider_aot/guest_cpu_aot.cpp
++++ b/src/spider_aot/guest_cpu_aot.cpp
+@@ -384,0 +385,7 @@ Thread* Current() {
++#if defined(__ANDROID__) && defined(__aarch64__)
++namespace SpiderWait {
++SpiderCpuWait::Event job_unlock;
++thread_local bool busy_job;
++thread_local unsigned job_ticket;
++}
++#endif
+@@ -394,0 +402,7 @@ inline void HostCall(GuestState* s, void* fn, Thread* t) {
++#if defined(__ANDROID__) && defined(__aarch64__)
++    // The job helper uses a non-blocking guest mutex. Observe the release
++    // generation before calling it, so an intervening unlock cancels parking.
++    const bool job_lock = s->gregs[RDI] == E.base + 0x503e6e0;
++    const bool probe = job_lock && ret == E.base + 0x15ab60e;
++    const unsigned ticket = probe ? SpiderWait::job_unlock.Observe() : 0;
++#endif
+@@ -395,0 +410,10 @@ inline void HostCall(GuestState* s, void* fn, Thread* t) {
++#if defined(__ANDROID__) && defined(__aarch64__)
++    if (job_lock && !frame.replaced) {
++        if (probe) {
++            SpiderWait::busy_job = uint32_t(s->gregs[RAX]) == 0x80020010u;
++            SpiderWait::job_ticket = ticket;
++        } else if (ret == E.base + 0x15ab62e && !uint32_t(s->gregs[RAX])) {
++            SpiderWait::job_unlock.PublishAll();
++        }
++    }
++#endif
+diff --git a/src/spider_aot/guest_cpu_spider_wait.inc b/src/spider_aot/guest_cpu_spider_wait.inc
+index ec81cbe..659e905 100644
+--- a/src/spider_aot/guest_cpu_spider_wait.inc
++++ b/src/spider_aot/guest_cpu_spider_wait.inc
+@@ -530,0 +531,14 @@ bool PauseIfKnown(GuestState* s, uint64_t vaddr) {
++        // Do not delay a successful job or an uncontended attempt. Only
++        // the original PAUSE following repeated EBUSY may sleep on unlock.
++        static thread_local unsigned misses;
++        const bool busy = std::exchange(busy_job, false);
++        if (!busy) misses = 0;
++        if (short_render_retry && busy && ++misses >= 3 && Load<uint32_t>(RenderState) == 1) {
++            const auto begin = wait_stats ? SpiderCpuWait::MonotonicNs() : 0;
++            const int error = job_unlock.ParkAfter(1, job_ticket, SpiderCpuWait::PollNs);
++            if (wait_stats) NotePark(render_wait, Render, begin, error);
++            if (error != ETIMEDOUT) misses = 0;
++            s->gregs[RSP] = sp + 8;
++            s->rip = ret;
++            return true;
++        }
