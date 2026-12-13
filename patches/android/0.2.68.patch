@@ -1,0 +1,190 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_draw_pipe.h b/gpu/shadps4/video_core/renderer_vulkan/vk_draw_pipe.h
+index 800d1d7..e44a379 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_draw_pipe.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_draw_pipe.h
+@@ -290 +290,3 @@ private:
+-                const BbSpinDeadline spin_until{spin_us};
++                // On the cumulative path, bound short polling even when WFE
++                // has no event pending. Preserve the drain and wake protocol.
++                const BbSpinDeadline spin_until{short_poll ? std::min<u64>(2, spin_us) : spin_us};
+@@ -300,2 +302,7 @@ private:
+-                    bb_wait_word(&published, at);
+-                    if ((bb_wfe_enabled() || !(spins & 255)) && spin_until.Passed()) {
++                    if (short_poll) {
++                        bb_cpu_relax();
++                    } else {
++                        bb_wait_word(&published, at);
++                    }
++                    if ((short_poll ? !(spins & 7) : (bb_wfe_enabled() || !(spins & 255))) &&
++                        spin_until.Passed()) {
+@@ -372,0 +380,4 @@ private:
++    const bool short_poll = sleep_on_backlog && [] {
++        const char* flag = std::getenv("BB_SPIDER_CUMULATIVE");
++        return flag && flag[0] == '1' && !flag[1];
++    }();
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index c811951..0ea34bc 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -3940,3 +3940,42 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
+-                const auto [data, offset] = lds_buffer.Map(lds_size, alignment);
+-                std::memset(data, 0, lds_size);
+-                lds_buffer.Commit();
++                // Large emulated LDS scratch has no guest-visible CPU consumer.
++                // Reserve a fresh stream slice and order its clear before compute.
++                static const bool gpu_scratch = [] {
++                    const char* value = std::getenv("BB_SPIDER_CUMULATIVE");
++                    return value && std::strcmp(value, "1") == 0;
++                }();
++                const auto reserved = gpu_scratch && lds_size >= 20u * 1024 * 1024 &&
++                                              (lds_size & 3) == 0 && (alignment & 3) == 0
++                                          ? lds_buffer.Reserve(lds_size, alignment)
++                                          : std::nullopt;
++                u64 offset;
++                if (reserved) {
++                    offset = *reserved;
++                    scheduler.EndRendering();
++                    scheduler.Record([buffer = lds_buffer.Handle(), offset, lds_size](vk::CommandBuffer cmd) {
++                        cmd.fillBuffer(buffer, offset, lds_size, 0);
++                        const vk::BufferMemoryBarrier2 barrier{
++                            .srcStageMask = vk::PipelineStageFlagBits2::eClear,
++                            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
++                            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
++                            .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
++                                             vk::AccessFlagBits2::eShaderWrite,
++                            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                            .buffer = buffer,
++                            .offset = offset,
++                            .size = lds_size,
++                        };
++                        cmd.pipelineBarrier2(vk::DependencyInfo{.bufferMemoryBarrierCount = 1,
++                                                               .pBufferMemoryBarriers = &barrier});
++                    });
++                    static std::atomic<bool> logged{false};
++                    if (!logged.exchange(true, std::memory_order_relaxed)) {
++                        std::printf("Spider-Man GPU scratch clear active: %llu bytes\n",
++                                    static_cast<unsigned long long>(lds_size));
++                    }
++                } else {
++                    const auto mapped = lds_buffer.Map(lds_size, alignment);
++                    offset = mapped.second;
++                    std::memset(mapped.first, 0, lds_size);
++                    lds_buffer.Commit();
++                }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scene_submit.h b/gpu/shadps4/video_core/renderer_vulkan/vk_scene_submit.h
+index 438b89f..630856b 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scene_submit.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scene_submit.h
+@@ -23,0 +24 @@ public:
++        producer_used = false;
+@@ -62,0 +64,14 @@ public:
++    // Allow a single verified linear producer even when ordinary
++    // prefix pacing has no budget. The caller requires an idle queue.
++    bool CanStageProducer() const noexcept {
++        return learned && !producer_used;
++    }
++
++    template <class Ready, class Prepare>
++    bool StageProducer(Ready ready, Prepare prepare) {
++        if (!CanStageProducer() || !ready() || !prepare()) return false;
++        producer_used = true;
++        last_attempt_draw = recorded_draws;
++        return true;
++    }
++
+@@ -122,0 +138 @@ private:
++    bool producer_used = false;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+index 9e4239a..3e64382 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -5,0 +6 @@
++#include <cstring>
+@@ -614,2 +614,0 @@ void Scheduler::TrySubmitScenePass(const std::function<bool()>& prepare_readback
+-    if (!scene_submit.NeedsTimeCheck()) return;
+-    const auto now = SceneSubmit::Clock::now();
+@@ -620,0 +620,3 @@ void Scheduler::TrySubmitScenePass(const std::function<bool()>& prepare_readback
++    const bool producer = reserve_last && copy_prefix && scene_submit.CanStageProducer();
++    if (!producer && !scene_submit.NeedsTimeCheck()) return;
++    const auto now = SceneSubmit::Clock::now();
+@@ -635,4 +637,6 @@ void Scheduler::TrySubmitScenePass(const std::function<bool()>& prepare_readback
+-        if (!scene_submit.TryPrefixCopy(now, ready, [&] {
+-                BbStats::WaitTimer timer{BbStats::spider_overlap_submit_ns};
+-                return prepare_readback();
+-            })) return;
++        const auto prepare = [&] {
++            BbStats::WaitTimer timer{BbStats::spider_overlap_submit_ns};
++            return prepare_readback();
++        };
++        if (producer ? !scene_submit.StageProducer(ready, prepare)
++                     : !scene_submit.TryPrefixCopy(now, ready, prepare)) return;
+@@ -678 +682,7 @@ void Scheduler::TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame, bo
+-    if (!learned_producer && !regular_prefix) {
++    static const bool cumulative = [] {
++        const char* flag = std::getenv("BB_SPIDER_CUMULATIVE");
++        return flag && std::strcmp(flag, "1") == 0;
++    }();
++    const bool direct = !learned_producer && !regular_prefix;
++    if (direct && !(cumulative && readback_producer && scene_submit_enabled &&
++                    scene_submit.CanStageProducer())) {
+@@ -681 +691 @@ void Scheduler::TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame, bo
+-    const bool long_tail = learned_producer || learned_scene;
++    const bool long_tail = !direct && (learned_producer || learned_scene);
+@@ -694 +704,3 @@ void Scheduler::TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame, bo
+-    if (!prepare_scene_readback() && !regular_prefix) {
++    if (direct) {
++        if (!scene_submit.StageProducer([] { return true; }, prepare_scene_readback)) return;
++    } else if (!prepare_scene_readback() && !regular_prefix) {
+diff --git a/gpu/shim/bbport_adpf.cpp b/gpu/shim/bbport_adpf.cpp
+index 74220d3..6c3e4e7 100644
+--- a/gpu/shim/bbport_adpf.cpp
++++ b/gpu/shim/bbport_adpf.cpp
+@@ -18,0 +19,2 @@
++#include <cerrno>
++#include <sys/resource.h>
+@@ -110,0 +113 @@ struct State {
++    int priority_tid = -1;
+@@ -268,0 +272,24 @@ void MaintainFixedPlacement(State& s) {
++    // The guest render producer has the longest runnable delays. Only
++    // boost this thread, once per TID. Respect explicit user priorities.
++    const int tid = tids[GuestRender];
++    if (tid != s.priority_tid) {
++        s.priority_tid = tid;
++        const char* manual = std::getenv("BB_NICE");
++        errno = 0;
++        const int before = getpriority(PRIO_PROCESS, tid);
++        int error = errno;
++        if (!error && !(manual && *manual) && before > -12) {
++            for (const int value : {-12, -10, -8, -6, -4}) {
++                if (value >= before) break;
++                if (setpriority(PRIO_PROCESS, tid, value) == 0) {
++                    error = 0;
++                    break;
++                }
++                error = errno;
++                if (error != EACCES && error != EPERM) break;
++            }
++        }
++        const int actual = getpriority(PRIO_PROCESS, tid);
++        std::printf("Spider-Man Render priority: tid=%d nice=%d effective=%d error=%d\n",
++                    tid, before, actual, error);
++    }
+diff --git a/tests/test_spider_graphics_copy.cpp b/tests/test_spider_graphics_copy.cpp
+index a9a669d..e6cc1c5 100644
+--- a/tests/test_spider_graphics_copy.cpp
++++ b/tests/test_spider_graphics_copy.cpp
+@@ -45,0 +46,13 @@ int main() {
++    auto yes = [] { return true; };
++    auto no = [] { return false; };
++    auto unexpected = [] { assert(false); return false; };
++    SceneSubmit cold;
++    assert(!cold.StageProducer(unexpected, unexpected));
++    heavy.Split();
++    assert(!heavy.NeedsTimeCheck());
++    assert(!heavy.StageProducer(no, unexpected));
++    assert(!heavy.StageProducer(yes, no));
++    assert(heavy.StageProducer(yes, yes));
++    assert(!heavy.StageProducer(unexpected, unexpected));
++    heavy.SceneReadback();
++    assert(heavy.StageProducer(yes, yes));
