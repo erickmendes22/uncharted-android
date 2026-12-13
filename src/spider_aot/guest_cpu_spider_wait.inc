@@ -293,7 +293,7 @@ void CodeChanged(uint64_t lo, uint64_t hi) {
 
 struct WaitStats {
     uint64_t began = 0, parked_ns = 0;
-    unsigned parks = 0, woken = 0, timeouts = 0;
+    unsigned parks = 0, woken = 0, timeouts = 0, repeated = 0;
 };
 
 struct WaitState {
@@ -450,44 +450,73 @@ void NotePark(WaitState& wait, Role role, uint64_t begin, int error) {
     if (end - stats.began >= 5'000'000'000ull) {
         const auto imports = Current()->host_calls;
         std::printf("Spider-Man %s polling: %u parks, %u notified, %u timed out, "
-                    "%.2f ms parked over %.2f s, %llu native imports\n",
+                    "%.2f ms parked over %.2f s, %llu native imports, %u native rechecks\n",
                     role == Render ? "Render Thread" : "Main Thread",
                     stats.parks, stats.woken, stats.timeouts, stats.parked_ns / 1e6,
                     (end - stats.began) / 1e9,
                     static_cast<unsigned long long>(imports >= wait.imports_at_report
-                                                        ? imports - wait.imports_at_report : 0));
+                                                        ? imports - wait.imports_at_report : 0), stats.repeated);
         stats = {};
     }
 }
 
-void MaybePark(WaitState& wait, Role role) {
+bool MaybePark(WaitState& wait, Role role) {
     if (cpu_samples && !wait.profile_tried) {
         StartCpuSamples(wait, role);
     }
     if (wait.unavailable) {
-        return;
+        return false;
     }
     const auto state = Load<uint32_t>(RenderState);
     const bool still_waiting = role == Render ? state == 1 : state == 2 || state == 3;
     const bool retry = role == Render && wait.retry.Pending() &&
                        wait.retry.Due(state, SpiderCpuWait::MonotonicNs());
+    if (role == Render && short_render_retry) {
+        // The caller validates the return address and R13. The next iteration
+        // can only poll again when the producer state and both queues are idle.
+        const auto idle = [] {
+            return (roles.load(std::memory_order_acquire) & Render) &&
+                   Load<uint32_t>(RenderState) == 1 && !RenderJobsPending();
+        };
+        unsigned attempts = 0;
+        int last_error = 0;
+        const auto sleep = [&] {
+            const auto begin = wait_stats ? SpiderCpuWait::MonotonicNs() : 0;
+            const int error = SpiderCpuWait::Park(StateWord(), 1);
+            last_error = error;
+            if (error == ENOSYS || error == EPERM || error == EINVAL || error == EFAULT) {
+                wait.unavailable = true;
+                return error;
+            }
+            if (wait_stats) {
+                wait.stats.repeated += attempts++ != 0;
+                NotePark(wait, Render, begin, error);
+            }
+            return error;
+        };
+        const unsigned parks = SpiderCpuWait::RenderIdleBurst(idle, [] {
+            asm volatile("yield" ::: "memory");
+        }, sleep, retry);
+        if (parks == 4 && last_error == ETIMEDOUT && idle()) {
+            wait.retry.Completed(ETIMEDOUT, SpiderCpuWait::MonotonicNs());
+        }
+        return !wait.unavailable;
+    }
     if (!still_waiting || (!retry && !wait.backoff.ShouldPark(state)) ||
         (role == Render && RenderJobsPending())) {
-        return;
+        return false;
     }
     const auto begin = wait_stats ? SpiderCpuWait::MonotonicNs() : 0;
     const int error = SpiderCpuWait::Park(StateWord(), state,
                                         role == Render ? SpiderCpuWait::PollNs : 250'000);
     if (error == ENOSYS || error == EPERM || error == EINVAL || error == EFAULT) {
         wait.unavailable = true;
-        return;
+        return false;
     }
     if (wait_stats) {
         NotePark(wait, role, begin, error);
     }
-    if (short_render_retry && role == Render && error == ETIMEDOUT) {
-        wait.retry.Completed(error, SpiderCpuWait::MonotonicNs());
-    }
+    return false;
 }
 
 bool PauseIfKnown(GuestState* s, uint64_t vaddr) {
@@ -499,7 +528,11 @@ bool PauseIfKnown(GuestState* s, uint64_t vaddr) {
     const auto enabled = roles.load(std::memory_order_acquire);
     const uint64_t offset = ret - E.base;
     if (offset == RenderReturn && (enabled & Render) && s->gregs[R13] == E.base + RenderState) {
-        MaybePark(render_wait, Render);
+        if (MaybePark(render_wait, Render)) {
+            s->gregs[RSP] = sp + 8;
+            s->rip = ret;
+            return true;
+        }
     } else if (offset == MainReturn && (enabled & Main) && s->gregs[RBX] == E.base + RenderState) {
         if (Current()->tid == main_tid) {
             MaybePark(main_wait, Main);

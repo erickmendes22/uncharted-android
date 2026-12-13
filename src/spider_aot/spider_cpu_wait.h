@@ -76,6 +76,25 @@ inline int Park(const std::uint32_t* word, std::uint32_t expected, long timeout_
     return error;
 }
 
+// Only for a verified job-poll loop. Recheck both the producer state and
+// work queues on every pass, including after a timeout. A wake, signal or
+// unexpected futex result must return to the original loop immediately.
+template<class Idle, class Relax, class Sleep>
+inline unsigned RenderIdleBurst(Idle idle, Relax relax, Sleep sleep, bool retry) {
+    if (!retry) {
+        for (unsigned i = 0; i < 16; ++i) {
+            if (!idle()) return 0;
+            relax();
+        }
+    }
+    unsigned parks = 0;
+    while (parks < 4 && idle()) {
+        ++parks;
+        if (sleep() != ETIMEDOUT) break;
+    }
+    return parks;
+}
+
 inline void Wake(const std::uint32_t* word) {
     const int old_errno = errno;
     syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, 2, nullptr, nullptr, 0);

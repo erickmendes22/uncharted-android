@@ -151,6 +151,8 @@ private:
     BarrierTracker barrier_tracker;
     const bool use_buffer_read_pages;
     BufferReadPages buffer_read_pages;
+    bool defer_buffer_reads = false;
+    DeferredBufferReads deferred_reads;
     VideoCore::Image::Barriers image_barriers;
     vk::MemoryBarrier2 memory_barrier{};
     // bbport: ranges inserted into barrier_tracker since its last Clear(); re-inserting a

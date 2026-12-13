@@ -105,6 +105,8 @@ Runtime::Runtime(const Instance& instance_, Scheduler& scheduler_)
           const char* value = std::getenv("BB_SPIDERMAN_BUFFER_READ_PAGES");
           return !value || value[0] != '0';
       }()} {
+    const auto* profile = std::getenv("BB_SPIDER_CUMULATIVE");
+    defer_buffer_reads = use_buffer_read_pages && profile && profile[0] == '1' && !profile[1];
     blit_helper = std::make_unique<VideoCore::BlitHelper>(instance, scheduler);
 
     memory_barrier.dstStageMask = vk::PipelineStageFlagBits2::eAllCommands;
@@ -836,8 +838,9 @@ bool Runtime::IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 
     };
     bool has_access = barrier_tracker.FindRange(range, Access::Write);
     if (check_read_access && !has_access) {
-        has_access = (use_buffer_read_pages && buffer_read_pages.Overlaps(range)) ||
-                     barrier_tracker.FindRange(range, Access::Read);
+        if (use_buffer_read_pages && buffer_read_pages.Overlaps(range)) return true;
+        if (defer_buffer_reads) deferred_reads.Materialize(barrier_tracker);
+        has_access = barrier_tracker.FindRange(range, Access::Read);
     }
     return has_access;
 }
@@ -886,7 +889,12 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
             memo.access == u32(access)) {
             return;
         }
-        barrier_tracker.InsertRange(range, access);
+        if (access != Access::Read || !defer_buffer_reads || !deferred_reads.Append(range)) {
+            if (access == Access::Read && defer_buffer_reads) {
+                deferred_reads.Materialize(barrier_tracker);
+            }
+            barrier_tracker.InsertRange(range, access);
+        }
         memo = {range.resource, range.range_start, range.range_end, access_epoch, u32(access)};
     };
     if (src_access & WRITE_MASK) {
@@ -938,6 +946,7 @@ void Runtime::FlushBarriers() {
     barrier_tracker.Clear();
     if (use_buffer_read_pages) {
         buffer_read_pages.Clear();
+        deferred_reads.Clear();
     }
     ++access_epoch;
 }

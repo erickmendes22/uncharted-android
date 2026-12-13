@@ -128,4 +128,36 @@ private:
     u32 epoch = 1;
 };
 
+// Read ranges that do not fit the page table are only queried by writes.
+// Keep a bounded exact list until that first query. A barrier that arrives
+// first retires the entire list without building a tree. On overflow or a
+// query, revert to the original tracker until the next barrier.
+class DeferredBufferReads {
+public:
+    bool Append(const AddressRange& range) noexcept {
+        if (materialized || count == ranges.size()) return false;
+        ranges[count++] = range;
+        return true;
+    }
+
+    void Materialize(BarrierTracker& tracker) {
+        if (count == 0) return;
+        for (unsigned i = 0; i < count; ++i) {
+            tracker.InsertRange(ranges[i], Access::Read);
+        }
+        count = 0;
+        materialized = true;
+    }
+
+    void Clear() noexcept {
+        count = 0;
+        materialized = false;
+    }
+
+private:
+    std::array<AddressRange, 256> ranges{};
+    unsigned count = 0;
+    bool materialized = false;
+};
+
 } // namespace Vulkan
