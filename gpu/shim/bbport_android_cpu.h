@@ -64,10 +64,10 @@ struct ThreadCost {
 };
 
 // Fixed Spider-Man AOT layout. Rank the two equal prime cores only once.
-// Keep both outside the main and command masks, without widening any cpuset.
+// Only Render and DrawRec are pinned. Other threads retain their OS masks.
 struct FixedLayout {
     std::array<cpu_set_t, RenderRoleCount> masks{};
-    int render = -1, draw = -1, command = -1;
+    int render = -1, draw = -1;
 };
 
 inline FixedLayout FixedRenderLayout(std::span<Core> cores,
@@ -81,30 +81,9 @@ inline FixedLayout FixedRenderLayout(std::span<Core> cores,
     result.draw = int(b);
     CPU_SET(a, &result.masks[GuestRender]);
     CPU_SET(b, &result.masks[Recorder]);
-    for (auto role : {Main, Command}) {
-        result.masks[role] = allowed[role];
-        CPU_CLR(a, &result.masks[role]);
-        CPU_CLR(b, &result.masks[role]);
-        if (!CPU_COUNT(&result.masks[role])) return {};
-    }
-    if (a == 6 && b == 7 && CPU_ISSET(4, &result.masks[Command])) {
-        result.command = 4;
-        CPU_ZERO(&result.masks[Command]);
-        CPU_SET(4, &result.masks[Command]);
-        if (CPU_COUNT(&result.masks[Main]) > 1) CPU_CLR(4, &result.masks[Main]);
-    }
+    result.masks[Command] = allowed[Command];
+    result.masks[Main] = allowed[Main];
     return result;
-}
-
-// Only narrow the worker's current cpuset. A child may have inherited
-// a restricted mask or the app may be running in a background cpuset.
-inline cpu_set_t WorkerLayout(cpu_set_t allowed, int render, int draw) {
-    if (render < 0 || draw < 0 || render >= CPU_SETSIZE || draw >= CPU_SETSIZE ||
-        render == draw) return allowed;
-    auto other = allowed;
-    CPU_CLR(render, &other);
-    CPU_CLR(draw, &other);
-    return CPU_COUNT(&other) >= 2 ? other : allowed;
 }
 
 struct RenderLoad {

@@ -207,30 +207,23 @@ int main(){
         cores[i]={i,i<6?800u:1024u,0};
         for(auto& mask:allowed) CPU_SET(i,&mask);
     }
-    for(unsigned bits=0;bits<256;++bits){
-        cpu_set_t original{};
-        for(unsigned i=0;i<8;++i) if(bits&(1u<<i)) CPU_SET(i,&original);
-        const auto placed=WorkerLayout(original,6,7);
-        const unsigned expected=__builtin_popcount(bits&63)>=2 ? (bits&63) : bits;
-        for(unsigned i=0;i<8;++i)
-            assert(bool(CPU_ISSET(i,&placed))==bool(expected&(1u<<i)));
+    for(unsigned bits=1;bits<=255;++bits){
+        CPU_ZERO(&allowed[Command]);
+        CPU_ZERO(&allowed[Main]);
+        for(unsigned i=0;i<8;++i) if(bits&(1u<<i)){
+            CPU_SET(i,&allowed[Command]);
+            CPU_SET(7-i,&allowed[Main]);
+        }
+        auto p=FixedRenderLayout(cores,allowed);
+        assert(p.render==6 && p.draw==7);
+        assert(CPU_ISSET(6,&p.masks[GuestRender]) && CPU_ISSET(7,&p.masks[Recorder]));
+        for(auto r:{GuestRender,Recorder}) assert(CPU_COUNT(&p.masks[r])==1);
+        for(auto r:{Main,Command}) assert(CPU_EQUAL(&allowed[r],&p.masks[r]));
     }
-    std::puts("Worker cpusets: 256 restrictions PASS");
-    auto p=FixedRenderLayout(cores,allowed);
-    assert(p.render==6 && p.draw==7 && p.command==4);
-    for(auto role:{GuestRender,Recorder,Command}) assert(CPU_COUNT(&p.masks[role])==1);
-    for(unsigned i=0;i<8;++i){
-        unsigned count=0;
-        for(const auto& m:p.masks) count+=CPU_ISSET(i,&m)?1:0;
-        assert(count==1);
-    }
-    CPU_CLR(4,&allowed[Command]);
-    auto q=FixedRenderLayout(cores,allowed);
-    assert(q.command==-1 && !CPU_ISSET(4,&q.masks[Command]));
     CPU_CLR(6,&allowed[GuestRender]);
     assert(FixedRenderLayout(cores,allowed).render==-1);
     assert(FixedRenderLayout(std::span(cores).first(2),allowed).render==-1);
-    std::puts("Fixed Render 6, DrawRec 7, command 4, no overlap: PASS");
+    std::puts("Fixed Render 6, DrawRec 7, 255 original command and main masks retained: PASS");
  }
  TestRecorderLimits();
  TestRenderCpuPlacement();
