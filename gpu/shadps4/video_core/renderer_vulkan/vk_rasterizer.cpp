@@ -335,7 +335,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
 
     GpuProfiler::Init(instance, scheduler);
     if (BbSettings::Get().elden_ring)
-        std::printf("ER87 shadow test=%u atlas=D16/4096x4096\n", ShadowProbe::Mode());
+        std::printf("ER88 shadow test=%u atlas=D16/4096x4096\n", ShadowProbe::Mode());
     const char* trail = std::getenv("BB_ELDEN_GPU_TRAIL");
     if (BbSettings::Get().elden_ring && !std::getenv("BB_GPU_CHECKPOINTS") &&
         (trail && (*trail == '1' || *trail == '2'))) {

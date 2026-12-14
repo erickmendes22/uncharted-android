@@ -42,6 +42,8 @@ constexpr Action Select(unsigned mode, Draw d) {
     case 11: if (Pair11(d)) return Action::Omit; break;
     case 12: if (Pair12(d)) return Action::Omit; break;
     case 13: if (Pair11(d) || Pair12(d)) return Action::Omit; break;
+    case 14: if (Pair11(d)) return Action::Discard; break;
+    case 15: if (Pair11(d)) return Action::ReadOnly; break;
     case 7: if (d.vs == 0x004e11d3 && d.ps == 0xb927fe9c) return Action::Omit; break;
     case 8: if (d.ps == 0x4e76b84d) return Action::Omit; break;
     }
@@ -50,7 +52,7 @@ constexpr Action Select(unsigned mode, Draw d) {
 inline unsigned Mode() {
     static const unsigned mode = [] {
         const auto* s = std::getenv("BB_ELDEN_SHADOW_TEST");
-        if (s && s[0] == '1' && s[1] >= '0' && s[1] <= '3' && !s[2])
+        if (s && s[0] == '1' && s[1] >= '0' && s[1] <= '5' && !s[2])
             return 10u + unsigned(s[1]-'0');
         return s && s[0] >= '0' && s[0] <= '9' && !s[1] ? unsigned(s[0]-'0') : 0u;
     }();
@@ -80,6 +82,11 @@ struct Counts {
     Wide other{}, overflow{};
     // Independent of the bounded list of distinct pairs in busy windows.
     Wide pair11{}, pair12{}, kept11{}, kept12{};
+    Wide elements11{}, indirect11{}, raster11{}, depth11{};
+    bool Transition() const {
+        return setup == 2 && mesh >= 337 && mesh <= 339 && !indirect &&
+               pair11 >= 27 && pair11 <= 29 && pair12 == 36;
+    }
     void GroupPS(Draw d, bool keep) {
         ++other;
         if (Pair11(d)) { ++pair11; kept11 += keep; }
@@ -107,23 +114,32 @@ struct Counts {
         family_a += !d.ps && d.vs == 0x05e95f5f;
         family_b += d.vs == 0x004e11d3 && d.ps == 0xb927fe9c;
         family_c += d.ps == 0x4e76b84d;
+        if (Pair11(d)) {
+            if (d.indirect) ++indirect11;
+            else elements11 += Wide(d.count) * d.instances;
+            const bool raster = !killed && action != Action::Omit && action != Action::Discard;
+            raster11 += raster;
+            depth11 += raster && writes && action != Action::ReadOnly;
+        }
         last = d;
         if (action != Action::Omit) last_kept = d;
         if (OtherPS(d)) GroupPS(d, action != Action::Omit);
     }
     void Print(const char* kind) const {
-        std::printf("ER87 shadow %s mode=%u tick=%llu setup=%llu mesh=%llu indirect=%llu no_ps=%llu "
+        std::printf("ER88 shadow %s mode=%u tick=%llu setup=%llu mesh=%llu indirect=%llu no_ps=%llu "
                     "omit=%llu discard=%llu write_off=%llu already_off=%llu "
                     "vs05e95f5f=%llu pair004e11d3=%llu ps4e76b84d=%llu seen=%08x/%08x "
                     "kept=%llu last_kept=%08x/%08x other_ps=%llu overflow=%llu "
-                    "pair11=%llu kept11=%llu pair12=%llu kept12=%llu\n",
+                    "pair11=%llu kept11=%llu pair12=%llu kept12=%llu "
+                    "elements11=%llu indirect11=%llu raster_enabled11=%llu depth_write_enabled11=%llu\n",
                     kind,Mode(),tick,setup,mesh,indirect,no_ps,omitted,discard,readonly,already_off,
                     family_a,family_b,family_c,last.vs,last.ps,mesh-omitted,
-                    last_kept.vs,last_kept.ps,other,overflow,pair11,kept11,pair12,kept12);
+                    last_kept.vs,last_kept.ps,other,overflow,pair11,kept11,pair12,kept12,
+                    elements11,indirect11,raster11,depth11);
         if (!used) return;
         char line[1536]{};
         int pos = std::snprintf(line, sizeof(line),
-            "ER87 other_ps %s tick=%llu vs/ps:total/kept/indexed/indirect/direct_elements",kind,tick);
+            "ER88 other_ps %s tick=%llu vs/ps:total/kept/indexed/indirect/direct_elements",kind,tick);
         for (unsigned i=0; i<used && pos>=0 && unsigned(pos)<sizeof(line); ++i) {
             const auto& g = groups[i];
             pos += std::snprintf(line+pos,sizeof(line)-pos," %08x/%08x:%llu/%llu/%llu/%llu/%llu",
@@ -133,8 +149,8 @@ struct Counts {
     }
 };
 inline std::mutex gate;
-inline Counts window, matched;
-inline Wide matches{};
+inline Counts window, matched, transition;
+inline Wide matches{}, transitions{};
 inline std::array<Counts,8> recent;
 inline unsigned cursor{};
 inline Action Record(Wide tick, Draw d, bool writes, bool killed) {
@@ -143,6 +159,10 @@ inline Action Record(Wide tick, Draw d, bool writes, bool killed) {
     if (!cursor || recent[(cursor-1)%recent.size()].tick != tick) {
         if (cursor) {
             const auto& prev = recent[(cursor-1)%recent.size()];
+            if (prev.Transition()) {
+                ++transitions;
+                transition = prev;
+            }
             if (prev.setup == 2 && prev.mesh == 72 && prev.family_a == 62 &&
                 prev.other == 10 && !prev.indirect) {
                 ++matches;
@@ -159,10 +179,13 @@ inline Action Record(Wide tick, Draw d, bool writes, bool killed) {
     return action;
 }
 inline void Periodic() {
-    Counts sample, control;
-    Wide hits;
+    Counts sample, control, heavy;
+    Wide hits, heavy_hits;
     {
         std::lock_guard lock{gate};
+        heavy_hits = transitions;
+        if (heavy_hits) heavy = transition;
+        transitions = 0;
         hits = matches;
         if (hits) control = matched;
         matches = 0;
@@ -170,13 +193,18 @@ inline void Periodic() {
         window = {};
     }
     if (hits) {
-        std::printf("ER87 shadow matched_ticks=%llu last_tick=%llu\n",hits,control.tick);
+        std::printf("ER88 shadow matched_ticks=%llu last_tick=%llu\n",hits,control.tick);
         control.Print("matched");
+    }
+    if (heavy_hits) {
+        std::printf("ER88 shadow transition_ticks=%llu last_tick=%llu\n",heavy_hits,heavy.tick);
+        heavy.Print("transition");
     }
     if (sample.tick) sample.Print("window");
 }
 inline void LossReport() {
     std::lock_guard lock{gate};
+    if (transitions) transition.Print("transition");
     if (matches) matched.Print("matched");
     for (unsigned i=0; i<cursor && i<recent.size(); ++i)
         recent[(cursor-1-i)%recent.size()].Print("recorded");

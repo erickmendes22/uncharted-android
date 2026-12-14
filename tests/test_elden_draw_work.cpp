@@ -53,19 +53,35 @@ static void CheckShadowProbe() {
         assert(sample.kept11==(mode==12) && sample.kept12==(mode==11));
         assert(sample.omitted-groups.omitted==(mode==13?2u:1u));
     }
+    static_assert(Select(14,x)==Action::Discard && Select(15,x)==Action::ReadOnly);
+    for (unsigned mode : {14u,15u}) {
+        Counts t{};
+        for (auto d : {y,a,b,c,other,Draw{x.vs,y.ps,3,1,true,false}})
+            assert(Select(mode,d)==Action::Normal);
+        for (int i=0;i<341;++i) {
+            Draw d = i<2 ? setup : i<31 ? x : i<67 ? y : a;
+            t.Add(d,Select(mode,d),true,false);
+        }
+        assert(t.Transition() && !t.omitted && t.kept11==29 && t.kept12==36);
+        assert(t.elements11==348 && !t.indirect11 && !t.depth11);
+        assert(t.raster11==(mode==14?0u:29u));
+        assert(t.discard+t.readonly==29);
+        t.Add(a,Action::Normal,true,false);
+        assert(!t.Transition());
+    }
     struct Cmd {
         bool& discard;
         bool& write;
         void setDepthWriteEnable(bool on) { write=on; }
         void setRasterizerDiscardEnable(bool on) { discard=on; }
     };
-    for (unsigned mode=0;mode<=13;++mode) {
+    for (unsigned mode=0;mode<=15;++mode) {
         assert(Select(mode,setup)==Action::Normal);
         for (unsigned n : {2u, 128u, 384u, 768u}) {
             Counts stats{};
             unsigned emitted=0;
             for (unsigned j=0;j<n;++j) {
-                const Draw d=j<2?setup:(j%3==0?a:j%3==1?b:c);
+                const Draw d=j<2?setup:(j%4==0?a:j%4==1?b:j%4==2?x:c);
                 const Action action=Select(mode,d);
                 bool kill=j%11==0,write=j%5!=0;
                 const bool orig_kill=kill,orig_write=write;
