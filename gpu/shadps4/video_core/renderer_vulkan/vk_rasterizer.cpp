@@ -1703,7 +1703,7 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
                     static_cast<const GraphicsPipeline*>(packet.pipeline)->IsEldenGbuffer(),
                     self.attachment_feedback_loop))) return;
             if (regular) self.elden_next_probe = self.elden_geometry + (old_window ? 128 : 64);
-            if (advance) self.elden_closed_probe = self.elden_geometry + 64;
+            if (advance) self.elden_closed_probe = self.elden_geometry < 192 ? 192 : self.elden_geometry + 64;
             // One outstanding submission can still keep the device busy.
             // A second submission here also forces any pending host copies.
             static const bool legacy = [] {
@@ -1718,10 +1718,12 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
             const bool drain = self.draw_pipe->ProducerDraining();
             // One split at most, only after a complete stored draw on an empty queue.
             if (open && pending != 0) return;
-            if (!(paced && !legacy && !old_window
+            const bool early = advance && EldenShadow::EarlyFeed(self.elden_geometry, pending, open, drain);
+            if (!early && !(paced && !legacy && !old_window
                     ? (self.elden_advance && !open ? EldenDraw::FeedClosed(self.elden_geometry, pending, drain)
                                : EldenPerf::FeedGeometry(self.elden_geometry, pending))
                     : EldenPerf::FeedEmptyQueue(pending, legacy))) return;
+            if (early) ++self.elden_early_feeds;
             self.elden_submitted = true;
             self.elden_first_feed = self.elden_geometry;
             if (BbStats::Enabled()) {
@@ -1779,6 +1781,8 @@ void Rasterizer::PrintPipeStats() {
                 100.0 * (draw_pipe->drain_cycles - last_drain_cycles) / cycles,
                 100.0 * (busy - last_busy) / cycles);
     if (BbSettings::Get().elden_ring) {
+        std::printf("Elden mode 5 before packet: %u omitted over %.2f s, %u early feeds\n",
+                    elden_early_omits.exchange(0), seconds, elden_early_feeds.exchange(0));
         const auto feeds = feed_total.exchange(0);
         const auto draws = feed_draws.exchange(0);
         std::printf("Elden geometry over %.1f s: %u submissions, %u draining, %u open, %.1f draws at feed\n",
@@ -1896,6 +1900,46 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
         return;
     }
     if (pipelined && FilterDrawPasses()) {
+        // Stage A has the final pipeline and the guest attachment registers.
+        // Avoid building a packet, copying streams or binding resources for a
+        // mesh that mode 5 would suppress. Leave dirty registers for the next
+        // packet. ConsumeCurrentDraw still runs, including on early return.
+        if (BbSettings::Get().elden_ring && is_indexed &&
+            !pipeline->GetGraphicsKey().num_color_attachments &&
+            !pipeline->GetGraphicsKey().mrt_mask && !pipeline->GetGraphicsKey().motion_vectors) {
+            const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+            const auto& regs = Regs();
+            const auto& db = regs.depth_buffer;
+            const auto& dr = regs.depth_render_control;
+            const auto& ro = regs.depth_render_override;
+            const EldenShadow::EarlyDraw guard{
+                is_indexed, !pipeline->GetGraphicsKey().num_color_attachments,
+                bool(regs.depth_control.depth_enable && db.DepthValid()),
+                pipeline->GetGraphicsKey().depth_samples == 1,
+                bool(regs.depth_control.stencil_enable || db.StencilValid()),
+                bool(dr.depth_clear_enable || dr.stencil_clear_enable || dr.depth_copy ||
+                     dr.stencil_copy || dr.resummarize_enable || dr.decompress_enable ||
+                     dr.copy_centroid || dr.copy_sample || ro.force_z_dirty ||
+                     ro.force_stencil_dirty || regs.depth_view.slice_start != regs.depth_view.slice_max),
+                bool(g_gpu_checkpoints || FrameCapture::Active() || EmulatorSettings.IsPatchShaders())};
+            if (ps && guard.Allowed() && !upscaler->Enabled() && !scene_targets->Reduced()) {
+                // Same extent and format rules as ImageInfo(DepthBuffer).
+                const auto hint = DbExtent();
+                const auto w = hint.Valid() ? hint.width : db.Pitch();
+                const auto h = hint.Valid() ? hint.height : db.Height();
+                if (w == 4096 && h == 4096 &&
+                    EldenShadow::Select(LiverpoolToVK::DepthFormat(db.z_info.format,
+                        db.stencil_info.format) == vk::Format::eD16Unorm, w, h,
+                        u32(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash),
+                        u32(ps->pgm_hash), true, false, regs.num_indices,
+                        regs.num_instances.NumInstances()) == EldenShadow::Action::Omit) {
+                    static const int reported = std::puts("Elden shadow active mode=5 action=omit before packet");
+                    (void)reported;
+                    ++elden_early_omits;
+                    return;
+                }
+            }
+        }
         PostDraw(pipeline, used_prepared, is_indexed, index_offset);
         return;
     }
@@ -2325,13 +2369,12 @@ EldenShadow::Action Rasterizer::ShadowAction(const GraphicsPipeline* pipeline, c
         !state.depth_stencil_attachment.has_depth) return EldenShadow::Action::Normal;
     const auto& info = texture_cache.GetImage(db_desc.first).info;
     const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-    const auto action = EldenShadow::Select(EldenShadow::Mode(),
+    const auto action = EldenShadow::Select(
         info.pixel_format == vk::Format::eD16Unorm, info.size.width, info.size.height,
         u32(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash), ps ? u32(ps->pgm_hash) : 0u,
         indexed, indirect, count, instances);
     if (action != EldenShadow::Action::Normal) {
-        static const int reported = std::printf("Elden shadow active mode=%u action=%s\n",
-            EldenShadow::Mode(), action == EldenShadow::Action::Omit ? "omit" : "discard");
+        static const int reported = std::puts("Elden shadow active mode=5 action=omit");
         (void)reported;
     }
     return action;
@@ -2967,7 +3010,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const bool no_fragments = no_fragments_ps && draw_ps && u32(draw_ps->pgm_hash) == no_fragments_ps;
     const bool no_draw = no_draw_ps && draw_ps && u32(draw_ps->pgm_hash) == no_draw_ps;
     const auto shadow = ShadowAction(pipeline, state, is_indexed, false, num_indices, num_instances);
-    const bool discard = scheduler.GetDynamicState().rasterizer_discard_enable;
     const u32 masked_views = no_fragments ?
         static_cast<u32>(scheduler.GetDynamicState().viewports.size()) : 0u;
     const vk::Pipeline handle = pipeline->Handle();
@@ -2985,13 +3027,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         if (no_draw) {
             return;
         }
-        EldenShadow::Execute(cmdbuf, shadow, discard, [&] {
-            if (is_indexed) {
-                cmdbuf.drawIndexed(num_indices, num_instances, 0, s32(first_vertex), first_instance);
-            } else {
-                cmdbuf.draw(num_indices, num_instances, first_vertex, first_instance);
-            }
-        });
+        if (shadow == EldenShadow::Action::Omit) return;
+        if (is_indexed) {
+            cmdbuf.drawIndexed(num_indices, num_instances, 0, s32(first_vertex), first_instance);
+        } else {
+            cmdbuf.draw(num_indices, num_instances, first_vertex, first_instance);
+        }
     });
     if (!no_draw && shadow != EldenShadow::Action::Omit) PublishDrawReads();
     else draw_reads.clear();
@@ -3165,7 +3206,6 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
                                     atlas && Trail::collecting_inputs ? &Trail::inputs : nullptr);
     }
     const auto shadow = ShadowAction(pipeline, state, is_indexed, true, 0, 0);
-    const bool discard = scheduler.GetDynamicState().rasterizer_discard_enable;
     const vk::Pipeline handle = pipeline->Handle();
     const bool bind_graphics = ShouldBindEldenGraphics(handle);
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
@@ -3175,20 +3215,19 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         if (bind_graphics) {
             BindEldenGraphicsProfiled(cmdbuf, handle);
         }
-        EldenShadow::Execute(cmdbuf, shadow, discard, [&] {
-            if (is_indexed) {
-                if (counts) {
-                    cmdbuf.drawIndexedIndirectCount(args, args_offset, counts, counts_offset, max_count,
-                                                    stride);
-                } else {
-                    cmdbuf.drawIndexedIndirect(args, args_offset, max_count, stride);
-                }
-            } else if (counts) {
-                cmdbuf.drawIndirectCount(args, args_offset, counts, counts_offset, max_count, stride);
+        if (shadow == EldenShadow::Action::Omit) return;
+        if (is_indexed) {
+            if (counts) {
+                cmdbuf.drawIndexedIndirectCount(args, args_offset, counts, counts_offset, max_count,
+                                                stride);
             } else {
-                cmdbuf.drawIndirect(args, args_offset, max_count, stride);
+                cmdbuf.drawIndexedIndirect(args, args_offset, max_count, stride);
             }
-        });
+        } else if (counts) {
+            cmdbuf.drawIndirectCount(args, args_offset, counts, counts_offset, max_count, stride);
+        } else {
+            cmdbuf.drawIndirect(args, args_offset, max_count, stride);
+        }
     });
     if (shadow != EldenShadow::Action::Omit) PublishDrawReads();
     else draw_reads.clear();
@@ -3623,7 +3662,7 @@ void Rasterizer::OnSubmit() {
     }();
     elden_advance = advance && !old_window;
     elden_next_probe = old_window ? 384 : 288;
-    elden_closed_probe = 192;
+    elden_closed_probe = 96;
     elden_submitted = false;
     elden_refed = false;
     elden_first_feed = 0;

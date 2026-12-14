@@ -84,10 +84,6 @@ public class Launcher extends Activity {
     private static final String[][] SPIDER_MAN = {{"spiderman", "eboot.bin", "spiderman", null}};
     private static final String SPIDER_MAN_PATCHES = "spider-man-patches.json";
     private boolean spiderManApp() { return "com.daedalus.spiderman".equals(getPackageName()); }
-    private int eldenShadowMode() {
-        int mode = prefs.getInt("elden_shadow_mode", 5);
-        return mode == 4 || mode == 14 ? mode : 5;
-    }
     private boolean eldenRingApp() { return "com.daedalus.eldenring".equals(getPackageName()); }
     private boolean standaloneApp() { return spiderManApp() || eldenRingApp(); }
 
@@ -501,22 +497,11 @@ public class Launcher extends Activity {
             options.addView(choices);
             LinearLayout optional = card(patches, "Optional patches");
             check(optional, "60 FPS", "elden_patch_60fps", true);
-            check(optional, "VRS 2×2 (Vulkan)", "elden_vrs", false);
+            check(optional, "VRS 2×2 (Vulkan)", "elden_vrs", true);
             check(optional, "VRS 2×2 on cutout materials (coarser edges)", "elden_vrs_cutout", false);
             check(optional, "Experimental: reuse graphics pipeline binds", "elden_graphics_bind_ab", true);
             check(optional, "Experimental: skip read-only depth draws", "elden_depth_test_draw_ab", false);
-            LinearLayout effects = card(patches, "Effects and shadows");
-            String[] shadowModes = {"4", "5", "14"};
-            Button shadowMode = button(effects, "Shadow mode · " +
-                    eldenShadowMode(), null);
-            shadowMode.setOnClickListener(v -> new ExpeditionDialog(this)
-                    .setTitle(AppLanguage.text("Shadow mode"))
-                    .setSingleChoiceItems(shadowModes, eldenShadowMode()==4 ? 0 : eldenShadowMode()==14 ? 2 : 1,
-                            (dialog,which) -> {
-                                prefs.edit().putInt("elden_shadow_mode",Integer.parseInt(shadowModes[which])).apply();
-                                shadowMode.setText(AppLanguage.text("Shadow mode · "+shadowModes[which]));
-                                dialog.dismiss();
-                            }).setNegativeButton("Cancel",null).show());
+            LinearLayout effects = card(patches, "Effects");
             for (PatchRecipe.EldenEffect effect : PatchRecipe.EldenEffect.values()) {
                 check(effects, effect.label, effect.preference, false);
             }
@@ -1514,8 +1499,7 @@ public class Launcher extends Activity {
         if (spiderMan60Hz && spiderman) e.append("BB_SPIDERMAN_FRAME_PACING=1\n");
         if (elden) {
             boolean cutoutVrs = prefs.getBoolean("elden_vrs_cutout", false);
-            e.append("BB_ELDEN_SHADOW_MODE=").append(eldenShadowMode()).append('\n');
-            e.append("BB_ELDEN_VRS=").append(cutoutVrs || prefs.getBoolean("elden_vrs", false) ? 1 : 0).append('\n');
+            e.append("BB_ELDEN_VRS=").append(cutoutVrs || prefs.getBoolean("elden_vrs", true) ? 1 : 0).append('\n');
             e.append("BB_ELDEN_VRS_CUTOUT=").append(cutoutVrs ? 1 : 0).append('\n');
             e.append("BB_ELDEN_GRAPHICS_BIND_AB=").append(prefs.getBoolean("elden_graphics_bind_ab", true) ? 1 : 0).append('\n');
             e.append("BB_ELDEN_DEPTH_TEST_DRAW_AB=").append(prefs.getBoolean("elden_depth_test_draw_ab", false) ? 1 : 0).append('\n');

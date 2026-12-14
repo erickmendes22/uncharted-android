@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include <array>
-#include <cstdlib>
-#include <string_view>
 #include <cstddef>
 
 namespace Vulkan::EldenShadow {
@@ -14,35 +12,29 @@ inline void MaskViewports(Command cmd, unsigned count) {
     cmd.setScissorWithCount(count, empty.data());
 }
 
-enum class Action { Normal, Omit, Discard };
-constexpr unsigned ParseMode(std::string_view value) {
-    return value == "4" ? 4u : value == "14" ? 14u : 5u;
-}
-inline unsigned Mode() {
-    static const unsigned mode = [] {
-        const char* value = std::getenv("BB_ELDEN_SHADOW_MODE");
-        return ParseMode(value ? value : "");
-    }();
-    return mode;
-}
-constexpr Action Select(unsigned mode, bool d16, unsigned width, unsigned height,
+enum class Action { Normal, Omit };
+constexpr unsigned Mode() { return 5; }
+constexpr Action Select(bool d16, unsigned width, unsigned height,
                         unsigned vs, unsigned ps, bool indexed, bool indirect,
                         unsigned count, unsigned instances) {
-    if (!d16 || width != 4096 || height != 4096) return Action::Normal;
-    if (mode == 14)
-        return vs == 0x6698e929 && ps == 0xb28edf25 ? Action::Discard : Action::Normal;
+    if (!d16 || width != 4096 || height != 4096 || !ps) return Action::Normal;
     if (!indexed && !indirect && count == 3 && instances == 1 &&
         vs == 0xdc8cd6bd && ps == 0x9b4c8ae2) return Action::Normal;
-    // Both modes preserve atlas setup and split the remaining draws by fragment stage.
-    if ((mode == 4 && !ps) || (mode == 5 && ps)) return Action::Omit;
-    return Action::Normal;
+    return Action::Omit;
 }
-template<class Cmd, class Emit>
-inline void Execute(Cmd cmd, Action action, bool discard, Emit emit) {
-    if (action == Action::Omit) return;
-    const bool toggle = action == Action::Discard && !discard;
-    if (toggle) cmd.setRasterizerDiscardEnable(true);
-    emit();
-    if (toggle) cmd.setRasterizerDiscardEnable(false);
+
+// Direct indexed meshes only. Preserve register-driven clears and copies,
+// non-indexed atlas setup, debug captures and ambiguous attachment state.
+struct EarlyDraw {
+    bool indexed, depth_only, valid_depth, single_sample, stencil, special, debug;
+    constexpr bool Allowed() const {
+        return indexed && depth_only && valid_depth && single_sample &&
+               !stencil && !special && !debug;
+    }
+};
+
+// One earlier probe at a naturally closed scope, only when no work is pending.
+constexpr bool EarlyFeed(unsigned draws, unsigned long long pending, bool open, bool draining) {
+    return draws >= 96 && draws < 192 && !pending && !open && !draining;
 }
 } // namespace Vulkan::EldenShadow
