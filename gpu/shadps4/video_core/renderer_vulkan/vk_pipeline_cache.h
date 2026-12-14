@@ -209,6 +209,7 @@ private:
     struct EldenModuleSource {
         std::vector<u32> words;
         bool lane_independent{};
+        bool pixel_rate_safe{};
     };
     std::unordered_map<vk::ShaderModule, EldenModuleSource> elden_module_sources;
     Shader::Pools pools;

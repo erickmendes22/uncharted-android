@@ -545,10 +545,7 @@ GraphicsPipeline::GraphicsPipeline(
             !sdata.multisampling.alphaToCoverageEnable && !color_blending.logicOpEnable) {
             const auto& words = elden_modules[u32(Shader::SwStage::Fragment)].words;
             if (!instance.IsEldenVrsEnabled() && Shader::EldenCutoutVrsShader(fragment->pgm_hash)) {
-                // Check the emitted module on both cache hits and fresh compiles.
-                const auto proof = Shader::EldenDiagnostics::InspectFragment(words);
-                if (proof.valid && !proof.sample_rate && !proof.sample_builtins &&
-                    !proof.sample_decorations) {
+                if (elden_modules[u32(Shader::SwStage::Fragment)].pixel_rate_safe) {
                     centered_multisampling.sampleShadingEnable = false;
                     pipeline_info.pMultisampleState = &centered_multisampling;
                     auto candidate = device.createGraphicsPipelineUnique(pipeline_cache, pipeline_info);

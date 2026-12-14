@@ -91,6 +91,7 @@ public:
     struct EldenModule {
         std::span<const u32> words;
         bool lane_independent{};
+        bool pixel_rate_safe{};
     };
     using EldenModules = std::array<EldenModule, MaxShaderStages>;
 

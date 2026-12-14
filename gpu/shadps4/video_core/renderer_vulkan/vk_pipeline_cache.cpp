@@ -1225,9 +1225,14 @@ void PipelineCache::RememberEldenModule(vk::ShaderModule module, std::span<const
     }
     auto& source = entry->second;
     source.lane_independent = Shader::EldenGraphics::MayDropWave64(words, 0);
+    // Both preloading and fresh compilation pass the actual module here.
+    // Keep its proof even when Turnip can release the undecorated binary.
+    const auto proof = stage == Shader::HwStage::Fragment
+        ? Shader::EldenDiagnostics::InspectFragment(words)
+        : Shader::EldenDiagnostics::FragmentModule{};
+    source.pixel_rate_safe = proof.PixelRateSafe();
     if (instance.GetDriverID() == vk::DriverId::eQualcommProprietary ||
-        (stage == Shader::HwStage::Fragment && source.lane_independent &&
-         Shader::EldenDiagnostics::InspectFragment(words).sample_decorations > 0)) {
+        (source.lane_independent && proof.sample_decorations > 0)) {
         source.words.assign(words.begin(), words.end());
     }
 }
@@ -1238,7 +1243,8 @@ GraphicsPipeline::EldenModules PipelineCache::SelectedEldenModules() const {
         for (size_t i = 0; i < modules.size(); ++i) {
             const auto source = elden_module_sources.find(sel.modules[i]);
             if (source != elden_module_sources.end()) {
-                modules[i] = {source->second.words, source->second.lane_independent};
+                const auto& cached = source->second;
+                modules[i] = {cached.words, cached.lane_independent, cached.pixel_rate_safe};
             }
         }
     }

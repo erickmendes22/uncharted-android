@@ -169,7 +169,8 @@ inline std::atomic<std::uint64_t> find_image_region_samples{0}, find_image_regio
     find_image_region_overlaps{0}, find_image_region_exact{0}, find_image_region_aliased_exact{0};
 inline std::atomic<std::uint64_t> desc_decode_hits{0}, desc_decode_misses{0},
     fault_windows_combined{0}, t_fault_drain{0}, t_fault_buffer{0}, t_fault_texture{0},
-    fault_samples_dropped{0}, scene_stream_budget_denied{0}, scene_stream_budget_bytes{0};
+    fault_samples_dropped{0}, geometry_spill_count{0}, geometry_spill_bytes{0},
+    scene_stream_budget_denied{0}, scene_stream_budget_bytes{0};
 inline std::atomic<std::uint64_t> desc_decode_extended_hits{0}, desc_decode_extended_misses{0};
 inline std::atomic<std::uint64_t> descriptor_deferred_calls{0}, descriptor_deferred_writes{0},
     descriptor_deferred_bytes{0}, descriptor_deferred_payloads{0}, descriptor_direct_calls{0},

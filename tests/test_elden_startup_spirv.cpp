@@ -18,6 +18,29 @@ static Words Module(std::uint32_t sampled = 2, std::uint32_t format = 1) {
         (1u << 16) | 0};
 }
 int main() {
+    using Shader::EldenDiagnostics::InspectFragment;
+    // An undecorated module with two demotes was previously re-inspected
+    // after releasing its binary. The proof must survive without those words.
+    const Words centered{0x07230203,0x10600,0,10,0,(5u<<16)|15,4,1,0x6e69616d,0,
+                         (1u<<16)|5380,(1u<<16)|5380};
+    for (unsigned size : {4093u, 4652u}) {
+        auto binary = centered;
+        binary.resize(size, 1u << 16);
+        auto info = InspectFragment(binary);
+        assert(info.demotes == 2 && info.PixelRateSafe());
+        if (!info.sample_decorations) binary.clear();
+        assert(!InspectFragment(binary).PixelRateSafe());
+        assert(info.PixelRateSafe());
+    }
+    for (const auto& extra : {Words{0}, Words{2u<<16|17,35}, Words{3u<<16|71,1,17},
+             Words{4u<<16|71,1,11,18}, Words{5u<<16|72,1,0,11,20}, Words{4u<<16|15,4,1,0}}) {
+        auto sensitive = centered;
+        sensitive.insert(sensitive.end(), extra.begin(), extra.end());
+        assert(!InspectFragment(sensitive).PixelRateSafe());
+    }
+    auto vertex = centered;
+    vertex[6] = 0;
+    assert(!InspectFragment(vertex).PixelRateSafe());
     using Shader::EldenStartup::TrimImageCapabilities;
     auto w = Module();
     const auto old = w;

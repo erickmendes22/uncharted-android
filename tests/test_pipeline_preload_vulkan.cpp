@@ -62,7 +62,11 @@ std::vector<uint32_t> ReadSpv(const char* path) {
 
 class Driver {
 public:
-    static constexpr uint32_t Width = 8, Height = 8;
+    const bool gbuffer;
+    const uint32_t Width, Height;
+    std::array<VkImage, 3> colors{};
+    std::array<VkDeviceMemory, 3> color_memory{};
+    std::array<VkImageView, 3> color_views{};
     VkInstance instance{};
     VkPhysicalDevice physical{};
     VkDevice device{};
@@ -90,7 +94,8 @@ public:
     std::array<VkShaderModule, 3> shaders{};
 
     Driver(const char* vertex, const char* fragment, const char* compute,
-           std::optional<Shader::EldenStartup::CleanupMode> recovery={}) {
+           std::optional<Shader::EldenStartup::CleanupMode> recovery={}, bool geometry=false)
+        : gbuffer(geometry), Width(geometry ? 1280 : 8), Height(geometry ? 720 : 8) {
         const VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr,
             "preload-lifetime-gate", 1, "test", 1, VK_API_VERSION_1_3};
         VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
@@ -147,7 +152,7 @@ public:
         VkCheck(vkAllocateCommandBuffers(device, &cai, &command), "command buffer");
         MakeBuffer(64, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                    data, data_memory, data_map);
-        MakeBuffer(Width * Height * sizeof(float), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        MakeBuffer(Width * Height * sizeof(float) * (gbuffer ? 4 : 1), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                    readback, readback_memory, readback_map);
         const float stale_depth = .25f;
         std::memcpy(data_map, &stale_depth, sizeof(stale_depth));
@@ -224,21 +229,53 @@ public:
             VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
             VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
             VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL};
+        std::array<VkAttachmentDescription, 4> attachments{attachment};
+        std::array<VkImageView, 4> views{view};
+        std::array<VkAttachmentReference, 3> refs{};
+        constexpr VkFormat formats[]{VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                                    VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB};
+        for (uint32_t i = 0; gbuffer && i < 3; ++i) {
+            imci.format = formats[i];
+            imci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            VkCheck(vkCreateImage(device, &imci, nullptr, &colors[i]), "color image");
+            vkGetImageMemoryRequirements(device, colors[i], &requirements);
+            const VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr,
+                requirements.size, MemoryType(requirements.memoryTypeBits, 0)};
+            VkCheck(vkAllocateMemory(device, &alloc, nullptr, &color_memory[i]), "color memory");
+            VkCheck(vkBindImageMemory(device, colors[i], color_memory[i], 0), "bind color");
+            ivci.image = colors[i];
+            ivci.format = formats[i];
+            ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            VkCheck(vkCreateImageView(device, &ivci, nullptr, &color_views[i]), "color view");
+            views[i+1] = color_views[i];
+            attachments[i+1] = attachment;
+            attachments[i+1].format = formats[i];
+            refs[i] = {i+1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        }
         const VkAttachmentReference depth{0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
         VkSubpassDescription subpass{}; subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
         subpass.pDepthStencilAttachment = &depth;
-        const VkSubpassDependency dependencies[]{
+        subpass.colorAttachmentCount = gbuffer ? 3 : 0;
+        subpass.pColorAttachments = refs.data();
+        VkSubpassDependency dependencies[]{
             {VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
              0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, 0},
             {0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
              VK_ACCESS_TRANSFER_READ_BIT, 0}};
+        if (gbuffer) {
+            dependencies[0].dstStageMask |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            dependencies[0].dstAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            dependencies[1].srcStageMask |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            dependencies[1].srcAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        }
+        const uint32_t target_count = gbuffer ? 4 : 1;
         const VkRenderPassCreateInfo rpci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-            nullptr, 0, 1, &attachment, 1, &subpass, 2, dependencies};
+            nullptr, 0, target_count, attachments.data(), 1, &subpass, 2, dependencies};
         VkCheck(vkCreateRenderPass(device, &rpci, nullptr, &render_pass), "render pass");
         const VkFramebufferCreateInfo fci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-            nullptr, 0, render_pass, 1, &view, Width, Height, 1};
+            nullptr, 0, render_pass, target_count, views.data(), Width, Height, 1};
         VkCheck(vkCreateFramebuffer(device, &fci, nullptr, &framebuffer), "framebuffer");
         const char* files[]{vertex, fragment, compute};
         for (size_t i = 0; i < shaders.size(); ++i) {
@@ -268,6 +305,11 @@ public:
         for (auto shader : shaders) vkDestroyShaderModule(device, shader, nullptr);
         vkDestroyFramebuffer(device, framebuffer, nullptr);
         vkDestroyRenderPass(device, render_pass, nullptr);
+        for (unsigned i = 0; gbuffer && i < 3; ++i) {
+            vkDestroyImageView(device, color_views[i], nullptr);
+            vkDestroyImage(device, colors[i], nullptr);
+            vkFreeMemory(device, color_memory[i], nullptr);
+        }
         vkDestroyImageView(device, view, nullptr);
         vkDestroyImage(device, image, nullptr); vkFreeMemory(device, image_memory, nullptr);
         vkDestroyDescriptorPool(device, descriptor_pool, nullptr);
@@ -316,7 +358,11 @@ public:
         ms.minSampleShading = sample_shading ? 1.f : 0.f;
         VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
         depth.depthTestEnable = depth.depthWriteEnable = VK_TRUE; depth.depthCompareOp = VK_COMPARE_OP_ALWAYS;
-        const VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        std::array<VkPipelineColorBlendAttachmentState, 3> writes{};
+        for (auto& target : writes) target.colorWriteMask = 15;
+        VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        blend.attachmentCount = gbuffer ? 3 : 0;
+        blend.pAttachments = writes.data();
         VkGraphicsPipelineCreateInfo pci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
         pci.flags=disable_optimization?VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT:0;
         pci.stageCount = count; pci.pStages = stages.data(); pci.pVertexInputState = &vi;
@@ -327,9 +373,9 @@ public:
         VkPipeline pipeline{};
         VkCheck(vkCreateGraphicsPipelines(device, {}, 1, &pci, nullptr, &pipeline), "graphics pipeline");
         Begin();
-        VkClearValue clear{}; clear.depthStencil.depth = 1.f;
+        VkClearValue clear[4]{}; clear[0].depthStencil.depth = 1.f;
         const VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-            nullptr, render_pass, framebuffer, {{0, 0}, {Width, Height}}, 1, &clear};
+            nullptr, render_pass, framebuffer, {{0, 0}, {Width, Height}}, gbuffer ? 4u : 1u, clear};
         vkCmdBeginRenderPass(command, &rbi, VK_SUBPASS_CONTENTS_INLINE);
         vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         if (push) {
@@ -343,6 +389,13 @@ public:
         const VkBufferImageCopy region{0, 0, 0, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1},
             {0, 0, 0}, {Width, Height, 1}};
         vkCmdCopyImageToBuffer(command, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &region);
+        for (unsigned i = 0; gbuffer && i < 3; ++i) {
+            auto color = region;
+            color.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            color.bufferOffset = (i+1) * Width * Height * 4;
+            vkCmdCopyImageToBuffer(command, colors[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   readback, 1, &color);
+        }
         HostBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
         Submit();
         float result{};
@@ -491,14 +544,28 @@ void TestCenteredSample(Driver& driver, const char* vertex, const char* fragment
     selection.modules[VertexIndex] = vs;
     selection.modules[FragmentIndex] = fs;
     driver.Draw(selection, false, true);
-    std::array<float, Driver::Width * Driver::Height> expected{};
-    std::memcpy(expected.data(), driver.readback_map, sizeof(expected));
+    std::vector<float> expected(driver.Width * driver.Height);
+    std::memcpy(expected.data(), driver.readback_map, expected.size() * sizeof(float));
     Check(std::ranges::count(expected, 1.f) > 0 && std::ranges::count(expected, .75f) > 0,
           "coverage test includes both drawn pixels and cleared pixels");
     selection.modules[FragmentIndex] = centered_fs;
-    driver.Draw(selection);
-    Check(std::memcmp(expected.data(), driver.readback_map, sizeof(expected)) == 0,
+    Check(driver.gbuffer && !before.PixelRateSafe() && after.PixelRateSafe(), "module proof");
+    // Isolate the pipeline state change using identical SPIR-V in both draws.
+    driver.Draw(selection, false, true);
+    const auto pixels = expected.size();
+    Check(std::memcmp(expected.data(), driver.readback_map, pixels * 4) == 0,
           "coverage and depth match for all pixels");
+    std::vector<uint32_t> reference(4 * pixels);
+    std::memcpy(reference.data(), driver.readback_map, reference.size() * 4);
+    for (unsigned i = 1; i <= 3; ++i) {
+        const auto first = reference.begin() + pixels * i;
+        Check(std::count(first, first + pixels, 0u) == std::count(expected.begin(), expected.end(), 1.f),
+              "every color target has the same coverage as depth");
+    }
+    driver.Draw(selection, false, !after.PixelRateSafe());
+    Check(std::memcmp(reference.data(), driver.readback_map, reference.size() * 4) == 0,
+          "single sample G-buffer must be bit identical");
+    std::puts("PASS: 1280x720, three packed G-buffer colors and depth match with sample shading on/off");
     vkDestroyShaderModule(driver.device, centered_fs, nullptr);
     vkDestroyShaderModule(driver.device, fs, nullptr);
     vkDestroyShaderModule(driver.device, vs, nullptr);
@@ -588,7 +655,10 @@ int main(int argc, char** argv) {
     }
     Driver driver(argv[1], argv[2], argv[3]);
     TestDepthRectangle(driver);
-    TestCenteredSample(driver, argv[5], argv[6]);
+    {
+        Driver geometry(argv[1], argv[2], argv[3], {}, true);
+        TestCenteredSample(geometry, argv[5], argv[6]);
+    }
     const float legacy = Sequence<false>(driver);
     const float fixed = Sequence<true>(driver);
     Check(std::fabs(legacy - .25f) < .00001f, "legacy stale FS must reproduce the incorrect depth");

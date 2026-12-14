@@ -8,7 +8,10 @@
 
 namespace Shader::EldenDiagnostics {
 struct FragmentModule {
-    bool valid{}, sample_rate{};
+    bool valid{}, sample_rate{}, fragment_entry{};
+    bool PixelRateSafe() const {
+        return valid && fragment_entry && !sample_rate && !sample_builtins && !sample_decorations;
+    }
     unsigned kills{}, demotes{}, sample_decorations{}, sample_builtins{};
 };
 inline FragmentModule InspectFragment(std::span<const std::uint32_t> words) {
@@ -17,6 +20,10 @@ inline FragmentModule InspectFragment(std::span<const std::uint32_t> words) {
     for(std::size_t i=5;i<words.size();) {
         const auto n=words[i]>>16,op=words[i]&65535;
         if(!n || n>words.size()-i)return {};
+        if (op == 15) { // OpEntryPoint, Fragment execution model
+            if (n < 4 || words[i+1] != 4 || r.fragment_entry) return {};
+            r.fragment_entry = true;
+        }
         if(op==252 || op==4416)++r.kills;
         if(op==5380)++r.demotes;
         if(op==17 && n==2 && words[i+1]==35)r.sample_rate=true;

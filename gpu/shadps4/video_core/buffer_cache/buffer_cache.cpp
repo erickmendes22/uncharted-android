@@ -995,10 +995,16 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     }
     // Formatted buffers are still ordinary storage bindings when they have no
     // image/metadata alias. Reject actual aliases, not the format bit alone.
-    const bool spill = dirty_candidate && !budget_ok && scene_stream_budget && spill_ab &&
-        (between_passes || scheduler.IsRendering()) &&
-        EldenPerf::FitsSceneStream(scene_stream_bytes, size, spill_budget) &&
-        (!is_texel_buffer || stream_inputs);
+    static const bool extend_geometry = [] {
+        const char* env = std::getenv("BB_ELDEN_OPEN_GEOMETRY_SPILL");
+        return (!env || *env != '0') && !std::getenv("BB_ELDEN_STREAM_BUDGET_KB");
+    }();
+    const bool spill_candidate = dirty_candidate && !budget_ok && scene_stream_budget && spill_ab &&
+        (between_passes || scheduler.IsRendering()) && (!is_texel_buffer || stream_inputs);
+    const bool fits_spill = EldenPerf::FitsSceneStream(scene_stream_bytes, size, spill_budget);
+    const bool geometry_spill = spill_candidate && !fits_spill && extended && extend_geometry &&
+        EldenPerf::OpenGeometrySpill(scene_stream_bytes, size, scheduler.StoredGeometry());
+    const bool spill = spill_candidate && (fits_spill || geometry_spill);
     const bool mesh = mesh_input && EldenPerf::CanStreamMesh(
         mesh_stream_bytes, size, scheduler.IsRendering()) && IsRegionCpuModified(device_addr, size);
     if ((mesh || spill) && !stream_buffer.mapped_data.empty() &&
@@ -1010,6 +1016,10 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             if (mesh) {
                 mesh_stream_bytes += size;
             } else {
+                if (geometry_spill && BbStats::Enabled()) {
+                    BbStats::geometry_spill_count.fetch_add(1, std::memory_order_relaxed);
+                    BbStats::geometry_spill_bytes.fetch_add(size, std::memory_order_relaxed);
+                }
                 if (extended && !EldenPerf::FitsSceneStream(scene_stream_bytes, size,
                         EldenPerf::SpillLimit(scene_stream_budget, false))) {
                     ++spill_stats.count;

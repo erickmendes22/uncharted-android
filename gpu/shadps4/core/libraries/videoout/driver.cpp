@@ -675,6 +675,14 @@ void VideoOutDriver::Flip(const Request& req) {
                     double(ns-prev_load_ns[i])/frames/1e6,double(n-prev_load_n[i])/frames);
                 prev_load_ns[i]=ns;prev_load_n[i]=n;
             }
+            static u64 prev_geometry_n{}, prev_geometry_bytes{};
+            const u64 geometry_n = BbStats::geometry_spill_count.load();
+            const u64 geometry_bytes = BbStats::geometry_spill_bytes.load();
+            std::printf("Elden G-buffer open pass extra stream: %.1f bindings/frame, %.1f KiB/frame\n",
+                        double(geometry_n - prev_geometry_n) / frames,
+                        double(geometry_bytes - prev_geometry_bytes) / frames / 1024);
+            prev_geometry_n = geometry_n;
+            prev_geometry_bytes = geometry_bytes;
             static u64 prev_budget_n=0, prev_budget_bytes=0;
             const u64 budget_n=BbStats::scene_stream_budget_denied.load(),
                 budget_bytes=BbStats::scene_stream_budget_bytes.load();

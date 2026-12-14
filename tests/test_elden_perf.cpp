@@ -35,6 +35,25 @@ int main() {
             assert(target * h <= w * 720 + h && target * h + h >= w * 720);
         }
     }
+    constexpr auto limit = 8u * 1024 * 1024;
+    static_assert(!OpenGeometrySpill(limit - 1024, 1024, false));
+    static_assert(OpenGeometrySpill(limit - 65536, 65536, true));
+    static_assert(!OpenGeometrySpill(limit - 65535, 65536, true));
+    static_assert(!OpenGeometrySpill(0, 65537, true));
+    static_assert(!OpenGeometrySpill(UINT64_MAX, 1, true));
+    static_assert(!OpenGeometrySpill(0, 0, true));
+    for (unsigned frame = 0; frame < 300; ++frame) {
+        auto used = SpillLimit(SceneStreamBudget, true);
+        const auto bindings = frame % 2 ? 58u : 33u;
+        unsigned streamed = 0;
+        for (unsigned i = 0; i < bindings; ++i) {
+            if (OpenGeometrySpill(used, 42 * 1024, true)) {
+                used += 42 * 1024;
+                ++streamed;
+            }
+        }
+        assert(streamed == std::min(48u, bindings) && used <= limit);
+    }
     static_assert(SceneStreamBudget == 1024 * 1024);
     static_assert(FitsSceneStream(0,26624));
     static_assert(FitsSceneStream(SceneStreamBudget-26624,26624));

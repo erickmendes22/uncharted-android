@@ -21,6 +21,12 @@ constexpr std::uint64_t SpillLimit(std::uint64_t base, bool extended) {
     constexpr std::uint64_t mib = 1024 * 1024;
     return std::min(base + (extended ? 5 : 3) * mib, 8 * mib);
 }
+// Only extend an exhausted spill budget while a stored geometry pass is
+// open. Reserve without waiting and keep the original explicit budget controls.
+constexpr bool OpenGeometrySpill(std::uint64_t used, std::uint64_t size, bool open) {
+    constexpr std::uint64_t cap = 8 * 1024 * 1024;
+    return open && size && size <= 65536 && used <= cap && size <= cap - used;
+}
 constexpr std::uint64_t SetIndex(std::uint64_t key, bool expanded) {
     return expanded ? (key >> 1) : key;
 }
