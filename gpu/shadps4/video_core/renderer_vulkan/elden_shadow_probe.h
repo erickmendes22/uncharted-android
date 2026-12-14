@@ -16,7 +16,7 @@ inline void MaskViewports(Command cmd, unsigned count) {
 
 enum class Action { Normal, Omit, Discard };
 constexpr unsigned ParseMode(std::string_view value) {
-    return value == "14" ? 14u : 9u;
+    return value == "4" ? 4u : value == "14" ? 14u : 5u;
 }
 inline unsigned Mode() {
     static const unsigned mode = [] {
@@ -31,12 +31,11 @@ constexpr Action Select(unsigned mode, bool d16, unsigned width, unsigned height
     if (!d16 || width != 4096 || height != 4096) return Action::Normal;
     if (mode == 14)
         return vs == 0x6698e929 && ps == 0xb28edf25 ? Action::Discard : Action::Normal;
-    if (mode != 9) return Action::Normal;
     if (!indexed && !indirect && count == 3 && instances == 1 &&
         vs == 0xdc8cd6bd && ps == 0x9b4c8ae2) return Action::Normal;
-    if (!ps) return vs == 0x05e95f5f ? Action::Omit : Action::Normal;
-    if (ps == 0x4e76b84d || (vs == 0x004e11d3 && ps == 0xb927fe9c)) return Action::Normal;
-    return Action::Omit;
+    // Both modes preserve atlas setup and split the remaining draws by fragment stage.
+    if ((mode == 4 && !ps) || (mode == 5 && ps)) return Action::Omit;
+    return Action::Normal;
 }
 template<class Cmd, class Emit>
 inline void Execute(Cmd cmd, Action action, bool discard, Emit emit) {

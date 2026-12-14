@@ -22,22 +22,27 @@ static void CheckShadowWorkaround() {
         assert(recorded == views);
     }
     using namespace Vulkan::EldenShadow;
-    static_assert(ParseMode("") == 9 && ParseMode("16") == 9 && ParseMode("14") == 14);
+    static_assert(ParseMode("") == 5 && ParseMode("9") == 5 && ParseMode("22") == 5);
+    static_assert(ParseMode("4") == 4 && ParseMode("5") == 5 && ParseMode("14") == 14);
     constexpr auto pick = [](unsigned m, unsigned v, unsigned p) {
         return Select(m,true,4096,4096,v,p,false,false,3,1);
     };
-    static_assert(pick(9,0xdc8cd6bd,0x9b4c8ae2)==Action::Normal);
-    static_assert(pick(9,0x05e95f5f,0)==Action::Omit);
-    static_assert(pick(9,1,0)==Action::Normal);
-    static_assert(pick(9,1,0x4e76b84d)==Action::Normal);
-    static_assert(pick(9,0x004e11d3,0xb927fe9c)==Action::Normal);
-    static_assert(pick(9,0x6698e929,0xb28edf25)==Action::Omit);
+    static_assert(pick(4,0xdc8cd6bd,0x9b4c8ae2)==Action::Normal);
+    static_assert(pick(5,0xdc8cd6bd,0x9b4c8ae2)==Action::Normal);
+    static_assert(Select(5,true,4096,4096,0xdc8cd6bd,0x9b4c8ae2,true,false,3,1)==Action::Omit);
+    static_assert(pick(4,0x05e95f5f,0)==Action::Omit);
+    static_assert(pick(4,1,0)==Action::Omit);
+    static_assert(pick(5,1,0)==Action::Normal);
+    static_assert(pick(4,1,0x4e76b84d)==Action::Normal);
+    static_assert(pick(5,1,0x4e76b84d)==Action::Omit);
+    static_assert(pick(5,0x004e11d3,0xb927fe9c)==Action::Omit);
+    static_assert(pick(5,0x6698e929,0xb28edf25)==Action::Omit);
     static_assert(pick(14,0x6698e929,0xb28edf25)==Action::Discard);
     static_assert(pick(14,0x05e95f5f,0)==Action::Normal);
     static_assert(pick(14,0x6698e929,1)==Action::Normal);
-    for (unsigned m : {9u,14u}) {
+    for (unsigned m : {4u,5u,14u}) {
         for (unsigned i=0;i<7;++i)
-            assert(Select(m,i&1,i&2?4096:2048,i&4?4096:1024,0x6698e929,0xb28edf25,
+            assert(Select(m,i&1,i&2?4096:2048,i&4?4096:1024,0x6698e929,m==4 ? 0 : 0xb28edf25,
                           true,true,0,0)==Action::Normal);
     }
     struct Cmd {
@@ -52,7 +57,7 @@ static void CheckShadowWorkaround() {
     assert(events==123);
     Execute(Cmd{events},Action::Discard,true,emit);
     assert(events==1232);
-    std::puts("PASS: shadow modes 9 and 14");
+    std::puts("PASS: shadow modes 4, 5 and 14");
 }
 
 static void CheckVertexStreams() {
