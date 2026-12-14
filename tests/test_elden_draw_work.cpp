@@ -41,13 +41,25 @@ static void CheckShadowProbe() {
     for (unsigned i=2;i<=11;++i) groups.Add({i,2,1,1,true,true},Action::Normal,true,false);
     assert(groups.overflow==1 && groups.used==10 && groups.other==12);
     assert(groups.groups[1].direct_elements==0);
+    constexpr Draw x{0x6698e929,0xb28edf25,6,2,true,false};
+    constexpr Draw y{0x41dd2f90,0x8822fc3b,12,1,true,false};
+    for (unsigned mode : {11u,12u,13u}) {
+        Counts sample = groups; // Histogram already full.
+        for (Draw d : {x,y,a,b,c,other,Draw{x.vs,y.ps,3,1,true,false},
+                       Draw{y.vs,x.ps,6,1,true,true}}) {
+            sample.Add(d,Select(mode,d),true,false);
+        }
+        assert(sample.pair11==1 && sample.pair12==1);
+        assert(sample.kept11==(mode==12) && sample.kept12==(mode==11));
+        assert(sample.omitted-groups.omitted==(mode==13?2u:1u));
+    }
     struct Cmd {
         bool& discard;
         bool& write;
         void setDepthWriteEnable(bool on) { write=on; }
         void setRasterizerDiscardEnable(bool on) { discard=on; }
     };
-    for (unsigned mode=0;mode<=10;++mode) {
+    for (unsigned mode=0;mode<=13;++mode) {
         assert(Select(mode,setup)==Action::Normal);
         for (unsigned n : {2u, 128u, 384u, 768u}) {
             Counts stats{};
