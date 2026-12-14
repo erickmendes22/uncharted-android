@@ -21,20 +21,38 @@ static void CheckShadowWorkaround() {
         Vulkan::EldenShadow::MaskViewports<Rect, 16>(Recorder{recorded}, views);
         assert(recorded == views);
     }
-    using Vulkan::EldenShadow::MaskFragments;
-    constexpr unsigned vs=0x6698e929, ps=0xb28edf25;
-    for (unsigned mask=0; mask<256; ++mask) {
-        const bool mask_pair = MaskFragments(mask&1, mask&2 ? 0 : 1, mask&4, mask&8,
-                               mask&16 ? 4096 : 2048, mask&32 ? 4096 : 1024,
-                               mask&64 ? vs : 0x41dd2f90, mask&128 ? ps : 0x1f2dc730);
-        assert(mask_pair == (mask == 255));
+    using namespace Vulkan::EldenShadow;
+    static_assert(ParseMode("") == 9 && ParseMode("16") == 9 && ParseMode("14") == 14);
+    constexpr auto pick = [](unsigned m, unsigned v, unsigned p) {
+        return Select(m,true,4096,4096,v,p,false,false,3,1);
+    };
+    static_assert(pick(9,0xdc8cd6bd,0x9b4c8ae2)==Action::Normal);
+    static_assert(pick(9,0x05e95f5f,0)==Action::Omit);
+    static_assert(pick(9,1,0)==Action::Normal);
+    static_assert(pick(9,1,0x4e76b84d)==Action::Normal);
+    static_assert(pick(9,0x004e11d3,0xb927fe9c)==Action::Normal);
+    static_assert(pick(9,0x6698e929,0xb28edf25)==Action::Omit);
+    static_assert(pick(14,0x6698e929,0xb28edf25)==Action::Discard);
+    static_assert(pick(14,0x05e95f5f,0)==Action::Normal);
+    static_assert(pick(14,0x6698e929,1)==Action::Normal);
+    for (unsigned m : {9u,14u}) {
+        for (unsigned i=0;i<7;++i)
+            assert(Select(m,i&1,i&2?4096:2048,i&4?4096:1024,0x6698e929,0xb28edf25,
+                          true,true,0,0)==Action::Normal);
     }
-    static_assert(!MaskFragments(true,0,true,true,4096,4096,0xdc8cd6bd,0x9b4c8ae2));
-    static_assert(!MaskFragments(true,0,true,true,4096,4096,vs,0));
-    static_assert(!MaskFragments(true,0,true,true,4096,4096,0x05e95f5f,0));
-    static_assert(!MaskFragments(true,0,true,true,4096,4096,0x41dd2f90,0x8822fc3b));
-    static_assert(!MaskFragments(true,0,true,true,4096,4096,0x004e11d3,0xb927fe9c));
-    std::puts("PASS: D16 pair scissor leaves setup, depth-only and other casters alone");
+    struct Cmd {
+        int& events;
+        void setRasterizerDiscardEnable(bool b) { events=10*events+(b?1:3); }
+    };
+    int events=0;
+    auto emit=[&]{events=10*events+2;};
+    Execute(Cmd{events},Action::Omit,false,emit);
+    assert(events==0);
+    Execute(Cmd{events},Action::Discard,false,emit);
+    assert(events==123);
+    Execute(Cmd{events},Action::Discard,true,emit);
+    assert(events==1232);
+    std::puts("PASS: shadow modes 9 and 14");
 }
 
 static void CheckVertexStreams() {
