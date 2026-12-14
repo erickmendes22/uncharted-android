@@ -233,11 +233,14 @@ struct HwFragmentRuntimeInfo {
     /// bbport: writes the object motion vector to MotionVectors::Output.
     bool motion_vectors{false};
 
+    bool native_center_interpolation{false};
+
     bool operator==(const HwFragmentRuntimeInfo& other) const noexcept {
         return std::ranges::equal(color_buffers, other.color_buffers) &&
                en_flags == other.en_flags && addr_flags == other.addr_flags &&
                num_inputs == other.num_inputs && z_export_format == other.z_export_format &&
                num_samples == other.num_samples && mrtz_mask == other.mrtz_mask &&
+               native_center_interpolation == other.native_center_interpolation &&
                constant_sample_index == other.constant_sample_index &&
                allow_coarse_fragment_rate == other.allow_coarse_fragment_rate &&
                allow_early_fragment_tests == other.allow_early_fragment_tests &&

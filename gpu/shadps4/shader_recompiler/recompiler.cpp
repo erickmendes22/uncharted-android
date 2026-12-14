@@ -179,8 +179,9 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     Shader::Optimization::SsaRewritePass(program);
     Shader::Optimization::SharedMemoryBarrierPass(program, runtime_info, profile);
     Shader::Optimization::DeadCodeEliminationPass(program);
-    if (info.sw_stage == SwStage::Fragment && runtime_info.hw.fs.allow_coarse_fragment_rate &&
-        EldenExpandedRate()) {
+    if (info.sw_stage == SwStage::Fragment &&
+        (runtime_info.hw.fs.native_center_interpolation ||
+         (runtime_info.hw.fs.allow_coarse_fragment_rate && EldenExpandedRate()))) {
         // A broadcast of a literal or push constant cannot vary across invocations.
         // Eliminate these before wave lowering and the final DCE / feature collection.
         for (auto* block : program.post_order_blocks) {

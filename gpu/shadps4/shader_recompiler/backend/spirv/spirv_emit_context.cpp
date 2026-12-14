@@ -403,9 +403,9 @@ void EmitContext::DefineInputs() {
             sample_mask_in = DefineVariable(TypeArray(U32[1], u32_one_value),
                                             spv::BuiltIn::SampleMask, spv::StorageClass::Input);
         }
-        const bool coarse = AllowsEldenCoarseShading(info, runtime_info.hw.fs);
+        const bool pixel_interp = UsesPixelInterpolation(info, runtime_info.hw.fs);
         if (info.loads.GetAny(IR::Attribute::BaryCoordSmooth) ||
-            (coarse && info.loads.GetAny(IR::Attribute::BaryCoordSmoothSample))) {
+            (pixel_interp && info.loads.GetAny(IR::Attribute::BaryCoordSmoothSample))) {
             if (profile.supports_amd_shader_explicit_vertex_parameter) {
                 bary_coord_smooth = DefineVariable(F32[2], spv::BuiltIn::BaryCoordSmoothAMD,
                                                    spv::StorageClass::Input);
@@ -432,7 +432,7 @@ void EmitContext::DefineInputs() {
                     DefineVariable(F32[3], spv::BuiltIn::BaryCoordKHR, spv::StorageClass::Input);
             }
         }
-        if (!coarse && info.loads.GetAny(IR::Attribute::BaryCoordSmoothSample)) {
+        if (!pixel_interp && info.loads.GetAny(IR::Attribute::BaryCoordSmoothSample)) {
             if (profile.supports_amd_shader_explicit_vertex_parameter) {
                 bary_coord_smooth_sample = DefineVariable(
                     F32[2], spv::BuiltIn::BaryCoordSmoothSampleAMD, spv::StorageClass::Input);
@@ -450,7 +450,7 @@ void EmitContext::DefineInputs() {
             }
         }
         if (info.loads.GetAny(IR::Attribute::BaryCoordNoPersp) ||
-            (coarse && info.loads.GetAny(IR::Attribute::BaryCoordNoPerspSample))) {
+            (pixel_interp && info.loads.GetAny(IR::Attribute::BaryCoordNoPerspSample))) {
             if (profile.supports_amd_shader_explicit_vertex_parameter) {
                 bary_coord_nopersp = DefineVariable(F32[2], spv::BuiltIn::BaryCoordNoPerspAMD,
                                                     spv::StorageClass::Input);
@@ -459,7 +459,7 @@ void EmitContext::DefineInputs() {
                                                     spv::StorageClass::Input);
             }
         }
-        if (!coarse && info.loads.GetAny(IR::Attribute::BaryCoordNoPerspSample)) {
+        if (!pixel_interp && info.loads.GetAny(IR::Attribute::BaryCoordNoPerspSample)) {
             if (profile.supports_amd_shader_explicit_vertex_parameter) {
                 bary_coord_nopersp_sample = DefineVariable(
                     F32[2], spv::BuiltIn::BaryCoordNoPerspSampleAMD, spv::StorageClass::Input);
@@ -481,7 +481,7 @@ void EmitContext::DefineInputs() {
             const IR::Attribute param = IR::Attribute::Param0 + i;
             const u32 num_components = info.loads.NumComponents(param);
             const auto [primary, original_auxiliary] = info.fs_interpolation[i];
-            const auto auxiliary = FragmentInterpolation(original_auxiliary, coarse);
+            const auto auxiliary = FragmentInterpolation(original_auxiliary, pixel_interp);
             const Id type = F32[num_components];
             const Id attr_id = [&] {
                 const auto bind_location = input.param_index + (has_clip_distance_inputs ? 1 : 0);

@@ -341,6 +341,10 @@ void PipelineCache::WarmUp() {
     }
     if (BbSettings::Get().elden_ring && instance.IsEldenVrsEnabled() && Shader::EldenExpandedRate())
         cache_suffix += Shader::EldenAuxiliaryRate() ? "-lighting64" : "-lighting62";
+    if (BbSettings::Get().elden_ring && !instance.IsEldenVrsEnabled() &&
+        Shader::NativeCenterEnabled() && instance.GetLimits().standardSampleLocations &&
+        !EmulatorSettings.IsPatchShaders())
+        cache_suffix += "-native-center1";
     Storage::DataBase::Instance().Open(cache_suffix);
 
     // Check if cache is compatible

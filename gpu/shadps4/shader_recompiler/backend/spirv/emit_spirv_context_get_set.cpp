@@ -105,7 +105,7 @@ Id EmitReadConstBuffer(EmitContext& ctx, u32 handle, Id index) {
 Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp, u32 index) {
     if (attr == IR::Attribute::BaryCoordSmoothSample || attr == IR::Attribute::BaryCoordNoPerspSample) {
         attr = FragmentSampleAlias(attr, ctx.hw_stage == HwStage::Fragment &&
-                                        AllowsEldenCoarseShading(ctx.info, ctx.runtime_info.hw.fs));
+                                        UsesPixelInterpolation(ctx.info, ctx.runtime_info.hw.fs));
     }
     if (IR::IsParam(attr)) {
         const u32 param_index{u32(attr) - u32(IR::Attribute::Param0)};

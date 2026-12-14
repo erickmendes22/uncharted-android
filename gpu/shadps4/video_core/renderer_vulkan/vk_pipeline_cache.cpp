@@ -1026,12 +1026,14 @@ std::tuple<vk::ShaderModule, bool, bool> PipelineCache::CompileModule(
             hash == 0x8fb80459 || hash == 0x4e76b84d || hash == 0x8822fc3b ||
             hash == 0x9b4c8ae2) {
             using Shader::IR::Attribute;
-            std::printf("Elden translated PS %08x: coarse=%d blockers=%#x sampleBary=%d/%d early=%d omit=%d mrt=%#x mrtz=%#x\n",
+            std::printf("Elden translated PS %08x: coarse=%d blockers=%#x sampleBary=%d/%d early=%d omit=%d mrt=%#x mrtz=%#x nativeCenter=%d\n",
                         hash, int(coarse), Shader::EldenCoarseBlockers(info, runtime_info.hw.fs),
                         int(info.loads.GetAny(Attribute::BaryCoordSmoothSample)),
                         int(info.loads.GetAny(Attribute::BaryCoordNoPerspSample)),
                         int(Shader::AllowsEldenEarlyTests(info, runtime_info.hw.fs)), int(omit),
-                        unsigned(info.mrt_mask), unsigned(runtime_info.hw.fs.mrtz_mask));
+                        unsigned(info.mrt_mask), unsigned(runtime_info.hw.fs.mrtz_mask),
+                        int(runtime_info.hw.fs.native_center_interpolation &&
+                            Shader::UsesPixelInterpolation(info, runtime_info.hw.fs)));
         }
     }
     return {module, coarse, omit};
@@ -1042,6 +1044,43 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                                                 const Shader::ShaderParams& params,
                                                 Shader::Backend::Bindings& binding) {
     auto runtime_info = BuildRuntimeInfo(sel, hw_stage, sw_stage);
+    if (hw_stage == HwStage::Fragment && Shader::EldenCutoutVrsShader(params.hash) &&
+        BbSettings::Get().elden_ring && !instance.IsEldenVrsEnabled() &&
+        Shader::NativeCenterEnabled() && instance.GetLimits().standardSampleLocations &&
+        !EmulatorSettings.IsPatchShaders()) {
+        const auto& regs = *sel.regs;
+        const auto& key = sel.graphics_key;
+        const auto& colors = key.color_buffers;
+        using AmdGpu::DataFormat;
+        using AmdGpu::NumberFormat;
+        auto& fs = runtime_info.hw.fs;
+        const bool native = fs.num_samples == 1 && regs.aa_config.NumSamples() == 1 &&
+            key.depth_samples == 1 && !(fs.mrtz_mask & 8u) && !fs.clip_distance_emulation &&
+            key.z_format == AmdGpu::DepthBuffer::ZFormat::Z32Float &&
+            key.stencil_format == AmdGpu::DepthBuffer::StencilFormat::Stencil8 &&
+            key.logic_op == AmdGpu::ColorControl::LogicOp::Copy &&
+            colors[0].data_format == DataFormat::Format2_10_10_10 &&
+            colors[0].num_format == NumberFormat::Unorm &&
+            colors[1].data_format == DataFormat::Format8_8_8_8 &&
+            colors[1].num_format == NumberFormat::Unorm &&
+            colors[2].data_format == DataFormat::Format8_8_8_8 &&
+            colors[2].num_format == NumberFormat::Srgb;
+        if (native) {
+            bool compatible = true;
+            for (u32 i = 0; i < AmdGpu::NUM_COLOR_BUFFERS; ++i) {
+                const auto& color = regs.color_buffers[i];
+                if (!color || !regs.color_target_mask.GetMask(i)) {
+                    if (i < 3) compatible = false;
+                    continue;
+                }
+                if (color.NumSamples() != 1 ||
+                    (regs.blend_control[i].enable && !color.info.blend_bypass))
+                    compatible = false;
+            }
+            fs.constant_sample_index = compatible;
+            fs.native_center_interpolation = compatible;
+        }
+    }
     if (hw_stage == HwStage::Fragment && sel.allow_coarse_fragment_rate &&
         ((sel.regs->color_buffers[0].GetDataFmt() == AmdGpu::DataFormat::Format10_11_11 &&
           !Shader::EldenHdrShader(params.hash, 1) && !Shader::EldenHdrShader(params.hash, 3)) ||

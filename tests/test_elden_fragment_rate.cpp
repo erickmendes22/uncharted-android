@@ -93,6 +93,25 @@ int main() {
         assert(EldenCoarseBlockers(shader, runtime, false) == 4);
         assert(EldenCoarseBlockers(shader, runtime, true) == 0);
         assert(EldenCoarseBlockers(shader, multisampled, true) == 2);
+        auto native = unmodified;
+        native.constant_sample_index = true;
+        shader.mrt_mask = 7;
+        assert(!UsesPixelInterpolation(shader, native));
+        native.native_center_interpolation = true;
+        assert(native != unmodified && UsesPixelInterpolation(shader, native));
+        assert(!AllowsEldenCoarseShading(shader, native));
+        for (auto attr : {Attribute::SampleMask, Attribute::SampleIndex,
+                          Attribute::IsHelperInvocation, Attribute::PackedAncillary}) {
+            shader.loads.Set(attr, 1);
+            assert(!UsesPixelInterpolation(shader, native));
+            shader.loads = {};
+        }
+        native.num_samples = 4;
+        assert(!UsesPixelInterpolation(shader, native));
+        native.num_samples = 1;
+        shader.mrt_mask = 1;
+        assert(!UsesPixelInterpolation(shader, native));
+        shader.mrt_mask = 0;
         shader.uses_group_quad = true;
         assert(EldenCoarseBlockers(shader, runtime, true) == 8);
         shader.uses_group_quad = false;

@@ -12,6 +12,7 @@
 #include "shader_recompiler/backend/spirv/emit_spirv_discard_frag.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
 #include "shader_recompiler/elden_center_sample.h"
+#include "shader_recompiler/elden_spirv_diagnostics.h"
 #include "shader_recompiler/elden_fragment_rate.h"
 #include "shader_recompiler/elden_graphics_recovery.h"
 #include "shader_recompiler/elden_startup_capture.h"
@@ -534,10 +535,7 @@ GraphicsPipeline::GraphicsPipeline(
     };
 
     const bool qualcomm = elden && instance.GetDriverID() == vk::DriverId::eQualcommProprietary;
-    static const bool center_sample = [] {
-        const char* env = std::getenv("BB_ELDEN_CENTER_SAMPLE");
-        return !env || env[0] != '0';
-    }();
+    const bool center_sample = Shader::NativeCenterEnabled();
     auto centered_multisampling = sdata.multisampling;
     const auto create_pipeline = [&] {
         // Keep the serialized state original so a warm cache can use either A/B path.
@@ -545,8 +543,23 @@ GraphicsPipeline::GraphicsPipeline(
             sdata.multisampling.sampleShadingEnable && key.num_samples == 1 &&
             instance.GetLimits().standardSampleLocations &&
             !sdata.multisampling.alphaToCoverageEnable && !color_blending.logicOpEnable) {
-            const auto centered = Shader::EldenGraphics::CenterSampleInterpolation(
-                elden_modules[u32(Shader::SwStage::Fragment)].words);
+            const auto& words = elden_modules[u32(Shader::SwStage::Fragment)].words;
+            if (!instance.IsEldenVrsEnabled() && Shader::EldenCutoutVrsShader(fragment->pgm_hash)) {
+                // Check the emitted module on both cache hits and fresh compiles.
+                const auto proof = Shader::EldenDiagnostics::InspectFragment(words);
+                if (proof.valid && !proof.sample_rate && !proof.sample_builtins &&
+                    !proof.sample_decorations) {
+                    centered_multisampling.sampleShadingEnable = false;
+                    pipeline_info.pMultisampleState = &centered_multisampling;
+                    auto candidate = device.createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
+                    if (candidate.result == vk::Result::eSuccess ||
+                        candidate.result == vk::Result::eErrorDeviceLost) {
+                        return candidate;
+                    }
+                    pipeline_info.pMultisampleState = &sdata.multisampling;
+                }
+            }
+            const auto centered = Shader::EldenGraphics::CenterSampleInterpolation(words);
             if (!centered.empty()) {
                 const vk::ShaderModuleCreateInfo ci{
                     .codeSize = centered.size() * sizeof(u32), .pCode = centered.data()};

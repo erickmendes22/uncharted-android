@@ -345,11 +345,11 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
             ctx.AddCapability(spv::Capability::FragmentBarycentricKHR);
             ctx.AddCapability(spv::Capability::InterpolationFunction);
         }
-        const bool coarse = AllowsEldenCoarseShading(info, runtime_info.hw.fs);
+        const bool pixel_interp = UsesPixelInterpolation(info, runtime_info.hw.fs);
         if (info.loads.Get(IR::Attribute::SampleIndex) ||
-            (!coarse && (runtime_info.hw.fs.addr_flags.linear_sample_ena ||
+            (!pixel_interp && (runtime_info.hw.fs.addr_flags.linear_sample_ena ||
                          runtime_info.hw.fs.addr_flags.persp_sample_ena)) ||
-            (!coarse && !profile.supports_amd_shader_explicit_vertex_parameter &&
+            (!pixel_interp && !profile.supports_amd_shader_explicit_vertex_parameter &&
              profile.supports_fragment_shader_barycentric &&
              info.loads.GetAny(IR::Attribute::BaryCoordSmoothSample))) {
             ctx.AddCapability(spv::Capability::SampleRateShading);

@@ -89,6 +89,24 @@ inline bool AllowsEldenCoarseShading(const Info& shader, const HwFragmentRuntime
     return EldenCoarseBlockers(shader, runtime) == 0;
 }
 
+inline bool NativeCenterEnabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_ELDEN_CENTER_SAMPLE");
+        return !env || env[0] != '0';
+    }();
+    return enabled;
+}
+
+// These sample-qualified inputs have exactly one standard sample at pixel center.
+// Reuse the coverage/effect checks, ignoring only the permission to use VRS.
+// Keep the native 1x1 fragment rate and the original discard operations.
+inline bool UsesPixelInterpolation(const Info& shader, const HwFragmentRuntimeInfo& runtime) {
+    if (runtime.allow_coarse_fragment_rate) return AllowsEldenCoarseShading(shader, runtime);
+    return runtime.native_center_interpolation && runtime.constant_sample_index &&
+           EldenCutoutVrsShader(shader.pgm_hash) && (shader.mrt_mask & 7u) == 7u &&
+           EldenCoarseBlockers(shader, runtime, true) == 1u;
+}
+
 // The attachment gate establishes standard single-sample rasterization.
 // At 1x1 the sample is the pixel center. At the existing coarse rate these
 // inputs use ordinary coarse interpolation, as for Sample varyings.
