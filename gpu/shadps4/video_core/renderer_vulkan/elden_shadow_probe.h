@@ -7,7 +7,7 @@
 
 namespace Vulkan::ShadowProbe {
 using Wide = unsigned long long;
-enum class Action { Normal, Omit, Discard, ReadOnly, EmptyScissor, NoDepth };
+enum class Action { Normal, Omit, Discard, ReadOnly, EmptyScissor, NoDepth, DepthOnly, DisableOptimization };
 struct Draw {
     unsigned vs, ps, count, instances;
     bool indexed, indirect;
@@ -46,15 +46,23 @@ constexpr Action Select(unsigned mode, Draw d) {
     case 15: if (Pair11(d)) return Action::ReadOnly; break;
     case 16: if (Pair11(d)) return Action::EmptyScissor; break;
     case 17: if (Pair11(d)) return Action::NoDepth; break;
+    case 18: if (Pair11(d)) return Action::DepthOnly; break;
+    case 19: if (Pair11(d)) return Action::DisableOptimization; break;
     case 7: if (d.vs == 0x004e11d3 && d.ps == 0xb927fe9c) return Action::Omit; break;
     case 8: if (d.ps == 0x4e76b84d) return Action::Omit; break;
     }
     return Action::Normal;
 }
+constexpr bool Variant(Action a) {
+    return a == Action::DepthOnly || a == Action::DisableOptimization;
+}
+constexpr Action Resolve(Action a, bool available) {
+    return Variant(a) && !available ? Action::Normal : a;
+}
 inline unsigned Mode() {
     static const unsigned mode = [] {
         const auto* s = std::getenv("BB_ELDEN_SHADOW_TEST");
-        if (s && s[0] == '1' && s[1] >= '0' && s[1] <= '7' && !s[2])
+        if (s && s[0] == '1' && s[1] >= '0' && s[1] <= '9' && !s[2])
             return 10u + unsigned(s[1]-'0');
         return s && s[0] >= '0' && s[0] <= '9' && !s[1] ? unsigned(s[0]-'0') : 0u;
     }();
@@ -89,6 +97,7 @@ struct Counts {
     Wide pair11{}, pair12{}, kept11{}, kept12{};
     Wide elements11{}, indirect11{}, raster11{}, depth11{};
     Wide empty11{}, test11{}, omitted_ps11{}, late_ticks{};
+    Wide depth_only11{}, no_opt11{}, fallback11{};
     bool LateLoad() const {
         return setup == 2 && mesh == 337 && !indirect && no_ps == 167 &&
                pair11 == 23 && pair12 == 40 && elements11 == 81096;
@@ -131,7 +140,9 @@ struct Counts {
             raster11 += raster;
             empty11 += action == Action::EmptyScissor;
             test11 += raster && test && action != Action::NoDepth;
-            omitted_ps11 += omitted_ps;
+            omitted_ps11 += omitted_ps || action == Action::DepthOnly;
+            depth_only11 += action == Action::DepthOnly;
+            no_opt11 += action == Action::DisableOptimization;
             depth11 += raster && writes && action != Action::ReadOnly && action != Action::NoDepth;
         }
         last = d;
@@ -139,21 +150,23 @@ struct Counts {
         if (OtherPS(d)) GroupPS(d, action != Action::Omit);
     }
     void Print(const char* kind) const {
-        std::printf("ER89 shadow %s mode=%u tick=%llu setup=%llu mesh=%llu indirect=%llu no_ps=%llu "
+        std::printf("ER90 shadow %s mode=%u tick=%llu setup=%llu mesh=%llu indirect=%llu no_ps=%llu "
                     "omit=%llu discard=%llu write_off=%llu already_off=%llu "
                     "vs05e95f5f=%llu pair004e11d3=%llu ps4e76b84d=%llu seen=%08x/%08x "
                     "kept=%llu last_kept=%08x/%08x other_ps=%llu overflow=%llu "
                     "pair11=%llu kept11=%llu pair12=%llu kept12=%llu "
                     "elements11=%llu indirect11=%llu raster_enabled11=%llu depth_write_enabled11=%llu "
-                    "empty11=%llu depth_test_enabled11=%llu pipeline_omit_ps11=%llu late_ticks=%llu\n",
+                    "empty11=%llu depth_test_enabled11=%llu pipeline_omit_ps11=%llu late_ticks=%llu "
+                    "depth_only11=%llu no_opt11=%llu fallback11=%llu\n",
                     kind,Mode(),tick,setup,mesh,indirect,no_ps,omitted,discard,readonly,already_off,
                     family_a,family_b,family_c,last.vs,last.ps,mesh-omitted,
                     last_kept.vs,last_kept.ps,other,overflow,pair11,kept11,pair12,kept12,
-                    elements11,indirect11,raster11,depth11,empty11,test11,omitted_ps11,late_ticks);
+                    elements11,indirect11,raster11,depth11,empty11,test11,omitted_ps11,late_ticks,
+                    depth_only11,no_opt11,fallback11);
         if (!used) return;
         char line[1536]{};
         int pos = std::snprintf(line, sizeof(line),
-            "ER89 other_ps %s tick=%llu vs/ps:total/kept/indexed/indirect/direct_elements",kind,tick);
+            "ER90 other_ps %s tick=%llu vs/ps:total/kept/indexed/indirect/direct_elements",kind,tick);
         for (unsigned i=0; i<used && pos>=0 && unsigned(pos)<sizeof(line); ++i) {
             const auto& g = groups[i];
             pos += std::snprintf(line+pos,sizeof(line)-pos," %08x/%08x:%llu/%llu/%llu/%llu/%llu",
@@ -167,8 +180,10 @@ inline Counts window, matched, transition;
 inline Wide matches{}, transitions{};
 inline std::array<Counts,8> recent;
 inline unsigned cursor{};
-inline Action Record(Wide tick, Draw d, bool writes, bool killed, bool test = true, bool omitted_ps = false) {
-    const auto action = Select(Mode(),d);
+inline Action Record(Wide tick, Draw d, bool writes, bool killed, bool test = true,
+                     bool omitted_ps = false, bool available = false) {
+    const auto requested = Select(Mode(),d);
+    const auto action = Resolve(requested,available);
     std::lock_guard lock{gate};
     if (!cursor || recent[(cursor-1)%recent.size()].tick != tick) {
         if (cursor) {
@@ -187,6 +202,10 @@ inline Action Record(Wide tick, Draw d, bool writes, bool killed, bool test = tr
         auto& item = recent[cursor++%recent.size()];
         item = {};
         item.tick = tick;
+    }
+    if (requested != action) {
+        ++recent[(cursor-1)%recent.size()].fallback11;
+        ++window.fallback11;
     }
     recent[(cursor-1)%recent.size()].Add(d,action,writes,killed,test,omitted_ps);
     window.tick = tick;
@@ -208,11 +227,11 @@ inline void Periodic() {
         window = {};
     }
     if (hits) {
-        std::printf("ER89 shadow matched_ticks=%llu last_tick=%llu\n",hits,control.tick);
+        std::printf("ER90 shadow matched_ticks=%llu last_tick=%llu\n",hits,control.tick);
         control.Print("matched");
     }
     if (heavy_hits) {
-        std::printf("ER89 shadow transition_ticks=%llu last_tick=%llu\n",heavy_hits,heavy.tick);
+        std::printf("ER90 shadow transition_ticks=%llu last_tick=%llu\n",heavy_hits,heavy.tick);
         heavy.Print("transition");
     }
     if (sample.tick || sample.late_ticks) sample.Print("window");

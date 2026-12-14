@@ -120,6 +120,10 @@ public:
         return elden_gbuffer;
     }
 
+    vk::Pipeline ShadowVariant() const noexcept {
+        return shadow_variant ? *shadow_variant : vk::Pipeline{};
+    }
+
     bool OmitsEldenFragment() const {
         return omit_elden_fragment;
     }
@@ -135,6 +139,7 @@ private:
     boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32> BuildDescSetLayout(bool preloading);
 
 private:
+    vk::UniquePipeline shadow_variant;
     GraphicsPipelineKey key;
     bool elden_gbuffer{};
     bool uses_elden_vrs{};

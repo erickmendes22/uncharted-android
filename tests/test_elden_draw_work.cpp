@@ -84,6 +84,19 @@ static void CheckShadowProbe() {
     assert(late.LateLoad() && !late.Transition());
     ++late.pair12;
     assert(!late.LateLoad());
+    static_assert(Select(18,x)==Action::DepthOnly && Select(19,x)==Action::DisableOptimization);
+    for (unsigned mode : {18u,19u}) {
+        assert(Select(mode,y)==Action::Normal && Select(mode,other)==Action::Normal);
+        assert(Select(mode,Draw{x.vs,y.ps,3,1,true,false})==Action::Normal);
+        const auto requested=Select(mode,x);
+        assert(Resolve(requested,false)==Action::Normal);
+        assert(Resolve(requested,true)==requested);
+        Counts variant{};
+        variant.Add(x,requested,true,false);
+        assert(variant.depth11 && variant.raster11 && variant.test11 && variant.kept11);
+        assert(variant.omitted_ps11==(mode==18) && variant.depth_only11==(mode==18));
+        assert(variant.no_opt11==(mode==19));
+    }
     struct Cmd {
         bool& discard;
         bool& write;
@@ -92,7 +105,7 @@ static void CheckShadowProbe() {
         void setDepthWriteEnable(bool on) { write=on; }
         void setRasterizerDiscardEnable(bool on) { discard=on; }
     };
-    for (unsigned mode=0;mode<=17;++mode) {
+    for (unsigned mode=0;mode<=19;++mode) {
         assert(Select(mode,setup)==Action::Normal);
         for (unsigned n : {2u, 128u, 384u, 768u}) {
             Counts stats{};

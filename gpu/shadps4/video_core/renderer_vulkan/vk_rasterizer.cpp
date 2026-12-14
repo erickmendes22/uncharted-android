@@ -335,7 +335,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
 
     GpuProfiler::Init(instance, scheduler);
     if (BbSettings::Get().elden_ring)
-        std::printf("ER89 shadow test=%u atlas=D16/4096x4096\n", ShadowProbe::Mode());
+        std::printf("ER90 shadow test=%u atlas=D16/4096x4096\n", ShadowProbe::Mode());
     const char* trail = std::getenv("BB_ELDEN_GPU_TRAIL");
     if (BbSettings::Get().elden_ring && !std::getenv("BB_GPU_CHECKPOINTS") &&
         (trail && (*trail == '1' || *trail == '2'))) {
@@ -2332,7 +2332,7 @@ ShadowProbe::Action Rasterizer::ShadowTest(const GraphicsPipeline* pipeline, con
     return ShadowProbe::Record(scheduler.CurrentTick(),
         {u32(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash), ps ? u32(ps->pgm_hash) : 0u,
          count, instances, indexed, indirect}, dyn.depth_write_enabled, dyn.rasterizer_discard_enable,
-         dyn.depth_test_enabled, pipeline->OmitsEldenFragment());
+         dyn.depth_test_enabled, pipeline->OmitsEldenFragment(), bool(pipeline->ShadowVariant()));
 }
 
 void Rasterizer::CountEldenDrawWork(const GraphicsPipeline* pipeline) {
@@ -2899,7 +2899,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const auto& fetch_shader = pipeline->GetFetchShader();
     const auto [vertex_offset, instance_offset] = GetDrawOffsets(regs, vs_info, fetch_shader);
 
-    const vk::Pipeline handle = pipeline->Handle();
     u32 num_indices = regs.num_indices;
     // g2-arm64 experiment (BB_RECT_TRIM=1): rect lists are patches of 3 control points; the
     // vertices past the last whole patch are dropped here instead of by the driver.
@@ -2966,6 +2965,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const bool no_fragments = no_fragments_ps && draw_ps && u32(draw_ps->pgm_hash) == no_fragments_ps;
     const bool no_draw = no_draw_ps && draw_ps && u32(draw_ps->pgm_hash) == no_draw_ps;
     const auto shadow_action = ShadowTest(pipeline, state, is_indexed, false, num_indices, num_instances);
+    const vk::Pipeline handle = ShadowProbe::Variant(shadow_action) ? pipeline->ShadowVariant()
+                                                                   : pipeline->Handle();
     const bool shadow_discard = scheduler.GetDynamicState().rasterizer_discard_enable;
     const bool shadow_write = scheduler.GetDynamicState().depth_write_enabled;
     const bool shadow_test = scheduler.GetDynamicState().depth_test_enabled;
@@ -3141,7 +3142,6 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
 
     ASSERT(stride == (is_indexed ? sizeof(VkDrawIndexedIndirectCommand)
                                  : sizeof(VkDrawIndirectCommand)));
-    const vk::Pipeline handle = pipeline->Handle();
     const vk::Buffer args = buffer->Handle();
     const u64 args_offset = base;
     const vk::Buffer counts = count_address != 0 ? count_buffer->Handle() : vk::Buffer{};
@@ -3166,6 +3166,8 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
                                     atlas && Trail::collecting_inputs ? &Trail::inputs : nullptr);
     }
     const auto shadow_action = ShadowTest(pipeline, state, is_indexed, true, max_count, 0);
+    const vk::Pipeline handle = ShadowProbe::Variant(shadow_action) ? pipeline->ShadowVariant()
+                                                                   : pipeline->Handle();
     const bool shadow_discard = scheduler.GetDynamicState().rasterizer_discard_enable;
     const bool shadow_write = scheduler.GetDynamicState().depth_write_enabled;
     const bool shadow_test = scheduler.GetDynamicState().depth_test_enabled;
