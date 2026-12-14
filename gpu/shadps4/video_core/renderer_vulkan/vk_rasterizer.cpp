@@ -2968,6 +2968,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const bool no_draw = no_draw_ps && draw_ps && u32(draw_ps->pgm_hash) == no_draw_ps;
     // Keep the draw, restricting fragment coverage only for the matched atlas pair.
     const bool mask_shadow = GuardEldenShadowFragments(pipeline, state);
+    const u32 masked_views = (no_fragments || mask_shadow) ?
+        static_cast<u32>(scheduler.GetDynamicState().viewports.size()) : 0u;
     const vk::Pipeline handle = pipeline->Handle();
     const bool bind_graphics = ShouldBindEldenGraphics(handle);
     scheduler.RecordGuest([=](vk::CommandBuffer cmdbuf) {
@@ -2977,9 +2979,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         if (bind_graphics) {
             BindEldenGraphicsProfiled(cmdbuf, handle);
         }
-        if (no_fragments || mask_shadow) {
-            const vk::Rect2D empty{};
-            cmdbuf.setScissorWithCount(1, &empty);
+        if (masked_views) {
+            EldenShadow::MaskViewports<vk::Rect2D, AmdGpu::NUM_VIEWPORTS>(cmdbuf, masked_views);
         }
         if (no_draw) {
             return;
@@ -3163,6 +3164,8 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     }
     // Keep the draw, restricting fragment coverage only for the matched atlas pair.
     const bool mask_shadow = GuardEldenShadowFragments(pipeline, state);
+    const u32 masked_views = (mask_shadow) ?
+        static_cast<u32>(scheduler.GetDynamicState().viewports.size()) : 0u;
     const vk::Pipeline handle = pipeline->Handle();
     const bool bind_graphics = ShouldBindEldenGraphics(handle);
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
@@ -3172,9 +3175,8 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         if (bind_graphics) {
             BindEldenGraphicsProfiled(cmdbuf, handle);
         }
-        if (mask_shadow) {
-            const vk::Rect2D empty{};
-            cmdbuf.setScissorWithCount(1, &empty);
+        if (masked_views) {
+            EldenShadow::MaskViewports<vk::Rect2D, AmdGpu::NUM_VIEWPORTS>(cmdbuf, masked_views);
         }
         if (is_indexed) {
             if (counts) {
@@ -6691,10 +6693,12 @@ void Rasterizer::PrepareEldenRendering(const GraphicsPipeline* pipeline, RenderS
     // and store ops, without another clear, including depth and other color passes.
     scheduler.ContinueClearedRendering(state);
     static const bool enabled = [] {
+        // Restrict LOAD/STORE scopes only. Clears still cover the complete atlas.
         const char* env = std::getenv("BB_ELDEN_SHADOW_AREA");
-        return env && env[0] == '1';
+        return !env || env[0] != '0';
     }();
-    if (!enabled || state.width != 4096 || state.height != 4096 ||
+    if (!enabled || state.depth_store_op != vk::AttachmentStoreOp::eStore ||
+        state.width != 4096 || state.height != 4096 ||
         state.num_color_attachments != 0 || state.num_layers != 1 ||
         !state.depth_stencil_attachment.has_depth ||
         state.depth_stencil_attachment.has_stencil ||

@@ -7,6 +7,20 @@
 #include "video_core/renderer_vulkan/elden_shadow_probe.h"
 
 static void CheckShadowWorkaround() {
+    struct Rect { unsigned x, y, width, height; };
+    struct Recorder {
+        unsigned& recorded;
+        void setScissorWithCount(unsigned count, const Rect* rect) {
+            recorded = count;
+            for (unsigned i = 0; i < count; ++i)
+                assert(!rect[i].x && !rect[i].y && !rect[i].width && !rect[i].height);
+        }
+    };
+    for (unsigned views = 1; views <= 16; ++views) {
+        unsigned recorded = 0;
+        Vulkan::EldenShadow::MaskViewports<Rect, 16>(Recorder{recorded}, views);
+        assert(recorded == views);
+    }
     using Vulkan::EldenShadow::MaskFragments;
     constexpr unsigned vs=0x6698e929, ps=0xb28edf25;
     for (unsigned mask=0; mask<256; ++mask) {

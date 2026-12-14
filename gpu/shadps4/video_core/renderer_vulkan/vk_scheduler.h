@@ -1121,6 +1121,7 @@ private:
     std::condition_variable_any priority_pending_ops_cv;
     std::jthread priority_pending_ops_thread;
     EldenDepth::Stores<vk::Image> depth_stores;
+    EldenWork::ShadowScopeHistory shadow_history;
     RenderState render_state;
     bool is_rendering = false;
     EldenWork::GraphicsBindMemo<vk::Pipeline> guest_graphics_bind;

@@ -118,7 +118,13 @@ int main() {
         vkCmdClearDepthStencilImage(cmd, image, layout, &one, 1, &range);
         transition(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-        for (const VkRect2D rect : {VkRect2D{{1100, 100}, {300, 400}}, VkRect2D{{2200, 2300}, {500, 200}}}) {
+        // Reopen all 16 cells repeatedly, preserving untouched depth and
+        // revisiting the same pixels with a different value on the last lap.
+        for (unsigned pass = 0; pass < 48; ++pass) {
+            const int cell = (pass * 7) % 16;
+            const int ox = (cell % 4) * 1024, oy = (cell / 4) * 1024;
+            const VkRect2D rect = pass < 32 ? VkRect2D{{ox, oy}, {1024, 1024}} :
+                                              VkRect2D{{ox + 128, oy + 128}, {512, 512}};
             const auto area = Vulkan::EldenWork::ChooseShadowArea(
                 rect.offset.x, rect.offset.y, rect.extent.width, rect.extent.height, false, {});
             assert(area.Restricted());
@@ -131,7 +137,7 @@ int main() {
                                      VkRect2D{{0, 0}, {W, W}};
             vkCmdBeginRendering(cmd, &ri);
             VkClearAttachment ca{};
-            ca.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT; ca.clearValue.depthStencil = {0.0f, 0};
+            ca.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT; ca.clearValue.depthStencil = {pass < 16 || pass >= 32 ? 0.0f : 1.0f, 0};
             const VkClearRect cr{rect, 0, 1};
             vkCmdClearAttachments(cmd, 1, &ca, 1, &cr);
             vkCmdEndRendering(cmd);
@@ -157,8 +163,8 @@ int main() {
         Check(vkMapMemory(device, bmem, 0, Bytes, 0, &mapped));
         const auto* data = static_cast<const uint16_t*>(mapped);
         for (uint32_t y = 0; y < W; ++y) for (uint32_t x = 0; x < W; ++x) {
-            const bool inside = (x >= 1100 && x < 1400 && y >= 100 && y < 500) ||
-                                (x >= 2200 && x < 2700 && y >= 2300 && y < 2500);
+            const bool inside = x % 1024 >= 128 && x % 1024 < 640 &&
+                                y % 1024 >= 128 && y % 1024 < 640;
             assert(data[size_t(y) * W + x] == (inside ? 0 : 65535));
         }
         if (narrow) assert(std::equal(baseline.begin(), baseline.end(), data));
@@ -173,5 +179,5 @@ int main() {
     vkFreeMemory(device, imem, nullptr);
     vkDestroyDevice(device, nullptr);
     vkDestroyInstance(instance, nullptr);
-    std::puts("PASS: full vs restricted dynamic rendering: all 16777216 depth pixels identical");
+    std::puts("PASS: 48 full vs 48 restricted D16 scopes: all 16777216 depth pixels identical");
 }

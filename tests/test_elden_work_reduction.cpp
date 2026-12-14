@@ -131,6 +131,39 @@ int main() {
     static_assert(FlushBufferHistory(true,false,true,true,0));
     static_assert(FlushBufferHistory(true,false,false,false,0));
     static_assert(FlushBufferHistory(false,false,true,false,0));
+    {
+        ShadowScopeHistory history;
+        for (int i = 0; i < 4; ++i)
+            assert(!history.Select(0, 0, 1024, 1024, false, {}).Restricted());
+        auto cell = history.Select(0, 0, 1024, 1024, false, {});
+        assert(cell.Restricted());
+        assert(!history.Select(1024, 0, 1024, 1024, true, cell).Restricted());
+        for (int i = 0; i < 64; ++i)
+            assert(!history.Select(0, 0, 1024, 1024, false, {}).Restricted());
+        assert(history.Select(0, 0, 1024, 1024, false, {}).Restricted());
+    }
+    for (unsigned run : {1u, 8u, 24u, 399u}) {
+        ShadowScopeHistory history;
+        unsigned restricted = 0, expansions = 0;
+        for (unsigned frame = 0; frame < 300; ++frame) {
+            ShadowArea open{};
+            for (unsigned i = 0; i < 399; ++i) {
+                const unsigned cell = (i / run) % 16;
+                const unsigned x = (cell % 4) * 1024, y = (cell / 4) * 1024;
+                const bool same = i % 9 != 0;
+                auto next = history.Select(x, y, 1024, 1024, same, open);
+                if (next.Restricted()) {
+                    assert(next.x == x && next.y == y && next.width == 1024 && next.height == 1024);
+                    if (!same) ++restricted;
+                } else if (same && open.Restricted()) {
+                    ++expansions;
+                }
+                open = next;
+            }
+        }
+        if (run <= 8) assert(!restricted && !expansions);
+        if (run == 399) assert(restricted == 300 * 45 - 4 && !expansions);
+    }
     assert(ChooseShadowArea(1024, 2048, 1024, 1024, false, {}) ==
            (ShadowArea{1024, 2048, 1024, 1024}));
     const auto area = ChooseShadowArea(0, 0, 2048, 2048, false, {});

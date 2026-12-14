@@ -293,8 +293,8 @@ void Scheduler::SelectShadowArea(RenderState& next) {
         base.shadow_area = {};
         same = base == next;
     }
-    next.shadow_area = EldenWork::ChooseShadowArea(s.offset.x, s.offset.y, s.extent.width,
-                                                   s.extent.height, same, previous);
+    next.shadow_area = shadow_history.Select(s.offset.x, s.offset.y, s.extent.width,
+                                             s.extent.height, same, previous);
 }
 
 bool Scheduler::ContinueClearedRendering(const RenderState& next) {

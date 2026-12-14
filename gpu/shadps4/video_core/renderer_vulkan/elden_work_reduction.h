@@ -55,6 +55,30 @@ constexpr ShadowArea ChooseShadowArea(std::int32_t x, std::int32_t y,
     return {};
 }
 
+// Narrow only after four complete scopes stayed within their first cell.
+// Predicting poorly can add a STORE/LOAD pair when the scissor moves.
+class ShadowScopeHistory {
+public:
+    ShadowArea Select(std::int32_t x, std::int32_t y, std::uint32_t w, std::uint32_t h,
+                      bool same, ShadowArea open) {
+        if (!same) {
+            if (cooldown) --cooldown;
+            stable = candidate.Restricted() ? std::min(4u, stable + 1) : 0;
+            candidate = ChooseShadowArea(x, y, w, h, false, {});
+            return !cooldown && stable == 4 ? candidate : ShadowArea{};
+        }
+        // Track the hypothetical area even while recording a full scope.
+        candidate = ChooseShadowArea(x, y, w, h, true, candidate);
+        if (!open.Restricted()) return {};
+        const auto area = ChooseShadowArea(x, y, w, h, true, open);
+        if (!area.Restricted()) cooldown = 65; // Leave the next 64 scopes full.
+        return area;
+    }
+private:
+    ShadowArea candidate{};
+    unsigned stable{}, cooldown{};
+};
+
 struct CopySide {
     std::uint64_t begin{}, end{};
     bool exact{};
