@@ -37,7 +37,7 @@ public:
 // recorded geometry and no earlier queued work. No mid-pass split is added.
 constexpr bool ProbeSecond(unsigned draws, unsigned first, unsigned next, bool closed,
                            bool enabled, bool done) {
-    return enabled && closed && !done && first != 0 && draws >= 384 && draws <= 768 &&
+    return enabled && closed && !done && first != 0 && draws >= 384 && draws <= 1088 &&
            draws >= first && draws - first >= 192 && draws >= next;
 }
 constexpr bool FeedSecond(std::uint64_t pending) { return pending == 0; }

@@ -22,6 +22,8 @@ int main() {
     static_assert(!CanFeed(512,0,true,false,false));
     static_assert(!CanFeed(512,0,true,true,true));
 
+    static_assert(NextClosedProbe(128) == 192 && NextClosedProbe(191) == 192);
+    static_assert(NextClosedProbe(192) == 256);
     Bucket bucket;
     for (unsigned i=0; i<4; ++i) bucket.Commit(bucket.Probe(i+1),i+1);
     const auto snapshot = bucket.tags;
@@ -34,7 +36,7 @@ int main() {
     assert(bucket.hand==1);
     for (unsigned draws = 0; draws <= 1600; ++draws) {
         assert(!FeedClosed(draws, 2, true));
-        assert(FeedClosed(draws, 0, false) == (draws >= 192 && draws <= 672));
+        assert(FeedClosed(draws, 0, false) == (draws >= 128 && draws <= 672));
         assert(FeedClosed(draws, 1, true) == (draws >= 288 && draws <= 608));
         assert(FeedClosed(draws, 1, false) == (draws >= 384 && draws <= 608));
     }

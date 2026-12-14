@@ -336,7 +336,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
 
     GpuProfiler::Init(instance, scheduler);
     if (BbSettings::Get().elden_ring)
-        std::printf("Elden shadow workaround enabled=%u\n", unsigned(EldenShadow::Enabled()));
+        std::puts("Elden shadow workaround built-in");
     const char* trail = std::getenv("BB_ELDEN_GPU_TRAIL");
     if (BbSettings::Get().elden_ring && !std::getenv("BB_GPU_CHECKPOINTS") &&
         (trail && (*trail == '1' || *trail == '2'))) {
@@ -1695,6 +1695,7 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         const bool regular = EldenPerf::ProbeQueue(self.elden_geometry, self.elden_next_probe,
                                                     old_window);
         const bool advance = self.elden_advance && !open &&
+            (self.elden_geometry >= 192 || !self.attachment_feedback_loop) &&
             self.elden_geometry >= self.elden_closed_probe && self.elden_geometry <= 608;
         if ((regular || advance) && !FrameCapture::Active()) {
             if (open && (!feed_stored || old_window ||
@@ -1703,7 +1704,7 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
                     static_cast<const GraphicsPipeline*>(packet.pipeline)->IsEldenGbuffer(),
                     self.attachment_feedback_loop))) return;
             if (regular) self.elden_next_probe = self.elden_geometry + (old_window ? 128 : 64);
-            if (advance) self.elden_closed_probe = self.elden_geometry + 64;
+            if (advance) self.elden_closed_probe = EldenDraw::NextClosedProbe(self.elden_geometry);
             // One outstanding submission can still keep the device busy.
             // A second submission here also forces any pending host copies.
             static const bool legacy = [] {
@@ -2319,7 +2320,7 @@ bool Rasterizer::TryElideEldenDepthTestDraw(const GraphicsPipeline* pipeline) {
 }
 
 bool Rasterizer::SkipEldenShadow(const GraphicsPipeline* pipeline, const RenderState& state) {
-    if (!BbSettings::Get().elden_ring || !EldenShadow::Enabled() || !db_desc.first ||
+    if (!BbSettings::Get().elden_ring || !db_desc.first ||
         pipeline->GetGraphicsKey().num_color_attachments || state.num_color_attachments ||
         !state.depth_stencil_attachment.has_depth)
         return false;
@@ -3618,7 +3619,7 @@ void Rasterizer::OnSubmit() {
     }();
     elden_advance = advance && !old_window;
     elden_next_probe = old_window ? 384 : 288;
-    elden_closed_probe = 192;
+    elden_closed_probe = 128;
     elden_submitted = false;
     elden_refed = false;
     elden_first_feed = 0;

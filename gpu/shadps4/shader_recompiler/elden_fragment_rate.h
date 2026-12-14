@@ -27,7 +27,7 @@ inline bool EldenCutoutVrsEnabled() {
 }
 
 // These material programs discard coverage via EXEC, and are eligible for
-// 2x2 only when the player allows the coarser cutout edges.
+// 2x1 only when the player allows the coarser cutout edges.
 constexpr bool EldenCutoutVrsShader(u64 hash) {
     switch (u32(hash)) {
     case 0x9c0e8998: case 0xb572822e: case 0x455f6cb8:

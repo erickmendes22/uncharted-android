@@ -17,7 +17,7 @@ static void CheckShadowWorkaround() {
     }
     static_assert(!Skip(true,0,true,true,4096,4096,0xdc8cd6bd,0x9b4c8ae2));
     static_assert(!Skip(true,0,true,true,4096,4096,vs,0));
-    std::puts("PASS: shadow workaround scope and opt-out");
+    std::puts("PASS: Elden-only shadow workaround scope");
 }
 
 int main() {

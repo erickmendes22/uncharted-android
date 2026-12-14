@@ -497,20 +497,14 @@ public class Launcher extends Activity {
             options.addView(choices);
             LinearLayout optional = card(patches, "Optional patches");
             check(optional, "60 FPS", "elden_patch_60fps", true);
-            check(optional, "VRS 2×2 (Vulkan)", "elden_vrs", false);
-            check(optional, "VRS 2×2 on cutout materials (coarser edges)", "elden_vrs_cutout", false);
+            check(optional, "VRS 2×1 (Vulkan)", "elden_vrs", false);
+            check(optional, "VRS 2×1 on cutout materials (coarser edges)", "elden_vrs_cutout", false);
             check(optional, "Experimental: reuse graphics pipeline binds", "elden_graphics_bind_ab", true);
             check(optional, "Experimental: skip read-only depth draws", "elden_depth_test_draw_ab", false);
             LinearLayout effects = card(patches, "Effects and shadows");
             for (PatchRecipe.EldenEffect effect : PatchRecipe.EldenEffect.values()) {
                 check(effects, effect.label, effect.preference, false);
             }
-            final boolean shadowPt = "pt".equals(AppLanguage.code());
-            check(effects, shadowPt ? "Proteção contra falhas nas sombras" : "Shadow crash workaround",
-                  "elden_shadow_workaround", true);
-            note(effects, shadowPt
-                ? "Mantém as sombras dinâmicas, exceto as de um grupo de malhas. Desativar todas as sombras dinâmicas tem prioridade."
-                : "Keeps dynamic shadows except for one mesh group. Disabling all dynamic mesh shadows takes priority.");
             note(options, "Changes apply on the next game start.");
             note(options, "Elden Ring 01.00 · verified executable only.");
         }
@@ -1456,13 +1450,13 @@ public class Launcher extends Activity {
             else env[i]+="-BB_RENDER_RES\n-BB_OUTPUT_RES\n";
             if(upscale>0 && made==null)env[i]+="BB_UPSCALER=none\n";
             if (elden) {
-                env[i] += prefs.getBoolean("elden_gpu_timings_full_v34", false)
-                        ? "BB_GPU_PROFILE=1\n" : "BB_GPU_PROFILE=sample\n";
-                env[i] += "BB_IDLE_STATS=1\n";
-                env[i] += "BB_FRAME_STATS=1\nBB_SYNC_STATS=1\n";
-                env[i] += prefs.getBoolean("elden_submit_timings", false)
-                        ? "BB_BUFFER_STATS=1\nBB_TRACKER_LOCK_STATS=1\n"
-                        : "-BB_BUFFER_STATS\n-BB_TRACKER_LOCK_STATS\n";
+                boolean gpuTiming = prefs.getBoolean("elden_gpu_timings_full_v34", false);
+                boolean cpuTiming = prefs.getBoolean("elden_submit_timings", false);
+                env[i] += gpuTiming ? "BB_GPU_PROFILE=1\n" : "-BB_GPU_PROFILE\n";
+                env[i] += gpuTiming || cpuTiming ? "BB_FRAME_STATS=1\n" : "-BB_FRAME_STATS\n";
+                env[i] += cpuTiming
+                        ? "BB_IDLE_STATS=1\nBB_SYNC_STATS=1\nBB_BUFFER_STATS=1\nBB_TRACKER_LOCK_STATS=1\n"
+                        : "-BB_IDLE_STATS\n-BB_SYNC_STATS\n-BB_BUFFER_STATS\n-BB_TRACKER_LOCK_STATS\n";
                 // Revert the aggressive mid-frame submissions from 0.1.33.
                 env[i] += "BB_MIDFRAME_FLUSH=0\n-BB_ADAPTIVE_FLUSH\n-BB_ADAPTIVE_FLUSH_MIN\n";
             }
@@ -1502,15 +1496,15 @@ public class Launcher extends Activity {
         if (uncapped.isChecked()) e.append("BB_VBLANK_HZ=0\n");
         if (spiderMan60Hz && spiderman) e.append("BB_SPIDERMAN_FRAME_PACING=1\n");
         if (elden) {
-            boolean noMeshes = prefs.getBoolean(PatchRecipe.EldenEffect.DYNAMIC_SHADOWS.preference, false);
-            boolean protectShadows = !noMeshes && prefs.getBoolean("elden_shadow_workaround", true);
-            e.append("BB_ELDEN_SHADOW_WORKAROUND=").append(protectShadows ? 1 : 0).append('\n');
+            // Keep lighting and post-processing at the scene's native shading rate.
+            e.append("BB_ELDEN_EXPANDED_VRS=0\n");
             boolean cutoutVrs = prefs.getBoolean("elden_vrs_cutout", false);
             e.append("BB_ELDEN_VRS=").append(cutoutVrs || prefs.getBoolean("elden_vrs", false) ? 1 : 0).append('\n');
             e.append("BB_ELDEN_VRS_CUTOUT=").append(cutoutVrs ? 1 : 0).append('\n');
             e.append("BB_ELDEN_GRAPHICS_BIND_AB=").append(prefs.getBoolean("elden_graphics_bind_ab", true) ? 1 : 0).append('\n');
             e.append("BB_ELDEN_DEPTH_TEST_DRAW_AB=").append(prefs.getBoolean("elden_depth_test_draw_ab", false) ? 1 : 0).append('\n');
-            e.append("BB_ELDEN_DRAW_WORK_PROFILE=1\n");
+            e.append(prefs.getBoolean("elden_submit_timings", false)
+                    ? "BB_ELDEN_DRAW_WORK_PROFILE=1\n" : "-BB_ELDEN_DRAW_WORK_PROFILE\n");
             e.append("BB_ELDEN_DRAW_CLUSTER=1\n");
         }
         e.append("BB_SHOW_FPS=").append(showFps.isChecked()?1:0).append('\n');

@@ -541,7 +541,7 @@ private:
     // TLS resolver on every Regs() call, libbbgpu is loaded with dlopen).
     // Written by stage B, reset only after DrainDrawPipe.
     u32 elden_geometry = 0, elden_next_probe = 384;
-    u32 elden_closed_probe = 192;
+    u32 elden_closed_probe = 128;
     bool elden_submitted = false, elden_advance = false;
     u32 elden_first_feed = 0, elden_second_probe = 384;
     bool elden_refed = false;

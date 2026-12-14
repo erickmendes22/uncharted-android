@@ -511,7 +511,7 @@ GraphicsPipeline::GraphicsPipeline(
     uses_elden_vrs = use_vrs;
     const vk::PipelineFragmentShadingRateStateCreateInfoKHR vrs_state = {
         .pNext = &pipeline_rendering_ci,
-        .fragmentSize = {2, 2},
+        .fragmentSize = {2, 1},
         .combinerOps = std::array{vk::FragmentShadingRateCombinerOpKHR::eKeep,
                                   vk::FragmentShadingRateCombinerOpKHR::eKeep},
     };
@@ -780,7 +780,7 @@ GraphicsPipeline::GraphicsPipeline(
     if (use_vrs) {
         static std::atomic<unsigned> reports{};
         if (reports.fetch_add(1, std::memory_order_relaxed) < 24) {
-            std::printf("Elden VRS 2x2: %s ps %08x\n", hdr ? "HDR" : auxiliary ? "RG16" : "G-buffer", u32(fragment->pgm_hash));
+            std::printf("Elden VRS 2x1: %s ps %08x\n", hdr ? "HDR" : auxiliary ? "RG16" : "G-buffer", u32(fragment->pgm_hash));
         }
     }
     SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
