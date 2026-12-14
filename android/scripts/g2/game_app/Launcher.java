@@ -497,7 +497,7 @@ public class Launcher extends Activity {
             options.addView(choices);
             LinearLayout optional = card(patches, "Optional patches");
             check(optional, "60 FPS", "elden_patch_60fps", true);
-            check(optional, "VRS 2×2 (Vulkan)", "elden_vrs", true);
+            check(optional, "VRS 2×2 (Vulkan)", "elden_vrs", false);
             check(optional, "VRS 2×2 on cutout materials (coarser edges)", "elden_vrs_cutout", false);
             check(optional, "Experimental: reuse graphics pipeline binds", "elden_graphics_bind_ab", true);
             check(optional, "Experimental: skip read-only depth draws", "elden_depth_test_draw_ab", false);
@@ -1499,7 +1499,7 @@ public class Launcher extends Activity {
         if (spiderMan60Hz && spiderman) e.append("BB_SPIDERMAN_FRAME_PACING=1\n");
         if (elden) {
             boolean cutoutVrs = prefs.getBoolean("elden_vrs_cutout", false);
-            e.append("BB_ELDEN_VRS=").append(cutoutVrs || prefs.getBoolean("elden_vrs", true) ? 1 : 0).append('\n');
+            e.append("BB_ELDEN_VRS=").append(cutoutVrs || prefs.getBoolean("elden_vrs", false) ? 1 : 0).append('\n');
             e.append("BB_ELDEN_VRS_CUTOUT=").append(cutoutVrs ? 1 : 0).append('\n');
             e.append("BB_ELDEN_GRAPHICS_BIND_AB=").append(prefs.getBoolean("elden_graphics_bind_ab", true) ? 1 : 0).append('\n');
             e.append("BB_ELDEN_DEPTH_TEST_DRAW_AB=").append(prefs.getBoolean("elden_depth_test_draw_ab", false) ? 1 : 0).append('\n');
