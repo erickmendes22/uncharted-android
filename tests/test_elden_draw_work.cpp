@@ -107,6 +107,20 @@ static void CheckShadowProbe() {
         assert(variant.sample_off11==(mode>=20));
         assert(variant.no_opt11==(mode==19));
     }
+    for (unsigned i=0;i<48;++i) {
+        assert(AtOrdinal(22,x,i)==(i<12 ? Action::EmptyScissor : Action::Normal));
+        assert(AtOrdinal(23,x,i)==(i>=12 && i<24 ? Action::EmptyScissor : Action::Normal));
+        for (Draw d : {setup,y,a,b,c,other}) {
+            assert(AtOrdinal(22,d,i)==Action::Normal && AtOrdinal(23,d,i)==Action::Normal);
+        }
+        for (unsigned m=0;m<=21;++m) assert(AtOrdinal(m,x,i)==Select(m,x));
+    }
+    Counts comparable_load{};
+    comparable_load.setup=2; comparable_load.mesh=301; comparable_load.pair11=24;
+    comparable_load.pair12=36; comparable_load.elements11=89193;
+    assert(comparable_load.Load91());
+    --comparable_load.elements11;
+    assert(!comparable_load.Load91());
     struct Cmd {
         bool& discard;
         bool& write;
@@ -115,7 +129,7 @@ static void CheckShadowProbe() {
         void setDepthWriteEnable(bool on) { write=on; }
         void setRasterizerDiscardEnable(bool on) { discard=on; }
     };
-    for (unsigned mode=0;mode<=21;++mode) {
+    for (unsigned mode=0;mode<=23;++mode) {
         assert(Select(mode,setup)==Action::Normal);
         for (unsigned n : {2u, 128u, 384u, 768u}) {
             Counts stats{};

@@ -335,7 +335,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
 
     GpuProfiler::Init(instance, scheduler);
     if (BbSettings::Get().elden_ring)
-        std::printf("ER91 shadow test=%u atlas=D16/4096x4096\n", ShadowProbe::Mode());
+        std::printf("ER92 shadow test=%u atlas=D16/4096x4096\n", ShadowProbe::Mode());
     const char* trail = std::getenv("BB_ELDEN_GPU_TRAIL");
     if (BbSettings::Get().elden_ring && !std::getenv("BB_GPU_CHECKPOINTS") &&
         (trail && (*trail == '1' || *trail == '2'))) {
@@ -2332,7 +2332,9 @@ ShadowProbe::Action Rasterizer::ShadowTest(const GraphicsPipeline* pipeline, con
     return ShadowProbe::Record(scheduler.CurrentTick(),
         {u32(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash), ps ? u32(ps->pgm_hash) : 0u,
          count, instances, indexed, indirect}, dyn.depth_write_enabled, dyn.rasterizer_discard_enable,
-         dyn.depth_test_enabled, pipeline->OmitsEldenFragment(), bool(pipeline->ShadowVariant()));
+         dyn.depth_test_enabled, pipeline->OmitsEldenFragment(), bool(pipeline->ShadowVariant()),
+         dyn.scissors.size() == 1 ? dyn.scissors[0].extent.width : 0u,
+         dyn.scissors.size() == 1 ? dyn.scissors[0].extent.height : 0u);
 }
 
 void Rasterizer::CountEldenDrawWork(const GraphicsPipeline* pipeline) {

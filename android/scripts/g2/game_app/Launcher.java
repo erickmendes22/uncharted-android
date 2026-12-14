@@ -516,7 +516,9 @@ public class Launcher extends Activity {
                 "14 · Par 11 sem rasterização", "15 · Par 11 sem escrita de profundidade",
                 "16 · Par 11 com recorte vazio", "17 · Par 11 sem teste nem escrita de profundidade",
                 "18 · Par 11 sem shader de pixel", "19 · Par 11 com otimizações desativadas",
-                "20 · Par 11 sem sample shading", "21 · Modo 18 sem sample shading"
+                "20 · Par 11 sem sample shading", "21 · Modo 18 sem sample shading",
+                "22 · Par 11 com recorte vazio nas chamadas 1 a 12",
+                "23 · Par 11 com recorte vazio nas chamadas 13 a 24"
             } : new String[]{
                 "0 · Normal", "1 · Skip mesh draws", "2 · Discard rasterization",
                 "3 · Disable depth writes", "4 · Skip meshes without PS", "5 · Skip meshes with PS",
@@ -527,7 +529,9 @@ public class Launcher extends Activity {
                 "14 · Pair 11 without rasterization", "15 · Pair 11 without depth writes",
                 "16 · Pair 11 with empty scissor", "17 · Pair 11 without depth test or writes",
                 "18 · Pair 11 without pixel shader", "19 · Pair 11 with optimizations disabled",
-                "20 · Pair 11 without sample shading", "21 · Mode 18 without sample shading"
+                "20 · Pair 11 without sample shading", "21 · Mode 18 without sample shading",
+                "22 · Pair 11 empty scissor on draws 1 to 12",
+                "23 · Pair 11 empty scissor on draws 13 to 24"
             };
             final String shadowTitle = shadowPt ? "Teste de sombras" : "Shadow test";
             LinearLayout shadowCard = card(patches, shadowTitle);
@@ -1377,7 +1381,7 @@ public class Launcher extends Activity {
 
     private int shadowModeIndex() {
         int mode = prefs.getInt("elden_shadow_test_85", 1);
-        return mode >= 0 && mode <= 21 ? mode : 0;
+        return mode >= 0 && mode <= 23 ? mode : 0;
     }
 
     private void launchGame() {

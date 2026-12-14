@@ -600,7 +600,7 @@ GraphicsPipeline::GraphicsPipeline(
             if (result == vk::Result::eSuccess) shadow_variant = std::move(candidate);
             static std::atomic<unsigned> reports{};
             if (reports.fetch_add(1, std::memory_order_relaxed) < 16) {
-                std::printf("ER91 shadow variant mode=%u preload=%u result=%s stages=%u "
+                std::printf("ER92 shadow variant mode=%u preload=%u result=%s stages=%u "
                             "discard=%u depth_out=%u images=%zu samplers=%zu sample_shading=%u alpha=%u "
                             "samples=%u selected_sample_shading=%u sample_index=%u sample_mask_in=%u\n",
                             ShadowProbe::Mode(), unsigned(preloading), vk::to_string(result).c_str(),

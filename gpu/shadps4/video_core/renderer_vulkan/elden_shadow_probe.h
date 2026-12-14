@@ -55,6 +55,13 @@ constexpr Action Select(unsigned mode, Draw d) {
     }
     return Action::Normal;
 }
+// Decide only at recording time. The pipeline cache has no draw order.
+constexpr Action AtOrdinal(unsigned mode, Draw d, Wide prior) {
+    if (Pair11(d) && ((mode == 22 && prior < 12) ||
+                      (mode == 23 && prior >= 12 && prior < 24)))
+        return Action::EmptyScissor;
+    return Select(mode,d);
+}
 constexpr bool NoSample(Action a) {
     return a == Action::NoSample || a == Action::DepthNoSample;
 }
@@ -70,7 +77,7 @@ constexpr Action Resolve(Action a, bool available) {
 inline unsigned Mode() {
     static const unsigned mode = [] {
         const auto* s = std::getenv("BB_ELDEN_SHADOW_TEST");
-        if (s && s[0] == '2' && (s[1] == '0' || s[1] == '1') && !s[2])
+        if (s && s[0] == '2' && s[1] >= '0' && s[1] <= '3' && !s[2])
             return 20u + unsigned(s[1]-'0');
         if (s && s[0] == '1' && s[1] >= '0' && s[1] <= '9' && !s[2])
             return 10u + unsigned(s[1]-'0');
@@ -109,6 +116,36 @@ struct Counts {
     Wide empty11{}, test11{}, omitted_ps11{}, late_ticks{};
     Wide depth_only11{}, no_opt11{}, fallback11{};
     Wide sample_off11{}, load18{}, load19{};
+    Wide load91{}, exact301{}, first_empty{}, second_empty{};
+    struct Item {
+        unsigned count, instances, width, height;
+        bool indexed, indirect, empty;
+    };
+    std::array<Item,24> order{};
+    bool Load91() const {
+        return setup == 2 && !indirect && mesh >= 298 && mesh <= 301 &&
+               pair11 == 24 && pair12 == 36 && elements11 == 89193;
+    }
+    void Capture(Draw d, Action action, unsigned width, unsigned height) {
+        if (Pair11(d) && pair11 < order.size()) {
+            order[pair11] = {d.count,d.instances,width,height,d.indexed,d.indirect,
+                             action == Action::EmptyScissor};
+        }
+    }
+    void PrintOrder() const {
+        if (!pair11) return;
+        char line[1792]{};
+        int pos = std::snprintf(line,sizeof(line),
+            "ER92 order tick=%llu mesh=%llu pair11=%llu first24=type:count*instances@original_scissor(-empty) ",
+            tick,mesh,pair11);
+        for (unsigned i=0; i<pair11 && i<order.size() && pos>=0 && unsigned(pos)<sizeof(line); ++i) {
+            const auto& e = order[i];
+            pos += std::snprintf(line+pos,sizeof(line)-pos,"%u:%c%u*%u@%ux%u%s ", i+1,
+                e.indirect ? 'M' : e.indexed ? 'I' : 'D',e.count,e.instances,e.width,e.height,
+                e.empty ? "-" : "");
+        }
+        std::puts(line);
+    }
     bool Load18() const {
         return setup == 2 && !indirect && mesh >= 307 && mesh <= 310 &&
                no_ps >= 106 && no_ps <= 109 && pair11 >= 24 && pair11 <= 26 && pair12 == 36;
@@ -170,23 +207,25 @@ struct Counts {
         if (OtherPS(d)) GroupPS(d, action != Action::Omit);
     }
     void Print(const char* kind) const {
-        std::printf("ER91 shadow %s mode=%u tick=%llu setup=%llu mesh=%llu indirect=%llu no_ps=%llu "
+        std::printf("ER92 shadow %s mode=%u tick=%llu setup=%llu mesh=%llu indirect=%llu no_ps=%llu "
                     "omit=%llu discard=%llu write_off=%llu already_off=%llu "
                     "vs05e95f5f=%llu pair004e11d3=%llu ps4e76b84d=%llu seen=%08x/%08x "
                     "kept=%llu last_kept=%08x/%08x other_ps=%llu overflow=%llu "
                     "pair11=%llu kept11=%llu pair12=%llu kept12=%llu "
                     "elements11=%llu indirect11=%llu raster_enabled11=%llu depth_write_enabled11=%llu "
                     "empty11=%llu depth_test_enabled11=%llu pipeline_omit_ps11=%llu late_ticks=%llu "
-                    "depth_only11=%llu no_opt11=%llu fallback11=%llu sample_off11=%llu load18=%llu load19=%llu\n",
+                    "depth_only11=%llu no_opt11=%llu fallback11=%llu sample_off11=%llu load18=%llu load19=%llu "
+                    "load91=%llu exact301=%llu empty_first=%llu empty_second=%llu\n",
                     kind,Mode(),tick,setup,mesh,indirect,no_ps,omitted,discard,readonly,already_off,
                     family_a,family_b,family_c,last.vs,last.ps,mesh-omitted,
                     last_kept.vs,last_kept.ps,other,overflow,pair11,kept11,pair12,kept12,
                     elements11,indirect11,raster11,depth11,empty11,test11,omitted_ps11,late_ticks,
-                    depth_only11,no_opt11,fallback11,sample_off11,load18,load19);
+                    depth_only11,no_opt11,fallback11,sample_off11,load18,load19,
+                    load91,exact301,first_empty,second_empty);
         if (!used) return;
         char line[1536]{};
         int pos = std::snprintf(line, sizeof(line),
-            "ER91 other_ps %s tick=%llu vs/ps:total/kept/indexed/indirect/direct_elements",kind,tick);
+            "ER92 other_ps %s tick=%llu vs/ps:total/kept/indexed/indirect/direct_elements",kind,tick);
         for (unsigned i=0; i<used && pos>=0 && unsigned(pos)<sizeof(line); ++i) {
             const auto& g = groups[i];
             pos += std::snprintf(line+pos,sizeof(line)-pos," %08x/%08x:%llu/%llu/%llu/%llu/%llu",
@@ -196,18 +235,23 @@ struct Counts {
     }
 };
 inline std::mutex gate;
-inline Counts window, matched, transition;
+inline Counts window, matched, transition, comparable;
 inline Wide matches{}, transitions{};
 inline std::array<Counts,8> recent;
 inline unsigned cursor{};
 inline Action Record(Wide tick, Draw d, bool writes, bool killed, bool test = true,
-                     bool omitted_ps = false, bool available = false) {
-    const auto requested = Select(Mode(),d);
-    const auto action = Resolve(requested,available);
+                     bool omitted_ps = false, bool available = false,
+                     unsigned width = 0, unsigned height = 0) {
+    const unsigned mode = Mode();
     std::lock_guard lock{gate};
     if (!cursor || recent[(cursor-1)%recent.size()].tick != tick) {
         if (cursor) {
             const auto& prev = recent[(cursor-1)%recent.size()];
+            if (prev.Load91()) {
+                ++window.load91;
+                if (prev.mesh == 301) ++window.exact301;
+                if (!window.exact301 || prev.mesh == 301) comparable = prev;
+            }
             window.load18 += prev.Load18();
             window.load19 += prev.Load19();
             if (prev.LateLoad()) ++window.late_ticks;
@@ -225,6 +269,14 @@ inline Action Record(Wide tick, Draw d, bool writes, bool killed, bool test = tr
         item = {};
         item.tick = tick;
     }
+    auto& current = recent[(cursor-1)%recent.size()];
+    const auto requested = AtOrdinal(mode,d,current.pair11);
+    const auto action = Resolve(requested,available);
+    current.Capture(d,action,width,height);
+    if (action == Action::EmptyScissor && current.pair11 < 24) {
+        if (current.pair11 < 12) { ++current.first_empty; ++window.first_empty; }
+        else { ++current.second_empty; ++window.second_empty; }
+    }
     if (requested != action) {
         ++recent[(cursor-1)%recent.size()].fallback11;
         ++window.fallback11;
@@ -235,7 +287,7 @@ inline Action Record(Wide tick, Draw d, bool writes, bool killed, bool test = tr
     return action;
 }
 inline void Periodic() {
-    Counts sample, control, heavy;
+    Counts sample, control, heavy, comparison;
     Wide hits, heavy_hits;
     {
         std::lock_guard lock{gate};
@@ -245,22 +297,27 @@ inline void Periodic() {
         hits = matches;
         if (hits) control = matched;
         matches = 0;
+        if (window.load91) comparison = comparable;
         sample = window;
         window = {};
     }
     if (hits) {
-        std::printf("ER91 shadow matched_ticks=%llu last_tick=%llu\n",hits,control.tick);
+        std::printf("ER92 shadow matched_ticks=%llu last_tick=%llu\n",hits,control.tick);
         control.Print("matched");
     }
     if (heavy_hits) {
-        std::printf("ER91 shadow transition_ticks=%llu last_tick=%llu\n",heavy_hits,heavy.tick);
+        std::printf("ER92 shadow transition_ticks=%llu last_tick=%llu\n",heavy_hits,heavy.tick);
         heavy.Print("transition");
     }
+    if (sample.load91) comparison.PrintOrder();
     if (sample.tick || sample.late_ticks) sample.Print("window");
 }
 inline void LossReport() {
     std::lock_guard lock{gate};
     if (window.tick) window.Print("partial");
+    if (window.load91) comparable.PrintOrder();
+    if (cursor) recent[(cursor-1)%recent.size()].PrintOrder();
+    if (cursor > 1) recent[(cursor-2)%recent.size()].PrintOrder();
     if (transitions) transition.Print("transition");
     if (matches) matched.Print("matched");
     for (unsigned i=0; i<cursor && i<recent.size(); ++i)
