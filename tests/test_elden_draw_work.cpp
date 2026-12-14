@@ -8,16 +8,20 @@
 
 static void CheckShadowWorkaround() {
     using Vulkan::EldenShadow::Skip;
-    constexpr unsigned vs=0x6698e929, ps=0xb28edf25;
-    for (unsigned mask=0; mask<256; ++mask) {
-        const bool skip = Skip(mask&1, mask&2 ? 0 : 1, mask&4, mask&8,
-                               mask&16 ? 4096 : 2048, mask&32 ? 4096 : 1024,
-                               mask&64 ? vs : 0x41dd2f90, mask&128 ? ps : 0x1f2dc730);
-        assert(skip == (mask == 255));
+    constexpr unsigned vs = 0xdc8cd6bd, ps = 0x9b4c8ae2;
+    for (unsigned mask = 0; mask < 4096; ++mask) {
+        const bool skip = Skip(mask & 1, mask & 2 ? 0 : 1, mask & 4, mask & 8,
+                               mask & 16 ? 4096 : 2048, mask & 32 ? 4096 : 1024,
+                               mask & 64 ? vs : 0x6698e929, mask & 128 ? ps : 0,
+                               !(mask & 256), !(mask & 512), mask & 1024 ? 3 : 6,
+                               mask & 2048 ? 1 : 2);
+        const bool atlas = (mask & 63) == 63;
+        assert(skip == (atlas && mask != 4095));
     }
-    static_assert(!Skip(true,0,true,true,4096,4096,0xdc8cd6bd,0x9b4c8ae2));
-    static_assert(!Skip(true,0,true,true,4096,4096,vs,0));
-    std::puts("PASS: Elden-only shadow workaround scope");
+    static_assert(Skip(true,0,true,true,4096,4096,0x6698e929,0xb28edf25,true,false,6,1));
+    static_assert(Skip(true,0,true,true,4096,4096,0x05e95f5f,0,true,false,3,1));
+    static_assert(!Skip(true,0,true,true,4096,4096,vs,ps,false,false,3,1));
+    std::puts("PASS: Elden D16 mesh guard, setup, direct and indirect scope");
 }
 
 int main() {

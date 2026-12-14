@@ -2318,20 +2318,20 @@ bool Rasterizer::TryElideEldenDepthTestDraw(const GraphicsPipeline* pipeline) {
     return enabled;
 }
 
-bool Rasterizer::SkipEldenShadow(const GraphicsPipeline* pipeline, const RenderState& state) {
+bool Rasterizer::SkipEldenShadow(const GraphicsPipeline* pipeline, const RenderState& state,
+                         bool indexed, bool indirect, u32 count, u32 instances) {
     if (!BbSettings::Get().elden_ring || !db_desc.first ||
         pipeline->GetGraphicsKey().num_color_attachments || state.num_color_attachments ||
         !state.depth_stencil_attachment.has_depth)
         return false;
-    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-    if (!ps) return false;
     const auto& info = texture_cache.GetImage(db_desc.first).info;
+    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     const bool skip = EldenShadow::Skip(true, state.num_color_attachments,
         state.depth_stencil_attachment.has_depth, info.pixel_format == vk::Format::eD16Unorm,
         info.size.width, info.size.height, u32(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash),
-        u32(ps->pgm_hash));
+        ps ? u32(ps->pgm_hash) : 0u, indexed, indirect, count, instances);
     if (skip) {
-        static const int reported = std::puts("Elden shadow workaround active on D16 atlas");
+        static const int reported = std::puts("Elden shadow workaround active on D16 atlas: mesh guard");
         (void)reported;
     }
     return skip;
@@ -2967,7 +2967,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const bool no_fragments = no_fragments_ps && draw_ps && u32(draw_ps->pgm_hash) == no_fragments_ps;
     const bool no_draw = no_draw_ps && draw_ps && u32(draw_ps->pgm_hash) == no_draw_ps;
     // Preserve render-pass setup, bindings and resource tracking. Skip only the draw command.
-    const bool skip_shadow = SkipEldenShadow(pipeline, state);
+    const bool skip_shadow = SkipEldenShadow(pipeline, state, is_indexed, false,
+                                             num_indices, num_instances);
     const vk::Pipeline handle = pipeline->Handle();
     const bool bind_graphics = ShouldBindEldenGraphics(handle);
     scheduler.RecordGuest([=](vk::CommandBuffer cmdbuf) {
@@ -3162,7 +3163,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
                                     atlas && Trail::collecting_inputs ? &Trail::inputs : nullptr);
     }
     // Preserve render-pass setup, bindings and resource tracking. Skip only the draw command.
-    const bool skip_shadow = SkipEldenShadow(pipeline, state);
+    const bool skip_shadow = SkipEldenShadow(pipeline, state, is_indexed, true, max_count, 0);
     const vk::Pipeline handle = pipeline->Handle();
     const bool bind_graphics = ShouldBindEldenGraphics(handle);
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
