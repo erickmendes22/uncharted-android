@@ -515,7 +515,8 @@ public class Launcher extends Activity {
                 "13 · Omitir os dois pares de 11 e 12",
                 "14 · Par 11 sem rasterização", "15 · Par 11 sem escrita de profundidade",
                 "16 · Par 11 com recorte vazio", "17 · Par 11 sem teste nem escrita de profundidade",
-                "18 · Par 11 sem shader de pixel", "19 · Par 11 com otimizações desativadas"
+                "18 · Par 11 sem shader de pixel", "19 · Par 11 com otimizações desativadas",
+                "20 · Par 11 sem sample shading", "21 · Modo 18 sem sample shading"
             } : new String[]{
                 "0 · Normal", "1 · Skip mesh draws", "2 · Discard rasterization",
                 "3 · Disable depth writes", "4 · Skip meshes without PS", "5 · Skip meshes with PS",
@@ -525,7 +526,8 @@ public class Launcher extends Activity {
                 "13 · Skip both pairs from 11 and 12",
                 "14 · Pair 11 without rasterization", "15 · Pair 11 without depth writes",
                 "16 · Pair 11 with empty scissor", "17 · Pair 11 without depth test or writes",
-                "18 · Pair 11 without pixel shader", "19 · Pair 11 with optimizations disabled"
+                "18 · Pair 11 without pixel shader", "19 · Pair 11 with optimizations disabled",
+                "20 · Pair 11 without sample shading", "21 · Mode 18 without sample shading"
             };
             final String shadowTitle = shadowPt ? "Teste de sombras" : "Shadow test";
             LinearLayout shadowCard = card(patches, shadowTitle);
@@ -537,8 +539,8 @@ public class Launcher extends Activity {
                     dialog.dismiss();
                 }).setNegativeButton("Cancel",null).show());
             note(shadowCard, shadowPt
-                ? "O patch de desativar sombras dinâmicas tem prioridade. Desmarque-o para testar o atlas 4096 × 4096. Os modos de teste podem ocultar sombras. Nos modos 9 e 10, as demais malhas com PS excluem os grupos 7 e 8. O modo 18 pode preencher recortes de sombras. Reinicie o jogo após mudar o modo."
-                : "Disable dynamic mesh shadows takes priority. Uncheck it to test the 4096 × 4096 atlas. Test modes may hide shadows. In modes 9 and 10, other PS meshes exclude groups 7 and 8. Mode 18 may fill shadow cutouts. Restart the game after changing modes.");
+                ? "O patch de desativar sombras dinâmicas tem prioridade. Desmarque-o para testar o atlas 4096 × 4096. Os modos de teste podem ocultar sombras. Nos modos 9 e 10, as demais malhas com PS excluem os grupos 7 e 8. Os modos 18 e 21 podem preencher recortes de sombras. Reinicie o jogo após mudar o modo."
+                : "Disable dynamic mesh shadows takes priority. Uncheck it to test the 4096 × 4096 atlas. Test modes may hide shadows. In modes 9 and 10, other PS meshes exclude groups 7 and 8. Modes 18 and 21 may fill shadow cutouts. Restart the game after changing modes.");
             note(options, "Changes apply on the next game start.");
             note(options, "Elden Ring 01.00 · verified executable only.");
         }
@@ -1375,7 +1377,7 @@ public class Launcher extends Activity {
 
     private int shadowModeIndex() {
         int mode = prefs.getInt("elden_shadow_test_85", 1);
-        return mode >= 0 && mode <= 19 ? mode : 0;
+        return mode >= 0 && mode <= 21 ? mode : 0;
     }
 
     private void launchGame() {

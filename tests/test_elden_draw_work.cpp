@@ -85,7 +85,15 @@ static void CheckShadowProbe() {
     ++late.pair12;
     assert(!late.LateLoad());
     static_assert(Select(18,x)==Action::DepthOnly && Select(19,x)==Action::DisableOptimization);
-    for (unsigned mode : {18u,19u}) {
+    static_assert(Select(20,x)==Action::NoSample && Select(21,x)==Action::DepthNoSample);
+    Counts load{};
+    load.setup=2; load.mesh=308; load.no_ps=106; load.pair11=24; load.pair12=36;
+    assert(load.Load18() && !load.Load19());
+    load.mesh=332; load.no_ps=177;
+    assert(!load.Load18() && load.Load19());
+    load.indirect=1;
+    assert(!load.Load19());
+    for (unsigned mode : {18u,19u,20u,21u}) {
         assert(Select(mode,y)==Action::Normal && Select(mode,other)==Action::Normal);
         assert(Select(mode,Draw{x.vs,y.ps,3,1,true,false})==Action::Normal);
         const auto requested=Select(mode,x);
@@ -94,7 +102,9 @@ static void CheckShadowProbe() {
         Counts variant{};
         variant.Add(x,requested,true,false);
         assert(variant.depth11 && variant.raster11 && variant.test11 && variant.kept11);
-        assert(variant.omitted_ps11==(mode==18) && variant.depth_only11==(mode==18));
+        const bool without_ps = mode==18 || mode==21;
+        assert(variant.omitted_ps11==without_ps && variant.depth_only11==without_ps);
+        assert(variant.sample_off11==(mode>=20));
         assert(variant.no_opt11==(mode==19));
     }
     struct Cmd {
@@ -105,7 +115,7 @@ static void CheckShadowProbe() {
         void setDepthWriteEnable(bool on) { write=on; }
         void setRasterizerDiscardEnable(bool on) { discard=on; }
     };
-    for (unsigned mode=0;mode<=19;++mode) {
+    for (unsigned mode=0;mode<=21;++mode) {
         assert(Select(mode,setup)==Action::Normal);
         for (unsigned n : {2u, 128u, 384u, 768u}) {
             Counts stats{};

@@ -584,24 +584,33 @@ GraphicsPipeline::GraphicsPipeline(
         if (ShadowProbe::Variant(action)) {
             auto alternative = pipeline_info;
             auto samples = *alternative.pMultisampleState;
-            if (action == ShadowProbe::Action::DepthOnly) {
+            if (ShadowProbe::WithoutPS(action)) {
                 --alternative.stageCount;
                 samples.alphaToCoverageEnable = false;
                 alternative.pMultisampleState = &samples;
-            } else {
+            }
+            if (ShadowProbe::NoSample(action)) {
+                samples.sampleShadingEnable = false;
+                alternative.pMultisampleState = &samples;
+            }
+            if (action == ShadowProbe::Action::DisableOptimization) {
                 alternative.flags |= vk::PipelineCreateFlagBits::eDisableOptimization;
             }
             auto [result, candidate] = device.createGraphicsPipelineUnique(pipeline_cache, alternative);
             if (result == vk::Result::eSuccess) shadow_variant = std::move(candidate);
             static std::atomic<unsigned> reports{};
             if (reports.fetch_add(1, std::memory_order_relaxed) < 16) {
-                std::printf("ER90 shadow variant mode=%u preload=%u result=%s stages=%u "
-                            "discard=%u depth_out=%u images=%zu samplers=%zu sample_shading=%u alpha=%u\n",
+                std::printf("ER91 shadow variant mode=%u preload=%u result=%s stages=%u "
+                            "discard=%u depth_out=%u images=%zu samplers=%zu sample_shading=%u alpha=%u "
+                            "samples=%u selected_sample_shading=%u sample_index=%u sample_mask_in=%u\n",
                             ShadowProbe::Mode(), unsigned(preloading), vk::to_string(result).c_str(),
                             alternative.stageCount, unsigned(fragment->has_discard),
                             unsigned(fragment->stores.GetAny(Attribute::Depth)), fragment->images.size(),
                             fragment->samplers.size(), unsigned(pipeline_info.pMultisampleState->sampleShadingEnable),
-                            unsigned(pipeline_info.pMultisampleState->alphaToCoverageEnable));
+                            unsigned(pipeline_info.pMultisampleState->alphaToCoverageEnable),
+                            unsigned(samples.rasterizationSamples), unsigned(samples.sampleShadingEnable),
+                            unsigned(fragment->loads.GetAny(Attribute::SampleIndex)),
+                            unsigned(fragment->loads.GetAny(Attribute::SampleMask)));
             }
             if (result == vk::Result::eErrorDeviceLost) pipeline_result = result;
         }
