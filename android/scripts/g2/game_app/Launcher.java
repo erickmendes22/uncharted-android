@@ -1450,13 +1450,13 @@ public class Launcher extends Activity {
             else env[i]+="-BB_RENDER_RES\n-BB_OUTPUT_RES\n";
             if(upscale>0 && made==null)env[i]+="BB_UPSCALER=none\n";
             if (elden) {
-                boolean gpuTiming = prefs.getBoolean("elden_gpu_timings_full_v34", false);
-                boolean cpuTiming = prefs.getBoolean("elden_submit_timings", false);
-                env[i] += gpuTiming ? "BB_GPU_PROFILE=1\n" : "-BB_GPU_PROFILE\n";
-                env[i] += gpuTiming || cpuTiming ? "BB_FRAME_STATS=1\n" : "-BB_FRAME_STATS\n";
-                env[i] += cpuTiming
-                        ? "BB_IDLE_STATS=1\nBB_SYNC_STATS=1\nBB_BUFFER_STATS=1\nBB_TRACKER_LOCK_STATS=1\n"
-                        : "-BB_IDLE_STATS\n-BB_SYNC_STATS\n-BB_BUFFER_STATS\n-BB_TRACKER_LOCK_STATS\n";
+                env[i] += prefs.getBoolean("elden_gpu_timings_full_v34", false)
+                        ? "BB_GPU_PROFILE=1\n" : "BB_GPU_PROFILE=sample\n";
+                env[i] += "BB_IDLE_STATS=1\n";
+                env[i] += "BB_FRAME_STATS=1\nBB_SYNC_STATS=1\n";
+                env[i] += prefs.getBoolean("elden_submit_timings", false)
+                        ? "BB_BUFFER_STATS=1\nBB_TRACKER_LOCK_STATS=1\n"
+                        : "-BB_BUFFER_STATS\n-BB_TRACKER_LOCK_STATS\n";
                 // Revert the aggressive mid-frame submissions from 0.1.33.
                 env[i] += "BB_MIDFRAME_FLUSH=0\n-BB_ADAPTIVE_FLUSH\n-BB_ADAPTIVE_FLUSH_MIN\n";
             }
@@ -1501,8 +1501,7 @@ public class Launcher extends Activity {
             e.append("BB_ELDEN_VRS_CUTOUT=").append(cutoutVrs ? 1 : 0).append('\n');
             e.append("BB_ELDEN_GRAPHICS_BIND_AB=").append(prefs.getBoolean("elden_graphics_bind_ab", true) ? 1 : 0).append('\n');
             e.append("BB_ELDEN_DEPTH_TEST_DRAW_AB=").append(prefs.getBoolean("elden_depth_test_draw_ab", false) ? 1 : 0).append('\n');
-            e.append(prefs.getBoolean("elden_submit_timings", false)
-                    ? "BB_ELDEN_DRAW_WORK_PROFILE=1\n" : "-BB_ELDEN_DRAW_WORK_PROFILE\n");
+            e.append("BB_ELDEN_DRAW_WORK_PROFILE=1\n");
             e.append("BB_ELDEN_DRAW_CLUSTER=1\n");
         }
         e.append("BB_SHOW_FPS=").append(showFps.isChecked()?1:0).append('\n');

@@ -1695,7 +1695,6 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         const bool regular = EldenPerf::ProbeQueue(self.elden_geometry, self.elden_next_probe,
                                                     old_window);
         const bool advance = self.elden_advance && !open &&
-            (self.elden_geometry >= 192 || !self.attachment_feedback_loop) &&
             self.elden_geometry >= self.elden_closed_probe && self.elden_geometry <= 608;
         if ((regular || advance) && !FrameCapture::Active()) {
             if (open && (!feed_stored || old_window ||
@@ -1704,7 +1703,7 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
                     static_cast<const GraphicsPipeline*>(packet.pipeline)->IsEldenGbuffer(),
                     self.attachment_feedback_loop))) return;
             if (regular) self.elden_next_probe = self.elden_geometry + (old_window ? 128 : 64);
-            if (advance) self.elden_closed_probe = EldenDraw::NextClosedProbe(self.elden_geometry);
+            if (advance) self.elden_closed_probe = self.elden_geometry + 64;
             // One outstanding submission can still keep the device busy.
             // A second submission here also forces any pending host copies.
             static const bool legacy = [] {
@@ -3619,7 +3618,7 @@ void Rasterizer::OnSubmit() {
     }();
     elden_advance = advance && !old_window;
     elden_next_probe = old_window ? 384 : 288;
-    elden_closed_probe = 128;
+    elden_closed_probe = 192;
     elden_submitted = false;
     elden_refed = false;
     elden_first_feed = 0;
@@ -3773,6 +3772,9 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, bool direct_compute) {
     // bbport: G-buffer passes sample material textures for a scene rendered below the output
     // size; the temporal upscaler restores the detail of the output's mip level (FSR guide:
     // log2(render / output)). Shadows, post-processing and UI keep the guest's bias.
+    elden_material = BbSettings::Get().elden_ring && !pipeline->IsCompute() &&
+        static_cast<const GraphicsPipeline*>(pipeline)->IsEldenGbuffer() &&
+        !upscaler->Enabled() && !FrameCapture::Active();
     sampler_lod_bias = 0.0f;
     if (!pipeline->IsCompute() && !BbToggle::Disabled(BbToggle::SceneMipBias) &&
         std::popcount(static_cast<const GraphicsPipeline*>(pipeline)->GetGraphicsKey().mrt_mask &
@@ -5394,7 +5396,7 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
         const auto ssharp =
             prepared ? prepared->sampler_sharps[sampler_index] : sampler.GetSharp(stage);
         const float bias = sampler.is_depth ? 0.0f : sampler_lod_bias;
-        if (!epoch_memo || !last_handle || last_depth != sampler.is_depth ||
+        if (!elden_material || !last_handle || last_depth != sampler.is_depth ||
             last_bias != bias || !(prev == ssharp) ||
             ssharp.border_color_type.Value() == AmdGpu::BorderColor::Custom) {
             const auto resolve = [&] {

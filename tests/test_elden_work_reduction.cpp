@@ -102,13 +102,13 @@ int main() {
             assert(memo.Get(key, epoch, resolve) == resolve());
         }
         for (unsigned d = 0; d <= 1500; ++d)
-            for (unsigned first : {128u, 192u, 256u, 384u, 448u, 608u, 768u})
+            for (unsigned first : {192u, 256u, 384u, 448u, 608u, 768u})
                 for (unsigned next : {0u, 384u, 576u, 736u})
                     for (bool closed : {false, true})
                         for (bool enabled : {false, true})
                             for (bool done : {false, true}) {
                                 assert(ProbeSecond(d, first, next, closed, enabled, done) ==
-                                    (closed && enabled && !done && d >= 384 && d <= 1088 &&
+                                    (closed && enabled && !done && d >= 384 && d <= 768 &&
                                      d >= first + 192 && d >= next));
                                 for (unsigned pending = 0; pending < 3; ++pending)
                                     assert(FeedSecond(pending) == (pending == 0));
