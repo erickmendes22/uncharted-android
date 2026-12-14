@@ -8,7 +8,6 @@
 #include <boost/container/small_vector.hpp>
 
 #include "bbport_settings.h"
-#include "video_core/renderer_vulkan/elden_shadow_probe.h"
 #include "common/assert.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_discard_frag.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
@@ -572,49 +571,6 @@ GraphicsPipeline::GraphicsPipeline(
         return device.createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
     };
     auto [pipeline_result, pipe] = create_pipeline();
-    // Build a sibling pipeline without changing the serialized guest state or descriptor layout.
-    // The rasterizer checks the image dimensions before selecting this handle.
-    const auto* shadow_vs = infos[u32(Shader::SwStage::Vertex)];
-    if (pipeline_result == vk::Result::eSuccess && elden && shadow_vs && fragment &&
-        !key.num_color_attachments && !omit_elden_fragment &&
-        pipeline_rendering_ci.depthAttachmentFormat == vk::Format::eD16Unorm &&
-        !shader_stages.empty() && shader_stages.back().stage == vk::ShaderStageFlagBits::eFragment) {
-        const auto action = ShadowProbe::Select(ShadowProbe::Mode(),
-            {u32(shadow_vs->pgm_hash), u32(fragment->pgm_hash), 0, 0, false, false});
-        if (ShadowProbe::Variant(action)) {
-            auto alternative = pipeline_info;
-            auto samples = *alternative.pMultisampleState;
-            if (ShadowProbe::WithoutPS(action)) {
-                --alternative.stageCount;
-                samples.alphaToCoverageEnable = false;
-                alternative.pMultisampleState = &samples;
-            }
-            if (ShadowProbe::NoSample(action)) {
-                samples.sampleShadingEnable = false;
-                alternative.pMultisampleState = &samples;
-            }
-            if (action == ShadowProbe::Action::DisableOptimization) {
-                alternative.flags |= vk::PipelineCreateFlagBits::eDisableOptimization;
-            }
-            auto [result, candidate] = device.createGraphicsPipelineUnique(pipeline_cache, alternative);
-            if (result == vk::Result::eSuccess) shadow_variant = std::move(candidate);
-            static std::atomic<unsigned> reports{};
-            if (reports.fetch_add(1, std::memory_order_relaxed) < 16) {
-                std::printf("ER92 shadow variant mode=%u preload=%u result=%s stages=%u "
-                            "discard=%u depth_out=%u images=%zu samplers=%zu sample_shading=%u alpha=%u "
-                            "samples=%u selected_sample_shading=%u sample_index=%u sample_mask_in=%u\n",
-                            ShadowProbe::Mode(), unsigned(preloading), vk::to_string(result).c_str(),
-                            alternative.stageCount, unsigned(fragment->has_discard),
-                            unsigned(fragment->stores.GetAny(Attribute::Depth)), fragment->images.size(),
-                            fragment->samplers.size(), unsigned(pipeline_info.pMultisampleState->sampleShadingEnable),
-                            unsigned(pipeline_info.pMultisampleState->alphaToCoverageEnable),
-                            unsigned(samples.rasterizationSamples), unsigned(samples.sampleShadingEnable),
-                            unsigned(fragment->loads.GetAny(Attribute::SampleIndex)),
-                            unsigned(fragment->loads.GetAny(Attribute::SampleMask)));
-            }
-            if (result == vk::Result::eErrorDeviceLost) pipeline_result = result;
-        }
-    }
     if (pipeline_result==vk::Result::eErrorUnknown && qualcomm) {
         const auto pipeline_hash=static_cast<unsigned long long>(std::hash<GraphicsPipelineKey>{}(key));
         const auto report=[&](const char* name) {

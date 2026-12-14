@@ -30,6 +30,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "bbport_settings.h"
+#include "video_core/renderer_vulkan/elden_shadow_probe.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include <vector>
 #include <algorithm>
@@ -335,7 +336,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
 
     GpuProfiler::Init(instance, scheduler);
     if (BbSettings::Get().elden_ring)
-        std::printf("ER92 shadow test=%u atlas=D16/4096x4096\n", ShadowProbe::Mode());
+        std::printf("Elden shadow workaround enabled=%u\n", unsigned(EldenShadow::Enabled()));
     const char* trail = std::getenv("BB_ELDEN_GPU_TRAIL");
     if (BbSettings::Get().elden_ring && !std::getenv("BB_GPU_CHECKPOINTS") &&
         (trail && (*trail == '1' || *trail == '2'))) {
@@ -1778,7 +1779,6 @@ void Rasterizer::PrintPipeStats() {
                 100.0 * (draw_pipe->drain_cycles - last_drain_cycles) / cycles,
                 100.0 * (busy - last_busy) / cycles);
     if (BbSettings::Get().elden_ring) {
-        ShadowProbe::Periodic();
         const auto feeds = feed_total.exchange(0);
         const auto draws = feed_draws.exchange(0);
         std::printf("Elden geometry over %.1f s: %u submissions, %u draining, %u open, %.1f draws at feed\n",
@@ -2318,23 +2318,23 @@ bool Rasterizer::TryElideEldenDepthTestDraw(const GraphicsPipeline* pipeline) {
     return enabled;
 }
 
-ShadowProbe::Action Rasterizer::ShadowTest(const GraphicsPipeline* pipeline, const RenderState& state,
-                                           bool indexed, bool indirect, u32 count, u32 instances) {
-    if (!BbSettings::Get().elden_ring || !db_desc.first || state.num_color_attachments ||
-        !state.depth_stencil_attachment.has_depth || pipeline->GetGraphicsKey().num_color_attachments)
-        return ShadowProbe::Action::Normal;
-    const auto& info = texture_cache.GetImage(db_desc.first).info;
-    if (!ShadowProbe::Atlas(true, state.num_color_attachments, true,
-            info.pixel_format == vk::Format::eD16Unorm, info.size.width, info.size.height))
-        return ShadowProbe::Action::Normal;
+bool Rasterizer::SkipEldenShadow(const GraphicsPipeline* pipeline, const RenderState& state) {
+    if (!BbSettings::Get().elden_ring || !EldenShadow::Enabled() || !db_desc.first ||
+        pipeline->GetGraphicsKey().num_color_attachments || state.num_color_attachments ||
+        !state.depth_stencil_attachment.has_depth)
+        return false;
     const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-    const auto& dyn = scheduler.GetDynamicState();
-    return ShadowProbe::Record(scheduler.CurrentTick(),
-        {u32(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash), ps ? u32(ps->pgm_hash) : 0u,
-         count, instances, indexed, indirect}, dyn.depth_write_enabled, dyn.rasterizer_discard_enable,
-         dyn.depth_test_enabled, pipeline->OmitsEldenFragment(), bool(pipeline->ShadowVariant()),
-         dyn.scissors.size() == 1 ? dyn.scissors[0].extent.width : 0u,
-         dyn.scissors.size() == 1 ? dyn.scissors[0].extent.height : 0u);
+    if (!ps) return false;
+    const auto& info = texture_cache.GetImage(db_desc.first).info;
+    const bool skip = EldenShadow::Skip(true, state.num_color_attachments,
+        state.depth_stencil_attachment.has_depth, info.pixel_format == vk::Format::eD16Unorm,
+        info.size.width, info.size.height, u32(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash),
+        u32(ps->pgm_hash));
+    if (skip) {
+        static const int reported = std::puts("Elden shadow workaround active on D16 atlas");
+        (void)reported;
+    }
+    return skip;
 }
 
 void Rasterizer::CountEldenDrawWork(const GraphicsPipeline* pipeline) {
@@ -2966,13 +2966,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const auto* draw_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     const bool no_fragments = no_fragments_ps && draw_ps && u32(draw_ps->pgm_hash) == no_fragments_ps;
     const bool no_draw = no_draw_ps && draw_ps && u32(draw_ps->pgm_hash) == no_draw_ps;
-    const auto shadow_action = ShadowTest(pipeline, state, is_indexed, false, num_indices, num_instances);
-    const vk::Pipeline handle = ShadowProbe::Variant(shadow_action) ? pipeline->ShadowVariant()
-                                                                   : pipeline->Handle();
-    const bool shadow_discard = scheduler.GetDynamicState().rasterizer_discard_enable;
-    const bool shadow_write = scheduler.GetDynamicState().depth_write_enabled;
-    const bool shadow_test = scheduler.GetDynamicState().depth_test_enabled;
-    const bool shadow_empty = shadow_action == ShadowProbe::Action::EmptyScissor;
+    // Preserve render-pass setup, bindings and resource tracking. Skip only the draw command.
+    const bool skip_shadow = SkipEldenShadow(pipeline, state);
+    const vk::Pipeline handle = pipeline->Handle();
     const bool bind_graphics = ShouldBindEldenGraphics(handle);
     scheduler.RecordGuest([=](vk::CommandBuffer cmdbuf) {
         if (checkpoint) {
@@ -2981,24 +2977,22 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         if (bind_graphics) {
             BindEldenGraphicsProfiled(cmdbuf, handle);
         }
-        if (no_fragments || shadow_empty) {
+        if (no_fragments) {
             const vk::Rect2D empty{};
             cmdbuf.setScissorWithCount(1, &empty);
         }
-        if (no_draw) {
+        if (no_draw || skip_shadow) {
             return;
         }
-        ShadowProbe::Execute(cmdbuf, shadow_action, shadow_discard, shadow_write, shadow_test, [&] {
-            if (is_indexed) {
-                cmdbuf.drawIndexed(num_indices, num_instances, 0, s32(first_vertex), first_instance);
-            } else {
-                cmdbuf.draw(num_indices, num_instances, first_vertex, first_instance);
-            }
-        });
+        if (is_indexed) {
+            cmdbuf.drawIndexed(num_indices, num_instances, 0, s32(first_vertex), first_instance);
+        } else {
+            cmdbuf.draw(num_indices, num_instances, first_vertex, first_instance);
+        }
     });
     if (!no_draw) PublishDrawReads();
     else draw_reads.clear();
-    if (no_fragments || shadow_empty) {
+    if (no_fragments) {
         scheduler.GetDynamicState().dirty_state.scissors = true;
     }
     SyncCheckpoint(scheduler);
@@ -3167,13 +3161,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
                                     atlas ? depth->guest_size : 0, 0, 0, extent, ops,
                                     atlas && Trail::collecting_inputs ? &Trail::inputs : nullptr);
     }
-    const auto shadow_action = ShadowTest(pipeline, state, is_indexed, true, max_count, 0);
-    const vk::Pipeline handle = ShadowProbe::Variant(shadow_action) ? pipeline->ShadowVariant()
-                                                                   : pipeline->Handle();
-    const bool shadow_discard = scheduler.GetDynamicState().rasterizer_discard_enable;
-    const bool shadow_write = scheduler.GetDynamicState().depth_write_enabled;
-    const bool shadow_test = scheduler.GetDynamicState().depth_test_enabled;
-    const bool shadow_empty = shadow_action == ShadowProbe::Action::EmptyScissor;
+    // Preserve render-pass setup, bindings and resource tracking. Skip only the draw command.
+    const bool skip_shadow = SkipEldenShadow(pipeline, state);
+    const vk::Pipeline handle = pipeline->Handle();
     const bool bind_graphics = ShouldBindEldenGraphics(handle);
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         if (checkpoint) {
@@ -3182,26 +3172,20 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         if (bind_graphics) {
             BindEldenGraphicsProfiled(cmdbuf, handle);
         }
-        if (shadow_empty) {
-            const vk::Rect2D empty{};
-            cmdbuf.setScissorWithCount(1, &empty);
-        }
-        ShadowProbe::Execute(cmdbuf, shadow_action, shadow_discard, shadow_write, shadow_test, [&] {
-            if (is_indexed) {
-                if (counts) {
-                    cmdbuf.drawIndexedIndirectCount(args, args_offset, counts, counts_offset, max_count,
-                                                    stride);
-                } else {
-                    cmdbuf.drawIndexedIndirect(args, args_offset, max_count, stride);
-                }
-            } else if (counts) {
-                cmdbuf.drawIndirectCount(args, args_offset, counts, counts_offset, max_count, stride);
+        if (skip_shadow) return;
+        if (is_indexed) {
+            if (counts) {
+                cmdbuf.drawIndexedIndirectCount(args, args_offset, counts, counts_offset, max_count,
+                                                stride);
             } else {
-                cmdbuf.drawIndirect(args, args_offset, max_count, stride);
+                cmdbuf.drawIndexedIndirect(args, args_offset, max_count, stride);
             }
-        });
+        } else if (counts) {
+            cmdbuf.drawIndirectCount(args, args_offset, counts, counts_offset, max_count, stride);
+        } else {
+            cmdbuf.drawIndirect(args, args_offset, max_count, stride);
+        }
     });
-    if (shadow_empty) scheduler.GetDynamicState().dirty_state.scissors = true;
     PublishDrawReads();
     DebugState.IncDrawCall();
 

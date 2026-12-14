@@ -9,7 +9,6 @@
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/ring_binding_lookup.h"
 #include "video_core/renderer_vulkan/elden_draw_policy.h"
-#include "video_core/renderer_vulkan/elden_shadow_probe.h"
 #include "video_core/renderer_vulkan/elden_cpu_sync.h"
 #include "video_core/renderer_vulkan/vk_bind_helper.h"
 #include "video_core/renderer_vulkan/vk_camera_motion.h"
@@ -184,8 +183,7 @@ public:
 
 private:
     void PrepareRenderState(const GraphicsPipeline* pipeline);
-    ShadowProbe::Action ShadowTest(const GraphicsPipeline* pipeline, const RenderState& state,
-                                   bool indexed, bool indirect, u32 count, u32 instances);
+    bool SkipEldenShadow(const GraphicsPipeline* pipeline, const RenderState& state);
     void CountEldenDrawWork(const GraphicsPipeline* pipeline);
     bool TryElideEldenDepthTestDraw(const GraphicsPipeline* pipeline);
     bool ShouldBindEldenGraphics(vk::Pipeline handle);

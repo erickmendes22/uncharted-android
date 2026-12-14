@@ -506,45 +506,11 @@ public class Launcher extends Activity {
                 check(effects, effect.label, effect.preference, false);
             }
             final boolean shadowPt = "pt".equals(AppLanguage.code());
-            final String[] shadowModes = shadowPt ? new String[]{
-                "0 · Normal", "1 · Omitir draws das malhas", "2 · Sem rasterização",
-                "3 · Sem escrita de profundidade", "4 · Omitir malhas sem PS", "5 · Omitir malhas com PS",
-                "6 · Omitir VS 05e95f5f sem PS", "7 · Omitir 004e11d3 + b927fe9c", "8 · Omitir PS 4e76b84d",
-                "9 · Modo 6 + omitir demais malhas com PS", "10 · Omitir demais malhas com PS",
-                "11 · Omitir 6698e929 + b28edf25", "12 · Omitir 41dd2f90 + 8822fc3b",
-                "13 · Omitir os dois pares de 11 e 12",
-                "14 · Par 11 sem rasterização", "15 · Par 11 sem escrita de profundidade",
-                "16 · Par 11 com recorte vazio", "17 · Par 11 sem teste nem escrita de profundidade",
-                "18 · Par 11 sem shader de pixel", "19 · Par 11 com otimizações desativadas",
-                "20 · Par 11 sem sample shading", "21 · Modo 18 sem sample shading",
-                "22 · Par 11 com recorte vazio nas chamadas 1 a 12",
-                "23 · Par 11 com recorte vazio nas chamadas 13 a 24"
-            } : new String[]{
-                "0 · Normal", "1 · Skip mesh draws", "2 · Discard rasterization",
-                "3 · Disable depth writes", "4 · Skip meshes without PS", "5 · Skip meshes with PS",
-                "6 · Skip VS 05e95f5f without PS", "7 · Skip 004e11d3 + b927fe9c", "8 · Skip PS 4e76b84d",
-                "9 · Mode 6 + skip other PS meshes", "10 · Skip other PS meshes",
-                "11 · Skip 6698e929 + b28edf25", "12 · Skip 41dd2f90 + 8822fc3b",
-                "13 · Skip both pairs from 11 and 12",
-                "14 · Pair 11 without rasterization", "15 · Pair 11 without depth writes",
-                "16 · Pair 11 with empty scissor", "17 · Pair 11 without depth test or writes",
-                "18 · Pair 11 without pixel shader", "19 · Pair 11 with optimizations disabled",
-                "20 · Pair 11 without sample shading", "21 · Mode 18 without sample shading",
-                "22 · Pair 11 empty scissor on draws 1 to 12",
-                "23 · Pair 11 empty scissor on draws 13 to 24"
-            };
-            final String shadowTitle = shadowPt ? "Teste de sombras" : "Shadow test";
-            LinearLayout shadowCard = card(patches, shadowTitle);
-            Button shadowMode = button(shadowCard, shadowModes[shadowModeIndex()], null);
-            shadowMode.setOnClickListener(v -> new ExpeditionDialog(this).setTitle(shadowTitle)
-                .setSingleChoiceItems(shadowModes, shadowModeIndex(), (dialog, which) -> {
-                    prefs.edit().putInt("elden_shadow_test_85", which).apply();
-                    shadowMode.setText(shadowModes[which]);
-                    dialog.dismiss();
-                }).setNegativeButton("Cancel",null).show());
-            note(shadowCard, shadowPt
-                ? "O patch de desativar sombras dinâmicas tem prioridade. Desmarque-o para testar o atlas 4096 × 4096. Os modos de teste podem ocultar sombras. Nos modos 9 e 10, as demais malhas com PS excluem os grupos 7 e 8. Os modos 18 e 21 podem preencher recortes de sombras. Reinicie o jogo após mudar o modo."
-                : "Disable dynamic mesh shadows takes priority. Uncheck it to test the 4096 × 4096 atlas. Test modes may hide shadows. In modes 9 and 10, other PS meshes exclude groups 7 and 8. Modes 18 and 21 may fill shadow cutouts. Restart the game after changing modes.");
+            check(effects, shadowPt ? "Proteção contra falhas nas sombras" : "Shadow crash workaround",
+                  "elden_shadow_workaround", true);
+            note(effects, shadowPt
+                ? "Mantém as sombras dinâmicas, exceto as de um grupo de malhas. Desativar todas as sombras dinâmicas tem prioridade."
+                : "Keeps dynamic shadows except for one mesh group. Disabling all dynamic mesh shadows takes priority.");
             note(options, "Changes apply on the next game start.");
             note(options, "Elden Ring 01.00 · verified executable only.");
         }
@@ -1379,11 +1345,6 @@ public class Launcher extends Activity {
         }
     }
 
-    private int shadowModeIndex() {
-        int mode = prefs.getInt("elden_shadow_test_85", 1);
-        return mode >= 0 && mode <= 23 ? mode : 0;
-    }
-
     private void launchGame() {
         if(!Environment.isExternalStorageManager()){requestStorageAccess();return;}
         if (standaloneApp()) {
@@ -1542,7 +1503,8 @@ public class Launcher extends Activity {
         if (spiderMan60Hz && spiderman) e.append("BB_SPIDERMAN_FRAME_PACING=1\n");
         if (elden) {
             boolean noMeshes = prefs.getBoolean(PatchRecipe.EldenEffect.DYNAMIC_SHADOWS.preference, false);
-            e.append("BB_ELDEN_SHADOW_TEST=").append(noMeshes ? 0 : shadowModeIndex()).append('\n');
+            boolean protectShadows = !noMeshes && prefs.getBoolean("elden_shadow_workaround", true);
+            e.append("BB_ELDEN_SHADOW_WORKAROUND=").append(protectShadows ? 1 : 0).append('\n');
             boolean cutoutVrs = prefs.getBoolean("elden_vrs_cutout", false);
             e.append("BB_ELDEN_VRS=").append(cutoutVrs || prefs.getBoolean("elden_vrs", false) ? 1 : 0).append('\n');
             e.append("BB_ELDEN_VRS_CUTOUT=").append(cutoutVrs ? 1 : 0).append('\n');
