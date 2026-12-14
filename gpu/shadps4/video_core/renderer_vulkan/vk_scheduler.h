@@ -784,6 +784,7 @@ public:
     [[gnu::noinline]] vk::CommandBuffer CommandBuffer() {
         FrontCheck check{this, "CommandBuffer"};
         guest_graphics_bind.Invalidate();
+        guest_vertex_layout.Invalidate();
         guest_descriptor_memo.Invalidate();
         if (check.on && recording_threaded) {
             CheckDirectOwner("CommandBuffer");
@@ -804,7 +805,8 @@ public:
     /// everything it uses (capture by value): it may run later on the recording thread.
     template <typename Func>
     void Record(Func&& func) {
-        // Unclassified commands may change descriptor state. Conservative by default.
+        // Unclassified commands may change dynamic vertex or descriptor state.
+        guest_vertex_layout.Invalidate();
         guest_descriptor_memo.Invalidate();
         RecordGuest(std::forward<Func>(func));
     }
@@ -1023,6 +1025,7 @@ public:
 
     // Only used by guest graphics draws. This decision belongs to the recording front end,
     // not the asynchronous worker. A new rendering scope starts with an invalid memo.
+    auto& GuestVertexLayout() noexcept { return guest_vertex_layout; }
     auto& GuestDescriptorMemo() noexcept { return guest_descriptor_memo; }
 
     bool ShouldBindGuestGraphics(vk::Pipeline handle, bool enabled) noexcept {
@@ -1124,6 +1127,8 @@ private:
     EldenWork::ShadowScopeHistory shadow_history;
     RenderState render_state;
     bool is_rendering = false;
+    EldenWork::VertexLayoutMemo<vk::VertexInputBindingDescription2EXT,
+                                vk::VertexInputAttributeDescription2EXT, 32> guest_vertex_layout;
     EldenWork::GraphicsBindMemo<vk::Pipeline> guest_graphics_bind;
     struct GuestMemo : EldenCpu::DescriptorDelta<vk::PipelineLayout, DescriptorRecording::ScalarKey> {
         DescriptorRecording::PackedPush packed;

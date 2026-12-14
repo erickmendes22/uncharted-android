@@ -63,6 +63,7 @@ std::vector<uint32_t> ReadSpv(const char* path) {
 class Driver {
 public:
     const bool gbuffer;
+    VkDeviceSize vertex_bytes = 12;
     const uint32_t Width, Height;
     std::array<VkImage, 3> colors{};
     std::array<VkDeviceMemory, 3> color_memory{};
@@ -130,15 +131,19 @@ public:
         Check(features.tessellationShader, "tessellation support");
         Check(features.sampleRateShading, "sample shading support");
         const VkPhysicalDeviceFeatures enabled{
+            .robustBufferAccess = gbuffer ? VK_TRUE : VK_FALSE,
             .tessellationShader = VK_TRUE, .sampleRateShading = VK_TRUE};
         dci.pEnabledFeatures = &enabled;
+        VkPhysicalDeviceRobustness2FeaturesEXT robust{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+        robust.robustBufferAccess2 = VK_TRUE;
         const VkPhysicalDeviceVulkan13Features enabled13{
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+            .pNext = gbuffer ? &robust : nullptr,
             .shaderDemoteToHelperInvocation = VK_TRUE};
         dci.pNext = &enabled13;
-        const char* push_extension = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
-        dci.enabledExtensionCount = 1;
-        dci.ppEnabledExtensionNames = &push_extension;
+        const char* extensions[]{VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME};
+        dci.enabledExtensionCount = gbuffer ? 2 : 1;
+        dci.ppEnabledExtensionNames = extensions;
         VkCheck(vkCreateDevice(physical, &dci, nullptr, &device), "vkCreateDevice");
         push_command = reinterpret_cast<PFN_vkCmdPushDescriptorSetWithTemplateKHR>(
             vkGetDeviceProcAddr(device, "vkCmdPushDescriptorSetWithTemplateKHR"));
@@ -150,10 +155,11 @@ public:
         const VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
             nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
         VkCheck(vkAllocateCommandBuffers(device, &cai, &command), "command buffer");
-        MakeBuffer(64, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        MakeBuffer(64, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
                    data, data_memory, data_map);
         MakeBuffer(Width * Height * sizeof(float) * (gbuffer ? 4 : 1), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                    readback, readback_memory, readback_map);
+        std::memset(data_map, 0, 64);
         const float stale_depth = .25f;
         std::memcpy(data_map, &stale_depth, sizeof(stale_depth));
         const VkDescriptorSetLayoutBinding uniform{1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
@@ -340,7 +346,14 @@ public:
         add(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, selection.modules[TessEvalIndex]);
         add(VK_SHADER_STAGE_FRAGMENT_BIT, selection.modules[FragmentIndex]);
         const bool rect = static_cast<bool>(selection.modules[TessControlIndex]);
-        const VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        const VkVertexInputBindingDescription binding{0, 4, VK_VERTEX_INPUT_RATE_VERTEX};
+        const VkVertexInputAttributeDescription attr{0, 0, VK_FORMAT_R32_SFLOAT, 0};
+        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        if (gbuffer) {
+            vi.vertexBindingDescriptionCount = vi.vertexAttributeDescriptionCount = 1;
+            vi.pVertexBindingDescriptions = &binding;
+            vi.pVertexAttributeDescriptions = &attr;
+        }
         const VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
             nullptr, 0, rect ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
         const VkPipelineTessellationStateCreateInfo tess{
@@ -383,6 +396,13 @@ public:
             push_command(command, push_templates[0], push_layouts[0], 0, &uniform);
         } else {
             vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, sets.data(), 0, nullptr);
+        }
+        if (gbuffer) {
+            const VkDeviceSize offset = 32;
+            if (vertex_bytes)
+                vkCmdBindVertexBuffers2(command, 0, 1, &data, &offset, &vertex_bytes, nullptr);
+            else
+                vkCmdBindVertexBuffers(command, 0, 1, &data, &offset);
         }
         vkCmdDraw(command, 3, 1, 0, 0);
         vkCmdEndRenderPass(command);
@@ -566,6 +586,19 @@ void TestCenteredSample(Driver& driver, const char* vertex, const char* fragment
     Check(std::memcmp(reference.data(), driver.readback_map, reference.size() * 4) == 0,
           "single sample G-buffer must be bit identical");
     std::puts("PASS: 1280x720, three packed G-buffer colors and depth match with sample shading on/off");
+    // The first two offsets are zero. The next allocation begins exactly
+    // at byte 40 and must never be fetched as the third depth offset.
+    const float neighbor = .125f;
+    std::memcpy(static_cast<char*>(driver.data_map) + 40, &neighbor, sizeof(neighbor));
+    driver.vertex_bytes = 0;
+    driver.Draw(selection);
+    Check(std::memcmp(reference.data(), driver.readback_map, pixels * 4) != 0,
+          "unbounded vertex input must reproduce adjacent data exposure");
+    driver.vertex_bytes = Vulkan::EldenWork::VertexBytes(32, 0, 8);
+    driver.Draw(selection);
+    Check(std::memcmp(reference.data(), driver.readback_map, reference.size() * 4) == 0,
+          "bounded vertex input must preserve depth and all three targets");
+    std::puts("PASS: adjacent allocation changed unbounded depth only, bounded 720p readback exact");
     vkDestroyShaderModule(driver.device, centered_fs, nullptr);
     vkDestroyShaderModule(driver.device, fs, nullptr);
     vkDestroyShaderModule(driver.device, vs, nullptr);

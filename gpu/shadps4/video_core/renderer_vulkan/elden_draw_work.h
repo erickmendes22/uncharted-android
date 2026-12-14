@@ -1,7 +1,47 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <span>
 
 namespace Vulkan::EldenWork {
+
+// A merged upload may stop at a mapping boundary. Keep each stream inside
+// both its own guest descriptor and the bytes actually made resident.
+constexpr std::uint64_t VertexBytes(std::uint64_t mapped, std::uint64_t delta,
+                                    std::uint64_t requested) {
+    return delta < mapped ? std::min(requested, mapped - delta) : 0;
+}
+
+// Cache descriptions only. Buffers, offsets and ranges are always rebound.
+template<class Binding, class Attribute, unsigned Capacity>
+class VertexLayoutMemo {
+public:
+    void Invalidate() { valid = false; }
+    bool ShouldSet(std::span<const Binding> b, std::span<const Attribute> a, bool enabled) {
+        if (!enabled || b.size() > Capacity || a.size() > Capacity) {
+            Invalidate();
+            return true;
+        }
+        for (const auto& v : b) if (v.pNext) { Invalidate(); return true; }
+        for (const auto& v : a) if (v.pNext) { Invalidate(); return true; }
+        if (valid && nb == b.size() && na == a.size() &&
+            std::equal(b.begin(), b.end(), bindings.begin()) &&
+            std::equal(a.begin(), a.end(), attributes.begin())) return false;
+        nb = b.size();
+        na = a.size();
+        std::copy(b.begin(), b.end(), bindings.begin());
+        std::copy(a.begin(), a.end(), attributes.begin());
+        valid = true;
+        return true;
+    }
+private:
+    std::array<Binding, Capacity> bindings{};
+    std::array<Attribute, Capacity> attributes{};
+    std::size_t nb{}, na{};
+    bool valid{};
+};
 
 // Only identical guest graphics pipelines in the same rendering scope may reuse a bind.
 // Direct command-buffer access and scope/submission boundaries invalidate the memo.

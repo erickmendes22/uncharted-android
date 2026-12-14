@@ -727,6 +727,11 @@ void VideoOutDriver::Flip(const Request& req) {
                 per_frame(BbStats::elden_graphics_bind_attempts,prev_graphics_attempts),
                 per_frame(BbStats::elden_graphics_bind_candidates,prev_graphics_candidates),
                 per_frame(BbStats::elden_graphics_binds_skipped,prev_graphics_binds_elided));
+            static u64 prev_bounded{}, prev_reuse{}, prev_clamps{};
+            std::printf("Elden vertex/frame: bounded %.1f layout reuse %.1f clamped %.1f\n",
+                        per_frame(BbStats::vertex_bounded, prev_bounded),
+                        per_frame(BbStats::vertex_layout_reuse, prev_reuse),
+                        per_frame(BbStats::vertex_clamps, prev_clamps));
             static u64 prev_bind_samples=0, prev_bind_cpu_ns=0;
             const u64 bind_samples = BbStats::elden_graphics_bind_cpu_samples.load(std::memory_order_relaxed);
             const u64 bind_cpu_ns = BbStats::elden_graphics_bind_cpu_ns.load(std::memory_order_relaxed);

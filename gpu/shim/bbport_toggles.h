@@ -146,6 +146,7 @@ inline std::atomic<std::uint64_t> arena_requests{0}, arena_bound_bytes{0}, t_spa
     scatter_candidates{0}, scatter_eligible{0}, scene_stream_count{0}, scene_stream_size{0}, midframe_flushes{0};
 inline std::atomic<std::uint64_t> scene_stream_reused{0}, scene_stream_reused_bytes{0};
 inline std::atomic<std::uint64_t> elden_depth_test_draw_candidates{0}, elden_depth_test_draws_skipped{0}, elden_graphics_binds_skipped{0};
+inline std::atomic<std::uint64_t> vertex_bounded{0}, vertex_layout_reuse{0}, vertex_clamps{0};
 inline std::atomic<std::uint64_t> elden_graphics_bind_attempts{0}, elden_graphics_bind_candidates{0};
 inline std::atomic<std::uint64_t> elden_graphics_bind_cpu_samples{0}, elden_graphics_bind_cpu_ns{0};
 inline std::array<std::atomic<std::uint64_t>, 4> elden_draw_groups{}, elden_hot_shader_draws{}, elden_hot_shader_vrs{};

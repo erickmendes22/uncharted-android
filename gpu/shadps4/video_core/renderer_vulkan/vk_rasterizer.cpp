@@ -3930,10 +3930,19 @@ void Rasterizer::EmitVertexBuffers() {
     auto& v = vertex_binds;
     const bool dynamic_input = instance.IsVertexInputDynamicState();
     const u32 num_buffers = v.num_buffers;
-    scheduler.ReserveRecordData(
-        v.bindings.size() * sizeof(v.bindings[0]) + v.attributes.size() * sizeof(v.attributes[0]) +
+    const bool elden = BbSettings::Get().elden_ring;
+    const bool set_layout = dynamic_input && scheduler.GuestVertexLayout().ShouldSet(
+        {v.bindings.data(), v.bindings.size()}, {v.attributes.data(), v.attributes.size()},
+        elden && scheduler.IsRendering() && !FrameCapture::Active());
+    if (elden && dynamic_input && BbStats::Enabled()) {
+        BbStats::vertex_bounded.fetch_add(num_buffers, std::memory_order_relaxed);
+        if (!set_layout) BbStats::vertex_layout_reuse.fetch_add(1, std::memory_order_relaxed);
+    }
+    const auto layout_bytes = set_layout ? v.bindings.size() * sizeof(v.bindings[0]) +
+        v.attributes.size() * sizeof(v.attributes[0]) : 0;
+    scheduler.ReserveRecordData(layout_bytes +
         num_buffers * (sizeof(vk::Buffer) + 3 * sizeof(vk::DeviceSize)) + 128);
-    if (dynamic_input) {
+    if (set_layout) {
         scheduler.RecordGuest([bindings = scheduler.RecordData(std::span<const vk::VertexInputBindingDescription2EXT>{v.bindings.data(), v.bindings.size()}),
                           attributes = scheduler.RecordData(std::span<const vk::VertexInputAttributeDescription2EXT>{
                               v.attributes.data(), v.attributes.size()})](
@@ -3946,13 +3955,21 @@ void Rasterizer::EmitVertexBuffers() {
     }
     const auto buffers = scheduler.RecordData(std::span<const vk::Buffer>{v.host_buffers.data(), num_buffers});
     const auto offsets = scheduler.RecordData(std::span<const vk::DeviceSize>{v.host_offsets.data(), num_buffers});
-    if (dynamic_input) {
+    if (dynamic_input && !elden) {
         scheduler.RecordGuest([num_buffers, buffers, offsets](vk::CommandBuffer cmdbuf) {
             cmdbuf.bindVertexBuffers(0, num_buffers, buffers.data(), offsets.data());
         });
         return;
     }
     const auto sizes = scheduler.RecordData(std::span<const vk::DeviceSize>{v.host_sizes.data(), num_buffers});
+    if (dynamic_input) {
+        // The stride comes from setVertexInputEXT. Leaving pStrides null
+        // keeps that state while bounding fetches into a sparse arena or ring.
+        scheduler.RecordGuest([num_buffers, buffers, offsets, sizes](vk::CommandBuffer cmdbuf) {
+            cmdbuf.bindVertexBuffers2(0, num_buffers, buffers.data(), offsets.data(), sizes.data(), nullptr);
+        });
+        return;
+    }
     const auto strides = scheduler.RecordData(std::span<const vk::DeviceSize>{v.host_strides.data(), num_buffers});
     scheduler.RecordGuest([num_buffers, buffers, offsets, sizes, strides](vk::CommandBuffer cmdbuf) {
         cmdbuf.bindVertexBuffers2(0, num_buffers, buffers.data(), offsets.data(), sizes.data(),
@@ -4043,8 +4060,9 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
     struct BufferRange {
         VAddr base_address;
         VAddr end_address;
-        const VideoCore::Buffer* buffer;
-        u64 offset;
+        const VideoCore::Buffer* buffer{};
+        u64 offset{};
+        u64 mapped{};
 
         [[nodiscard]] size_t GetSize() const {
             return end_address - base_address;
@@ -4086,8 +4104,11 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
     static const bool force_vb_upload = std::getenv("BB_FORCE_VB_UPLOAD") != nullptr;
     const bool force_this_draw =
         force_vb_upload || (ForceUploadVs(false) && ForceUploadVs(false) == current_vs_hash);
-    for (auto& range : ranges_merged) {
+    const bool elden = BbSettings::Get().elden_ring;
+    const auto resolve = [&](BufferRange& range) {
         const u64 size = memory->ClampRangeSize(range.base_address, range.GetSize());
+        range.mapped = size;
+        if (!size) return;
         if (force_this_draw) {
             buffer_cache.ForceUpload(range.base_address, size);
         }
@@ -4109,7 +4130,8 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
         needs_barrier |= runtime.IsBufferAccessed(range.buffer, range.offset, size);
         if (TrackEldenInputs() && size)
             draw_reads.push_back({range.buffer, range.offset, size});
-    }
+    };
+    for (auto& range : ranges_merged) resolve(range);
 
     // Bind vertex buffers
     auto& host_buffers = v.host_buffers;
@@ -4126,14 +4148,31 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
                                    buffer.base_address < range.end_address;
                         });
             ASSERT(host_buffer_info != ranges_merged.cend());
-            host_buffers.emplace_back(host_buffer_info->buffer->Handle());
-            host_offsets.push_back(host_buffer_info->offset + buffer.base_address -
-                                   host_buffer_info->base_address);
-        } else {
-            host_buffers.emplace_back(VK_NULL_HANDLE);
-            host_offsets.push_back(0);
+            auto* range = &*host_buffer_info;
+            u64 delta = buffer.base_address - range->base_address;
+            BufferRange separate{};
+            if (elden && delta && delta >= range->mapped) {
+                // A different stream can begin beyond a gap in a merged range.
+                separate.base_address = buffer.base_address;
+                separate.end_address = separate.base_address + buffer.GetSize();
+                resolve(separate);
+                range = &separate;
+                delta = 0;
+            }
+            const auto bytes = EldenWork::VertexBytes(range->mapped, delta, buffer.GetSize());
+            if (elden && bytes != buffer.GetSize() && BbStats::Enabled())
+                BbStats::vertex_clamps.fetch_add(1, std::memory_order_relaxed);
+            if (bytes) {
+                host_buffers.emplace_back(range->buffer->Handle());
+                host_offsets.push_back(range->offset + delta);
+                host_sizes.push_back(elden ? bytes : buffer.GetSize());
+                host_strides.push_back(buffer.GetStride());
+                continue;
+            }
         }
-        host_sizes.push_back(buffer.GetSize());
+        host_buffers.emplace_back(VK_NULL_HANDLE);
+        host_offsets.push_back(0);
+        host_sizes.push_back(0);
         host_strides.push_back(buffer.GetStride());
     }
     // g2-arm64 diagnosis: BB_TRACE_VB=<vertex shader hash>: the vertex buffers of its draws

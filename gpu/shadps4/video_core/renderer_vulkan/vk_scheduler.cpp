@@ -304,6 +304,7 @@ bool Scheduler::ContinueClearedRendering(const RenderState& next) {
 void Scheduler::EndRendering(BbStats::RenderBreak reason) {
     FrontCheck check{this, "EndRendering"};
     guest_graphics_bind.Invalidate();
+    guest_vertex_layout.Invalidate();
     guest_descriptor_memo.Invalidate();
     if (!is_rendering) {
         return;
@@ -691,6 +692,7 @@ void Scheduler::PopPendingOperations() {
 
 void Scheduler::AllocateWorkerCommandBuffers() {
     guest_graphics_bind.Invalidate();
+    guest_vertex_layout.Invalidate();
     guest_descriptor_memo.Invalidate();
     const vk::CommandBufferBeginInfo begin_info = {
         .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,

@@ -37,7 +37,51 @@ static void CheckShadowWorkaround() {
     std::puts("PASS: D16 pair scissor leaves setup, depth-only and other casters alone");
 }
 
+static void CheckVertexStreams() {
+    using namespace Vulkan::EldenWork;
+    static_assert(VertexBytes(1024, 32, 24) == 24);
+    static_assert(VertexBytes(1024, 1016, 64) == 8);
+    static_assert(VertexBytes(1024, 1024, 64) == 0);
+    static_assert(VertexBytes(1024, UINT64_MAX, 64) == 0);
+    static_assert(VertexBytes(0, 0, 64) == 0);
+    struct Item {
+        const void* pNext{};
+        unsigned value{};
+        bool operator==(const Item&) const = default;
+    };
+    VertexLayoutMemo<Item, Item, 32> memo;
+    std::array<Item, 8> b{}, a{};
+    assert(memo.ShouldSet(b,a,true));
+    assert(!memo.ShouldSet(b,a,true));
+    a[7].value = 1;
+    assert(memo.ShouldSet(b,a,true));
+    b[1].value = 3;
+    assert(memo.ShouldSet(b,a,true));
+    assert(memo.ShouldSet(b,std::span(a).first(7),true));
+    assert(memo.ShouldSet(b,a,true));
+    assert(memo.ShouldSet(b,a,false));
+    assert(memo.ShouldSet(b,a,true));
+    a[0].pNext = &memo;
+    assert(memo.ShouldSet(b,a,true));
+    assert(memo.ShouldSet(b,a,true));
+    a[0].pNext = nullptr;
+    unsigned saved = 0;
+    for (unsigned frame = 0; frame < 300; ++frame) {
+        for (unsigned i = 0; i < 2048; ++i) {
+            if (i % 7 == 0) memo.Invalidate();
+            b[0].value = i/3;
+            a[0].value = i/5;
+            const bool changed = i%7==0 || i%3==0 || i%5==0;
+            const bool emit = memo.ShouldSet(b,a,true);
+            assert(emit == changed);
+            saved += !emit;
+        }
+    }
+    std::printf("PASS: 614400 vertex layouts, %u redundant commands avoided\n",saved);
+}
+
 int main() {
+    CheckVertexStreams();
     CheckShadowWorkaround();
     using namespace Vulkan::EldenWork;
     for (unsigned mask = 0; mask < 128; ++mask) {
