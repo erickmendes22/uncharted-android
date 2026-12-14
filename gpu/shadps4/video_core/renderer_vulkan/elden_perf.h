@@ -6,6 +6,13 @@
 #include <optional>
 
 namespace EldenPerf {
+// Preserve the entire Android window, including any pillarbox bars. Round the
+// width to an even pixel count so the 1280-wide content can stay centered.
+constexpr std::uint32_t PresentWidth720(std::uint32_t w, std::uint32_t h) {
+    if (h <= 720 || std::uint64_t(w) * 9 < std::uint64_t(h) * 16) return 0;
+    return static_cast<std::uint32_t>((std::uint64_t(w) * 360 + h / 2) / h * 2);
+}
+
 // Don't force a second submission for the small tail of a frame.
 constexpr bool ProbeQueue(std::uint32_t draws, std::uint32_t next, bool legacy) {
     return draws >= next && (legacy || draws <= 672);

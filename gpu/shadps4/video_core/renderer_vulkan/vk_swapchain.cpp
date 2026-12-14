@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdlib>
+#include "video_core/renderer_vulkan/elden_perf.h"
 #include <limits>
 #include <chrono>
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -61,7 +63,7 @@ void Swapchain::Create(u32 width_, u32 height_) {
     const vk::SharingMode sharing_mode =
         exclusive ? vk::SharingMode::eExclusive : vk::SharingMode::eConcurrent;
     const auto format = needs_hdr ? SURFACE_FORMAT_HDR : surface_format;
-    const vk::SwapchainCreateInfoKHR swapchain_info = {
+    vk::SwapchainCreateInfoKHR swapchain_info = {
         .surface = surface,
         .minImageCount = image_count,
         .imageFormat = format.format,
@@ -82,6 +84,17 @@ void Swapchain::Create(u32 width_, u32 height_) {
 
     auto [swapchain_result, chain] = instance.GetDevice().createSwapchainKHR(swapchain_info);
 #ifdef __ANDROID__
+    if (ui_extent.width && (swapchain_result == vk::Result::eErrorInitializationFailed ||
+                            swapchain_result == vk::Result::eErrorFormatNotSupported)) {
+        extent = ui_extent;
+        if (quarter_turns & 1) std::swap(extent.width, extent.height);
+        ui_extent = vk::Extent2D{};
+        swapchain_info.imageExtent = extent;
+        auto retry = instance.GetDevice().createSwapchainKHR(swapchain_info);
+        swapchain_result = retry.result;
+        chain = retry.value;
+        std::puts("Elden presentation: native window fallback");
+    }
     if (swapchain_result != vk::Result::eSuccess) {
         // g2-arm64: the window went away under the surface: present again once Android gives
         // a new one (SurfaceReady).
@@ -95,6 +108,11 @@ void Swapchain::Create(u32 width_, u32 height_) {
     ASSERT_MSG(swapchain_result == vk::Result::eSuccess, "Failed to create swapchain: {}",
                vk::to_string(swapchain_result));
     swapchain = chain;
+    if (ui_extent.width) {
+        std::printf("Elden presentation: logical %ux%u, Android window %ux%u, turns %u\n",
+                    LogicalExtent().width, LogicalExtent().height, ui_extent.width, ui_extent.height,
+                    quarter_turns);
+    }
 
     SetupImages();
     RefreshSemaphores();
@@ -351,6 +369,7 @@ bool Swapchain::SetSurfaceProperties() {
     ASSERT_MSG(capabilities_result == vk::Result::eSuccess,
                "Failed to query surface capabilities: {}", vk::to_string(capabilities_result));
 
+    ui_extent = vk::Extent2D{};
     surface_transform = capabilities.currentTransform;
     extent = capabilities.currentExtent;
     if (capabilities.currentExtent.width == std::numeric_limits<u32>::max()) {
@@ -381,6 +400,18 @@ bool Swapchain::SetSurfaceProperties() {
         const char* env = std::getenv("BB_PRE_ROTATE");
         return !env || env[0] != '0';
     }();
+    // Android WSI scales the presented image to currentExtent. Keep width and
+    // height (the resize checks) in window pixels, and pre-rotate only afterwards.
+    const auto* present720 = std::getenv("BB_ELDEN_PRESENT_720");
+    if (BbSettings::Get().elden_ring && present720 && *present720 == '1' &&
+        capabilities.currentExtent.width != std::numeric_limits<u32>::max()) {
+        const u32 w = EldenPerf::PresentWidth720(extent.width, extent.height);
+        if (w && w >= capabilities.minImageExtent.width && w <= capabilities.maxImageExtent.width &&
+            capabilities.minImageExtent.height <= 720 && capabilities.maxImageExtent.height >= 720) {
+            ui_extent = extent;
+            extent = vk::Extent2D{w, 720};
+        }
+    }
     if (pre_rotate && (capabilities.supportedTransforms & capabilities.currentTransform)) {
         switch (capabilities.currentTransform) {
         case vk::SurfaceTransformFlagBitsKHR::eRotate90:

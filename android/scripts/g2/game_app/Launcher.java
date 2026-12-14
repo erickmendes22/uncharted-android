@@ -1450,6 +1450,8 @@ public class Launcher extends Activity {
             else env[i]+="-BB_RENDER_RES\n-BB_OUTPUT_RES\n";
             if(upscale>0 && made==null)env[i]+="BB_UPSCALER=none\n";
             if (elden) {
+                env[i] += preset != null && width == 1280 && height == 720
+                        ? "BB_ELDEN_PRESENT_720=1\n" : "-BB_ELDEN_PRESENT_720\n";
                 env[i] += prefs.getBoolean("elden_gpu_timings_full_v34", false)
                         ? "BB_GPU_PROFILE=1\n" : "BB_GPU_PROFILE=sample\n";
                 env[i] += "BB_IDLE_STATS=1\n";

@@ -22,6 +22,19 @@ struct Image {
     std::array<Mip,16> mips_layout{};
 };
 int main() {
+    static_assert(PresentWidth720(2688, 1216) == 1592);
+    static_assert(PresentWidth720(1920, 1080) == 1280);
+    static_assert(PresentWidth720(1280, 720) == 0);
+    static_assert(PresentWidth720(1216, 2688) == 0);
+    static_assert(PresentWidth720(1280, 800) == 0);
+    static_assert(PresentWidth720(0, 0) == 0);
+    for (unsigned h = 721; h <= 2160; ++h) {
+        for (unsigned w = (h * 16 + 8) / 9; w <= 3 * h; ++w) {
+            const unsigned target = PresentWidth720(w, h);
+            assert(target >= 1280 && target <= w && !(target & 1));
+            assert(target * h <= w * 720 + h && target * h + h >= w * 720);
+        }
+    }
     static_assert(SceneStreamBudget == 1024 * 1024);
     static_assert(FitsSceneStream(0,26624));
     static_assert(FitsSceneStream(SceneStreamBudget-26624,26624));

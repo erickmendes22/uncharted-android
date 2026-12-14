@@ -108,6 +108,9 @@ public:
         return quarter_turns & 1 ? vk::Extent2D{extent.height, extent.width} : extent;
     }
 
+    // SDL still reports input in the native window coordinate system.
+    vk::Extent2D UiExtent() const { return ui_extent; }
+
     [[nodiscard]] vk::Semaphore GetImageAcquiredSemaphore() const {
         return image_acquired[frame_index];
     }
@@ -155,6 +158,7 @@ private:
     vk::Format view_format;
     vk::PresentModeKHR present_mode;
     vk::Extent2D extent;
+    vk::Extent2D ui_extent{};
     vk::SurfaceTransformFlagBitsKHR transform;
     vk::SurfaceTransformFlagBitsKHR surface_transform = vk::SurfaceTransformFlagBitsKHR::eIdentity;
     u32 quarter_turns = 0; ///< g2-arm64: pre-rotation applied by the presenter

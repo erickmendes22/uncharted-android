@@ -147,6 +147,10 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     const u32 num_images = swapchain.GetImageCount();
     const vk::Device device = instance.GetDevice();
 
+    if (swapchain.UiExtent().width) {
+        const auto logical = swapchain.LogicalExtent();
+        SetExpectedGameSize(s32(logical.width), s32(logical.height));
+    }
     // Create presentation frames.
     present_frames.resize(num_images);
     for (u32 i = 0; i < num_images; i++) {
@@ -924,7 +928,7 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool orig
             cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
                                    vk::PipelineStageFlagBits::eColorAttachmentOutput,
                                    vk::DependencyFlagBits::eByRegion, {}, {}, frame_drawn);
-            BbOverlay::Render(cmdbuf, swapchain.ImageView(), extent, turns);
+            BbOverlay::Render(cmdbuf, swapchain.ImageView(), extent, turns, swapchain.UiExtent());
         }
         const std::array post_barriers{
             vk::ImageMemoryBarrier{
@@ -1031,7 +1035,7 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool orig
                                vk::PipelineStageFlagBits::eAllCommands,
                                vk::DependencyFlagBits::eByRegion, {}, {}, post_barriers);
         if (overlay) {
-            BbOverlay::Render(cmdbuf, swapchain.ImageView(), extent);
+            BbOverlay::Render(cmdbuf, swapchain.ImageView(), extent, 0, swapchain.UiExtent());
             const vk::ImageMemoryBarrier to_present{
                 .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
                 .dstAccessMask = vk::AccessFlagBits::eNone,

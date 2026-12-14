@@ -986,9 +986,13 @@ void NotePresent() {
 
 // g2-arm64: turns ImGui's draw data (laid out w x h) clockwise by quarter turns, for an image
 // in the display panel's orientation (Android pre-rotation).
-static void TurnDrawData(ImDrawData* data, unsigned turns, float w, float h) {
+static void TurnDrawData(ImDrawData* data, unsigned turns, float w, float h, ImVec2 layout) {
     const auto turn = [&](ImVec2 p) {
+        p.x *= w / layout.x;
+        p.y *= h / layout.y;
         switch (turns) {
+        case 0:
+            return p;
         case 1:
             return ImVec2(h - p.y, p.x);
         case 2:
@@ -1013,7 +1017,7 @@ static void TurnDrawData(ImDrawData* data, unsigned turns, float w, float h) {
 }
 
 void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent,
-            unsigned quarter_turns) {
+            unsigned quarter_turns, vk::Extent2D window_size) {
     const float ms = last_present_ms;
     if (!Visible()) {
         return;
@@ -1022,10 +1026,12 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent,
     ImGuiIO& io = ImGui::GetIO();
     const vk::Extent2D logical =
         quarter_turns & 1 ? vk::Extent2D{extent.height, extent.width} : extent;
-    io.DisplaySize = ImVec2(float(logical.width), float(logical.height));
+    // Preserve SDL input, HUD layout and hit boxes. Only transform final vertices and clips.
+    const auto layout = window_size.width && window_size.height ? window_size : logical;
+    io.DisplaySize = ImVec2(float(layout.width), float(layout.height));
     io.DeltaTime = ms > 0.0f && ms < 1000.0f ? ms / 1000.0f : 1.0f / 60.0f;
     // UI scale follows the display height (1080p = 1).
-    const float scale = std::max(float(logical.height) / 1080.0f, 0.75f);
+    const float scale = std::max(float(layout.height) / 1080.0f, 0.75f);
     if (std::abs(scale - base_scale) > 0.01f) {
         ImGuiStyle& style = ImGui::GetStyle();
         style.ScaleAllSizes(scale / base_scale);
@@ -1062,9 +1068,9 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent,
         TextEntryBox();
     }
     ImGui::Render();
-    if (quarter_turns) {
+    if (quarter_turns || window_size.width) {
         TurnDrawData(ImGui::GetDrawData(), quarter_turns, float(logical.width),
-                     float(logical.height));
+                     float(logical.height), io.DisplaySize);
     }
 
     const vk::RenderingAttachmentInfo attachment{
