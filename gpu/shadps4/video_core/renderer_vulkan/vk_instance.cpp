@@ -416,7 +416,7 @@ bool Instance::CreateDevice() {
                 const auto [result, rates] = physical_device.getFragmentShadingRatesKHR();
                 elden_vrs = result == vk::Result::eSuccess &&
                     std::ranges::any_of(rates, [](const auto& rate) {
-                        return rate.fragmentSize.width == 2 && rate.fragmentSize.height == 1 &&
+                        return rate.fragmentSize.width == 2 && rate.fragmentSize.height == 2 &&
                                bool(rate.sampleCounts & vk::SampleCountFlagBits::e1);
                     });
             }
@@ -424,7 +424,7 @@ bool Instance::CreateDevice() {
         if (elden_vrs) {
             add_extension(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
         }
-        std::printf("Elden VRS 2x1: %s\n", elden_vrs ? "available for opaque G-buffer" :
+        std::printf("Elden VRS 2x2: %s\n", elden_vrs ? "available for opaque G-buffer" :
                                                         "unsupported by active Vulkan driver");
     }
     supports_memory_budget = add_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);

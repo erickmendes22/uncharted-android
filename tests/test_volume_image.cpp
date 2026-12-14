@@ -4,6 +4,7 @@
 #include "video_core/amdgpu/resource.h"
 #include "video_core/renderer_vulkan/elden_copy.h"
 #include "video_core/renderer_vulkan/elden_effects.h"
+#include "video_core/renderer_vulkan/elden_cpu_sync.h"
 #include "video_core/renderer_vulkan/elden_perf.h"
 #include "video_core/texture_cache/cmask.h"
 #include "video_core/texture_cache/image_flags.h"
@@ -56,33 +57,26 @@ int main() {
     static_assert(EldenPerf::CanStreamMesh(3*1024*1024-32768, 32768, true));
     static_assert(!EldenPerf::CanStreamMesh(3*1024*1024-32767, 32768, true));
     {
-        using Vulkan::EldenEffects::FilterMaterial;
+        using EldenCpu::MakeSamplerKey;
         AmdGpu::Sampler guest{};
         guest.max_aniso.Assign(AmdGpu::AnisoRatio::Eight);
         guest.max_lod.Assign(2048);
-        assert(!FilterMaterial(guest));
         guest.mip_filter.Assign(AmdGpu::MipFilter::Linear);
-        auto copy = guest;
-        assert(FilterMaterial(copy));
-        assert(copy.mip_filter.Value() == AmdGpu::MipFilter::Point);
-        assert(copy.max_aniso.Value() == AmdGpu::AnisoRatio::Two);
-        assert(guest.mip_filter.Value() == AmdGpu::MipFilter::Linear);
-        assert(guest.max_aniso.Value() == AmdGpu::AnisoRatio::Eight);
-        copy.xy_mag_filter.Assign(AmdGpu::Filter::AnisoLinear);
-        copy.xy_min_filter.Assign(AmdGpu::Filter::AnisoLinear);
-        Vulkan::EldenEffects::ReduceMaterialTaps(copy);
-        assert(copy.max_aniso.Value() == AmdGpu::AnisoRatio::One);
-        assert(copy.xy_mag_filter.Value() == AmdGpu::Filter::Bilinear);
-        assert(copy.xy_min_filter.Value() == AmdGpu::Filter::Point);
-        assert(copy.mip_filter.Value() == AmdGpu::MipFilter::Point);
-        guest.force_unnormalized.Assign(1);
-        assert(!FilterMaterial(guest));
-        guest.force_unnormalized.Assign(0);
-        guest.filter_mode.Assign(AmdGpu::FilterMode::Min);
-        assert(!FilterMaterial(guest));
-        guest.filter_mode.Assign(AmdGpu::FilterMode::Blend);
-        guest.max_lod.Assign(0);
-        assert(!FilterMaterial(guest));
+        guest.xy_min_filter.Assign(AmdGpu::Filter::AnisoLinear);
+        guest.xy_mag_filter.Assign(AmdGpu::Filter::AnisoLinear);
+        const auto key = MakeSamplerKey(guest, 0.0f, false);
+        assert(key.raw0 == guest.raw0 && key.raw1 == guest.raw1 && key.bias == 0);
+        assert(key != MakeSamplerKey(guest, 1.5f, false));
+        assert(key != MakeSamplerKey(guest, 0.0f, true));
+        auto other = guest;
+        other.max_aniso.Assign(AmdGpu::AnisoRatio::One);
+        assert(key != MakeSamplerKey(other, 0.0f, false));
+        other = guest;
+        other.mip_filter.Assign(AmdGpu::MipFilter::Point);
+        assert(key != MakeSamplerKey(other, 0.0f, false));
+        other = guest;
+        other.xy_min_filter.Assign(AmdGpu::Filter::Point);
+        assert(key != MakeSamplerKey(other, 0.0f, false));
     }
     static_assert(CanCheckMaybeCpuDirty(ImageFlagBits::MaybeCpuDirty));
     static_assert(!CanCheckMaybeCpuDirty(static_cast<ImageFlagBits>(

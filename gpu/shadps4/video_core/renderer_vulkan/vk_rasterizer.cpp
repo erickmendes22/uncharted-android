@@ -3773,13 +3773,6 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, bool direct_compute) {
     // bbport: G-buffer passes sample material textures for a scene rendered below the output
     // size; the temporal upscaler restores the detail of the output's mip level (FSR guide:
     // log2(render / output)). Shadows, post-processing and UI keep the guest's bias.
-    static const bool material_filter = [] {
-        const char* env = std::getenv("BB_ELDEN_MATERIAL_FILTER");
-        return !env || *env != '0';
-    }();
-    elden_material = material_filter && BbSettings::Get().elden_ring && !pipeline->IsCompute() &&
-        static_cast<const GraphicsPipeline*>(pipeline)->IsEldenGbuffer() &&
-        !upscaler->Enabled() && !FrameCapture::Active();
     sampler_lod_bias = 0.0f;
     if (!pipeline->IsCompute() && !BbToggle::Disabled(BbToggle::SceneMipBias) &&
         std::popcount(static_cast<const GraphicsPipeline*>(pipeline)->GetGraphicsKey().mrt_mask &
@@ -5396,19 +5389,12 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
     bool last_depth = false;
     for (u32 sampler_index = 0; sampler_index < stage.samplers.size(); ++sampler_index) {
         const auto& sampler = stage.samplers[sampler_index];
-        auto ssharp =
+        // Preserve the guest's mip interpolation, anisotropy and minification.
+        // Prepared and live descriptors must reach both cache levels unchanged.
+        const auto ssharp =
             prepared ? prepared->sampler_sharps[sampler_index] : sampler.GetSharp(stage);
-        float bias = sampler.is_depth ? 0.0f : sampler_lod_bias;
-        if (elden_material && stage.sw_stage == Shader::SwStage::Fragment &&
-            !sampler.is_depth && EldenEffects::FilterMaterial(ssharp)) {
-            static const bool lean = [] {
-                const auto* env = std::getenv("BB_ELDEN_LEAN_MATERIAL");
-                return !env || *env != '0';
-            }();
-            if (lean) EldenEffects::ReduceMaterialTaps(ssharp);
-            bias += lean ? 1.5f : 0.5f;
-        }
-        if (!elden_material || !last_handle || last_depth != sampler.is_depth ||
+        const float bias = sampler.is_depth ? 0.0f : sampler_lod_bias;
+        if (!epoch_memo || !last_handle || last_depth != sampler.is_depth ||
             last_bias != bias || !(prev == ssharp) ||
             ssharp.border_color_type.Value() == AmdGpu::BorderColor::Custom) {
             const auto resolve = [&] {
@@ -5416,7 +5402,7 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
             };
             if (epoch_memo && ssharp.border_color_type.Value() != AmdGpu::BorderColor::Custom) {
                 last_handle = elden_sampler_memo.Get(
-                    {ssharp.raw0, ssharp.raw1, std::bit_cast<u32>(bias), bool(sampler.is_depth)},
+                    EldenCpu::MakeSamplerKey(ssharp, bias, bool(sampler.is_depth)),
                     texture_cache.SamplerEpoch(), resolve);
             } else {
                 last_handle = resolve();

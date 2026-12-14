@@ -17,6 +17,11 @@ struct SamplerKey {
     bool depth;
     bool operator==(const SamplerKey&) const = default;
 };
+template<class Sampler>
+constexpr SamplerKey MakeSamplerKey(const Sampler& sampler, float bias, bool depth) {
+    return {sampler.raw0, sampler.raw1, std::bit_cast<std::uint32_t>(bias), depth};
+}
+
 template<class Handle, std::size_t Slots=256>
 class SamplerMemo {
     static_assert(Slots && !(Slots & (Slots - 1)));
