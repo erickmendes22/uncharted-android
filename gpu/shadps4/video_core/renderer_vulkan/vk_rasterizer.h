@@ -183,8 +183,7 @@ public:
 
 private:
     void PrepareRenderState(const GraphicsPipeline* pipeline);
-    bool SkipEldenShadow(const GraphicsPipeline* pipeline, const RenderState& state,
-                         bool indexed, bool indirect, u32 count, u32 instances);
+    bool GuardEldenShadowFragments(const GraphicsPipeline* pipeline, const RenderState& state);
     void CountEldenDrawWork(const GraphicsPipeline* pipeline);
     bool TryElideEldenDepthTestDraw(const GraphicsPipeline* pipeline);
     bool ShouldBindEldenGraphics(vk::Pipeline handle);

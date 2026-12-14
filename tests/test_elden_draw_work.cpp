@@ -7,21 +7,20 @@
 #include "video_core/renderer_vulkan/elden_shadow_probe.h"
 
 static void CheckShadowWorkaround() {
-    using Vulkan::EldenShadow::Skip;
-    constexpr unsigned vs = 0xdc8cd6bd, ps = 0x9b4c8ae2;
-    for (unsigned mask = 0; mask < 4096; ++mask) {
-        const bool skip = Skip(mask & 1, mask & 2 ? 0 : 1, mask & 4, mask & 8,
-                               mask & 16 ? 4096 : 2048, mask & 32 ? 4096 : 1024,
-                               mask & 64 ? vs : 0x6698e929, mask & 128 ? ps : 0,
-                               !(mask & 256), !(mask & 512), mask & 1024 ? 3 : 6,
-                               mask & 2048 ? 1 : 2);
-        const bool atlas = (mask & 63) == 63;
-        assert(skip == (atlas && mask != 4095));
+    using Vulkan::EldenShadow::MaskFragments;
+    constexpr unsigned vs=0x6698e929, ps=0xb28edf25;
+    for (unsigned mask=0; mask<256; ++mask) {
+        const bool mask_pair = MaskFragments(mask&1, mask&2 ? 0 : 1, mask&4, mask&8,
+                               mask&16 ? 4096 : 2048, mask&32 ? 4096 : 1024,
+                               mask&64 ? vs : 0x41dd2f90, mask&128 ? ps : 0x1f2dc730);
+        assert(mask_pair == (mask == 255));
     }
-    static_assert(Skip(true,0,true,true,4096,4096,0x6698e929,0xb28edf25,true,false,6,1));
-    static_assert(Skip(true,0,true,true,4096,4096,0x05e95f5f,0,true,false,3,1));
-    static_assert(!Skip(true,0,true,true,4096,4096,vs,ps,false,false,3,1));
-    std::puts("PASS: Elden D16 mesh guard, setup, direct and indirect scope");
+    static_assert(!MaskFragments(true,0,true,true,4096,4096,0xdc8cd6bd,0x9b4c8ae2));
+    static_assert(!MaskFragments(true,0,true,true,4096,4096,vs,0));
+    static_assert(!MaskFragments(true,0,true,true,4096,4096,0x05e95f5f,0));
+    static_assert(!MaskFragments(true,0,true,true,4096,4096,0x41dd2f90,0x8822fc3b));
+    static_assert(!MaskFragments(true,0,true,true,4096,4096,0x004e11d3,0xb927fe9c));
+    std::puts("PASS: D16 pair scissor leaves setup, depth-only and other casters alone");
 }
 
 int main() {

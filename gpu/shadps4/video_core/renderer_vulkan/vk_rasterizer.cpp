@@ -2318,23 +2318,23 @@ bool Rasterizer::TryElideEldenDepthTestDraw(const GraphicsPipeline* pipeline) {
     return enabled;
 }
 
-bool Rasterizer::SkipEldenShadow(const GraphicsPipeline* pipeline, const RenderState& state,
-                         bool indexed, bool indirect, u32 count, u32 instances) {
+bool Rasterizer::GuardEldenShadowFragments(const GraphicsPipeline* pipeline, const RenderState& state) {
     if (!BbSettings::Get().elden_ring || !db_desc.first ||
         pipeline->GetGraphicsKey().num_color_attachments || state.num_color_attachments ||
         !state.depth_stencil_attachment.has_depth)
         return false;
-    const auto& info = texture_cache.GetImage(db_desc.first).info;
     const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-    const bool skip = EldenShadow::Skip(true, state.num_color_attachments,
+    if (!ps) return false;
+    const auto& info = texture_cache.GetImage(db_desc.first).info;
+    const bool mask = EldenShadow::MaskFragments(true, state.num_color_attachments,
         state.depth_stencil_attachment.has_depth, info.pixel_format == vk::Format::eD16Unorm,
         info.size.width, info.size.height, u32(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash),
-        ps ? u32(ps->pgm_hash) : 0u, indexed, indirect, count, instances);
-    if (skip) {
-        static const int reported = std::puts("Elden shadow workaround active on D16 atlas: mesh guard");
+        u32(ps->pgm_hash));
+    if (mask) {
+        static const int reported = std::puts("Elden shadow workaround active on D16 atlas: pair scissor");
         (void)reported;
     }
-    return skip;
+    return mask;
 }
 
 void Rasterizer::CountEldenDrawWork(const GraphicsPipeline* pipeline) {
@@ -2966,9 +2966,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const auto* draw_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     const bool no_fragments = no_fragments_ps && draw_ps && u32(draw_ps->pgm_hash) == no_fragments_ps;
     const bool no_draw = no_draw_ps && draw_ps && u32(draw_ps->pgm_hash) == no_draw_ps;
-    // Preserve render-pass setup, bindings and resource tracking. Skip only the draw command.
-    const bool skip_shadow = SkipEldenShadow(pipeline, state, is_indexed, false,
-                                             num_indices, num_instances);
+    // Keep the draw, restricting fragment coverage only for the matched atlas pair.
+    const bool mask_shadow = GuardEldenShadowFragments(pipeline, state);
     const vk::Pipeline handle = pipeline->Handle();
     const bool bind_graphics = ShouldBindEldenGraphics(handle);
     scheduler.RecordGuest([=](vk::CommandBuffer cmdbuf) {
@@ -2978,11 +2977,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         if (bind_graphics) {
             BindEldenGraphicsProfiled(cmdbuf, handle);
         }
-        if (no_fragments) {
+        if (no_fragments || mask_shadow) {
             const vk::Rect2D empty{};
             cmdbuf.setScissorWithCount(1, &empty);
         }
-        if (no_draw || skip_shadow) {
+        if (no_draw) {
             return;
         }
         if (is_indexed) {
@@ -2993,7 +2992,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     });
     if (!no_draw) PublishDrawReads();
     else draw_reads.clear();
-    if (no_fragments) {
+    if (no_fragments || mask_shadow) {
         scheduler.GetDynamicState().dirty_state.scissors = true;
     }
     SyncCheckpoint(scheduler);
@@ -3162,8 +3161,8 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
                                     atlas ? depth->guest_size : 0, 0, 0, extent, ops,
                                     atlas && Trail::collecting_inputs ? &Trail::inputs : nullptr);
     }
-    // Preserve render-pass setup, bindings and resource tracking. Skip only the draw command.
-    const bool skip_shadow = SkipEldenShadow(pipeline, state, is_indexed, true, max_count, 0);
+    // Keep the draw, restricting fragment coverage only for the matched atlas pair.
+    const bool mask_shadow = GuardEldenShadowFragments(pipeline, state);
     const vk::Pipeline handle = pipeline->Handle();
     const bool bind_graphics = ShouldBindEldenGraphics(handle);
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
@@ -3173,7 +3172,10 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         if (bind_graphics) {
             BindEldenGraphicsProfiled(cmdbuf, handle);
         }
-        if (skip_shadow) return;
+        if (mask_shadow) {
+            const vk::Rect2D empty{};
+            cmdbuf.setScissorWithCount(1, &empty);
+        }
         if (is_indexed) {
             if (counts) {
                 cmdbuf.drawIndexedIndirectCount(args, args_offset, counts, counts_offset, max_count,
@@ -3187,6 +3189,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
             cmdbuf.drawIndirect(args, args_offset, max_count, stride);
         }
     });
+    if (mask_shadow) scheduler.GetDynamicState().dirty_state.scissors = true;
     PublishDrawReads();
     DebugState.IncDrawCall();
 
