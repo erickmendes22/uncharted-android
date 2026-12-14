@@ -69,13 +69,30 @@ static void CheckShadowProbe() {
         t.Add(a,Action::Normal,true,false);
         assert(!t.Transition());
     }
+    static_assert(Select(16,x)==Action::EmptyScissor && Select(17,x)==Action::NoDepth);
+    for (unsigned mode : {16u,17u}) {
+        assert(Select(mode,y)==Action::Normal && Select(mode,other)==Action::Normal);
+        Counts sample{};
+        sample.Add(x,Select(mode,x),true,false,true,true);
+        assert(sample.empty11==(mode==16) && sample.test11==(mode==16));
+        assert(sample.omitted_ps11==1 && sample.kept11==1 && sample.raster11==1);
+        assert(sample.depth11==(mode==16));
+    }
+    Counts late{};
+    late.setup=2; late.mesh=337; late.no_ps=167; late.pair11=23; late.pair12=40;
+    late.elements11=81096;
+    assert(late.LateLoad() && !late.Transition());
+    ++late.pair12;
+    assert(!late.LateLoad());
     struct Cmd {
         bool& discard;
         bool& write;
+        bool& test;
+        void setDepthTestEnable(bool on) { test=on; }
         void setDepthWriteEnable(bool on) { write=on; }
         void setRasterizerDiscardEnable(bool on) { discard=on; }
     };
-    for (unsigned mode=0;mode<=15;++mode) {
+    for (unsigned mode=0;mode<=17;++mode) {
         assert(Select(mode,setup)==Action::Normal);
         for (unsigned n : {2u, 128u, 384u, 768u}) {
             Counts stats{};
@@ -86,12 +103,15 @@ static void CheckShadowProbe() {
                 bool kill=j%11==0,write=j%5!=0;
                 const bool orig_kill=kill,orig_write=write;
                 stats.Add(d,action,write,kill);
-                Execute(Cmd{kill,write},action,kill,write,[&]{
+                bool test=j%7!=0;
+                const bool orig_test=test;
+                Execute(Cmd{kill,write,test},action,kill,write,test,[&]{
                     ++emitted;
+                    assert(test==(orig_test && action!=Action::NoDepth));
                     assert(kill==(orig_kill || action==Action::Discard));
-                    assert(write==(orig_write && action!=Action::ReadOnly));
+                    assert(write==(orig_write && action!=Action::ReadOnly && action!=Action::NoDepth));
                 });
-                assert(kill==orig_kill && write==orig_write);
+                assert(kill==orig_kill && write==orig_write && test==orig_test);
             }
             assert(stats.setup==2 && stats.mesh==n-2);
             assert(emitted+stats.omitted==n);

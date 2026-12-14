@@ -335,7 +335,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
 
     GpuProfiler::Init(instance, scheduler);
     if (BbSettings::Get().elden_ring)
-        std::printf("ER88 shadow test=%u atlas=D16/4096x4096\n", ShadowProbe::Mode());
+        std::printf("ER89 shadow test=%u atlas=D16/4096x4096\n", ShadowProbe::Mode());
     const char* trail = std::getenv("BB_ELDEN_GPU_TRAIL");
     if (BbSettings::Get().elden_ring && !std::getenv("BB_GPU_CHECKPOINTS") &&
         (trail && (*trail == '1' || *trail == '2'))) {
@@ -2331,7 +2331,8 @@ ShadowProbe::Action Rasterizer::ShadowTest(const GraphicsPipeline* pipeline, con
     const auto& dyn = scheduler.GetDynamicState();
     return ShadowProbe::Record(scheduler.CurrentTick(),
         {u32(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash), ps ? u32(ps->pgm_hash) : 0u,
-         count, instances, indexed, indirect}, dyn.depth_write_enabled, dyn.rasterizer_discard_enable);
+         count, instances, indexed, indirect}, dyn.depth_write_enabled, dyn.rasterizer_discard_enable,
+         dyn.depth_test_enabled, pipeline->OmitsEldenFragment());
 }
 
 void Rasterizer::CountEldenDrawWork(const GraphicsPipeline* pipeline) {
@@ -2967,6 +2968,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const auto shadow_action = ShadowTest(pipeline, state, is_indexed, false, num_indices, num_instances);
     const bool shadow_discard = scheduler.GetDynamicState().rasterizer_discard_enable;
     const bool shadow_write = scheduler.GetDynamicState().depth_write_enabled;
+    const bool shadow_test = scheduler.GetDynamicState().depth_test_enabled;
+    const bool shadow_empty = shadow_action == ShadowProbe::Action::EmptyScissor;
     const bool bind_graphics = ShouldBindEldenGraphics(handle);
     scheduler.RecordGuest([=](vk::CommandBuffer cmdbuf) {
         if (checkpoint) {
@@ -2975,14 +2978,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         if (bind_graphics) {
             BindEldenGraphicsProfiled(cmdbuf, handle);
         }
-        if (no_fragments) {
+        if (no_fragments || shadow_empty) {
             const vk::Rect2D empty{};
             cmdbuf.setScissorWithCount(1, &empty);
         }
         if (no_draw) {
             return;
         }
-        ShadowProbe::Execute(cmdbuf, shadow_action, shadow_discard, shadow_write, [&] {
+        ShadowProbe::Execute(cmdbuf, shadow_action, shadow_discard, shadow_write, shadow_test, [&] {
             if (is_indexed) {
                 cmdbuf.drawIndexed(num_indices, num_instances, 0, s32(first_vertex), first_instance);
             } else {
@@ -2992,7 +2995,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     });
     if (!no_draw) PublishDrawReads();
     else draw_reads.clear();
-    if (no_fragments) {
+    if (no_fragments || shadow_empty) {
         scheduler.GetDynamicState().dirty_state.scissors = true;
     }
     SyncCheckpoint(scheduler);
@@ -3165,6 +3168,8 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     const auto shadow_action = ShadowTest(pipeline, state, is_indexed, true, max_count, 0);
     const bool shadow_discard = scheduler.GetDynamicState().rasterizer_discard_enable;
     const bool shadow_write = scheduler.GetDynamicState().depth_write_enabled;
+    const bool shadow_test = scheduler.GetDynamicState().depth_test_enabled;
+    const bool shadow_empty = shadow_action == ShadowProbe::Action::EmptyScissor;
     const bool bind_graphics = ShouldBindEldenGraphics(handle);
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         if (checkpoint) {
@@ -3173,7 +3178,11 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         if (bind_graphics) {
             BindEldenGraphicsProfiled(cmdbuf, handle);
         }
-        ShadowProbe::Execute(cmdbuf, shadow_action, shadow_discard, shadow_write, [&] {
+        if (shadow_empty) {
+            const vk::Rect2D empty{};
+            cmdbuf.setScissorWithCount(1, &empty);
+        }
+        ShadowProbe::Execute(cmdbuf, shadow_action, shadow_discard, shadow_write, shadow_test, [&] {
             if (is_indexed) {
                 if (counts) {
                     cmdbuf.drawIndexedIndirectCount(args, args_offset, counts, counts_offset, max_count,
@@ -3188,6 +3197,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
             }
         });
     });
+    if (shadow_empty) scheduler.GetDynamicState().dirty_state.scissors = true;
     PublishDrawReads();
     DebugState.IncDrawCall();
 
