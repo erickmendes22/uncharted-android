@@ -16,6 +16,7 @@ static void Check(VkResult result) {
     }
 }
 
+#include "elden_pass_replay.h"
 int main() {
     constexpr uint32_t W = 4096;
     constexpr VkDeviceSize Bytes = VkDeviceSize(W) * W * sizeof(uint16_t);
@@ -171,6 +172,7 @@ int main() {
         else std::copy_n(data, baseline.size(), baseline.begin());
         vkUnmapMemory(device, bmem);
     }
+    ReplayPasses(phys, device, queue, cmd, buffer, bmem, families[family].timestampValidBits, allocate);
     vkDestroyCommandPool(device, pool, nullptr);
     vkDestroyBuffer(device, buffer, nullptr);
     vkFreeMemory(device, bmem, nullptr);
