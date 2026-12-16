@@ -23,11 +23,12 @@ final class EldenAot {
             "--no-callee-saved", "-O2", "--no-nice", "--progress", "--resume",
             "--jobs", "2", "--shards", "64");
     private static final Pattern TRAPS = Pattern.compile("units with bbr_trap \\(unsupported ops\\):\\s*(\\d+)");
-    static String hash(Path p)throws IOException {
+    static String hash(Path p)throws IOException {return hash(p,null);}
+    static String hash(Path p, Job job)throws IOException {
         try(InputStream in=Files.newInputStream(p)){
             MessageDigest d=MessageDigest.getInstance("SHA-256");
             byte[] buf=new byte[262144];
-            for(int n;(n=in.read(buf))>0;) d.update(buf,0,n);
+            for(int n;(n=in.read(buf))>0;){if(job!=null)job.check();d.update(buf,0,n);}
             StringBuilder s=new StringBuilder();
             for(byte b:d.digest())s.append(String.format(Locale.ROOT,"%02x",b&255));
             return s.toString();
@@ -65,31 +66,61 @@ final class EldenAot {
             throw new IOException("Metadados AOT inválidos", invalid);
         }
     }
-    static synchronized File prepare(Context ctx,File game,File boot,File patches,Consumer<String> progress)throws Exception {
+    static final class Job {
+        volatile boolean cancelled;
+        private volatile Process child;
+        void cancel() {
+            cancelled=true;
+            Process p=child;
+            if(p!=null) p.destroyForcibly();
+        }
+        void attach(Process p) {
+            child=p;
+            if(cancelled) p.destroyForcibly();
+        }
+        void check() throws InterruptedIOException {
+            if(cancelled) throw new InterruptedIOException("AOT interrompido");
+        }
+        void finish(Process p) {
+            if(p.isAlive()) p.destroyForcibly();
+            boolean interrupted=false;
+            for(;;) {
+                try { p.waitFor(); break; }
+                catch(InterruptedException e) { interrupted=true; }
+            }
+            child=null;
+            if(interrupted) Thread.currentThread().interrupt();
+        }
+    }
+    static synchronized File prepare(Context ctx,File game,File boot,File patches,Consumer<String> progress, Job job)throws Exception {
+        job.check();
         Path compiler=Paths.get(ctx.getApplicationInfo().nativeLibraryDir,"libbbrecomp.so");
-        String digest=hash(compiler);
+        String digest=hash(compiler,job);
         if(!digest.equals("a42fcf9c813a3da652b607c9b49a425e227ac40171842018b19d663c7406c78d"))
             throw new IOException("Compilador ARM64 incompatível");
-        String bootHash=hash(boot.toPath()), patchHash=patches==null?"none":hash(patches.toPath());
+        String bootHash=hash(boot.toPath(),job), patchHash=patches==null?"none":hash(patches.toPath(),job);
+        job.check();
         Path work=Files.createDirectories(ctx.getFilesDir().toPath().resolve("er-aot-v1").resolve(bootHash).resolve(patchHash));
         Path input=work.resolve("boot-linked.bin"), ready=work.resolve("ready"), lib=work.resolve(LIBRARY);
         List<Long> extra=AotEntryCoverage.misses(work.resolve("misses.txt"));
         if(Files.isRegularFile(ready)){
             try {
-                if(readText(ready).equals(digest+hash(input)+hash(lib)) &&
+                if(readText(ready).equals(digest+hash(input,job)+hash(lib,job)) &&
                     AotEntryCoverage.read(work.resolve("required-entries.txt")).containsAll(extra)){
                     verifiedUnits(work);
                     return work.toFile();
                 }
-            }catch(IOException stale){progress.accept("Reconstruindo o cache AOT");}
+            }catch(InterruptedIOException cancelled){throw cancelled;}catch(IOException stale){progress.accept("Reconstruindo o cache AOT");}
             Files.delete(ready);
         }
+        job.check();
         Path bundle=Files.createDirectories(work.resolve("bundle"));
         for(String file:BUNDLE)try(InputStream in=ctx.getAssets().open("aot/bundle/"+file)){
             Files.copy(in,bundle.resolve(file),StandardCopyOption.REPLACE_EXISTING);
         }
+        job.check();
         List<Long> starts=AotBootImage.write(boot.toPath(),patches==null?null:patches.toPath(),input,work.resolve("link.json"));
-        if(!hash(boot.toPath()).equals(bootHash) || (patches!=null && !hash(patches.toPath()).equals(patchHash)))
+        if(!hash(boot.toPath(),job).equals(bootHash) || (patches!=null && !hash(patches.toPath(),job).equals(patchHash)))
             throw new IOException("Arquivos alterados durante a preparação");
         Path entries=work.resolve("required-entries.txt");
         Path empty=work.resolve("empty.txt");Files.write(empty,new byte[0]);
@@ -106,7 +137,9 @@ final class EldenAot {
             "--so",lib.toString(),"--stats",stats.toString(),"--bundle-dir",bundle.toString(),
             "--dump-units",map.toString(),"--extra-entries",entries.toString(),"--check-entries",String.join(",",pcs)));
         cmd.addAll(FLAGS);
+        job.check();
         Process p=new ProcessBuilder(cmd).directory(work.toFile()).redirectErrorStream(true).start();
+        job.attach(p);
         boolean done=false;
         String error="";
         try(BufferedReader r=new BufferedReader(new InputStreamReader(p.getInputStream()));
@@ -119,10 +152,11 @@ final class EldenAot {
             }
             int result=p.waitFor();
             if(result!=0 || !done)throw new IOException("Compilação ARM64 ("+result+") "+error);
-        }finally{p.destroy();}
+        }finally{job.finish(p);}
+        job.check();
         long n=verifiedUnits(work);
         if(!lib.toFile().setReadOnly())throw new IOException("Não foi possível proteger a biblioteca AOT");
-        Files.write(ready,(digest+hash(input)+hash(lib)).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        Files.write(ready,(digest+hash(input,job)+hash(lib,job)).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
         progress.accept("ARM64 pronto · "+n+" unidades");
         return work.toFile();
     }

@@ -260,6 +260,9 @@ public class Launcher extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if(processLoad!=null)monitor.start(this,"Launcher",value->{
+            if(activeJob==null)processLoad.setText(value+" · AOT inativo");
+        });
         refresh(); // back from permissions
         if(pendingPkg>=0 && Environment.isExternalStorageManager()){boolean update=pendingPkg==1;pendingPkg=-1;pkgInstaller.pick(update);}
     }
@@ -443,6 +446,11 @@ public class Launcher extends Activity {
         });
         games.addView(gameSelect);
         playButton = primaryButton(games, standalone ? "Play" : "CONTINUE ADVENTURE", v -> play());
+        if(eldenRingApp()){
+            processLoad=note(games,activeJob==null?"CPU do launcher em medição · AOT inativo":"AOT em andamento");
+            stopAot=button(games,"Interromper AOT",v->stopCompilation());
+            stopAot.setVisibility(ownedJob==null?View.GONE:View.VISIBLE);
+        }
         button(games,"Choose game folder",v->{startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE),PICK_FOLDER);});
         if (standalone) {
             homeAccessButton = button(games, "Allow access to all files", v -> requestStorageAccess());
@@ -997,7 +1005,7 @@ public class Launcher extends Activity {
             homeAccessButton.setVisibility(access ? View.GONE : View.VISIBLE);
             homeFolderInfo.setText(problem == null ? dir : AppLanguage.text(problem));
         }
-        playButton.setEnabled(problem == null && !busy);
+        playButton.setEnabled(problem == null && !busy && ownedJob==null);
     }
 
     private void status(String s) {
@@ -1335,7 +1343,7 @@ public class Launcher extends Activity {
 
     private void play() {
         try {
-            if(!aotBusy) launchGame();
+            launchGame();
         } catch (java.io.UncheckedIOException failure) {
             LogExport.start(this);
             LogExport.startupFailure(this, "Writing the game startup files", failure);
@@ -1343,9 +1351,28 @@ public class Launcher extends Activity {
         }
     }
 
-    private boolean aotBusy;
+    // Ownership changes only on the main thread, including across activity recreation.
+    private static EldenAot.Job activeJob;
+    private EldenAot.Job ownedJob;
+    private Button stopAot;
+    private TextView processLoad;
+    private final EldenCpuMonitor monitor=new EldenCpuMonitor();
+    private void stopCompilation(){
+        if(ownedJob==null)return;
+        ownedJob.cancel();
+        stopAot.setEnabled(false);
+        status("Interrompendo AOT…");
+    }
+    @Override protected void onPause(){
+        monitor.stop();
+        super.onPause();
+    }
+    @Override protected void onStop(){
+        stopCompilation();
+        super.onStop();
+    }
     private void launchGame() {
-        if (aotBusy) return;
+        if (activeJob!=null) {status("Aguarde o encerramento do AOT.");return;}
         File aotPatches=null;
         if(!Environment.isExternalStorageManager()){requestStorageAccess();return;}
         if (standaloneApp()) {
@@ -1536,20 +1563,35 @@ public class Launcher extends Activity {
         if (report.length() > 0) status(report.toString());
         if(elden && prefs.getBoolean("er_aot",false)){
             File selectedPatch=aotPatches;
-            aotBusy=true;
+            EldenAot.Job job=new EldenAot.Job();
+            activeJob=ownedJob=job;
+            stopAot.setVisibility(View.VISIBLE);
+            stopAot.setEnabled(true);
+            playButton.setEnabled(false);
+            processLoad.setText("AOT em andamento · sair do launcher interrompe a preparação");
             status("Preparando ARM64 sem TSO. Mantenha o aplicativo aberto.");
             getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             new Thread(()->{
+                File result=null;
+                String error=null;
                 try {
-                    File ready=EldenAot.prepare(this,new File(dir),new File(files,"elden-ring/boot-linked.bin"),selectedPatch,this::status);
-                    runOnUiThread(()->{if(!isDestroyed() && !isFinishing()) openRuntime(ready);});
-                }catch(Exception failure){
-                    runOnUiThread(()->{
-                        aotBusy=false;
-                        getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                        status("AOT · "+failure.getMessage()+" · Desmarque ARM64 AOT para usar FEX.");
-                    });
-                }
+                    result=EldenAot.prepare(this,new File(dir),new File(files,"elden-ring/boot-linked.bin"),selectedPatch,
+                        message->runOnUiThread(()->{if(ownedJob==job&&!job.cancelled)status(message);}),job);
+                }catch(Exception failure){error=failure.getMessage();}
+                final File ready=result;
+                final String reason=error;
+                runOnUiThread(()->{
+                    if(activeJob!=job)return;
+                    activeJob=ownedJob=null;
+                    if(isDestroyed()||isFinishing())return;
+                    getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    stopAot.setVisibility(View.GONE);
+                    processLoad.setText("AOT inativo");
+                    refresh();
+                    if(job.cancelled)status("AOT interrompido. Desmarque ARM64 AOT para jogar com FEX.");
+                    else if(ready!=null)openRuntime(ready);
+                    else status("AOT · "+reason+" · Desmarque ARM64 AOT para usar FEX.");
+                });
             },"EldenAot").start();
             return;
         }

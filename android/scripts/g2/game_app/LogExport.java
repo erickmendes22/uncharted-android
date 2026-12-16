@@ -122,6 +122,7 @@ final class LogExport {
      if (!capture) out.write(previousExit(a).getBytes(java.nio.charset.StandardCharsets.UTF_8));
      byte[] buffer = new byte[65536];
      for (int n; (n = in.read(buffer)) != -1;) out.write(buffer, 0, n);
+     if (!capture && "com.daedalus.eldenring".equals(a.getPackageName())) out.write(EldenCpuMonitor.history().getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
     message = AppLanguage.text(capture ? "GPU capture exported." : "Log exported successfully.");
    } catch (Exception e) {
@@ -132,5 +133,81 @@ final class LogExport {
    a.runOnUiThread(() -> Toast.makeText(a, text, Toast.LENGTH_LONG).show());
   }, "daedalus-log-export").start();
   return true;
+ }
+}
+
+/** Process time includes every app thread, but not a separate compiler process. */
+final class EldenCpuMonitor {
+ private static final ArrayDeque<String> recent=new ArrayDeque<>();
+ private static String launcher="";
+ private volatile Thread worker;
+ static synchronized String launcherSummary(){return launcher;}
+ static synchronized String history(){return "\n"+String.join("\n",recent)+"\n";}
+ private static synchronized void record(boolean home,String line){
+  if(home)launcher=line+"\n";
+  else {
+   if(recent.size()==60)recent.removeFirst();
+   recent.addLast(line);
+  }
+ }
+ void stop(){
+  Thread t=worker;
+  worker=null;
+  if(t!=null)t.interrupt();
+ }
+ void start(Activity activity,String phase,java.util.function.Consumer<String> display){
+  stop();
+  Thread t=new Thread(()->{
+   try {
+    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+    long hz=android.system.Os.sysconf(android.system.OsConstants._SC_CLK_TCK);
+    Map<String,Long> prev=new HashMap<>();
+    sample(prev,new HashMap<>(),0,hz);
+    long last=android.os.SystemClock.elapsedRealtime(),cpu=android.os.Process.getElapsedCpuTime();
+    Thread self=Thread.currentThread();
+    while(worker==self){
+     Thread.sleep(5000);
+     long now=android.os.SystemClock.elapsedRealtime(),used=android.os.Process.getElapsedCpuTime();
+     long dt=Math.max(1,now-last);
+     Map<String,Long> next=new HashMap<>();
+     String top=sample(next,prev,dt,hz);
+     if(worker!=self)return;
+     double cores=(used-cpu)/(double)dt;
+     String value=String.format(Locale.ROOT,"%s · %.2f núcleos em uso",phase,cores);
+     record(display!=null,String.format(Locale.ROOT,"App CPU %s elapsed=%dms window=%dms cores=%.3f top (100%%=1 core, last CPU): %s",phase,now,dt,cores,top));
+     if(display!=null)activity.runOnUiThread(()->{if(worker==self)display.accept(value+(top.isEmpty()||top.equals("unavailable")?"":" · "+top.split(", ",2)[0]));});
+     last=now;cpu=used;prev=next;
+    }
+   }catch(InterruptedException stopped){Thread.currentThread().interrupt();}
+    catch(RuntimeException unavailable){android.util.Log.w("EldenCPU","CPU sample unavailable",unavailable);}
+  },"EldenCpuSample");
+  worker=t;
+  t.start();
+ }
+ static String sample(Map<String,Long> next,Map<String,Long> prev,long ms,long hz){
+  File[] tasks=new File("/proc/self/task").listFiles();
+  if(tasks==null||hz<=0)return "unavailable";
+  TreeMap<Long,List<String>> hot=new TreeMap<>(Collections.reverseOrder());
+  for(File task:tasks){
+   if(Thread.currentThread().isInterrupted())break;
+   try(BufferedReader r=new BufferedReader(new FileReader(new File(task,"stat")),1024)){
+    String s=r.readLine();
+    if(s==null)continue;
+    int end=s.lastIndexOf(')');
+    String[] f=s.substring(end+2).split(" ",38);
+    String key=task.getName()+"/"+f[19];
+    long ticks=Long.parseLong(f[11])+Long.parseLong(f[12]);
+    next.put(key,ticks);
+    Long old=prev.get(key);
+    if(old==null||ticks<=old||ms<=0)continue;
+    hot.computeIfAbsent(ticks-old,k->new ArrayList<>()).add(s.substring(s.indexOf('(')+1,end)+"#"+task.getName()+"@"+f[36]);
+   }catch(IOException|RuntimeException gone){ /* A thread may exit between list and read. */ }
+  }
+  ArrayList<String> out=new ArrayList<>();
+  outer:for(Map.Entry<Long,List<String>> entry:hot.entrySet())for(String name:entry.getValue()){
+   out.add(String.format(Locale.ROOT,"%s %.1f%%",name,entry.getKey()*100000.0/hz/ms));
+   if(out.size()==4)break outer;
+  }
+  return next.isEmpty()?"unavailable":String.join(", ",out);
  }
 }

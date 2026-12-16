@@ -406,7 +406,11 @@ void FpsCounter() {
         if(sample.gpu>=0)std::snprintf(temp,sizeof(temp),"GPU %d%%",sample.gpu);
         else std::snprintf(temp,sizeof(temp),"GPU --");
         BbHudText::Line utilization={{temp,purple},{" · ",muted}};
-        std::snprintf(temp,sizeof(temp),"CPU %.0f%%",sample.cpu_percent);utilization.push_back({temp,cyan});
+        if(settings.elden_ring) {
+            const auto cores=std::max(1u,std::thread::hardware_concurrency());
+            std::snprintf(temp,sizeof(temp),"CPU app %.0f%% (%.1f/%u)",sample.cpu_percent,sample.cpu_percent*cores/100.f,cores);
+        } else std::snprintf(temp,sizeof(temp),"CPU %.0f%%",sample.cpu_percent);
+        utilization.push_back({temp,cyan});
         lines.push_back(std::move(utilization));
         BbHudText::Line detail;
         if(settings.upscaler!=BbSettings::UpscalerOff) {

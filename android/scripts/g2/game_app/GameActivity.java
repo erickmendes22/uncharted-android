@@ -27,6 +27,7 @@ public class GameActivity extends SDLActivity {
     @Override protected void attachBaseContext(android.content.Context base) {super.attachBaseContext(AppLanguage.attach(base));}
     private boolean gameReady;
     private boolean erAot;
+    private final EldenCpuMonitor monitor=new EldenCpuMonitor();
     private boolean nativeLibrariesLoaded;
     private void gameState(boolean loading,int mode) {
         if(android.os.Build.VERSION.SDK_INT>=33)try{
@@ -35,7 +36,7 @@ public class GameActivity extends SDLActivity {
         }catch(RuntimeException ignored){}
     }
     public void gameStarted(){runOnUiThread(()->{gameReady=true;gameState(false,android.app.GameState.MODE_GAMEPLAY_INTERRUPTIBLE);});}
-    @Override protected void onPause(){gameState(false,android.app.GameState.MODE_NONE);super.onPause();}
+    @Override protected void onPause(){monitor.stop();gameState(false,android.app.GameState.MODE_NONE);super.onPause();}
     private final List<String> bootArgs = new ArrayList<>();
 
     public void exportLogToFolder() { runOnUiThread(()->LogExport.pick(this)); }
@@ -46,6 +47,8 @@ public class GameActivity extends SDLActivity {
 
     @Override protected void onResume() {
         super.onResume();
+        if("com.daedalus.eldenring".equals(getPackageName()))
+            monitor.start(this,erAot?"Game ARM64":"Game FEX",null);
         gameState(!gameReady,android.app.GameState.MODE_GAMEPLAY_INTERRUPTIBLE);
         setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         getWindow().getDecorView().setSystemUiVisibility(
@@ -224,6 +227,7 @@ public class GameActivity extends SDLActivity {
                     erAot=true;
                 }
                 int p = bootArgs.indexOf("--patches"), label = bootArgs.indexOf("--patch-labels");
+                LogExport.note(this, EldenCpuMonitor.launcherSummary());
                 LogExport.note(this, "Launcher patch arguments: " +
                     (p >= 0 && p+1 < bootArgs.size()
                         ? new File(bootArgs.get(p+1)).getName() + " (" + new File(bootArgs.get(p+1)).length() + " bytes)"
