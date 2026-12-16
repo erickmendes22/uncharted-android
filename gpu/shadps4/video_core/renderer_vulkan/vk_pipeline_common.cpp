@@ -113,16 +113,20 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
             } else {
                 scheduler.GuestDescriptorMemo().Invalidate();
             }
+            auto& constants = scheduler.GuestDescriptorMemo().constants;
+            if (!delta) constants.Invalidate();
+            const bool push = !delta || constants.ShouldPush(layout, &push_data, sizeof(push_data));
             const auto changed = delta ? size_t(std::popcount(*delta)) : set_writes.size();
             const bool incremental = delta && (changed == 0 ||
                 (partial_enabled && changed <= set_writes.size() / 4));
             if (BbStats::Enabled() && delta_enabled && !IsCompute() && BbSettings::Get().elden_ring) {
                 struct DeltaStats {
-                    u64 calls{}, candidates{}, skipped{}, partial{}, omitted{};
+                    u64 calls{}, candidates{}, skipped{}, partial{}, omitted{}, reused{};
                     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
                 };
                 static thread_local DeltaStats stats;
                 ++stats.calls;
+                stats.reused += !push;
                 stats.candidates += delta.has_value();
                 if (incremental) {
                     stats.skipped += changed == 0;
@@ -134,15 +138,16 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
                     const double seconds = std::chrono::duration<double>(now - stats.start).count();
                     if (seconds >= 5.0) {
                         std::printf("Elden descriptor delta over %.1f s: %llu calls, %llu candidates, "
-                                    "%llu identical, %llu partial, %llu writes omitted\n", seconds,
+                                    "%llu identical, %llu partial, %llu writes omitted, %llu constant pushes omitted\n", seconds,
                                     (unsigned long long)stats.calls, (unsigned long long)stats.candidates,
                                     (unsigned long long)stats.skipped, (unsigned long long)stats.partial,
-                                    (unsigned long long)stats.omitted);
+                                    (unsigned long long)stats.omitted, (unsigned long long)stats.reused);
                         stats = {};
                     }
                 }
             }
             if (incremental) {
+                if (!push && !changed) return;
                 boost::container::static_vector<vk::WriteDescriptorSet, 64> dirty;
                 for (size_t i = 0; i < set_writes.size(); ++i) {
                     if (((*delta >> i) & 1) == 0) continue;
@@ -157,8 +162,8 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
                 const auto writes = dirty.empty() ? std::span<const vk::WriteDescriptorSet>{} :
                     DescriptorRecording::Record(scheduler,
                         std::span<const vk::WriteDescriptorSet>{dirty.data(), dirty.size()});
-                scheduler.RecordGuest([layout, stage_flags, push_data, bind_point, writes](vk::CommandBuffer cmdbuf) {
-                    cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
+                scheduler.RecordGuest([layout, stage_flags, push_data, bind_point, writes, push](vk::CommandBuffer cmdbuf) {
+                    if (push) cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
                     if (!writes.empty()) cmdbuf.pushDescriptorSetKHR(bind_point, layout, 0, writes);
                 });
                 return;
@@ -184,8 +189,8 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
                     BbStats::descriptor_deferred_bytes.fetch_add(
                         set_writes.size() * DescriptorRecording::TemplateStride, std::memory_order_relaxed);
                 }
-                auto record = [layout, stage_flags, push_data, update = *push_template, data](vk::CommandBuffer cmdbuf) {
-                    cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
+                auto record = [layout, stage_flags, push_data, update = *push_template, data, push](vk::CommandBuffer cmdbuf) {
+                    if (push) cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
                     cmdbuf.pushDescriptorSetWithTemplateKHR(update, layout, 0, data);
                 };
                 if (delta) scheduler.RecordGuest(std::move(record));

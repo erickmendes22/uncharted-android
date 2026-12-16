@@ -72,28 +72,28 @@ static std::pair<u32, u32> SanitizeCopyLayers(const VideoCore::ImageInfo& src_in
             LOG_WARNING(Render_Vulkan,
                         "Coercing copy 2D source layers {} to 3D destination depth {}", src_layers,
                         depth);
-            src_layers = depth;
+            src_layers = std::min(src_layers, depth);
         }
         if (vk_src_type == vk::ImageType::e3D && vk_dst_type == vk::ImageType::e2D &&
             dst_layers != depth) {
             LOG_WARNING(Render_Vulkan,
                         "Coercing copy 2D destination layers {} to 3D source depth {}", dst_layers,
                         depth);
-            dst_layers = depth;
+            dst_layers = std::min(dst_layers, depth);
         }
     }
 
     return std::make_pair(src_layers, dst_layers);
 }
 
-static u32 BufferImageCopySize(const vk::BufferImageCopy& copy, const vk::Format pixel_format) {
+static u64 BufferImageCopySize(const vk::BufferImageCopy& copy, const vk::Format pixel_format) {
     const u32 row_length = copy.bufferRowLength ? copy.bufferRowLength : copy.imageExtent.width;
     const u32 height = copy.bufferImageHeight ? copy.bufferImageHeight : copy.imageExtent.height;
 
     const auto block = vk::blockExtent(pixel_format);
     const u32 block_size = vk::blockSize(pixel_format);
-    const u32 row_pitch = (row_length / block[0]) * block_size;
-    const u32 slice_pitch = (height / block[1]) * row_pitch;
+    const u64 row_pitch = ((u64(row_length) + block[0] - 1) / block[0]) * block_size;
+    const u64 slice_pitch = ((u64(height) + block[1] - 1) / block[1]) * row_pitch;
 
     const u32 width_in_blocks = (copy.imageExtent.width + block[0] - 1) / block[0];
     const u32 height_in_blocks = (copy.imageExtent.height + block[1] - 1) / block[1];
@@ -323,8 +323,11 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
                   vk::to_string(src->info.pixel_format), vk::to_string(dst->info.pixel_format));
     }
 
-    const u32 base_width = src->info.size.width;
-    const u32 base_height = src->info.size.height;
+    const bool same_units = src->info.props.is_block == dst->info.props.is_block;
+    const u32 base_width = same_units ? std::min(src->info.size.width, dst->info.size.width)
+                                      : src->info.size.width;
+    const u32 base_height = same_units ? std::min(src->info.size.height, dst->info.size.height)
+                                       : src->info.size.height;
     const u32 base_depth =
         dst->info.type == AmdGpu::ImageType::Color3D ? dst->info.size.depth : src->info.size.depth;
 
@@ -449,6 +452,7 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
 }
 
 void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32 slice) {
+    if (mip >= dst->info.resources.levels) return;
     const auto dst_dim = dst->info.props.is_block ? 2 : 0;
     const auto mip_block_w = std::max(dst->info.size.width >> (mip + dst_dim), 1u);
     const auto mip_block_h = std::max(dst->info.size.height >> (mip + dst_dim), 1u);
@@ -459,8 +463,18 @@ void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32
     ASSERT(mip_block_h == (src->info.size.height >> src_dim));
     ASSERT(mip_block_p == (src->info.pitch >> src_dim));
 
-    const auto [src_layers, dst_layers] =
-        SanitizeCopyLayers(src->info, dst->info, src->info.size.depth);
+    const bool volume_src = src->info.type == AmdGpu::ImageType::Color3D;
+    const bool volume_dst = dst->info.type == AmdGpu::ImageType::Color3D;
+    const u32 count = EldenWork::CopySlices(
+        volume_src ? src->info.size.depth : src->info.resources.layers,
+        volume_dst ? std::max(1u, dst->info.size.depth >> mip) : dst->info.resources.layers, slice);
+    if (!count) return;
+    const u32 src_layers = volume_src ? 1u : count;
+    const u32 dst_layers = volume_dst ? 1u : count;
+    const u32 width = src_dim == dst_dim ? std::min(src->info.size.width,
+        std::max(1u, dst->info.size.width >> mip)) : src->info.size.width;
+    const u32 height = src_dim == dst_dim ? std::min(src->info.size.height,
+        std::max(1u, dst->info.size.height >> mip)) : src->info.size.height;
 
     const vk::ImageCopy image_copy{
         .srcSubresource{
@@ -470,12 +484,13 @@ void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32
             .layerCount = src_layers,
         },
         .dstSubresource{
-            .aspectMask = src->aspect_mask,
+            .aspectMask = dst->aspect_mask,
             .mipLevel = mip,
-            .baseArrayLayer = slice,
+            .baseArrayLayer = volume_dst ? 0u : slice,
             .layerCount = dst_layers,
         },
-        .extent = {src->info.size.width, src->info.size.height, src->info.size.depth},
+        .dstOffset = {0, 0, volume_dst ? static_cast<int>(slice) : 0},
+        .extent = {width, height, (volume_src || volume_dst) ? count : 1u},
     };
 
     SetBackingSamples(dst, dst->info.num_samples);
@@ -597,7 +612,11 @@ void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
         FlushBarriers();
     }
 
-    const auto [src_layers, dst_layers] = SanitizeCopyLayers(src->info, dst->info, 1);
+    const u32 src_layers = std::min(
+        EldenWork::CopySlices(src_range.extent.layers, src->info.resources.layers, src_range.base.layer),
+        EldenWork::CopySlices(dst_range.extent.layers, dst->info.resources.layers, dst_range.base.layer));
+    if (!src_layers) return;
+    const u32 dst_layers = src_layers;
     if (!needs_resolve) {
         const vk::ImageCopy region = {
             .srcSubresource{
@@ -614,7 +633,8 @@ void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
                 .layerCount = dst_layers,
             },
             .dstOffset = {0, 0, 0},
-            .extent = {src->info.size.width, src->info.size.height, 1},
+            .extent = {std::min(src->info.size.width, dst->info.size.width),
+                       std::min(src->info.size.height, dst->info.size.height), 1},
         };
         scheduler.Record([src_image = src->GetImage(), dst_image = dst->GetImage(),
                           region](vk::CommandBuffer cmdbuf) {
@@ -637,7 +657,8 @@ void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
                 .layerCount = dst_layers,
             },
             .dstOffset = {0, 0, 0},
-            .extent = {src->info.size.width, src->info.size.height, 1},
+            .extent = {std::min(src->info.size.width, dst->info.size.width),
+                       std::min(src->info.size.height, dst->info.size.height), 1},
         };
         scheduler.Record([src_image = src->GetImage(), dst_image = dst->GetImage(),
                           region](vk::CommandBuffer cmdbuf) {

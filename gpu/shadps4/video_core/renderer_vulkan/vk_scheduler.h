@@ -112,11 +112,13 @@ struct SubmitInfo {
     u32 num_signal_semas;
 
     void AddWait(vk::Semaphore semaphore, u64 tick = 1) {
+        ASSERT_MSG(num_wait_semas < wait_semas.size(), "Vulkan wait capacity exceeded");
         wait_semas[num_wait_semas] = semaphore;
         wait_ticks[num_wait_semas++] = tick;
     }
 
     void AddSignal(vk::Semaphore semaphore, u64 tick = 1) {
+        ASSERT_MSG(num_signal_semas < signal_semas.size(), "Vulkan signal capacity exceeded");
         signal_semas[num_signal_semas] = semaphore;
         signal_ticks[num_signal_semas++] = tick;
     }
@@ -1132,9 +1134,11 @@ private:
     EldenWork::GraphicsBindMemo<vk::Pipeline> guest_graphics_bind;
     struct GuestMemo : EldenCpu::DescriptorDelta<vk::PipelineLayout, DescriptorRecording::ScalarKey> {
         DescriptorRecording::PackedPush packed;
+        EldenWork::PushMemo<vk::PipelineLayout> constants;
         void Invalidate() {
             EldenCpu::DescriptorDelta<vk::PipelineLayout, DescriptorRecording::ScalarKey>::Invalidate();
             packed.Invalidate();
+            constants.Invalidate();
         }
     } guest_descriptor_memo;
     // bbport: threaded recording

@@ -230,6 +230,7 @@ public class Launcher extends Activity {
         for (ActivityManager.AppTask task : am.getAppTasks()) {
             try {
                 ActivityManager.RecentTaskInfo info = task.getTaskInfo();
+                if (eldenRingApp() && info.id == getTaskId()) continue;
                 if (info.isRunning && info.baseActivity != null
                         && GameActivity.class.getName().equals(info.baseActivity.getClassName())) {
                     task.moveToFront();
@@ -503,6 +504,8 @@ public class Launcher extends Activity {
             check(optional, "Experimental: skip read-only depth draws", "elden_depth_test_draw_ab", false);
             LinearLayout effects = card(patches, "Effects");
             for (PatchRecipe.EldenEffect effect : PatchRecipe.EldenEffect.values()) {
+                if (effect == PatchRecipe.EldenEffect.ONE_SHADOW_CASCADE ||
+                    effect == PatchRecipe.EldenEffect.DYNAMIC_SHADOWS) continue;
                 check(effects, effect.label, effect.preference, false);
             }
             note(options, "Changes apply on the next game start.");
@@ -1401,6 +1404,8 @@ public class Launcher extends Activity {
                 java.util.EnumSet<PatchRecipe.EldenEffect> effects =
                     java.util.EnumSet.noneOf(PatchRecipe.EldenEffect.class);
                 for (PatchRecipe.EldenEffect effect : PatchRecipe.EldenEffect.values()) {
+                    if (effect == PatchRecipe.EldenEffect.ONE_SHADOW_CASCADE ||
+                        effect == PatchRecipe.EldenEffect.DYNAMIC_SHADOWS) continue;
                     if (prefs.getBoolean(effect.preference, false)) effects.add(effect);
                 }
                 made = PatchRecipe.eldenRing(new File(dir, g[1]), boot, width, height,
@@ -1521,7 +1526,7 @@ public class Launcher extends Activity {
         if (pad != null) iniPut("touch_pad", (String) pad.getTag());
         if (report.length() > 0) status(report.toString());
         Intent i = new Intent(this, GameActivity.class);
-        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (!eldenRingApp()) i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         startActivity(i);
         finish();
     }

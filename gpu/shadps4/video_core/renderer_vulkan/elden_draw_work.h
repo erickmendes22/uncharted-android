@@ -4,8 +4,31 @@
 #include <array>
 #include <cstdint>
 #include <span>
+#include <cstring>
 
 namespace Vulkan::EldenWork {
+
+template<class Layout>
+struct PushMemo {
+    Layout layout{};
+    std::array<unsigned char, 256> bytes{};
+    std::size_t size{};
+    void Invalidate() { size = 0; }
+    bool ShouldPush(Layout next, const void* data, std::size_t n) {
+        if (!n || n > bytes.size()) { Invalidate(); return true; }
+        if (size == n && layout == next && !std::memcmp(bytes.data(), data, n)) return false;
+        layout = next;
+        size = n;
+        std::memcpy(bytes.data(), data, n);
+        return true;
+    }
+};
+
+constexpr std::uint32_t CopySlices(std::uint32_t source, std::uint32_t target,
+                                   std::uint32_t first) {
+    return first >= target ? 0u : std::min(source, target - first);
+}
+
 
 // A merged upload may stop at a mapping boundary. Keep each stream inside
 // both its own guest descriptor and the bytes actually made resident.

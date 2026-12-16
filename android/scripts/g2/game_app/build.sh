@@ -62,6 +62,12 @@ if [ -n "$STANDALONE_NAME" ]; then
         -e "s/com[.]daedalus[.]uncharted[.]game/$APP_ID.game/" \
         "$MANIFEST" > "$W/AndroidManifest.xml"
     MANIFEST="$W/AndroidManifest.xml"
+    if [ "$APP_ID" = com.daedalus.eldenring ]; then
+        # Keep the launcher and game in one Android task. Launcher finishes on play.
+        sed -i -e '/android:taskAffinity=/d' \
+            -e 's/android:launchMode="singleInstance"/android:launchMode="singleTop"/' \
+            -e 's/android:launchMode="singleTask"/android:launchMode="singleTop"/' "$MANIFEST"
+    fi
 fi
 if [ "$SPIDER_MAN" = 1 ]; then
     cp "$HERE/spider-man-patches.json" "$W/assets/"

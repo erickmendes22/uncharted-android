@@ -22,21 +22,10 @@ static void CheckShadowWorkaround() {
         assert(recorded == views);
     }
     using namespace Vulkan::EldenShadow;
-    static_assert(Mode()==5);
-    static_assert(Select(true,4096,4096,0xdc8cd6bd,0x9b4c8ae2,false,false,3,1)==Action::Normal);
-    static_assert(Select(true,4096,4096,0xdc8cd6bd,0x9b4c8ae2,true,false,3,1)==Action::Omit);
-    static_assert(Select(true,4096,4096,0x05e95f5f,0,true,false,3,1)==Action::Normal);
-    for (unsigned i=0;i<128;++i) {
-        EarlyDraw d{bool(i&1),bool(i&2),bool(i&4),bool(i&8),bool(i&16),bool(i&32),bool(i&64)};
-        assert(d.Allowed()==(i==15));
-    }
-    for (unsigned i=0;i<16;++i)
-        assert((Select(i&1,i&2?4096:2048,i&4?4096:1024,1,i&8?0x4e76b84d:0,
-                       true,false,6,1)==Action::Omit)==(i==15));
     for (unsigned i=0;i<1024;++i)
         for (unsigned flags=0;flags<8;++flags)
             assert(EarlyFeed(i,flags&1,flags&2,flags&4)==(i>=96 && i<192 && !flags));
-    std::puts("PASS: fixed mode 5, direct shadow guards and empty queue probe");
+    std::puts("PASS: full shadows, diagnostic scissor and empty queue probe");
 }
 
 static void CheckVertexStreams() {
@@ -83,6 +72,20 @@ static void CheckVertexStreams() {
 }
 
 int main() {
+    using Vulkan::EldenWork::CopySlices;
+    static_assert(CopySlices(8, 6, 4) == 2 && CopySlices(2, 1, 1) == 0);
+    static_assert(CopySlices(1, 6, 2) == 1);
+    Vulkan::EldenWork::PushMemo<int> pushes;
+    unsigned data[65]{};
+    assert(pushes.ShouldPush(1, data, 256));
+    assert(!pushes.ShouldPush(1, data, 256));
+    data[63] = 1;
+    assert(pushes.ShouldPush(1, data, 256));
+    assert(pushes.ShouldPush(2, data, 256));
+    assert(pushes.ShouldPush(2, data, sizeof(data)));
+    assert(pushes.ShouldPush(2, data, 256));
+    pushes.Invalidate();
+    assert(pushes.ShouldPush(2, data, 256));
     CheckVertexStreams();
     CheckShadowWorkaround();
     using namespace Vulkan::EldenWork;

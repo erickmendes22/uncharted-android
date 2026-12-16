@@ -336,7 +336,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
 
     GpuProfiler::Init(instance, scheduler);
     if (BbSettings::Get().elden_ring)
-        std::printf("Elden shadow mode=%u atlas=D16/4096x4096\n", EldenShadow::Mode());
+        std::puts("Elden shadows: full D16 atlas, all casters");
     const char* trail = std::getenv("BB_ELDEN_GPU_TRAIL");
     if (BbSettings::Get().elden_ring && !std::getenv("BB_GPU_CHECKPOINTS") &&
         (trail && (*trail == '1' || *trail == '2'))) {
@@ -1781,8 +1781,8 @@ void Rasterizer::PrintPipeStats() {
                 100.0 * (draw_pipe->drain_cycles - last_drain_cycles) / cycles,
                 100.0 * (busy - last_busy) / cycles);
     if (BbSettings::Get().elden_ring) {
-        std::printf("Elden mode 5 before packet: %u omitted over %.2f s, %u early feeds\n",
-                    elden_early_omits.exchange(0), seconds, elden_early_feeds.exchange(0));
+        std::printf("Elden full shadows: %u early feeds over %.2f s\n",
+                    elden_early_feeds.exchange(0), seconds);
         const auto feeds = feed_total.exchange(0);
         const auto draws = feed_draws.exchange(0);
         std::printf("Elden geometry over %.1f s: %u submissions, %u draining, %u open, %.1f draws at feed\n",
@@ -1900,46 +1900,6 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
         return;
     }
     if (pipelined && FilterDrawPasses()) {
-        // Stage A has the final pipeline and the guest attachment registers.
-        // Avoid building a packet, copying streams or binding resources for a
-        // mesh that mode 5 would suppress. Leave dirty registers for the next
-        // packet. ConsumeCurrentDraw still runs, including on early return.
-        if (BbSettings::Get().elden_ring && is_indexed &&
-            !pipeline->GetGraphicsKey().num_color_attachments &&
-            !pipeline->GetGraphicsKey().mrt_mask && !pipeline->GetGraphicsKey().motion_vectors) {
-            const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-            const auto& regs = Regs();
-            const auto& db = regs.depth_buffer;
-            const auto& dr = regs.depth_render_control;
-            const auto& ro = regs.depth_render_override;
-            const EldenShadow::EarlyDraw guard{
-                is_indexed, !pipeline->GetGraphicsKey().num_color_attachments,
-                bool(regs.depth_control.depth_enable && db.DepthValid()),
-                pipeline->GetGraphicsKey().depth_samples == 1,
-                bool(regs.depth_control.stencil_enable || db.StencilValid()),
-                bool(dr.depth_clear_enable || dr.stencil_clear_enable || dr.depth_copy ||
-                     dr.stencil_copy || dr.resummarize_enable || dr.decompress_enable ||
-                     dr.copy_centroid || dr.copy_sample || ro.force_z_dirty ||
-                     ro.force_stencil_dirty || regs.depth_view.slice_start != regs.depth_view.slice_max),
-                bool(g_gpu_checkpoints || FrameCapture::Active() || EmulatorSettings.IsPatchShaders())};
-            if (ps && guard.Allowed() && !upscaler->Enabled() && !scene_targets->Reduced()) {
-                // Same extent and format rules as ImageInfo(DepthBuffer).
-                const auto hint = DbExtent();
-                const auto w = hint.Valid() ? hint.width : db.Pitch();
-                const auto h = hint.Valid() ? hint.height : db.Height();
-                if (w == 4096 && h == 4096 &&
-                    EldenShadow::Select(LiverpoolToVK::DepthFormat(db.z_info.format,
-                        db.stencil_info.format) == vk::Format::eD16Unorm, w, h,
-                        u32(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash),
-                        u32(ps->pgm_hash), true, false, regs.num_indices,
-                        regs.num_instances.NumInstances()) == EldenShadow::Action::Omit) {
-                    static const int reported = std::puts("Elden shadow active mode=5 action=omit before packet");
-                    (void)reported;
-                    ++elden_early_omits;
-                    return;
-                }
-            }
-        }
         PostDraw(pipeline, used_prepared, is_indexed, index_offset);
         return;
     }
@@ -2360,24 +2320,6 @@ bool Rasterizer::TryElideEldenDepthTestDraw(const GraphicsPipeline* pipeline) {
         }
     }
     return enabled;
-}
-
-EldenShadow::Action Rasterizer::ShadowAction(const GraphicsPipeline* pipeline, const RenderState& state,
-                                             bool indexed, bool indirect, u32 count, u32 instances) {
-    if (!BbSettings::Get().elden_ring || !db_desc.first ||
-        pipeline->GetGraphicsKey().num_color_attachments || state.num_color_attachments ||
-        !state.depth_stencil_attachment.has_depth) return EldenShadow::Action::Normal;
-    const auto& info = texture_cache.GetImage(db_desc.first).info;
-    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-    const auto action = EldenShadow::Select(
-        info.pixel_format == vk::Format::eD16Unorm, info.size.width, info.size.height,
-        u32(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash), ps ? u32(ps->pgm_hash) : 0u,
-        indexed, indirect, count, instances);
-    if (action != EldenShadow::Action::Normal) {
-        static const int reported = std::puts("Elden shadow active mode=5 action=omit");
-        (void)reported;
-    }
-    return action;
 }
 
 void Rasterizer::CountEldenDrawWork(const GraphicsPipeline* pipeline) {
@@ -3009,7 +2951,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const auto* draw_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     const bool no_fragments = no_fragments_ps && draw_ps && u32(draw_ps->pgm_hash) == no_fragments_ps;
     const bool no_draw = no_draw_ps && draw_ps && u32(draw_ps->pgm_hash) == no_draw_ps;
-    const auto shadow = ShadowAction(pipeline, state, is_indexed, false, num_indices, num_instances);
     const u32 masked_views = no_fragments ?
         static_cast<u32>(scheduler.GetDynamicState().viewports.size()) : 0u;
     const vk::Pipeline handle = pipeline->Handle();
@@ -3027,14 +2968,13 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         if (no_draw) {
             return;
         }
-        if (shadow == EldenShadow::Action::Omit) return;
         if (is_indexed) {
             cmdbuf.drawIndexed(num_indices, num_instances, 0, s32(first_vertex), first_instance);
         } else {
             cmdbuf.draw(num_indices, num_instances, first_vertex, first_instance);
         }
     });
-    if (!no_draw && shadow != EldenShadow::Action::Omit) PublishDrawReads();
+    if (!no_draw) PublishDrawReads();
     else draw_reads.clear();
     if (no_fragments) {
         scheduler.GetDynamicState().dirty_state.scissors = true;
@@ -3205,7 +3145,6 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
                                     atlas ? depth->guest_size : 0, 0, 0, extent, ops,
                                     atlas && Trail::collecting_inputs ? &Trail::inputs : nullptr);
     }
-    const auto shadow = ShadowAction(pipeline, state, is_indexed, true, 0, 0);
     const vk::Pipeline handle = pipeline->Handle();
     const bool bind_graphics = ShouldBindEldenGraphics(handle);
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
@@ -3215,7 +3154,6 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         if (bind_graphics) {
             BindEldenGraphicsProfiled(cmdbuf, handle);
         }
-        if (shadow == EldenShadow::Action::Omit) return;
         if (is_indexed) {
             if (counts) {
                 cmdbuf.drawIndexedIndirectCount(args, args_offset, counts, counts_offset, max_count,
@@ -3229,8 +3167,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
             cmdbuf.drawIndirect(args, args_offset, max_count, stride);
         }
     });
-    if (shadow != EldenShadow::Action::Omit) PublishDrawReads();
-    else draw_reads.clear();
+    PublishDrawReads();
     DebugState.IncDrawCall();
 
     ResetBindings(false);

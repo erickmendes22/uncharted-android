@@ -184,8 +184,6 @@ public:
 
 private:
     void PrepareRenderState(const GraphicsPipeline* pipeline);
-    EldenShadow::Action ShadowAction(const GraphicsPipeline* pipeline, const RenderState& state,
-                                     bool indexed, bool indirect, u32 count, u32 instances);
     void CountEldenDrawWork(const GraphicsPipeline* pipeline);
     bool TryElideEldenDepthTestDraw(const GraphicsPipeline* pipeline);
     bool ShouldBindEldenGraphics(vk::Pipeline handle);
@@ -547,7 +545,7 @@ private:
     bool elden_submitted = false, elden_advance = false;
     u32 elden_first_feed = 0, elden_second_probe = 384;
     bool elden_refed = false;
-    std::atomic<unsigned> elden_early_omits{}, elden_early_feeds{};
+    std::atomic<unsigned> elden_early_feeds{};
     std::atomic<unsigned> feed_total{}, feed_draws{}, feed_draining{}, feed_open{}, feed_second{};
     const AmdGpu::Regs* stage_regs = nullptr;
     const AmdGpu::ComputeProgram* stage_cs = nullptr;
