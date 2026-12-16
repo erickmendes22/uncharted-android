@@ -147,6 +147,8 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     ASSERT_MSG(std::popcount(block_size) == 1, "Sparse block size {} is not a power of 2",
                block_size);
     block_shift = std::bit_width(block_size) - 1;
+    if (dense_arenas && Er210::Enabled("BB_ELDEN_RESIDENT210"))
+        dense_residency.Reset((u64{1} << ADDRESS_SPACE_BITS) >> block_shift);
     blocks_per_arena_page = arena_page_size / block_size;
     blocks_per_arena_page_shift = arena_page_bits - block_shift;
     arena_memory_type_index =
@@ -898,7 +900,7 @@ void BufferCache::CheckStableBindings() {
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
                                                         bool is_written, bool is_texel_buffer,
-                                                        bool stream_scene_data, bool mesh_input) {
+                                                        bool stream_scene_data, bool mesh_input, bool pool_input) {
     const bool stats = BufferStatsEnabled();
     if (stats) {
         PrintBufferStats();
@@ -914,15 +916,14 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         const char* value = std::getenv("BB_ELDEN_STREAM_INPUTS");
         return !value || *value != '0';
     }();
-    const bool snapshot_input = EldenCoherence::Snapshot(dense_arenas && BbSettings::Get().elden_ring,
-        !is_written, mesh_input, stream_scene_data && size > STREAM_THRESHOLD);
-    mesh_input = mesh_input && stream_inputs && !is_written &&
+    const bool snapshot_input = mesh_input && BbSettings::Get().elden_ring && dense_arenas && !is_written && !is_texel_buffer;
+    mesh_input = mesh_input && stream_inputs && !is_written && !is_texel_buffer &&
                  BbSettings::Get().elden_ring;
     if (stream_scene_data || mesh_input) {
         const u32 frame = g_guest_frames.load(std::memory_order_relaxed);
         if (scene_stream_frame != frame) {
             if (dense_arenas && frame % 300 == 0)
-                std::printf("ER209 mesh/material snapshots previous frame=%u KiB\n",
+                std::printf("ER210 mesh/material snapshots previous frame=%u KiB\n",
                             mesh_stream_bytes / 1024);
             scene_stream_frame = frame;
             scene_stream_bytes = 0;
@@ -1019,7 +1020,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         EldenPerf::OpenGeometrySpill(scene_stream_bytes, size, scheduler.StoredGeometry());
     const bool spill = spill_candidate && (fits_spill || geometry_spill);
     const bool mesh = mesh_input && EldenCoherence::StreamMesh(size, mesh_stream_bytes,
-        scheduler.IsRendering()) && IsRegionCpuModified(device_addr, size);
+        false) && IsRegionCpuModified(device_addr, size);
     if ((mesh || spill) && !stream_buffer.mapped_data.empty() &&
         !IsRegionGpuModified(device_addr, size) && !IsRangeGpuWritten(device_addr, size) &&
         memory->IsHostMapped(device_addr, size) &&
@@ -1042,7 +1043,17 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                 BbStats::scene_stream_count.fetch_add(1, std::memory_order_relaxed);
                 BbStats::scene_stream_size.fetch_add(size, std::memory_order_relaxed);
             }
-            if (mesh || snapshot_input) {
+            // Read-only fragment data and index slices use the existing guest fence.
+            // Keep vertex snapshots immediate. Only coherent
+            // private slices may join the existing fenced host copy batch.
+            static const bool parallel_material=Er210::Enabled("BB_ELDEN_MATERIAL_POOL");
+            const bool pooled = mesh && pool_input && parallel_material &&
+                stream_buffer.is_coherent && scheduler.IsRecordingDeferred() &&
+                !BbToggle::Disabled(BbToggle::PoolSmallCopies) && BbCopy::Enabled();
+            if (pooled) Er210::stats.pool_bytes+=size;
+            if (mesh && !pooled) {
+                ++Er210::stats.snapshots;
+                Er210::stats.copied+=size;
                 // A cloth update may recycle this mapped source before the worker runs.
                 auto* dst = stream_buffer.mapped_data.data() + *offset;
                 std::memcpy(dst, reinterpret_cast<const void*>(device_addr), size);
@@ -1106,6 +1117,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         }
         // bbport: the guest data is copied on a copy thread, started now; submission and
         // guest-visible fences wait for it (Scheduler::WaitHostCopies).
+        // Only vertex/index ranges require an immediate immutable slice.
         if (!snapshot_input && !stream_buffer.mapped_data.empty() &&
             !BbToggle::Disabled(BbToggle::DeferredStreamCopies)) {
             if (const auto offset = stream_buffer.Reserve(size, alignment)) {
@@ -1121,6 +1133,10 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             }
         }
         const auto [data, offset] = stream_buffer.Map(size, alignment);
+        if (snapshot_input) {
+            ++Er210::stats.snapshots;
+            Er210::stats.copied+=size;
+        }
         memory->CopySparseMemory(device_addr, data, size);
         stream_buffer.Commit();
         return {&stream_buffer, offset};
@@ -1134,7 +1150,10 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                     static_cast<unsigned long long>(arena->cpu_addr),
                     static_cast<unsigned long long>(arena->cpu_addr + arena->size_bytes));
     }
-    EnsureResident(arena, first_block, last_block);
+    if (!dense_arenas || !dense_residency.Covers(first_block,last_block))
+        EnsureResident(arena, first_block, last_block);
+    else
+        ++Er210::stats.resident;
     const u64 uploaded_before = BbStats::buffer_upload_bytes.load(std::memory_order_relaxed);
     SynchronizeMemory(arena, device_addr, size, is_written, is_texel_buffer);
     if (stats) {
@@ -1145,6 +1164,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             BbStats::buffer_upload_bytes.load(std::memory_order_relaxed) - uploaded_before;
     }
     if (is_written) {
+        er_writes.Add(device_addr,size);
         gpu_modified_ranges.Add(device_addr, size);
     }
     return {arena, arena->Offset(device_addr)};
@@ -1354,6 +1374,7 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
             resident_ranges.Add(backing);
         }
         PublishDense(arena, bind_ranges);
+        dense_residency.Publish(first_block,last_block);
         return;
     }
     // g2-arm64 diagnosis: BB_SPARSE_FLUSH=1 waits for the commands recorded so far before the

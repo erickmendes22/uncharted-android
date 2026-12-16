@@ -26,6 +26,7 @@ import org.libsdl.app.SDLActivity;
 public class GameActivity extends SDLActivity {
     @Override protected void attachBaseContext(android.content.Context base) {super.attachBaseContext(AppLanguage.attach(base));}
     private boolean gameReady;
+    private boolean erAot;
     private boolean nativeLibrariesLoaded;
     private void gameState(boolean loading,int mode) {
         if(android.os.Build.VERSION.SDK_INT>=33)try{
@@ -208,6 +209,20 @@ public class GameActivity extends SDLActivity {
             // old per-game environment files so their stale defaults cannot force English.
             Os.setenv("BB_LANGUAGE",Integer.toString(GameLanguage.id(AppLanguage.code(),android.content.res.Resources.getSystem().getConfiguration().getLocales().get(0))),true);
             if (game.equals("elden-ring")) {
+                String dir=getIntent().getStringExtra("er_aot_dir");
+                if (dir!=null) {
+                    File work=new File(dir).getCanonicalFile();
+                    if(!work.getPath().startsWith(new File(d,"er-aot-v1").getCanonicalPath()+"/") ||
+                       !new File(work,"ready").isFile())throw new IllegalStateException("Cache ARM64 inválido");
+                    Os.setenv("BB_AOT",new File(work,"libeldenaot.so").getPath(),true);
+                    Os.setenv("BB_AOT_MISS_LOG",new File(work,"misses.txt").getPath(),true);
+                    bootArgs.set(0,new File(work,"boot-linked.bin").getPath());
+                    for(String flag:new String[]{"--patches","--patch-labels"}){
+                        int ix=bootArgs.indexOf(flag);
+                        if(ix>=0){bootArgs.remove(ix);bootArgs.remove(ix);}
+                    }
+                    erAot=true;
+                }
                 int p = bootArgs.indexOf("--patches"), label = bootArgs.indexOf("--patch-labels");
                 LogExport.note(this, "Launcher patch arguments: " +
                     (p >= 0 && p+1 < bootArgs.size()
@@ -230,7 +245,7 @@ public class GameActivity extends SDLActivity {
         // libbbgpu.so is not loaded on its own: its runtime_* imports live in libmain.so, which
         // loads it as a dependency (the bionic linker looks them up in that load group's root).
         return new String[] {"c++_shared", "SDL3", "avutil", "swresample", "swscale", "avcodec", "avformat",
-                             "main"};
+                             erAot ? "main_aot" : "main"};
     }
 
     @Override

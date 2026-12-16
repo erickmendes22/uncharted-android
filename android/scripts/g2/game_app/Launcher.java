@@ -498,6 +498,14 @@ public class Launcher extends Activity {
             options.addView(choices);
             LinearLayout optional = card(patches, "Optional patches");
             check(optional, "60 FPS", "elden_patch_60fps", true);
+            check(optional, "Pré-calcular chaves de textura e filtrar páginas", "er_FAST_SETS", true);
+            check(optional, "Copiar materiais e índices em paralelo", "er_pool", true);
+            check(optional, "Reutilizar blocos residentes", "er_resident", true);
+            check(optional, "Agrupar barreiras de cor e profundidade", "er_pair", true);
+            check(optional, "Evitar segundo envio e interrupção de passe", "er_FEED210", true);
+            check(optional, "Revalidar atlas da interface", "er_HUD210", true);
+            check(optional, "Validar dados de animação", "er_MESH210", true);
+            check(optional, "ARM64 AOT sem TSO (experimental, compila no aparelho)", "er_aot", false);
             check(optional, "VRS 2×2 (Vulkan)", "elden_vrs", false);
             check(optional, "VRS 2×2 on cutout materials (coarser edges)", "elden_vrs_cutout", false);
             check(optional, "Experimental: reuse graphics pipeline binds", "elden_graphics_bind_ab", true);
@@ -1334,7 +1342,7 @@ public class Launcher extends Activity {
 
     private void play() {
         try {
-            launchGame();
+            if(!aotBusy) launchGame();
         } catch (java.io.UncheckedIOException failure) {
             LogExport.start(this);
             LogExport.startupFailure(this, "Writing the game startup files", failure);
@@ -1342,7 +1350,10 @@ public class Launcher extends Activity {
         }
     }
 
+    private boolean aotBusy;
     private void launchGame() {
+        if (aotBusy) return;
+        File aotPatches=null;
         if(!Environment.isExternalStorageManager()){requestStorageAccess();return;}
         if (standaloneApp()) {
             String problem = problems(folder());
@@ -1435,6 +1446,7 @@ public class Launcher extends Activity {
                     }
                 }
             }
+            if (elden && preset!=null) aotPatches=new File(preset);
             StringBuilder args = new StringBuilder();
             args.append(out).append("/boot-linked.bin\n--content-profile\n").append(out).append("/content.bin\n")
                 .append("--app0\n").append(dir).append("\n--user\n").append(d).append("/user\n")
@@ -1504,11 +1516,18 @@ public class Launcher extends Activity {
         if (spiderMan60Hz && spiderman) e.append("BB_SPIDERMAN_FRAME_PACING=1\n");
         if (elden) {
             boolean cutoutVrs = prefs.getBoolean("elden_vrs_cutout", false);
+            e.append("BB_ELDEN_FAST_SETS=").append(prefs.getBoolean("er_FAST_SETS",true)?1:0).append('\n');
+            e.append("BB_ELDEN_MATERIAL_POOL=").append(prefs.getBoolean("er_pool",true)?1:0).append('\n');
+            e.append("BB_ELDEN_BATCH_STORES=").append(prefs.getBoolean("er_pair",true)?1:0).append('\n');
+            e.append("BB_ELDEN_RESIDENT210=").append(prefs.getBoolean("er_resident",true)?1:0).append('\n');
+            e.append(prefs.getBoolean("er_FEED210",true) ? "BB_ELDEN_SECOND_CLOSED_FEED=0\nBB_ELDEN_FEED_STORED=0\n" : "BB_ELDEN_SECOND_CLOSED_FEED=1\nBB_ELDEN_FEED_STORED=1\n");
+            e.append("BB_ELDEN_HUD210=").append(prefs.getBoolean("er_HUD210",true)?1:0).append('\n');
+            e.append("BB_ELDEN_MESH210=").append(prefs.getBoolean("er_MESH210",true)?1:0).append('\n');
             e.append("BB_ELDEN_VRS=").append(cutoutVrs || prefs.getBoolean("elden_vrs", false) ? 1 : 0).append('\n');
             e.append("BB_ELDEN_VRS_CUTOUT=").append(cutoutVrs ? 1 : 0).append('\n');
             e.append("BB_ELDEN_GRAPHICS_BIND_AB=").append(prefs.getBoolean("elden_graphics_bind_ab", true) ? 1 : 0).append('\n');
             e.append("BB_ELDEN_DEPTH_TEST_DRAW_AB=").append(prefs.getBoolean("elden_depth_test_draw_ab", false) ? 1 : 0).append('\n');
-            e.append("BB_ELDEN_DRAW_WORK_PROFILE=1\n");
+            e.append("BB_ELDEN_DRAW_WORK_PROFILE=0\n");
             e.append("BB_ELDEN_DRAW_CLUSTER=1\n");
         }
         e.append("BB_SHOW_FPS=").append(showFps.isChecked()?1:0).append('\n');
@@ -1525,7 +1544,30 @@ public class Launcher extends Activity {
         RadioButton pad = touchPad.findViewById(touchPad.getCheckedRadioButtonId());
         if (pad != null) iniPut("touch_pad", (String) pad.getTag());
         if (report.length() > 0) status(report.toString());
+        if(elden && prefs.getBoolean("er_aot",false)){
+            File selectedPatch=aotPatches;
+            aotBusy=true;
+            status("Preparando ARM64 sem TSO. Mantenha o aplicativo aberto.");
+            getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            new Thread(()->{
+                try {
+                    File ready=EldenAot.prepare(this,new File(dir),new File(files,"elden-ring/boot-linked.bin"),selectedPatch,this::status);
+                    runOnUiThread(()->{if(!isDestroyed() && !isFinishing()) openRuntime(ready);});
+                }catch(Exception failure){
+                    runOnUiThread(()->{
+                        aotBusy=false;
+                        getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                        status("AOT · "+failure.getMessage()+" · Desmarque ARM64 AOT para usar FEX.");
+                    });
+                }
+            },"EldenAot").start();
+            return;
+        }
+        openRuntime(null);
+    }
+    private void openRuntime(File aot) {
         Intent i = new Intent(this, GameActivity.class);
+        if(aot!=null)i.putExtra("er_aot_dir",aot.getAbsolutePath());
         if (!eldenRingApp()) i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         startActivity(i);
         finish();

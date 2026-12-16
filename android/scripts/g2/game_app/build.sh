@@ -101,6 +101,12 @@ done
 for extra in ${EXTRA_LIBS:-}; do
     "$STRIP" -o "lib/arm64-v8a/$(basename "$extra")" "$extra"
 done
+if [ -n "${ER_BBR_SRC:-}" ]; then
+    for soname in libmain_aot.so libbbcpu.so; do
+        "$STRIP" -o "lib/arm64-v8a/$soname" "$BUILD/$soname"
+    done
+    cp "$WORK/elden-bbr/out/android-aot/jniLibs/arm64-v8a/libbbrecomp.so" lib/arm64-v8a/
+fi
 zip -q base.apk classes.dex
 zip -q -0 -r base.apk lib
 "$BT/zipalign" -f -P 16 4 base.apk aligned.apk

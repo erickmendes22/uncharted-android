@@ -168,6 +168,7 @@ public:
     /// Retrieves an image view with the properties of the specified image id.
     /// `refresh` false: an image found out of date is used as is (the texture binding helper
     /// checked it beforehand; only a guest write racing with the draw can make it so).
+    void CheckEldenAtlas(ImageId image_id);
     [[nodiscard]] ImageView& FindTexture(ImageId image_id, const ImageDesc& desc,
                                          ViewMemo* memo = nullptr, bool refresh = true);
 

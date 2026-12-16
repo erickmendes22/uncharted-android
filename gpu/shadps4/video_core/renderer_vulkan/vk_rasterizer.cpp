@@ -28,6 +28,8 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/texture_binding_memo.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include <cstdlib>
+#include "video_core/renderer_vulkan/elden210.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "bbport_settings.h"
 #include "video_core/renderer_vulkan/elden_shadow_probe.h"
@@ -2375,6 +2377,25 @@ static void BindEldenGraphicsProfiled(vk::CommandBuffer cmdbuf, vk::Pipeline han
     if (start && end >= start) {
         BbStats::elden_graphics_bind_cpu_samples.fetch_add(1, std::memory_order_relaxed);
         BbStats::elden_graphics_bind_cpu_ns.fetch_add(end-start, std::memory_order_relaxed);
+        // Estimate the sampling floor on this same recorder and core, apart
+        // from stage B. One back-to-back control per 16 timed calls.
+        static thread_local unsigned samples,controls;
+        static thread_local u64 raw,overhead;
+        static thread_local auto then=std::chrono::steady_clock::now();
+        raw+=end-start;
+        if ((++samples & 15u)==0) {
+            const auto a=BbStats::CompletionWaitTimer::ThreadCpuNs();
+            const auto b=BbStats::CompletionWaitTimer::ThreadCpuNs();
+            if (a && b>=a) { overhead+=b-a; ++controls; }
+            const auto now=std::chrono::steady_clock::now();
+            if (controls && now-then>=std::chrono::seconds(5)) {
+                std::printf("Elden210 recorder binds=%u raw=%.1f ns controls=%u clock=%.1f ns\n",
+                    samples,double(raw)/samples,controls,double(overhead)/controls);
+                then=now;
+                samples=controls=0;
+                raw=overhead=0;
+            }
+        }
     }
 }
 
@@ -4104,6 +4125,7 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
             Trail::inputs.Add({range.base_address, range.GetSize(), range.offset, size,
                                range.buffer->SizeBytes(), 0, Trail::inputs.count, 0, false});
         }
+        if (elden && Er210::Fast() && range.buffer==&buffer_cache.GetStreamBuffer()) return;
         needs_barrier |= runtime.IsBufferAccessed(range.buffer, range.offset, size);
         if (TrackEldenInputs() && size)
             draw_reads.push_back({range.buffer, range.offset, size});
@@ -4207,11 +4229,14 @@ void Rasterizer::ResolveIndexBuffer(u32 index_offset) {
     const auto [buffer, offset] =
         buffer_cache.ObtainBuffer(index_address, index_buffer_size, false, false, false,
             !force_ib_upload && !ForceUploadVs(true) && BbSettings::Get().elden_ring &&
-            index_buffer_size != 0 &&
-            memory->ClampRangeSize(index_address, index_buffer_size) == index_buffer_size);
-    needs_barrier |= runtime.IsBufferAccessed(buffer, offset, index_buffer_size);
-    if (TrackEldenInputs() && index_buffer_size)
-        draw_reads.push_back({buffer, offset, index_buffer_size});
+            index_buffer_size > VideoCore::BufferCache::STREAM_THRESHOLD &&
+            memory->ClampRangeSize(index_address, index_buffer_size) == index_buffer_size,
+            !FrameCapture::Active());
+    if (!(BbSettings::Get().elden_ring && Er210::Fast() && buffer==&buffer_cache.GetStreamBuffer())) {
+        needs_barrier |= runtime.IsBufferAccessed(buffer, offset, index_buffer_size);
+        if (TrackEldenInputs() && index_buffer_size)
+            draw_reads.push_back({buffer, offset, index_buffer_size});
+    }
     if (Trail::collecting_inputs) {
         // Slot 32 denotes the index buffer, distinct from the merged vertex ranges.
         Trail::inputs.Add({index_address, u64(regs.num_indices) * index_size, offset,
@@ -4737,12 +4762,17 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                     !desc.is_written) {
                     buffer_cache.ForceUpload(vsharp.base_address, size);
                 }
+                static const bool vertex_snapshot=Er210::Enabled("BB_ELDEN_MESH210");
+                const bool transient_vertex=vertex_snapshot && stage.sw_stage==Shader::SwStage::Vertex &&
+                    size && size<=VideoCore::BufferCache::STREAM_THRESHOLD && !FrameCapture::Active();
                 const auto [buffer, offset] = buffer_cache.ObtainBuffer(
                     vsharp.base_address, size, desc.is_written, desc.is_formatted,
                     stream_scene_data && size == vsharp.GetSize(),
-                    BbSettings::Get().elden_ring && !desc.is_written &&
+                    BbSettings::Get().elden_ring && !desc.is_written && !desc.is_formatted &&
                     stage.sw_stage != Shader::SwStage::Compute && size == vsharp.GetSize() &&
-                    (!stream_scene_data || size > 64_KB) && size > 16_KB);
+                    (transient_vertex || ((!stream_scene_data || size > 64_KB) && size > 16_KB)),
+                    stage.sw_stage==Shader::SwStage::Fragment && !desc.is_written &&
+                    !desc.is_formatted && !FrameCapture::Active());
                 const u64 offset_aligned = Common::AlignDown(offset, alignment);
                 const u64 adjust = offset - offset_aligned;
                 if (adjust % 4 != 0) {
@@ -4950,7 +4980,17 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     PreparedStage local{};
     boost::container::static_vector<AmdGpu::Image, TextureSet::MaxImages> local_images;
     std::array<u64, TextureSet::MaxImages> local_hashes;
-    if (!prepared && local_sets && !on_helper && BbSettings::Get().elden_ring &&
+    static const bool verify_hud=Er210::Enabled("BB_ELDEN_HUD210");
+    const bool er_ui=verify_hud && !on_helper && BbSettings::Get().elden_ring &&
+        stage.sw_stage==Shader::SwStage::Fragment && !stage.images.empty() &&
+        stage.images.size()<=4 && !Regs().depth_control.depth_enable && !FrameCapture::Active() &&
+        ((VideoCore::g_guest_frames.load(std::memory_order_relaxed) & 15u) == (stage.pgm_hash & 15u));
+    if (BbSettings::Get().elden_ring && !on_helper) Er210::stats.Tick();
+    if (er_ui) {
+        ++Er210::stats.hud;
+        prepared=nullptr;
+    }
+    if (!er_ui && !prepared && local_sets && !on_helper && BbSettings::Get().elden_ring &&
         stage.sw_stage == Shader::SwStage::Fragment && !stage.images.empty() &&
         stage.images.size() <= TextureSet::MaxImages && !FrameCapture::Active() &&
         !upscaler->Enabled() && !scene_targets->Reduced() &&
@@ -4972,7 +5012,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     }
     TextureSet* set_slot = nullptr;
     SetProbe probe;
-    const bool set_hit = !on_helper &&
+    const bool set_hit = !er_ui && !on_helper &&
         BindTexturesFromSet(stage, prepared, first_image_idx, barrier, set_slot, probe);
     set_timing.outcome=set_hit?1:set_slot?0:-1;
     if (set_hit) {
@@ -5191,6 +5231,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             bound_images.emplace_back(image_id);
 
             auto& image = texture_cache.GetImage(image_id);
+            if (er_ui && !is_storage && !image.binding.is_target)
+                texture_cache.CheckEldenAtlas(image_id);
             auto& image_view = texture_cache.FindTexture(
                 image_id, desc, memo_entry && !BbSettings::Get().elden_ring
                                     ? &memo_entry->view_memo : nullptr, !on_helper);
@@ -5504,7 +5546,9 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
             return false;
         }
     }
-    u64 key = XXH3_64bits_withSeed(prepared->image_hashes, count * sizeof(u64),
+    const bool prehashed=elden && Er210::Fast() && prepared->er_set_key && count==prepared->num_images;
+    if (prehashed) ++Er210::stats.keys;
+    u64 key = prehashed ? prepared->er_set_key : XXH3_64bits_withSeed(prepared->image_hashes, count * sizeof(u64),
                                    reinterpret_cast<u64>(&stage));
     key |= 1; // 0 marks an empty slot
     // Bit zero is reserved above, so use the next 15 bits for the slot.

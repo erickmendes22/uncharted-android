@@ -181,6 +181,8 @@ public:
     std::deque<BackingImage> backing_images;
     boost::container::static_vector<u64, 16> mip_hashes{};
     u64 lru_id{};
+    u64 er_atlas_hash{};
+    u32 er_atlas_frame=~0u;
     u64 hash{};
 
 private:

@@ -3,6 +3,7 @@
 
 #include "video_core/renderer_vulkan/elden_gpu_trail.h"
 #include <cstdlib>
+#include "video_core/renderer_vulkan/elden210.h"
 #include <boost/container/small_vector.hpp>
 #include "bbport_settings.h"
 #include "bbport_toggles.h"
@@ -209,6 +210,16 @@ bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
                       std::optional<VideoCore::SubresourceRange> subres_range) {
     BeforeImageAccess();
     if (scene_targets) scene_targets->NativeAccess(*image, dst_access);
+    if (BbSettings::Get().elden_ring && Er210::Fast() && !image->scene_proxy &&
+        !image->usage.storage && !image->usage.render_target && !image->info.props.is_depth &&
+        dst_layout == vk::ImageLayout::eShaderReadOnlyOptimal &&
+        dst_access == vk::AccessFlagBits2::eShaderRead && image->backing->subresource_states.empty()) {
+        const auto& state=image->backing->state;
+        if (state.layout==dst_layout && state.access_mask==dst_access && state.pl_stage==dst_stage) {
+            ++Er210::stats.readonly;
+            return false;
+        }
+    }
     const size_t prev_num_barriers = static_cast<size_t>(image_barriers.size());
     image->GetBarriers(image_barriers, dst_layout, dst_access, dst_stage, subres_range);
     return image_barriers.size() != prev_num_barriers;

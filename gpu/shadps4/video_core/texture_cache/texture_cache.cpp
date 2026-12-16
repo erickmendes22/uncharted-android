@@ -3,6 +3,7 @@
 
 #include "video_core/texture_cache/elden_coherence.h"
 #include <cstdlib>
+#include "video_core/renderer_vulkan/elden210.h"
 #include <boost/container/static_vector.hpp>
 #include <xxhash.h>
 #include "video_core/texture_cache/elden_tiles.h"
@@ -345,6 +346,32 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
 /// whole, and a CPU write past its first pixels still counts.
 u64 TextureCache::MaybeDirtyHash(const Image& image) {
     return XXH3_64bits(std::bit_cast<const u8*>(image.info.guest_address), image.info.guest_size);
+}
+
+void TextureCache::CheckEldenAtlas(ImageId id) {
+    std::scoped_lock lock{mutex};
+    auto& im=slot_images[id];
+    const auto& info=im.info;
+    const auto frame=g_guest_frames.load(std::memory_order_relaxed);
+    if (im.er_atlas_frame==frame || info.num_samples!=1 || info.props.is_depth ||
+        !Er210::Atlas(info.props.is_block, im.usage.render_target || im.usage.storage ||
+            True(im.flags & (ImageFlagBits::GpuModified | ImageFlagBits::GpuDirty)),info.guest_size)) return;
+    const auto addr=info.guest_address;
+    const auto size=info.guest_size;
+    if (!Core::Memory::Instance()->IsHostMapped(addr,size) ||
+        buffer_cache.IsRegionGpuModified(addr,size) || buffer_cache.IsRangeGpuWritten(addr,size)) return;
+    // Limit full scans of static atlases. Page write tracking stays active between scans.
+    if (im.er_atlas_frame!=~0u && frame-im.er_atlas_frame<16) return;
+    ++Er210::stats.checks;
+    Er210::stats.hashed+=size;
+    const auto hash=MaybeDirtyHash(im);
+    if (Er210::Refresh(im.er_atlas_frame,im.er_atlas_hash,hash)) {
+        if (im.er_atlas_frame!=~0u) ++Er210::stats.changed;
+        im.flags &= ~ImageFlagBits::MaybeCpuDirty;
+        im.flags |= ImageFlagBits::CpuDirty;
+    }
+    im.er_atlas_hash=hash;
+    im.er_atlas_frame=frame;
 }
 
 void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {

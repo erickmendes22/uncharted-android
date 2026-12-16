@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include "video_core/renderer_vulkan/elden210.h"
 #include <cstring>
 
 #include "bbport_settings.h"
@@ -52,6 +53,9 @@ void PrepareResources(const Shader::Info& info, PreparedStage& stage, FlatArena&
             [&](size_t i) { return info.images[i].GetSharp(info); });
         stage.image_hashes = arena.GenerateArray<u64>(stage.num_images,
             [&](size_t i) { return ImageDescHash(stage.image_sharps[i], info.images[i]); });
+        if (Er210::Fast() && stage.program && stage.num_images)
+            stage.er_set_key = XXH3_64bits_withSeed(stage.image_hashes, stage.num_images*sizeof(u64),
+                reinterpret_cast<u64>(&stage.program->info)) | 1;
         stage.sampler_sharps = arena.GenerateArray<AmdGpu::Sampler>(stage.num_samplers,
             [&](size_t i) { return info.samplers[i].GetSharp(info); });
         stage.buffer_sharps = arena.GenerateArray<AmdGpu::Buffer>(stage.num_buffers,

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "bbport_copy.h"
+#include "video_core/buffer_cache/elden_dense_residency.h"
 
 #include <deque>
 #include <memory>
@@ -18,6 +19,7 @@
 #include "video_core/buffer_cache/elden_scene_stream.h"
 #include "video_core/buffer_cache/fault_manager.h"
 #include "video_core/buffer_cache/range_set.h"
+#include "video_core/renderer_vulkan/elden210.h"
 #include "video_core/buffer_cache/sparse_pool.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 
@@ -109,7 +111,7 @@ public:
                                                              bool is_written,
                                                              bool is_texel_buffer = false,
                                                              bool stream_scene_data = false,
-                                                             bool mesh_input = false);
+                                                             bool mesh_input = false, bool pool_input = false);
 
     /// bbport diagnosis (BB_STABLE_CHECK=1): at an end-of-pipe fence, reports read-only
     /// bindings since the last one whose guest data changed meanwhile.
@@ -127,6 +129,10 @@ public:
     /// bbport: whether buffers the GPU wrote cover any byte of the range. The page tracker
     /// (IsRegionGpuModified) flags whole 4 KiB pages, and so the bytes next to GPU data.
     [[nodiscard]] bool IsRangeGpuWritten(VAddr addr, size_t size) const {
+        if (dense_arenas && Er210::Fast() && !er_writes.Maybe(addr,size)) {
+            ++Er210::stats.negative;
+            return false;
+        }
         return gpu_modified_ranges.Intersects(addr, size);
     }
 
@@ -198,6 +204,7 @@ private:
 
     StreamBuffer stream_buffer;
     Buffer gds_buffer;
+    Er210::WritePages er_writes;
     RangeSet gpu_modified_ranges;
     /// bbport: pages the guest writes while they hold recent GPU data (InvalidateMemory): the
     /// guest bytes of their GPU-written ranges as the write began. An upload sends only the bytes
@@ -257,6 +264,7 @@ private:
         }
     };
     IntervalList<Backing> resident_ranges;
+    Er210::Residency dense_residency;
     EldenSparse::Pool sparse_pool;
     vk::DeviceMemory sparse_pool_memory{};
 

@@ -94,6 +94,10 @@ static void preload_aot(const char *boot_path, const char *sha256, uint64_t size
     const uint64_t base=(uint64_t)(uintptr_t)image;
     if (size>UINT64_MAX-base) fail("AOT: mapped image range overflow");
     printf("AOT: immutable prepared SHA256 %s; %zu modules at guest base %#" PRIx64 "\n",sha256,plan.count,base);
+#ifdef ER_BBR
+    extern void er_image(uintptr_t,size_t);
+    er_image(base,size);
+#else
     for (size_t i=0;i<plan.count;++i) {
         const BbPreparedAotModule *m=&plan.modules[i];
         char path[4096];
@@ -111,6 +115,7 @@ static void preload_aot(const char *boot_path, const char *sha256, uint64_t size
             fail("AOT coverage incomplete; guest execution has not started");
         }
     printf("AOT: all module identities and startup entries verified; %" PRIu64 " traces registered\n",guest_aot_trace_count());
+#endif
 }
 #endif
 static size_t round_page(size_t size) { return (size + page_size - 1) & ~(page_size - 1); }
@@ -1404,7 +1409,12 @@ int main(int argc, char **argv) {
     mallopt(M_MMAP_THRESHOLD,32*1024*1024);
 #endif
     /* (ARM64 hosts have a 39/48-bit address space: host pointers fit in 40 bits.) */
+#ifdef ER_BBR
+    extern void er_init(void*(*)(size_t,int));
+    er_init(runtime_low_map);
+#else
     if (guest_cpu_init()) fail("guest CPU backend initialization failed");
+#endif
 #endif
     if (argc == 2 && !strcmp(argv[1], "--vulkan-only")) return vulkan_smoke();
     check_cpu();

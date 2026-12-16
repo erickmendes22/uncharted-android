@@ -28,6 +28,7 @@
 #include "imgui/renderer/texture_manager.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/elden210.h"
 #include "bbport_threads.h"
 
 #include "video_core/renderer_vulkan/elden_loss.h"
@@ -189,35 +190,38 @@ void Scheduler::BeginRendering(const RenderState& new_state, vk::Image depth_tar
     EndRendering(BbStats::RenderBreak::State);
     // A reopened color view may have no layout transition. Order its previous
     // STORE before LOAD or CLEAR even when no texture barrier was generated.
-    if (BbSettings::Get().elden_ring && new_state.num_color_attachments &&
-        color_stores.Begin(new_state)) {
-        Record([](vk::CommandBuffer cmd) {
-            constexpr auto stage = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
-            constexpr auto write = vk::AccessFlagBits2::eColorAttachmentWrite;
-            const vk::MemoryBarrier2 color{
-                .srcStageMask = stage, .srcAccessMask = write,
-                .dstStageMask = stage,
-                .dstAccessMask = write | vk::AccessFlagBits2::eColorAttachmentRead,
+    const bool color_order = BbSettings::Get().elden_ring && new_state.num_color_attachments &&
+                             color_stores.Begin(new_state);
+    const bool depth_order = depth_target && depth_stores.Begin(depth_target,
+        new_state.depth_store_op == vk::AttachmentStoreOp::eStore);
+    if (color_order || depth_order) {
+        // Same command boundary, same BY_REGION flag. Preserve independent
+        // scopes as two MemoryBarrier2 entries when both targets are reused.
+        static const bool batch = Er210::Enabled("BB_ELDEN_BATCH_STORES");
+        if (depth_order && color_order && batch) ++Er210::stats.paired;
+        Record([color_order, depth_order](vk::CommandBuffer cmd) {
+            vk::MemoryBarrier2 dep[2]{};
+            u32 n=0;
+            if (color_order) {
+                constexpr auto stage = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
+                constexpr auto write = vk::AccessFlagBits2::eColorAttachmentWrite;
+                dep[n++] = vk::MemoryBarrier2{
+                    .srcStageMask = stage, .srcAccessMask = write,
+                    .dstStageMask = stage,
+                    .dstAccessMask = write | vk::AccessFlagBits2::eColorAttachmentRead,
+                };
+            }
+            if (depth_order) dep[n++]=EldenDepth::StoreDependency();
+            const auto emit = [&](u32 start,u32 count){
+                cmd.pipelineBarrier2(vk::DependencyInfo{
+                    .dependencyFlags = vk::DependencyFlagBits::eByRegion,
+                    .memoryBarrierCount = count, .pMemoryBarriers = dep+start,
+                });
             };
-            cmd.pipelineBarrier2(vk::DependencyInfo{
-                .dependencyFlags = vk::DependencyFlagBits::eByRegion,
-                .memoryBarrierCount = 1, .pMemoryBarriers = &color,
-            });
+            if (!batch && n==2) { emit(0,1); emit(1,1); }
+            else emit(0,n);
         });
-    }
-    if (depth_target && depth_stores.Begin(depth_target,
-            new_state.depth_store_op == vk::AttachmentStoreOp::eStore)) {
-        // Both the direct and deferred paths record this outside rendering.
-        // A layout match alone does not order STORE against LOAD or CLEAR.
-        Record([](vk::CommandBuffer cmd) {
-            const auto barrier = EldenDepth::StoreDependency();
-            cmd.pipelineBarrier2(vk::DependencyInfo{
-                .dependencyFlags = vk::DependencyFlagBits::eByRegion,
-                .memoryBarrierCount = 1,
-                .pMemoryBarriers = &barrier,
-            });
-        });
-        if (Trail::Active(*this)) {
+        if (depth_order && Trail::Active(*this)) {
             Trail::depth_orders.fetch_add(1, std::memory_order_relaxed);
             Trail::depth_tick.store(CurrentTick(), std::memory_order_relaxed);
         }
