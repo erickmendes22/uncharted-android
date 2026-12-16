@@ -29,8 +29,6 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/elden210.h"
-#include "elden213.h"
-#include "vk_draw_pipe.h"
 #include "bbport_threads.h"
 
 #include "video_core/renderer_vulkan/elden_loss.h"
@@ -197,11 +195,7 @@ void Scheduler::BeginRendering(const RenderState& new_state, vk::Image depth_tar
     const bool depth_order = depth_target && depth_stores.Begin(depth_target,
         new_state.depth_store_op == vk::AttachmentStoreOp::eStore);
     if (color_order || depth_order) {
-        static const bool pair_enabled=Er210::Enabled("BB_ELDEN_PAIR213");
-        const bool pair_orders=Er213::Pair(BbSettings::Get().elden_ring,
-            new_state.num_color_attachments,new_state.width,new_state.height,
-            color_order,depth_order,pair_enabled);
-        RecordGuest([color_order, depth_order,pair_orders](vk::CommandBuffer cmd) {
+        RecordGuest([color_order, depth_order](vk::CommandBuffer cmd) {
             vk::MemoryBarrier2 dep[2]{};
             u32 n=0;
             if (color_order) {
@@ -220,8 +214,7 @@ void Scheduler::BeginRendering(const RenderState& new_state, vk::Image depth_tar
                     .memoryBarrierCount = count, .pMemoryBarriers = dep+start,
                 });
             };
-            if (pair_orders) emit(0,n);
-            else for (u32 i=0; i<n; ++i) emit(i,1);
+            for (u32 i=0; i<n; ++i) emit(i,1);
         });
         if (depth_order && Trail::Active(*this)) {
             Trail::depth_orders.fetch_add(1, std::memory_order_relaxed);
@@ -327,19 +320,12 @@ bool Scheduler::ContinueClearedRendering(const RenderState& next) {
 
 void Scheduler::EndRendering(BbStats::RenderBreak reason) {
     FrontCheck check{this, "EndRendering"};
-    // Only carry an identical pipeline across known guest recording paths.
-    // Record(), raw command access and command buffer changes invalidate it.
+    // A rendering boundary does not reset vertex input or push descriptors.
+    // Still invalidate on direct access, new command buffers and unknown work.
+    guest_graphics_bind.Invalidate();
     static const bool preserve = Er210::Enabled("BB_ELDEN_PASS_STATE");
-    static const bool carry = [] {
-        const auto* v = std::getenv("BB_ELDEN_BIND213");
-        return v && v[0] == '1';
-    }();
-    const bool keep_state = preserve && BbSettings::Get().elden_ring &&
-                            IsRecordingDeferred() && !Er210::GeometryReplay();
-    if (!Er213::Carry(keep_state, carry, reason == BbStats::RenderBreak::Barrier ||
-            reason == BbStats::RenderBreak::Transfer || reason == BbStats::RenderBreak::State))
-        guest_graphics_bind.Invalidate();
-    if (!keep_state) {
+    if (!preserve || !BbSettings::Get().elden_ring || !IsRecordingDeferred() ||
+        Er210::GeometryReplay()) {
         guest_vertex_layout.Invalidate();
         guest_descriptor_memo.Invalidate();
     }
@@ -461,45 +447,12 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
     KickRecording(true);
 }
 
-namespace {
-struct Er213Wait {
-    using Clock = std::chrono::steady_clock;
-    Clock::time_point start = Clock::now();
-    u64 head = DrawPipe::ConsumerHead();
-    void Note(bool tick) const {
-        const auto now = Clock::now();
-        const u64 growth = DrawPipe::ConsumerHead() - head;
-        struct Window {
-            Clock::time_point from;
-            double ms{};
-            u64 bytes{}, calls{}, long_calls{};
-        };
-        static thread_local Window windows[2]{{start},{start}};
-        auto& w = windows[tick];
-        const double elapsed = std::chrono::duration<double,std::milli>(now-start).count();
-        w.ms += elapsed;
-        w.bytes += growth;
-        ++w.calls;
-        w.long_calls += elapsed >= 0.5;
-        const double seconds = std::chrono::duration<double>(now-w.from).count();
-        if (seconds >= 5.0) {
-            std::printf("ER213 %s thread=%s seconds=%.3f calls=%llu over500us=%llu ms=%.3f publishedKiB=%.2f\n",
-                tick ? "tick" : "ordered", DrawPipe::OnStageB() ? "B" : "other", seconds,
-                (unsigned long long)w.calls, (unsigned long long)w.long_calls, w.ms,
-                double(w.bytes)/1024.0);
-            w = Window{now};
-        }
-    }
-};
-}
-
 void Scheduler::WaitDeferredSignals() {
     const u64 issued = deferred_signals_issued.load(std::memory_order_relaxed);
     if (deferred_signals_done->Load() >= issued ||
         BbToggle::Disabled(BbToggle::OrderedGuestWrites)) {
         return;
     }
-    const Er213Wait measure{};
     BbStats::CompletionWaitTimer timer{BbStats::signal_completion_wait};
     const BbOwnerWait::Scope owner_waits; // g2-arm64: the signals may need the owner
     KickRecording(true);
@@ -508,7 +461,6 @@ void Scheduler::WaitDeferredSignals() {
     // the ordered signal completion wakes us, with owner_waits still active.
     BbCopy::WaitAsync();
     timer.Parked(deferred_signals_done->Wait(issued));
-    if (BbSettings::Get().elden_ring) measure.Note(false);
 }
 
 void Scheduler::WaitHostCopies() {
@@ -731,19 +683,10 @@ void Scheduler::Wait(u64 tick) {
         SubmitInfo info{};
         Flush(info);
     }
-    if (work_semaphore.IsFree(tick)) {
-        return;
-    }
     BbStats::WaitTimer timer{BbStats::tick_wait_ns};
     // g2-arm64: the submission may still be on the recording thread (BB_DEFERRED_SUBMIT).
     const BbOwnerWait::Scope owner_waits;
-    if (BbSettings::Get().elden_ring) {
-        const Er213Wait measure{};
-        work_semaphore.Wait(tick);
-        measure.Note(true);
-    } else {
-        work_semaphore.Wait(tick);
-    }
+    work_semaphore.Wait(tick);
 }
 
 void Scheduler::PopPendingOperations() {

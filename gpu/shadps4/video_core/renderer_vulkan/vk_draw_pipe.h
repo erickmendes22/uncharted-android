@@ -51,12 +51,6 @@ public:
         wake.notify_one();
     }
 
-    // Sample only around blocking calls, from the owning consumer. The producer
-    // may advance published during the wait. Padding is part of this byte count.
-    static u64 ConsumerHead() noexcept {
-        return active_pipe ? active_pipe->published.load(std::memory_order_acquire) : 0;
-    }
-
     /// True on the draw recording thread.
     [[nodiscard]] static bool OnStageB() noexcept {
         return stage_b_thread.IsCurrent();
@@ -227,19 +221,15 @@ private:
     }
 
     void WaitForSpace(u64 at, u64 size) {
-        if (at + size - space_seen <= Capacity) return;
-        u64 run = consumed.load(std::memory_order_acquire);
-        for (; at + size - run > Capacity;
+        for (u64 run = consumed.load(std::memory_order_acquire); at + size - run > Capacity;
              run = consumed.load(std::memory_order_acquire)) {
             bb_wait_word(&consumed, run);
         }
-        space_seen = run;
     }
 
     void Run(std::stop_token stop) {
         Common::SetCurrentThreadName("bb:DrawRec");
         stage_b_thread.SetCurrent();
-        active_pipe = this; // cleared automatically when this dedicated thread exits
         stage_b_tid.store(static_cast<u32>(gettid()), std::memory_order_release);
 #ifndef _WIN32
         if (clockid_t clock; pthread_getcpuclockid(pthread_self(), &clock) == 0) {
@@ -249,7 +239,7 @@ private:
             ~ClearCpuClock() { BbStats::draw_thread_clock.store(-1, std::memory_order_release); }
         } clear_cpu_clock;
 #endif
-        u64 at = 0, completed = 0, elapsed = 0;
+        u64 at = 0;
         while (true) {
             // Packets follow each other within microseconds while a frame is decoded: spin,
             // and sleep only after a longer pause (between frames).
@@ -301,10 +291,10 @@ private:
             }
             const u64 start = bb_rdtsc();
             handler(context, reinterpret_cast<const u8*>(header + 1), header->payload);
-            elapsed += bb_rdtsc() - start;
-            busy_cycles.store(elapsed, std::memory_order_relaxed);
+            busy_cycles.fetch_add(bb_rdtsc() - start, std::memory_order_relaxed);
             at += header->size;
-            packets_run.store(++completed, std::memory_order_release);
+            packets_run.store(packets_run.load(std::memory_order_relaxed) + 1,
+                              std::memory_order_release);
             consumed.store(at, std::memory_order_seq_cst);
             WakeDrain();
         }
@@ -326,7 +316,6 @@ private:
 
     // g2-arm64: the draw recording thread's identity (a thread_local here went through the
     // dynamic TLS resolver: libbbgpu is loaded with dlopen).
-    static inline thread_local DrawPipe* active_pipe{};
     static inline BbThreadSlot stage_b_thread;
     // g2-arm64: cache lines by writer: stage A wrote head and its statistics next to what
     // stage B reads for every packet.
@@ -336,7 +325,6 @@ private:
     IdleHandler idle_handler = nullptr;
     alignas(64) u64 head = 0; ///< stage A's write position
     u32 pending_size = 0;
-    u64 space_seen = 0;
     // Stage A writes this line, stage B waits on it.
     alignas(64) std::atomic<u64> published{0};
     std::atomic<bool> drain_requested{false};

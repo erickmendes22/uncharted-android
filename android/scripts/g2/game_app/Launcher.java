@@ -510,7 +510,7 @@ public class Launcher extends Activity {
             check(optional, "VRS 2×2 (Vulkan)", "elden_vrs", false);
             check(optional, "VRS 2×2 on cutout materials (coarser edges)", "elden_vrs_cutout", false);
             check(optional, "Teste da capa · reaplicar estado de geometria", "er_geometry211", false);
-            check(optional, "Otimizar os dois shaders principais do G-buffer", "er_gpu211", false);
+            check(optional, "Teste GPU · eliminar redundâncias de shaders", "er_gpu211", false);
             LinearLayout effects = card(patches, "Effects");
             for (PatchRecipe.EldenEffect effect : PatchRecipe.EldenEffect.values()) {
                 if (effect == PatchRecipe.EldenEffect.ONE_SHADOW_CASCADE ||
@@ -1494,8 +1494,8 @@ public class Launcher extends Activity {
                 env[i] += "BB_IDLE_STATS=1\n";
                 env[i] += "BB_FRAME_STATS=1\nBB_SYNC_STATS=1\n";
                 env[i] += prefs.getBoolean("elden_submit_timings", false)
-                        ? "BB_BUFFER_STATS=1\nBB_TRACKER_LOCK_STATS=1\nBB_ELDEN_TASK_TIMING=1\n"
-                        : "-BB_BUFFER_STATS\n-BB_TRACKER_LOCK_STATS\n-BB_ELDEN_TASK_TIMING\n";
+                        ? "BB_BUFFER_STATS=1\nBB_TRACKER_LOCK_STATS=1\n"
+                        : "-BB_BUFFER_STATS\n-BB_TRACKER_LOCK_STATS\n";
                 // Revert the aggressive mid-frame submissions from 0.1.33.
                 env[i] += "BB_MIDFRAME_FLUSH=0\n-BB_ADAPTIVE_FLUSH\n-BB_ADAPTIVE_FLUSH_MIN\n";
             }
@@ -1540,7 +1540,7 @@ public class Launcher extends Activity {
             e.append("BB_ELDEN_FAST_SETS=1\nBB_ELDEN_RESIDENT210=1\nBB_ELDEN_MATERIAL_POOL=1\n");
             e.append("BB_ELDEN_SECOND_CLOSED_FEED=0\nBB_ELDEN_FEED_STORED=0\nBB_ELDEN_HUD210=1\n");
             e.append("BB_ELDEN_GEOMETRY211=").append(prefs.getBoolean("er_geometry211",false)?1:0).append('\n');
-            e.append("BB_ELDEN_GPU211=").append(prefs.getBoolean("er_gpu211",false)?2:0).append('\n');
+            e.append("BB_ELDEN_GPU211=").append(prefs.getBoolean("er_gpu211",false)?1:0).append('\n');
             e.append("BB_ELDEN_VRS=").append(cutoutVrs || prefs.getBoolean("elden_vrs", false) ? 1 : 0).append('\n');
             e.append("BB_ELDEN_VRS_CUTOUT=").append(cutoutVrs ? 1 : 0).append('\n');
             e.append("BB_ELDEN_GRAPHICS_BIND_AB=1\nBB_ELDEN_DEPTH_TEST_DRAW_AB=0\n");

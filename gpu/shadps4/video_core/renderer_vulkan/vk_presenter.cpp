@@ -1,4 +1,3 @@
-#include <cstdio>
 #include "bbport_settings.h"
 #include "bbport_toggles.h"
 #ifdef __ANDROID__
@@ -22,7 +21,6 @@
 #include "bbport_settings.h"
 #include "video_core/renderer_vulkan/vk_temporal_upscaler.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
-#include "elden213.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/texture_cache/image.h"
 
@@ -611,46 +609,30 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         ++frame_dump_index;
     }
 
-    // Keep the pacing bound but let the CPU record during the previous flip.
-    // Explicit tuning, frame generation and capture retain original scheduling.
-    static const bool explicit_limit = std::getenv("BB_FRAMES_AHEAD") != nullptr;
-    static const u32 frames_ahead = [] {
-        const auto* limit = std::getenv("BB_FRAMES_AHEAD");
-        return limit ? u32(std::max(0, std::atoi(limit))) : 1u;
-    }();
-    static const bool enabled = [] {
-        const auto* v=std::getenv("BB_ELDEN_OVERLAP213");
-        return v && *v=='1';
-    }();
-    const bool overlap = Er213::Overlap(BbSettings::Get().elden_ring, frames_ahead,
-        !explicit_limit, enabled && !frame_dump && !frame->generated_count);
-    auto retire = [&](u64 tick) {
-        if (!BbSettings::Get().elden_ring) { draw_scheduler.Wait(tick); return; }
-        if (draw_scheduler.GetWorkSemaphore()->IsFree(tick)) return;
-        const auto begin=std::chrono::steady_clock::now();
-        draw_scheduler.Wait(tick);
-        er_wait_ms += std::chrono::duration<double,std::milli>(
-            std::chrono::steady_clock::now()-begin).count();
-        ++er_waits;
-    };
-    // Drain old debt even on a transition back to the conventional path.
-    if (frames_ahead) Er213::Retire(recent_frame_ticks,frames_ahead,retire);
-
     // Flush frame creation commands.
     frame->ready_semaphore = draw_scheduler.GetWorkSemaphore()->Handle();
     frame->ready_tick = draw_scheduler.CurrentTick();
     SubmitInfo info{};
     draw_scheduler.Flush(info);
 
+    // bbport: the GPU command thread runs at most BB_FRAMES_AHEAD (default 1) guest frames
+    // ahead of the GPU: it waits here for the frame that many flips back. When the GPU is the
+    // bottleneck it finishes frames at an even rate; without this bound the command thread ran
+    // ahead and then blocked wherever a resource ran out, so flips (and the guest's frame
+    // timing) came in bursts: 12.5/25 ms alternation at 80 FPS. 0 turns it off.
+    static const u32 frames_ahead = [] {
+        const char* env = std::getenv("BB_FRAMES_AHEAD");
+        return env ? u32(std::max(0, std::atoi(env))) : 1u;
+    }();
     if (frames_ahead) {
         recent_frame_ticks.push_back(frame->ready_tick);
-        if (!overlap) Er213::Retire(recent_frame_ticks, frames_ahead, retire);
-    }
-    if (BbSettings::Get().elden_ring && ++er_frames == 300) {
-        std::printf("ER213 flip pacing overlap=%u frames=%u waits=%u ms/frame=%.4f outstanding=%zu\n",
-                    unsigned(overlap), er_frames, er_waits, er_wait_ms/er_frames, recent_frame_ticks.size());
-        er_frames = er_waits = 0;
-        er_wait_ms = 0;
+        while (recent_frame_ticks.size() > frames_ahead) {
+            const u64 tick = recent_frame_ticks.front();
+            recent_frame_ticks.pop_front();
+            if (recent_frame_ticks.size() == frames_ahead) {
+                draw_scheduler.Wait(tick);
+            }
+        }
     }
     return frame;
 }
@@ -1009,21 +991,18 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool orig
         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
                                vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
                                {}, {}, pre_barriers);
-        const auto fit = MakeImageBlitFit(frame->width, frame->height, extent.width, extent.height);
-        if (fit.dstOffsets[0].x != 0 || fit.dstOffsets[0].y != 0 ||
-            fit.dstOffsets[1].x != s32(extent.width) || fit.dstOffsets[1].y != s32(extent.height)) {
-            const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
-            cmdbuf.clearColorImage(swapchain_image, vk::ImageLayout::eTransferDstOptimal, black, color_range);
-            const vk::MemoryBarrier clear_done{
-                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
-                .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
-            };
-            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-                                   vk::PipelineStageFlagBits::eTransfer,
-                                   vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
-        }
+        const vk::ClearColorValue black{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}};
+        cmdbuf.clearColorImage(swapchain_image, vk::ImageLayout::eTransferDstOptimal, black, color_range);
+        const vk::MemoryBarrier clear_done{
+            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+            .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+        };
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
+                               vk::DependencyFlagBits::eByRegion, clear_done, {}, {});
         cmdbuf.blitImage(image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
-                         vk::ImageLayout::eTransferDstOptimal, fit, vk::Filter::eLinear);
+                         vk::ImageLayout::eTransferDstOptimal,
+                         MakeImageBlitFit(frame->width, frame->height, extent.width, extent.height),
+                         vk::Filter::eLinear);
         // bbport: the settings menu / FPS counter over the frame, at display resolution.
         BbOverlay::NotePresent();
         const bool overlay = BbOverlay::Visible();

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include <cstdint>
-#include "elden213.h"
 #include <span>
 #include <unordered_set>
 #include <cstddef>
@@ -13,7 +12,6 @@ constexpr bool Target(std::uint32_t ps,bool gbuffer,unsigned colors) {
     return colors==2 && (ps==0x0709c795 || ps==0xc2f0f4b9);
 }
 constexpr bool KeepSource(std::uint32_t ps,const char* hot) {
-    if (hot && *hot=='2') return Er213::Hot(ps);
     return hot && *hot=='1' && (Target(ps,true,3)||Target(ps,false,0)||Target(ps,false,2));
 }
 struct Work {

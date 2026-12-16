@@ -5689,11 +5689,12 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
     slot = &set;
     u64 generation = texture_cache.RegistryGeneration();
     const bool key_match = set.key == key && set.stage == &stage && set.count == count &&
-        set.scene_generation == scene_targets->Generation() &&
-        (elden ? set.exact_sharps &&
-                     std::memcmp(set.exact_sharps->data(), prepared->image_sharps,
-                                 count * sizeof(AmdGpu::Image)) == 0
-               : std::equal(set.hashes.begin(), set.hashes.begin() + count, prepared->image_hashes));
+                           set.scene_generation == scene_targets->Generation() &&
+                           std::equal(set.hashes.begin(), set.hashes.begin() + count,
+                                      prepared->image_hashes) &&
+                           (!elden || (set.exact_sharps &&
+                            std::memcmp(set.exact_sharps->data(), prepared->image_sharps,
+                                        count * sizeof(AmdGpu::Image)) == 0));
     bool regional=false;
     static const bool regional_sets=[] {
         const char* env=std::getenv("BB_ELDEN_TEXTURE_SET_REGIONAL");
@@ -5720,31 +5721,24 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
         return false;
     }
     // Every image still has the backing its view belongs to and needs no refresh.
-    // Elden binds on one owner thread. Other games can have the texture helper
-    // active and must resolve the slot again when using the validated entry.
-    std::array<VideoCore::Image*, TextureSet::MaxImages> checked_images;
-    const bool proxies_on = !BbToggle::Disabled(BbToggle::SampleSceneProxies);
-    const bool upscaler_on = upscaler->Enabled();
     for (u32 i = 0; i < count; ++i) {
         const auto& entry = set.entries[i];
         if (!entry.id) {
             continue;
         }
-        auto& image = texture_cache.GetImage(entry.id);
-        if (elden) {
-            checked_images[i] = &image;
-        }
+        const auto& image = texture_cache.GetImage(entry.id);
         // Proxy entries need a current proxy; native entries of a proxied image go through
         // BindTextures, which may sample the proxy instead.
+        const bool proxies_on = !BbToggle::Disabled(BbToggle::SampleSceneProxies);
         if ((elden && (image.depth_id || image.binding.force_general ||
                        !memory->IsValidGpuMapping(prepared->image_sharps[i].Address(), 0))) ||
             image.backing != entry.backing || image.binding.needs_rebind ||
-            image.binding.is_target || !texture_cache.IsUpToDate(image) ||
+            image.binding.is_target || !texture_cache.IsUpToDate(entry.id) ||
             (entry.proxy ? !proxies_on ||
                                !scene_targets->ProxyCurrent(image, entry.range.base.level,
                                                             entry.range.extent.levels)
                          : image.scene_proxy && proxies_on) ||
-            (upscaler_on && upscaler->RedirectsSampled(entry.id))) {
+            (upscaler->Enabled() && upscaler->RedirectsSampled(entry.id))) {
             ++texture_set_why[2];
             ++texture_set_misses;
             if (elden && BbStats::Enabled()) BbStats::elden_texture_set_misses.fetch_add(1, std::memory_order_relaxed);
@@ -5775,8 +5769,8 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
             image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
             continue;
         }
-        auto& image = elden ? *checked_images[i] : texture_cache.GetImage(entry.id);
-        texture_cache.MarkFound(image);
+        texture_cache.MarkFound(entry.id);
+        auto& image = texture_cache.GetImage(entry.id);
         image.binding.is_bound = 1u;
         bound_images.emplace_back(entry.id);
         image.usage.texture = 1u;
