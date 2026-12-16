@@ -109,12 +109,13 @@ public:
                     // state change.
                     std::unique_lock lk{manager->lock, std::defer_lock};
                     LockForInvalidation(lk);
-                    if (EmulatorSettings.GetReadbacksMode() != GpuReadbacksMode::Disabled &&
-                        manager->template IsRegionModified<Type::GPU>(offset, size)) {
+                    const bool readback = EmulatorSettings.GetReadbacksMode() != GpuReadbacksMode::Disabled;
+                    const bool gpu_modified = (readback || fault_window != 0) &&
+                        manager->template IsRegionModified<Type::GPU>(offset, size);
+                    if (readback && gpu_modified) {
                         return true;
                     }
-                    const u64 window = !manager->template IsRegionModified<Type::GPU>(offset, size)
-                        ? fault_window : 0;
+                    const u64 window = gpu_modified ? 0 : fault_window;
                     const auto addr = manager->GetCpuAddr() + offset;
                     manager->template ChangeRegionState<Type::CPU, true>(addr, size, window);
                     if (fault_window && !window)

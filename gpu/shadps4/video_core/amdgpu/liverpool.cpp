@@ -161,11 +161,6 @@ struct WaitTimer {
 };
 } // namespace
 
-// bbport: packets decoded, for the command processor's idle backoff. g2-arm64: was
-// thread_local (a call to the dynamic TLS resolver per packet: libbbgpu is loaded with dlopen);
-// only the command processor thread decodes, plain loads and stores suffice.
-static std::atomic<u64> g_cp_packets{0};
-
 // bbport: a round over all queues that decoded no packet and finished no submission is a poll
 // of waits (WaitRegMem on a label the guest CPU writes, CE/DE counters). Spinning on it keeps a
 // big core at full load: on a phone that is heat, and the SoC limits clocks for the guest
@@ -188,9 +183,8 @@ static void CpIdleBackoff(u32 idle_rounds) {
     std::this_thread::sleep_for(std::chrono::microseconds{50});
 }
 
-static std::span<const u32> NextPacket(std::span<const u32> span, size_t offset) {
-    g_cp_packets.store(g_cp_packets.load(std::memory_order_relaxed) + 1,
-                       std::memory_order_relaxed);
+std::span<const u32> Liverpool::NextPacket(std::span<const u32> span, size_t offset) {
+    ++cp_packets;
     if (offset > span.size()) {
         LOG_ERROR(
             Lib_GnmDriver,
@@ -214,13 +208,10 @@ Liverpool::~Liverpool() {
     process_thread.join();
 }
 
-void Liverpool::ProcessCommands() {
+void Liverpool::ProcessPendingCommands() {
     // bbport: commands touch the caches and record into the draw scheduler, so the draw
     // recording thread has to be idle first. A command queued after the check used to run
     // without the drain (both threads recorded into one command buffer: a crash in the driver).
-    if (!num_commands) {
-        return;
-    }
     if (rasterizer) {
         rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonCommands);
     }
@@ -395,7 +386,7 @@ void Liverpool::Process(std::stop_token stoken) {
         curr_qid = -1;
         u32 submits_since_flush = 0;
         u32 idle_rounds = 0;
-        u64 round_packets = g_cp_packets.load(std::memory_order_relaxed);
+        u64 round_packets = cp_packets;
         bool round_retired = false;
 
         while (num_submits || num_commands) {
@@ -403,13 +394,12 @@ void Liverpool::Process(std::stop_token stoken) {
 
             curr_qid = (curr_qid + 1) % num_mapped_queues.load(std::memory_order_relaxed);
             if (curr_qid == 0) {
-                if (g_cp_packets.load(std::memory_order_relaxed) == round_packets &&
-                    !round_retired) {
+                if (cp_packets == round_packets && !round_retired) {
                     CpIdleBackoff(++idle_rounds);
                 } else {
                     idle_rounds = 0;
                 }
-                round_packets = g_cp_packets.load(std::memory_order_relaxed);
+                round_packets = cp_packets;
                 round_retired = false;
             }
 
@@ -428,7 +418,8 @@ void Liverpool::Process(std::stop_token stoken) {
                 }
                 queue.front_started = true;
             }
-            if (not_before > std::chrono::steady_clock::now()) {
+            if (not_before != std::chrono::steady_clock::time_point{} &&
+                not_before > std::chrono::steady_clock::now()) {
                 std::this_thread::sleep_until(not_before);
             }
             task.resume();
@@ -437,14 +428,18 @@ void Liverpool::Process(std::stop_token stoken) {
                 task.destroy();
                 round_retired = true;
 
-                std::scoped_lock lock{queue.m_access};
-                queue.submits.pop();
-                if (!queue.submit_times.empty()) {
-                    queue.submit_times.pop();
+                {
+                    std::scoped_lock lock{queue.m_access};
+                    queue.submits.pop();
+                    if (!queue.submit_times.empty()) {
+                        queue.submit_times.pop();
+                    }
+                    queue.front_started = false;
+                    --num_submits;
                 }
-                queue.front_started = false;
 
-                --num_submits;
+                // A flush may wait for the draw recorder. Guest submitters can append
+                // while it runs, since the completed task is already retired from its queue.
                 if (const u32 interval = MidFrameFlushInterval(); interval && rasterizer) {
                     ++submits_since_flush;
                     bool flush = submits_since_flush >= interval;
@@ -782,7 +777,11 @@ struct TaskSteps {
 TaskSteps g_task_steps;
 
 bool TaskStepsOn() {
-    static const bool on = std::getenv("BB_SLOW_PACKETS") != nullptr;
+    // Isolate the flip and label waits without locking once per draw packet.
+    static const bool on = [] {
+        const auto* flag = std::getenv("BB_ELDEN_TASK_TIMING");
+        return std::getenv("BB_SLOW_PACKETS") != nullptr || (flag && *flag == '1');
+    }();
     return on;
 }
 
@@ -794,7 +793,7 @@ void NoteTaskStep(u32 step, u64 begin_ns, u64 end_ns) {
         t.window_start = end_ns;
         return;
     }
-    if (end_ns - t.window_start < 5'000'000'000ull) {
+    if ((step != 2 && step != 5) || end_ns - t.window_start < 5'000'000'000ull) {
         return;
     }
     const double secs = (end_ns - t.window_start) / 1e9;

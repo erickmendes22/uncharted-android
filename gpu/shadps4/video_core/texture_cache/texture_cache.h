@@ -125,7 +125,11 @@ public:
     /// bbport: FindImage's access tick for an image found by a memoized lookup. The LRU touch
     /// FindImage also does happens in UpdateImage (FindTexture), which every binding reaches.
     void MarkFound(ImageId image_id) {
-        slot_images[image_id].tick_accessed_last = scheduler.CurrentTick();
+        MarkFound(slot_images[image_id]);
+    }
+
+    void MarkFound(Image& image) {
+        image.tick_accessed_last = scheduler.CurrentTick();
     }
 
     TileManager& GetTileManager() noexcept {
@@ -181,7 +185,10 @@ public:
 
     /// bbport: whether UpdateImage has nothing to do for this image (its fast path).
     [[nodiscard]] bool IsUpToDate(ImageId image_id) const {
-        const Image& image = slot_images[image_id];
+        return IsUpToDate(slot_images[image_id]);
+    }
+
+    [[nodiscard]] bool IsUpToDate(const Image& image) const {
         const u32 flags = std::atomic_ref<u32>(const_cast<u32&>(reinterpret_cast<const u32&>(image.flags)))
                               .load(std::memory_order_acquire);
         constexpr u32 Dirty = static_cast<u32>(ImageFlagBits::Dirty);

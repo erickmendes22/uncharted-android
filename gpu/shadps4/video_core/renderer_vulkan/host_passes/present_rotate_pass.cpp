@@ -115,10 +115,13 @@ void PresentRotatePass::Create(vk::Device device, vk::Format swapchain_format) {
 
 void PresentRotatePass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input, vk::ImageView target,
                                vk::Extent2D target_size, vk::Rect2D rect, u32 quarter_turns) {
+    // The fullscreen triangle writes every component and every sample in rect.
+    // Keep the opaque black clear whenever the viewport leaves letterbox bars.
+    const bool covers_target = rect.offset.x == 0 && rect.offset.y == 0 && rect.extent == target_size;
     const vk::RenderingAttachmentInfo attachment{
         .imageView = target,
         .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
-        .loadOp = vk::AttachmentLoadOp::eClear,
+        .loadOp = covers_target ? vk::AttachmentLoadOp::eDontCare : vk::AttachmentLoadOp::eClear,
         .storeOp = vk::AttachmentStoreOp::eStore,
         .clearValue = vk::ClearColorValue{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}},
     };

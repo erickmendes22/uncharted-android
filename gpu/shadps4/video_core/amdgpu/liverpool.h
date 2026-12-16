@@ -248,7 +248,15 @@ private:
     template <bool is_indirect = false>
     Task ProcessCompute(std::span<const u32> acb, u32 vqid);
 
-    void ProcessCommands();
+    void ProcessCommands() {
+        // The callback is consumed under submit_mutex. The counter only
+        // indicates whether to enter that path when polling between packets.
+        if (num_commands.load(std::memory_order_relaxed) != 0) {
+            ProcessPendingCommands();
+        }
+    }
+    void ProcessPendingCommands();
+    std::span<const u32> NextPacket(std::span<const u32> span, size_t offset);
     void Process(std::stop_token stoken);
 
     struct GpuQueue {
@@ -292,6 +300,7 @@ private:
     Vulkan::Rasterizer* rasterizer{};
     Libraries::VideoOut::VideoOutPort* vo_port{};
     const bool guest_markers_enabled;
+    u64 cp_packets{}; // Read and written by the command processor only.
     std::jthread process_thread{};
     std::atomic<u32> num_submits{};
     /// bbport: false from a submission until its draws and deferred fences are done (stage A

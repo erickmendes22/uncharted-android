@@ -356,12 +356,26 @@ bool StreamBuffer::WaitPendingOperations(u64 requested_upper_bound, bool allow_w
     if (!invalidation_mark) {
         return true;
     }
+    if (requested_upper_bound <= wait_bound || wait_cursor >= *invalidation_mark)
+        return true;
+    // Advance only after the timeline covers every byte that will be reused.
+    // Nonblocking reservations still stop at the first unfinished watch.
+    if (allow_wait) {
+        size_t next = wait_cursor;
+        u64 latest = 0;
+        do {
+            latest = std::max(latest, previous_watches[next].tick);
+            ++next;
+        } while (next < *invalidation_mark &&
+                 previous_watches[next-1].upper_bound < requested_upper_bound);
+        if (!scheduler.IsFree(latest)) scheduler.Wait(latest);
+        wait_bound = previous_watches[next-1].upper_bound;
+        wait_cursor = next;
+        return true;
+    }
     while (requested_upper_bound > wait_bound && wait_cursor < *invalidation_mark) {
-        auto& watch = previous_watches[wait_cursor];
-        if (!scheduler.IsFree(watch.tick) && !allow_wait) {
-            return false;
-        }
-        scheduler.Wait(watch.tick);
+        const auto& watch = previous_watches[wait_cursor];
+        if (!scheduler.IsFree(watch.tick)) return false;
         wait_bound = watch.upper_bound;
         ++wait_cursor;
     }

@@ -145,6 +145,8 @@ private:
     HostPasses::PresentRotatePass rotate_pass; ///< g2-arm64: Android pre-rotation
     AmdGpu::Liverpool* liverpool;
     Scheduler draw_scheduler;
+    u32 er_frames{}, er_waits{};
+    double er_wait_ms{};
     std::deque<u64> recent_frame_ticks; ///< bbport: BB_FRAMES_AHEAD bound (PrepareFrame)
     Scheduler present_scheduler;
     Scheduler flip_scheduler;

@@ -540,11 +540,12 @@ GraphicsPipeline::GraphicsPipeline(
     auto centered_multisampling = sdata.multisampling;
     const auto create_pipeline = [&] {
 #ifdef BB_ELDEN_SPIRV_TOOLS
-        static const bool optimize_hot = [] {
+        static const int optimize_hot = [] {
             const auto* value = std::getenv("BB_ELDEN_GPU211");
-            return value && *value == '1';
+            return value && *value=='2' ? 2 : int(value && *value=='1');
         }();
-        if (optimize_hot && elden && fragment && !use_vrs && !sdata.omit_elden_fragment &&
+        if (optimize_hot && elden && fragment &&
+            (optimize_hot==1 || (elden_gbuffer && Er213::Hot(u32(fragment->pgm_hash)))) && !use_vrs && !sdata.omit_elden_fragment &&
             key.num_samples == 1 && !sdata.multisampling.alphaToCoverageEnable &&
             !(center_sample && elden_gbuffer && sdata.multisampling.sampleShadingEnable) &&
             Er211::Target(u32(fragment->pgm_hash),elden_gbuffer,key.num_color_attachments)) {

@@ -808,7 +808,8 @@ public:
     /// everything it uses (capture by value): it may run later on the recording thread.
     template <typename Func>
     void Record(Func&& func) {
-        // Unclassified commands may change dynamic vertex or descriptor state.
+        // Unclassified commands can change any guest state.
+        guest_graphics_bind.Invalidate();
         guest_vertex_layout.Invalidate();
         guest_descriptor_memo.Invalidate();
         RecordGuest(std::forward<Func>(func));
