@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "bbport_settings.h"
 #include "bbport_toggles.h"
 #ifdef __ANDROID__
@@ -486,6 +487,11 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 
     vk::ImageView image_view{};
     vk::Extent2D image_size{};
+    auto settings = pp_settings;
+    static const bool direct_sdr = [] {
+        const auto* s = std::getenv("BB_ELDEN_SDR214");
+        return !s || *s != '0';
+    }();
     if (upscaled) {
         const auto device = instance.GetDevice();
         image_view = Check(device.createImageView({
@@ -519,8 +525,34 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
                     vk::ImageLayout::eTransferSrcOptimal, image.info.size.width,
                     image.info.size.height, "display", frame_dump_index);
         }
-        image_view = *image.FindView(view_info).image_view;
         image_size = vk::Extent2D{image.info.size.width, image.info.size.height};
+        if (BbSettings::Get().elden_ring) {
+            const bool rgba = view_info.format == vk::Format::eR8G8B8A8Srgb;
+            const bool bgra = view_info.format == vk::Format::eB8G8R8A8Srgb;
+            // Use a compatible view of the same mutable guest image. This still
+            // snapshots the frame before releasing it to the game. Keep scaling,
+            // HDR, gamma adjustments, frame generation and captures unchanged.
+            if (direct_sdr && (rgba || bgra) && !frame_dump && !frame->is_hdr &&
+                !settings.hdr && settings.gamma == 1.0f && !fsr_settings.enable &&
+                !frame_generator->Wanted() && image_size.width == frame->width &&
+                image_size.height == frame->height) {
+                view_info.format = rgba ? vk::Format::eR8G8B8A8Unorm : vk::Format::eB8G8R8A8Unorm;
+                settings.encoded_copy = 1;
+            }
+            static thread_local unsigned copies{}, total{};
+            static thread_local auto last = std::chrono::steady_clock::now();
+            copies += settings.encoded_copy;
+            ++total;
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last >= std::chrono::seconds(5)) {
+                std::printf("ER214 SDR direct=%u/%u src=%ux%u dst=%ux%u gamma=%.3f format=%u\n",
+                    copies,total,image_size.width,image_size.height,frame->width,frame->height,
+                    settings.gamma,unsigned(attribute.attrib.pixel_format));
+                copies = total = 0;
+                last = now;
+            }
+        }
+        image_view = *image.FindView(view_info).image_view;
         runtime.Transit(&image, vk::ImageLayout::eShaderReadOnlyOptimal,
                         vk::PipelineStageFlagBits2::eFragmentShader,
                         vk::AccessFlagBits2::eShaderRead);
@@ -535,7 +567,8 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     // the post process pass still sRGB encoded and has to be decoded there instead.
     pp_settings.srgb_input =
         attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb;
-    pp_pass.Render(cmdbuf, image_view, image_size, *frame, pp_settings);
+    settings.srgb_input = pp_settings.srgb_input;
+    pp_pass.Render(cmdbuf, image_view, image_size, *frame, settings);
 
     // bbport: frame generation: the frames between the previous frame and this one.
     frame->generated_count = 0;

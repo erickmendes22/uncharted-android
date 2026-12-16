@@ -113,6 +113,9 @@ public class Launcher extends Activity {
     private File files;
     private TextView folderText, folderInfo, statusText;
     private TextView homeFolderInfo;
+    private android.widget.ImageView eldenCover;
+    private String coverPath;
+    private android.graphics.Bitmap landscapeArt;
     private EditText pathEdit, extraEnv;
     private Button accessButton, playButton;
     private Button homeAccessButton;
@@ -147,6 +150,13 @@ public class Launcher extends Activity {
             return;
         }
         prefs = getSharedPreferences("launcher", MODE_PRIVATE);
+        if (eldenRingApp() && !prefs.getBoolean("er_shadows214", false)) {
+            // Old hidden options may still exist after an in-place upgrade.
+            prefs.edit().putBoolean("er_shadows214", true)
+                .remove(PatchRecipe.EldenEffect.ONE_SHADOW_CASCADE.preference)
+                .remove(PatchRecipe.EldenEffect.DYNAMIC_SHADOWS.preference)
+                .remove("elden_vrs").remove("elden_vrs_cutout").apply();
+        }
         // Scripted tests (adb shell am start ... --es resolution 960x540 --es fps_limit 30): the
         // same settings a finger sets, stored before the views read them.
         if (getIntent().hasExtra("resolution")) prefs.edit().putString("resolution", getIntent().getStringExtra("resolution")).apply();
@@ -261,7 +271,7 @@ public class Launcher extends Activity {
     protected void onResume() {
         super.onResume();
         if(processLoad!=null)monitor.start(this,"Launcher",value->{
-            if(activeJob==null)processLoad.setText(value+" · AOT inativo");
+            if(activeJob==null && processLoad.getVisibility()==View.VISIBLE) processLoad.setVisibility(View.GONE);
         });
         refresh(); // back from permissions
         if(pendingPkg>=0 && Environment.isExternalStorageManager()){boolean update=pendingPkg==1;pendingPkg=-1;pkgInstaller.pick(update);}
@@ -279,6 +289,12 @@ public class Launcher extends Activity {
         muted = spiderMan ? 0xFFD4B6B7 : 0xFFB9AC94;
         cardColor = spiderMan ? 0xEF251B22 : 0xEF191D1A;
         int systemBar = spiderMan ? 0xFF151119 : 0xFF101511;
+        if (eldenRingApp()) {
+            accent = 0xFFE5C47F;
+            muted = 0xFFB3C6BB;
+            cardColor = 0xF0142925;
+            systemBar = 0xFF091916;
+        }
         getWindow().setStatusBarColor(systemBar);
         getWindow().setNavigationBarColor(systemBar);
     }
@@ -306,7 +322,7 @@ public class Launcher extends Activity {
         c.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(cardColor);
-        bg.setStroke(dp(1), 0x555F553A);
+        bg.setStroke(dp(1), eldenRingApp() ? 0x52688B78 : 0x555F553A);
         bg.setCornerRadius(dp(16));
         c.setBackground(bg);
         c.setPadding(dp(18), dp(12), dp(18), dp(16));
@@ -372,7 +388,15 @@ public class Launcher extends Activity {
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(new ColorStateList(new int[][] {{-android.R.attr.state_enabled}, {}},
                                        new int[] {(accent & 0x00FFFFFF) | 0x59000000, accent}));
-        bg.setCornerRadius(dp(28));
+        if (eldenRingApp()) {
+            b.setTypeface(Typeface.create("serif",Typeface.BOLD));
+            b.setLetterSpacing(.07f);
+            b.setTextSize(21);
+            bg.setColors(new int[]{0xFFC99B52,0xFFFFE3A1,0xFFD2A95F});
+            bg.setOrientation(GradientDrawable.Orientation.LEFT_RIGHT);
+            bg.setStroke(dp(1),0xFFF5D89C);
+        }
+        bg.setCornerRadius(dp(eldenRingApp()?14:28));
         b.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), bg, null));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56));
         lp.topMargin = dp(14);
@@ -383,6 +407,11 @@ public class Launcher extends Activity {
     private CheckBox check(LinearLayout parent, String s, String key, boolean byDefault) {
         CheckBox c = new CheckBox(this);
         c.setText(AppLanguage.text(s));
+        if (eldenRingApp()) {
+            c.setMinHeight(dp(48));
+            c.setTextSize(15);
+            c.setPadding(dp(8),dp(5),0,dp(5));
+        }
         c.setChecked(prefs.getBoolean(key, byDefault));
         c.setOnCheckedChangeListener((v, on) -> prefs.edit().putBoolean(key, on).apply());
         parent.addView(c);
@@ -399,14 +428,17 @@ public class Launcher extends Activity {
         initPalette();
         boolean spiderMan = spiderManApp();
         boolean standalone = standaloneApp();
+        boolean ring = eldenRingApp();
+        boolean wide = ring && getResources().getConfiguration().screenWidthDp >= 640;
         LinearLayout shell = new LinearLayout(this);
         shell.setOrientation(LinearLayout.VERTICAL);
         shell.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-            spiderMan ? new int[] {0xFF351821, 0xFF14131C, 0xFF241A27}
+            ring ? new int[] {0xFF16342A,0xFF081916,0xFF111D1B} : spiderMan ? new int[] {0xFF351821, 0xFF14131C, 0xFF241A27}
                       : new int[] {0xFF26342A, 0xFF111713, 0xFF1D1913}));
         TextView brand = text(shell, appTitle(), 26, true);
         brand.setTypeface(Typeface.create("serif", Typeface.BOLD));
         brand.setLetterSpacing(0.025f);
+        if (ring) brand.setVisibility(View.GONE);
         brand.setPadding(dp(22), dp(14), dp(16), 0);
         if (!standalone) {
             TextView subtitle = note(shell, "THE NATHAN DRAKE COLLECTION");
@@ -419,6 +451,7 @@ public class Launcher extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(20), dp(20), dp(20), dp(28));
+        if (ring) root.setPadding(dp(16),dp(4),dp(16),dp(20));
         scroll.addView(root);
 
         LinearLayout[] pages = new LinearLayout[4];
@@ -430,7 +463,19 @@ public class Launcher extends Activity {
         }
         LinearLayout home = pages[0], patches = pages[1], config = pages[2], about = pages[3];
         if (!standalone) addUnchartedArtwork(home);
-        LinearLayout games = card(home, standalone ? "GAME INSTALLATION" : "CHOOSE YOUR ADVENTURE");
+        LinearLayout launchArea = home;
+        if (ring) {
+            if (wide) {
+                LinearLayout strip = row(home);
+                strip.setGravity(android.view.Gravity.CENTER_VERTICAL);
+                addEldenArt(strip,true);
+                launchArea=new LinearLayout(this);
+                launchArea.setOrientation(LinearLayout.VERTICAL);
+                strip.addView(launchArea,new LinearLayout.LayoutParams(0,-2,1f));
+            } else addEldenArt(home,false);
+        }
+        LinearLayout games = card(launchArea, ring ? er("YOUR GAME","SEU JOGO")
+            : standalone ? "GAME INSTALLATION" : "CHOOSE YOUR ADVENTURE");
         gameSelect = new RadioGroup(this);
         String[] names = {"UNCHARTED  ·  Drake's Fortune", "UNCHARTED 2  ·  Among Thieves", "UNCHARTED 3  ·  Drake's Deception"};
         for (int n = 0; n < GAMES.length; n++) {
@@ -444,10 +489,27 @@ public class Launcher extends Activity {
             RadioButton game = group.findViewById(id);
             if (game != null) prefs.edit().putString("selected_game", (String)game.getTag()).apply();
         });
+        if (ring) {
+            // Load only the installed game's icon. No guest assets in the APK.
+            eldenCover=new android.widget.ImageView(this);
+            eldenCover.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+            eldenCover.setVisibility(View.GONE);
+            coverPath=null;
+            TextView heading=(TextView)games.getChildAt(0);
+            games.removeView(heading);
+            LinearLayout library=new LinearLayout(this);
+            library.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams thumbnail=new LinearLayout.LayoutParams(dp(42),dp(42));
+            thumbnail.rightMargin=dp(12);
+            library.addView(eldenCover,thumbnail);
+            library.addView(heading,new LinearLayout.LayoutParams(0,-2,1));
+            games.addView(library);
+        }
         games.addView(gameSelect);
         playButton = primaryButton(games, standalone ? "Play" : "CONTINUE ADVENTURE", v -> play());
         if(eldenRingApp()){
-            processLoad=note(games,activeJob==null?"CPU do launcher em medição · AOT inativo":"AOT em andamento");
+            processLoad=note(games, activeJob==null ? "" : er("Preparing AOT","Preparando AOT"));
+            processLoad.setVisibility(activeJob==null?View.GONE:View.VISIBLE);
             stopAot=button(games,"Interromper AOT",v->stopCompilation());
             stopAot.setVisibility(ownedJob==null?View.GONE:View.VISIBLE);
         }
@@ -455,6 +517,10 @@ public class Launcher extends Activity {
         if (standalone) {
             homeAccessButton = button(games, "Allow access to all files", v -> requestStorageAccess());
             homeFolderInfo = note(games, "");
+            if (ring) {
+                homeFolderInfo.setMaxLines(3);
+                homeFolderInfo.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            }
         }
         if (!standalone) {
             button(games,"Install game PKG",v->installPkg(false));
@@ -488,37 +554,32 @@ public class Launcher extends Activity {
         LinearLayout page = root;
         if (spiderMan) buildSpiderManPatchOptions(patches);
         else if (eldenRingApp()) {
-            LinearLayout options = card(patches, "RESOLUTION PATCHES");
-            RadioGroup choices = new RadioGroup(this);
-            String selectedSize = eldenRingResolution();
-            for (String size : PatchRecipe.ELDEN_RESOLUTIONS) {
-                RadioButton choice = new RadioButton(this);
-                choice.setText(size.replace('x', '×'));
-                choice.setId(View.generateViewId());
-                choice.setTag(size);
-                choices.addView(choice);
-                if (size.equals(selectedSize)) choices.check(choice.getId());
-            }
-            choices.setOnCheckedChangeListener((group, id) -> {
-                RadioButton choice = group.findViewById(id);
-                if (choice != null) prefs.edit().putString("elden_resolution", (String) choice.getTag()).apply();
-            });
-            options.addView(choices);
-            LinearLayout optional = card(patches, "Optional patches");
-            check(optional, "60 FPS", "elden_patch_60fps", true);
-            check(optional, "ARM64 AOT sem TSO (experimental, compila no aparelho)", "er_aot", false);
-            check(optional, "VRS 2×2 (Vulkan)", "elden_vrs", false);
-            check(optional, "VRS 2×2 on cutout materials (coarser edges)", "elden_vrs_cutout", false);
-            check(optional, "Teste da capa · reaplicar estado de geometria", "er_geometry211", false);
-            check(optional, "Teste GPU · eliminar redundâncias de shaders", "er_gpu211", false);
-            LinearLayout effects = card(patches, "Effects");
-            for (PatchRecipe.EldenEffect effect : PatchRecipe.EldenEffect.values()) {
-                if (effect == PatchRecipe.EldenEffect.ONE_SHADOW_CASCADE ||
-                    effect == PatchRecipe.EldenEffect.DYNAMIC_SHADOWS) continue;
-                check(effects, effect.label, effect.preference, false);
-            }
-            note(options, "Changes apply on the next game start.");
-            note(options, "Elden Ring 01.00 · verified executable only.");
+            LinearLayout options=card(patches,er("RESOLUTION & FPS","RESOLUÇÃO E FPS"));
+            final String[] sizes=PatchRecipe.ELDEN_RESOLUTIONS.toArray(new String[0]);
+            String[] labels=new String[sizes.length];
+            for(int n=0;n<sizes.length;n++) labels[n]=sizes[n].replace('x','×');
+            Button choose=button(options,er("Resolution","Resolução")+"  ·  "+eldenRingResolution().replace('x','×'),null);
+            choose.setOnClickListener(v -> new ExpeditionDialog(this)
+                .setTitle(er("Render resolution","Resolução interna"))
+                .setSingleChoiceItems(labels,PatchRecipe.ELDEN_RESOLUTIONS.indexOf(eldenRingResolution()),(dialog,n)->{
+                    prefs.edit().putString("elden_resolution",sizes[n]).apply();
+                    choose.setText(er("Resolution","Resolução")+"  ·  "+labels[n]);
+                    dialog.dismiss();
+                }).setNegativeButton(AppLanguage.text("Cancel"),null).show());
+            check(options,"60 FPS","elden_patch_60fps",true);
+            note(options,er("Game version 01.00 · Applied at next launch.","Jogo 01.00 · Aplicados ao iniciar o jogo."));
+            LinearLayout shadows=card(patches,er("SHADOWS","SOMBRAS"));
+            erPatch(shadows,PatchRecipe.EldenEffect.DYNAMIC_SHADOWS,"Desativar sombras dinâmicas das malhas");
+            erPatch(shadows,PatchRecipe.EldenEffect.ONE_SHADOW_CASCADE,"Reduzir sombras direcionais para uma cascata");
+            note(shadows,er("Leave both off for original shadows.","Deixe as duas opções desmarcadas para manter as sombras originais."));
+            LinearLayout effects=card(patches,er("IMAGE EFFECTS","EFEITOS DE IMAGEM"));
+            erPatch(effects,PatchRecipe.EldenEffect.DOF,"Desativar profundidade de campo");
+            erPatch(effects,PatchRecipe.EldenEffect.BLOOM,"Desativar brilho difuso (bloom)");
+            erPatch(effects,PatchRecipe.EldenEffect.SSAO,"Desativar oclusão de ambiente (SSAO)");
+            erPatch(effects,PatchRecipe.EldenEffect.DECALS,"Desativar marcas nas superfícies");
+            LinearLayout detail=card(patches,er("WORLD DETAIL","DETALHES DO CENÁRIO"));
+            erPatch(detail,PatchRecipe.EldenEffect.MESH_LOD,"Usar o menor nível de detalhe das malhas");
+            erPatch(detail,PatchRecipe.EldenEffect.GRASS_LIMIT,"Limitar a grama a 2.048 instâncias");
         }
         else if (!standalone) {
             root = card(patches, "RESOLUTION PATCHES"); // the settings widgets below go into the card
@@ -638,7 +699,13 @@ public class Launcher extends Activity {
         root.addView(touchPad);
         text(root, "Auto: show touch controls when no controller is connected.", 14, false);
         note(root, "Open the menu with its button, a right-edge swipe or L3+R3.");
-        root = card(home, "FRAME GENERATION");
+        if (ring) {
+            LinearLayout experiments=card(config,er("EXPERIMENTAL","EXPERIMENTAL"));
+            check(experiments,er("ARM64 AOT without TSO · compile on device","ARM64 AOT sem TSO · compilar no aparelho"),"er_aot",false);
+            check(experiments,er("Cape test · restore geometry state","Teste da capa · reaplicar estado de geometria"),"er_geometry211",false);
+            check(experiments,er("Shader cleanup","Remover redundâncias nos shaders"),"er_gpu211",false);
+        }
+        root = card(ring ? config : home, "FRAME GENERATION");
         text(root, "LSFG requires your own Lossless.dll.", 14, false);
         button(root, "Import Lossless.dll", v -> {
             Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -678,7 +745,7 @@ public class Launcher extends Activity {
 
 
 
-        LinearLayout savesCard = card(config, "SAVES");
+        LinearLayout savesCard = card(ring ? home : config, "SAVES");
         note(savesCard, "Back up saves before uninstalling the app.");
         LinearLayout saves = row(savesCard);
         button(saves, "Back up saves", v -> {
@@ -694,6 +761,7 @@ public class Launcher extends Activity {
             check(helpCard, "Full GPU timings (slower diagnostics)", "elden_gpu_timings_full_v34", false);
             check(helpCard, "CPU and submission timings (diagnostics)", "elden_submit_timings", false);
         }
+        if (ring) addEldenArt(about,false);
         LinearLayout aboutCard=card(about,appTitle());
         String version="0.2.5";try{version=getPackageManager().getPackageInfo(getPackageName(),0).versionName;}catch(Exception ignored){}
         text(aboutCard,AppLanguage.text("Version")+" "+version,20,true);
@@ -719,8 +787,9 @@ public class Launcher extends Activity {
         shell.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         LinearLayout nav = new LinearLayout(this);
         nav.setPadding(dp(8), dp(6), dp(8), dp(6));
-        nav.setBackgroundColor(0xF5101511);
+        nav.setBackgroundColor(ring?0xFF091916:0xF5101511);
         String[] tabs = {"Home", "Patches", "Settings", "About"};
+        if (ring && "pt".equals(AppLanguage.code())) tabs=new String[]{"Início","Patches","Ajustes","Sobre"};
         Button[] navButtons = new Button[4];
         for (int n = 0; n < tabs.length; n++) {
             final int index = n;
@@ -730,11 +799,16 @@ public class Launcher extends Activity {
             item.setCompoundDrawables(null,navIcon,null,null);item.setCompoundDrawablePadding(dp(3));
             item.setMinWidth(0); item.setMinimumWidth(0); item.setPadding(0, dp(12), 0, dp(12));
             item.setTextColor(n == selectedPage ? accent : muted);
+            if (ring) {
+                item.setPadding(0,dp(6),0,dp(6));
+                item.setBackgroundColor(n==selectedPage?0x28E6C37D:Color.TRANSPARENT);
+            }
             item.setOnClickListener(v -> {
                 selectedPage=index;
                 prefs.edit().putString("extra_env", extraEnv.getText().toString()).apply();
                 for (int j = 0; j < pages.length; j++) {
                     pages[j].setVisibility(j == index ? View.VISIBLE : View.GONE);
+                    if (ring) navButtons[j].setBackgroundColor(j==index?0x28E6C37D:Color.TRANSPARENT);
                     navButtons[j].setTextColor(j == index ? accent : muted);
                     android.graphics.drawable.Drawable activeIcon=navButtons[j].getCompoundDrawables()[1];
                     if(activeIcon!=null)activeIcon.setColorFilter(j==index?accent:muted,android.graphics.PorterDuff.Mode.SRC_IN);
@@ -742,7 +816,7 @@ public class Launcher extends Activity {
                 scroll.scrollTo(0, 0);
             });
             navButtons[n] = item;
-            nav.addView(item, new LinearLayout.LayoutParams(0, dp(68), 1));
+            nav.addView(item, new LinearLayout.LayoutParams(0, dp(ring?58:68), 1));
         }
         shell.addView(nav);
         styleChildren(shell);
@@ -751,6 +825,51 @@ public class Launcher extends Activity {
             view.setPadding(bars.left,bars.top,bars.right,bars.bottom);return insets;
         });
         setContentView(shell);shell.requestApplyInsets();
+    }
+
+    private static String er(String english,String portuguese) {
+        return "pt".equals(AppLanguage.code()) ? portuguese : AppLanguage.text(english);
+    }
+
+    private void erPatch(LinearLayout group,PatchRecipe.EldenEffect patch,String pt) {
+        check(group,er(patch.label,pt),patch.preference,false);
+    }
+
+    private void addEldenArt(LinearLayout parent,boolean side) {
+        android.widget.FrameLayout hero=new android.widget.FrameLayout(this);
+        GradientDrawable frame=new GradientDrawable();
+        frame.setColor(0xFF0D211D);
+        frame.setCornerRadius(dp(16));
+        hero.setBackground(frame);
+        hero.setClipToOutline(true);
+        android.widget.ImageView art=new android.widget.ImageView(this);
+        art.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+        try (InputStream in=getAssets().open("elden_landscape.webp")) {
+            if (landscapeArt==null) landscapeArt=android.graphics.BitmapFactory.decodeStream(in);
+            art.setImageBitmap(landscapeArt);
+        } catch(IOException ignored) {}
+        hero.addView(art,new android.widget.FrameLayout.LayoutParams(-1,-1));
+        LinearLayout titles=new LinearLayout(this);
+        titles.setOrientation(LinearLayout.VERTICAL);
+        titles.setGravity(android.view.Gravity.BOTTOM);
+        titles.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+            new int[]{0x00051815,0x00051815,0xEB04120F}));
+        titles.setPadding(dp(18),dp(10),dp(12),dp(17));
+        TextView overline=text(titles,"DAEDALUS",11,true);
+        overline.setLetterSpacing(.29f);
+        overline.setTextColor(accent);
+        TextView title=text(titles,"ELDEN RING",30,false);
+        title.setLetterSpacing(.065f);
+        title.setTypeface(Typeface.SERIF);
+        title.setTextColor(0xFFFFE6AA);
+        title.setShadowLayer(5,0,2,Color.BLACK);
+        title.setSingleLine();
+        title.setAutoSizeTextTypeUniformWithConfiguration(15,32,1,android.util.TypedValue.COMPLEX_UNIT_SP);
+        hero.addView(titles,new android.widget.FrameLayout.LayoutParams(-1,-1));
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(side?0:-1,dp(side?210:172),side?1.15f:0f);
+        lp.topMargin=dp(12);
+        if(side) lp.rightMargin=dp(14);
+        parent.addView(hero,lp);
     }
 
     private void addUnchartedArtwork(LinearLayout home) {
@@ -990,6 +1109,31 @@ public class Launcher extends Activity {
         boolean access = Environment.isExternalStorageManager();
         if (access && spiderManApp() && folder().isEmpty()) findSpiderManFolder();
         String dir = folder();
+        if (eldenCover!=null) {
+            String path=access && !dir.isEmpty()?new File(dir,"sce_sys/icon0.png").getAbsolutePath():"";
+            if(!path.equals(coverPath)) {
+                coverPath=path;
+                android.widget.ImageView target=eldenCover;
+                target.setVisibility(View.GONE);
+                target.setImageDrawable(null);
+                if(!path.isEmpty()) new Thread(()->{
+                    android.graphics.BitmapFactory.Options opts=new android.graphics.BitmapFactory.Options();
+                    opts.inJustDecodeBounds=true;
+                    android.graphics.BitmapFactory.decodeFile(path,opts);
+                    if(opts.outWidth<=0 || opts.outHeight<=0 || opts.outWidth>8192 || opts.outHeight>8192)return;
+                    opts.inJustDecodeBounds=false;
+                    opts.inSampleSize=1;
+                    while(Math.max(opts.outWidth,opts.outHeight)/opts.inSampleSize>256)opts.inSampleSize*=2;
+                    android.graphics.Bitmap icon=android.graphics.BitmapFactory.decodeFile(path,opts);
+                    if(icon!=null) runOnUiThread(()->{
+                        if(!isDestroyed() && target==eldenCover && path.equals(coverPath)){
+                            target.setImageBitmap(icon);
+                            target.setVisibility(View.VISIBLE);
+                        }
+                    });
+                },"EldenCover").start();
+            }
+        }
         gameSelect.setVisibility(gamesIn(dir) == GAMES ? View.VISIBLE : View.GONE);
         accessButton.setVisibility(access ? View.GONE : View.VISIBLE);
         folderText.setText(AppLanguage.text(dir.isEmpty() ? "(none)" : dir));
@@ -1435,8 +1579,6 @@ public class Launcher extends Activity {
                 java.util.EnumSet<PatchRecipe.EldenEffect> effects =
                     java.util.EnumSet.noneOf(PatchRecipe.EldenEffect.class);
                 for (PatchRecipe.EldenEffect effect : PatchRecipe.EldenEffect.values()) {
-                    if (effect == PatchRecipe.EldenEffect.ONE_SHADOW_CASCADE ||
-                        effect == PatchRecipe.EldenEffect.DYNAMIC_SHADOWS) continue;
                     if (prefs.getBoolean(effect.preference, false)) effects.add(effect);
                 }
                 made = PatchRecipe.eldenRing(new File(dir, g[1]), boot, width, height,
@@ -1494,8 +1636,8 @@ public class Launcher extends Activity {
                 env[i] += "BB_IDLE_STATS=1\n";
                 env[i] += "BB_FRAME_STATS=1\nBB_SYNC_STATS=1\n";
                 env[i] += prefs.getBoolean("elden_submit_timings", false)
-                        ? "BB_BUFFER_STATS=1\nBB_TRACKER_LOCK_STATS=1\n"
-                        : "-BB_BUFFER_STATS\n-BB_TRACKER_LOCK_STATS\n";
+                        ? "BB_BUFFER_STATS=1\nBB_TRACKER_LOCK_STATS=1\nBB_ELDEN_TASK_TIMING=1\n"
+                        : "-BB_BUFFER_STATS\n-BB_TRACKER_LOCK_STATS\n-BB_ELDEN_TASK_TIMING\n";
                 // Revert the aggressive mid-frame submissions from 0.1.33.
                 env[i] += "BB_MIDFRAME_FLUSH=0\n-BB_ADAPTIVE_FLUSH\n-BB_ADAPTIVE_FLUSH_MIN\n";
             }
@@ -1535,14 +1677,13 @@ public class Launcher extends Activity {
         if (uncapped.isChecked()) e.append("BB_VBLANK_HZ=0\n");
         if (spiderMan60Hz && spiderman) e.append("BB_SPIDERMAN_FRAME_PACING=1\n");
         if (elden) {
-            boolean cutoutVrs = prefs.getBoolean("elden_vrs_cutout", false);
+            e.append("BB_ELDEN_PREP214=1\nBB_ELDEN_SDR214=1\nBB_ELDEN_COMMAND_CLUSTER=1\n");
             // Fixed settings ignore stale preferences from 0.2.10.
             e.append("BB_ELDEN_FAST_SETS=1\nBB_ELDEN_RESIDENT210=1\nBB_ELDEN_MATERIAL_POOL=1\n");
             e.append("BB_ELDEN_SECOND_CLOSED_FEED=0\nBB_ELDEN_FEED_STORED=0\nBB_ELDEN_HUD210=1\n");
             e.append("BB_ELDEN_GEOMETRY211=").append(prefs.getBoolean("er_geometry211",false)?1:0).append('\n');
             e.append("BB_ELDEN_GPU211=").append(prefs.getBoolean("er_gpu211",false)?1:0).append('\n');
-            e.append("BB_ELDEN_VRS=").append(cutoutVrs || prefs.getBoolean("elden_vrs", false) ? 1 : 0).append('\n');
-            e.append("BB_ELDEN_VRS_CUTOUT=").append(cutoutVrs ? 1 : 0).append('\n');
+            e.append("BB_ELDEN_VRS=0\nBB_ELDEN_VRS_CUTOUT=0\n");
             e.append("BB_ELDEN_GRAPHICS_BIND_AB=1\nBB_ELDEN_DEPTH_TEST_DRAW_AB=0\n");
             e.append("BB_ELDEN_DRAW_WORK_PROFILE=0\n");
             e.append("BB_ELDEN_DRAW_CLUSTER=1\n");
@@ -1568,6 +1709,7 @@ public class Launcher extends Activity {
             stopAot.setVisibility(View.VISIBLE);
             stopAot.setEnabled(true);
             playButton.setEnabled(false);
+            processLoad.setVisibility(View.VISIBLE);
             processLoad.setText("AOT em andamento · sair do launcher interrompe a preparação");
             status("Preparando ARM64 sem TSO. Mantenha o aplicativo aberto.");
             getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -1586,7 +1728,7 @@ public class Launcher extends Activity {
                     if(isDestroyed()||isFinishing())return;
                     getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                     stopAot.setVisibility(View.GONE);
-                    processLoad.setText("AOT inativo");
+                    processLoad.setVisibility(View.GONE);
                     refresh();
                     if(job.cancelled)status("AOT interrompido. Desmarque ARM64 AOT para jogar com FEX.");
                     else if(ready!=null)openRuntime(ready);

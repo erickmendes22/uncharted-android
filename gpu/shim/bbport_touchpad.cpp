@@ -207,7 +207,8 @@ void Draw(float alpha, float scale) {
     const float H = Height;
     const auto col = [alpha](int a) { return IM_COL32(232, 229, 216, int(alpha * float(a))); };
     const auto fill = [alpha](bool on) { return on ? IM_COL32(187,145,68,int(alpha*170)) : IM_COL32(8,15,13,int(alpha*125)); };
-    const float text_size = 0.033f * H * scale;
+    const float text_size = 0.036f * H * scale;
+    const auto gold = [alpha](int a) { return IM_COL32(228,193,124,int(alpha*a)); };
     const auto shadow = [alpha](int a) { return IM_COL32(0, 0, 0, int(alpha * float(a))); };
     const auto label = [&](const char* text, ImVec2 at, float size) {
         const ImVec2 ts = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
@@ -215,7 +216,7 @@ void Draw(float alpha, float scale) {
         const float o = std::max(1.0f, size * 0.05f); // a dark shadow: white text over a bright scene
         dl->AddText(font, size, ImVec2(pos.x + o, pos.y + o), shadow(200), text);
         dl->AddText(font, size, pos, col(250), text);
-        dl->AddText(font, size, ImVec2(pos.x+.45f*scale,pos.y), col(250), text);
+
     };
     uint32_t held = 0;
     {
@@ -227,7 +228,7 @@ void Draw(float alpha, float scale) {
 
         }
     }
-    const float line = 3.0f * scale * H/1080.0f;
+    const float line = std::max(1.0f, 2.5f * scale * H/1080.0f);
     for (const auto& c : Controls) {
         const ImVec2 centre = Centre(c);
         const bool on = held & c.bit;
@@ -243,22 +244,38 @@ void Draw(float alpha, float scale) {
                 default:return col(a);
                 }
             };
-            dl->AddCircleFilled(centre,r,on?tint(100):IM_COL32(12,17,15,int(160*alpha)),48);
-            dl->AddCircle(centre,r,tint(on?255:220),48,line);
-            if(c.glyph!=Glyph::Text)DrawGlyph(dl,c.glyph,centre,r*.30f,tint(255),line);
+            dl->AddCircleFilled(centre,r,on?tint(130):IM_COL32(7,22,21,int(148*alpha)),32);
+            dl->AddCircle(centre,r,on?tint(255):gold(200),32,on?line*1.5f:line);
+            if (on) dl->AddCircle(centre,r*.86f,gold(250),32,line);
+            if(c.glyph!=Glyph::Text)DrawGlyph(dl,c.glyph,centre,r*.40f,tint(255),line*1.55f);
 
         } else {
             const auto box=layout.slots[&c-Controls].Bounds();
             const ImVec2 a(box.left,box.top);
             const ImVec2 b(box.right,box.bottom);
-            const float rounding = layout.slots[&c-Controls].h*.18f;
-            dl->AddRectFilled(a,b,on?IM_COL32(151,117,58,int(170*alpha)):IM_COL32(11,17,16,int(200*alpha)),rounding);
-            dl->AddRect(a,b,IM_COL32(199,174,121,int((on?250:185)*(.5f+.5f*alpha))),rounding,0,line);
-            // Short brass rule echoes an expedition journal without obscuring the game.
-            dl->AddLine(ImVec2(a.x+8*scale,b.y-5*scale),ImVec2(a.x+24*scale,b.y-5*scale),col(220),line);
+            const float h=b.y-a.y;
+            const float rounding = h*.34f;
+            dl->AddRectFilled(a,b,on?gold(188):IM_COL32(8,22,21,int(156*alpha)),rounding);
+            dl->AddRect(a,b,gold(on?255:190),rounding,0,line);
+            if (c.bit==BtnTouchpad) {
+                // Dotted pad and pause bars distinguish the two central buttons.
+                for (int x=-2;x<=2;++x) for(int y=-1;y<=1;++y)
+                    dl->AddCircleFilled({centre.x+x*h*.28f,centre.y+y*h*.19f},h*.039f,col(224),6);
+                continue;
+            }
+            if (c.bit==BtnOptions) {
+                for(int side : {-1,1}) {
+                    float x=centre.x+side*h*.11f;
+                    dl->AddLine({x,centre.y-h*.20f},{x,centre.y+h*.20f},col(245),h*.115f);
+                }
+                continue;
+            }
+            if (c.bit==BtnL2 || c.bit==BtnR2) {
+                dl->AddLine({centre.x-h*.36f,b.y-h*.10f},{centre.x+h*.36f,b.y-h*.10f},gold(215),line);
+            }
         }
         if (c.glyph == Glyph::Text) {
-            label(c.label, centre, layout.slots[&c-Controls].circle ? text_size*.72f : text_size * 0.8f);
+            label(c.label, centre, layout.slots[&c-Controls].circle ? text_size*.78f : text_size);
         }
     }
     // the D-pad
@@ -271,9 +288,11 @@ void Draw(float alpha, float scale) {
             const bool on=held&key.bit;
             const auto& slot=layout.slots[key_index++];
             const ImVec2 centre(slot.x,slot.y);
-            dl->AddCircleFilled(centre,r,fill(on),48);
-            dl->AddCircle(centre,r,col(on?255:210),48,line);
-            const float size=r*.24f;
+            const ImVec2 a(centre.x-r*.91f,centre.y-r*.91f);
+            const ImVec2 b(centre.x+r*.91f,centre.y+r*.91f);
+            dl->AddRectFilled(a,b,fill(on),r*.50f);
+            dl->AddRect(a,b,gold(on?255:185),r*.50f,0,line);
+            const float size=r*.32f;
             ImVec2 tip,b1,b2;
             if(key.bit==BtnUp){tip={centre.x,centre.y-size};b1={centre.x-size,centre.y+size};b2={centre.x+size,centre.y+size};}
             else if(key.bit==BtnDown){tip={centre.x,centre.y+size};b1={centre.x-size,centre.y-size};b2={centre.x+size,centre.y-size};}
@@ -300,10 +319,15 @@ void Draw(float alpha, float scale) {
                 point=ImVec2(centre.x+dx,centre.y+dy);
             }
         }
-        dl->AddCircleFilled(centre,radius,IM_COL32(18,23,22,int(180*alpha)),64);
-        dl->AddCircle(centre,radius,col(down?200:100),64,line);
-        dl->AddCircleFilled(point,knob,fill(down),48);
-        dl->AddCircle(point,knob,col(down?230:140),48,line);
+        dl->AddCircleFilled(centre,radius,IM_COL32(7,21,19,int(132*alpha)),40);
+        dl->AddCircle(centre,radius,gold(down?228:145),40,line);
+        for (int side : {-1,1}) {
+            const float d=side*radius;
+            dl->AddLine({centre.x+d*.77f,centre.y},{centre.x+d*.94f,centre.y},gold(209),line);
+            dl->AddLine({centre.x,centre.y+d*.77f},{centre.x,centre.y+d*.94f},gold(209),line);
+        }
+        dl->AddCircleFilled(point,knob,fill(down),32);
+        dl->AddCircle(point,knob,gold(down?250:195),32,line);
         if(!down)label(side?"R":"L",point,text_size*.62f);
     }
 }

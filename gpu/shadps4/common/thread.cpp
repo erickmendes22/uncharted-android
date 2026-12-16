@@ -303,7 +303,10 @@ void SetCurrentThreadName(const char* name) {
     ApplyRenderAffinity(truncated);
 #ifdef __ANDROID__
     const char* prefer = std::getenv("BB_ELDEN_DRAW_CLUSTER");
-    if (truncated == "bb:DrawRec" && prefer && *prefer == '1') {
+    const auto* split = std::getenv("BB_ELDEN_COMMAND_CLUSTER");
+    const bool command = truncated == "shadPS4:GpuComm" && split && *split=='1' &&
+                         !std::getenv("BB_RENDER_CPUS");
+    if ((truncated == "bb:DrawRec" || command) && prefer && *prefer == '1') {
         cpu_set_t allowed;
         CPU_ZERO(&allowed);
         if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
@@ -318,14 +321,16 @@ void SetCurrentThreadName(const char* name) {
                 if (std::fscanf(file, "%u", &khz[i]) != 1) khz[i] = 0;
                 std::fclose(file);
             }
-            const auto mask = DrawCluster(khz);
+            const auto mask = command
+                ? (CPU_COUNT(&allowed) == 8 ? CommandCluster(khz) : 0)
+                : DrawCluster(khz);
             if (mask) {
                 cpu_set_t fastest;
                 CPU_ZERO(&fastest);
                 for (unsigned i=0; i<khz.size() && i<CPU_SETSIZE; ++i)
                     if (mask & (std::uint64_t{1} << i)) CPU_SET(i, &fastest);
                 if (sched_setaffinity(0, sizeof(fastest), &fastest) == 0)
-                    std::printf("Elden DrawRec cluster mask 0x%llx\n",
+                    std::printf("Elden %s cluster mask 0x%llx\n",command ? "GpuComm" : "DrawRec",
                                 static_cast<unsigned long long>(mask));
             }
         }

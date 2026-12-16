@@ -36,19 +36,21 @@ inline Layout Build(float width,float height,float requested,Rect hud={}) {
     for(float s=std::clamp(requested,.6f,1.6f);s>=.39f;s-=.025f){
         Layout l;l.scale=s;
         auto& a=l.slots;
-        const float stick=.64f+.10f*std::max(s-1.f,0.f),y=.635f,arm=.105f*s;
+        // Keep the action clusters within thumb reach on ultrawide phones.
+        const float inset=std::clamp(.39f-.08f*(aspect-1.78f),.31f,.41f);
+        const float stick=inset+.215f+.10f*std::max(s-1.f,0.f),y=.61f,arm=.106f*s;
         auto circle=[&](int i,float x,float yy,float diameter){a[i]={x,yy,diameter*s,diameter*s,true};};
-        circle(0,aspect-.42f,y-arm,.108f);circle(1,aspect-.42f+arm,y,.108f);
-        circle(2,aspect-.42f,y+arm,.108f);circle(3,aspect-.42f-arm,y,.108f);
-        const float shoulder=.15f+.035f*std::max(s-1.f,0.f);
-        a[4]={.325f,shoulder,.15f*s,.066f*s,false};a[5]={.325f+.17f*s,shoulder,.15f*s,.066f*s,false};
-        a[6]={aspect-.325f,shoulder,.15f*s,.066f*s,false};a[7]={aspect-.325f-.17f*s,shoulder,.15f*s,.066f*s,false};
+        circle(0,aspect-inset,y-arm,.120f);circle(1,aspect-inset+arm,y,.120f);
+        circle(2,aspect-inset,y+arm,.120f);circle(3,aspect-inset-arm,y,.120f);
+        const float shoulder=.18f+.035f*std::max(s-1.f,0.f);
+        a[4]={.325f,shoulder,.158f*s,.080f*s,false};a[5]={.325f+.18f*s,shoulder,.158f*s,.080f*s,false};
+        a[6]={aspect-.325f,shoulder,.158f*s,.080f*s,false};a[7]={aspect-.325f-.18f*s,shoulder,.158f*s,.080f*s,false};
         a[8]={aspect*.5f-.20f*s,.055f,.17f*s,.066f*s,false};
         a[9]={aspect*.5f,.055f,.085f*s,.066f*s,false};
         a[18]={aspect*.5f+.16f*s,.055f,.11f*s,.06f*s,false};
-        circle(10,stick+.1195f*s+.022f,.84f,.075f);circle(11,aspect-stick-.1195f*s-.022f,.84f,.075f);
-        circle(12,.42f,y-arm,.104f);circle(13,.42f,y+arm,.104f);
-        circle(14,.42f-arm,y,.104f);circle(15,.42f+arm,y,.104f);
+        circle(10,stick+.124f*s+.022f,.84f,.084f);circle(11,aspect-stick-.124f*s-.022f,.84f,.084f);
+        circle(12,inset,y-arm,.106f);circle(13,inset,y+arm,.106f);
+        circle(14,inset-arm,y,.106f);circle(15,inset+arm,y,.106f);
         circle(16,stick,.84f,.164f);circle(17,aspect-stick,.84f,.164f);
         if(r.right>r.left && r.bottom>r.top) {
             Slot obstacle{(r.left+r.right)*.5f,(r.top+r.bottom)*.5f,r.right-r.left,r.bottom-r.top,false};

@@ -64,7 +64,7 @@ if [ -n "$STANDALONE_NAME" ]; then
     MANIFEST="$W/AndroidManifest.xml"
     if [ "$APP_ID" = com.daedalus.eldenring ]; then
         # Keep the launcher and game in one Android task. Launcher finishes on play.
-        sed -i -e '/android:taskAffinity=/d' \
+        sed -i -e 's|@android:drawable/ic_media_play|@drawable/elden_icon|' -e '/android:taskAffinity=/d' \
             -e 's/android:launchMode="singleInstance"/android:launchMode="singleTop"/' \
             -e 's/android:launchMode="singleTask"/android:launchMode="singleTop"/' "$MANIFEST"
     fi
@@ -77,6 +77,10 @@ fi
 cp "$HERE/../../../localization/strings.json" "$W/assets/translations.json"
 mkdir -p "$W/res/drawable"
 cp -r "$HERE/res/". "$W/res/"
+if [ "$ELDEN_RING" = 1 ]; then
+    cp "$HERE/elden_icon.xml" "$W/res/drawable/"
+    cp "$HERE/elden_landscape.webp" "$W/assets/"
+fi
 if [ -n "$ASSETS_DIR" ]; then cp -r "$ASSETS_DIR"/. "$W/assets/"; fi
 if [ -z "$STANDALONE_NAME" ]; then
     if [ ! -f "$W/assets/art/collection.png" ]; then bash "$HERE/../../fetch_art.sh" "$W/assets"; fi

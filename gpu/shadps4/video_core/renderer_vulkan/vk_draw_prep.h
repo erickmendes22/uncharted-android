@@ -157,6 +157,10 @@ private:
     bool baseline_ready{}; ///< guarded by `mutex`
     std::mutex mutex;
     std::condition_variable_any cv;
+    std::condition_variable_any scan_cv;
+    bool targeted_wakes{};
+    bool scan_waiting{}; // Protected by mutex. One scanner drains the backlog.
+    u64 claim_from{};    // Monotonic sequence of the first unexamined candidate.
     std::deque<std::shared_ptr<Submission>> submissions; ///< ordered by seq
     std::atomic<u64> gpu_seq{0};
     std::shared_ptr<Submission> current;

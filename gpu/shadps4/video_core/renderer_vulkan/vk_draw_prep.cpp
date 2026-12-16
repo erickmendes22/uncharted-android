@@ -172,6 +172,7 @@ void PrepareVertexInputs(const Shader::Info& vs, const Shader::Gcn::FetchShaderD
 
 DrawPreparation::DrawPreparation(PipelineCache& pipeline_cache_)
     : pipeline_cache{pipeline_cache_} {
+    targeted_wakes = BbSettings::Get().elden_ring && Er210::Enabled("BB_ELDEN_PREP214");
     worker_count = DefaultWorkerCount();
     if (worker_count) {
         scanner = std::jthread([this](std::stop_token stop) { ScannerLoop(stop); });
@@ -190,6 +191,7 @@ DrawPreparation::~DrawPreparation() {
     if (scanner.joinable()) {
         scanner.request_stop();
     }
+    scan_cv.notify_all();
     cv.notify_all();
     workers.clear();
     scanner = {};
@@ -221,11 +223,34 @@ void DrawPreparation::Enqueue(u64 seq, std::shared_ptr<Submission> submission) {
         return;
     }
     submission->seq = seq;
+    static const bool timing = std::getenv("BB_ELDEN_TASK_TIMING") != nullptr;
+    const bool profile = timing && BbSettings::Get().elden_ring;
+    const auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    bool wake_scanner;
     {
         std::scoped_lock lk{mutex};
         submissions.push_back(std::move(submission));
+        wake_scanner = scan_waiting;
     }
-    cv.notify_all();
+    // Workers cannot use a buffer until the scanner has published its delta.
+    if (!targeted_wakes) cv.notify_all();
+    else if (wake_scanner) scan_cv.notify_one();
+    if (profile) {
+        static thread_local auto last = start;
+        static thread_local u64 calls{}, notifications{}, nanos{};
+        const auto now = std::chrono::steady_clock::now();
+        nanos += std::chrono::duration_cast<std::chrono::nanoseconds>(now-start).count();
+        ++calls;
+        notifications += !targeted_wakes || wake_scanner;
+        if (now-last >= std::chrono::seconds(5)) {
+            std::printf("ER214 prep targeted=%d enqueued=%llu notifications=%llu enqueue_ms=%.3f window=%.2fs\n",
+                int(targeted_wakes), static_cast<unsigned long long>(calls),
+                static_cast<unsigned long long>(notifications), nanos/1e6,
+                std::chrono::duration<double>(now-last).count());
+            last=now;
+            calls=notifications=nanos=0;
+        }
+    }
 }
 
 void DrawPreparation::BeginSubmission(u64 seq, const AmdGpu::Regs& regs, u64 reg_checksum) {
@@ -242,7 +267,8 @@ void DrawPreparation::BeginSubmission(u64 seq, const AmdGpu::Regs& regs, u64 reg
         initial_checksum = tail_checksum = reg_checksum;
         baseline_seq = tail_seq = seq;
         baseline_ready = true;
-        cv.notify_all();
+        if (targeted_wakes) scan_cv.notify_one();
+        else cv.notify_all();
     }
     // Idle helpers can starve on a busy CPU. Rather than queueing without bound, restart
     // them from the GPU thread's own state (one register copy) once the scanner lags.
@@ -256,7 +282,8 @@ void DrawPreparation::BeginSubmission(u64 seq, const AmdGpu::Regs& regs, u64 reg
             submissions.pop_front();
         }
         ++rebases;
-        cv.notify_all();
+        if (targeted_wakes) scan_cv.notify_one();
+        else cv.notify_all();
     }
     if (!submissions.empty() && seq >= submissions.front()->seq &&
         seq - submissions.front()->seq < submissions.size()) {
@@ -324,10 +351,11 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
     BbThreads::MakeBackground();
     std::unique_ptr<AmdGpu::Regs> regs;
     u64 checksum = 0;
+    auto& ready = targeted_wakes ? scan_cv : cv;
     u64 next_seq = 0;
     {
         std::unique_lock lk{mutex};
-        cv.wait(lk, stop, [&] { return baseline_ready; });
+        ready.wait(lk, stop, [&] { return baseline_ready; });
         if (stop.stop_requested()) {
             return;
         }
@@ -341,10 +369,15 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
         std::shared_ptr<Submission> submission;
         {
             std::unique_lock lk{mutex};
-            cv.wait(lk, stop, [&] {
+            auto available = [&] {
                 return next_seq < tail_seq ||
                        (!submissions.empty() && submissions.back()->seq >= next_seq);
-            });
+            };
+            if (!targeted_wakes || !available()) {
+                scan_waiting = true;
+                ready.wait(lk, stop, available);
+                scan_waiting = false;
+            }
             if (stop.stop_requested()) {
                 return;
             }
@@ -384,7 +417,13 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
             submission->scanned.store(true, std::memory_order_release);
         }
         ++next_seq;
-        cv.notify_all();
+        // The scan publishes at most one new claim. Empty or retired
+        // submissions still supply deltas but have no work to distribute.
+        if (!targeted_wakes) cv.notify_all();
+        else if (submission->draws && submission->num_draws &&
+                 !submission->gpu_done.load(std::memory_order_acquire) &&
+                 !submission->progress.AllConsumed(submission->num_draws))
+            cv.notify_one();
     }
 }
 
@@ -405,7 +444,15 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
     // The nearest scanned buffer the GPU thread has not reached and no worker has claimed.
     const auto claimable = [&]() -> std::shared_ptr<Submission> {
         const u64 gpu = gpu_seq.load(std::memory_order_acquire);
-        for (const auto& submission : submissions) {
+        if (submissions.empty()) return {};
+        const u64 first = submissions.front()->seq;
+        // Scanner publishes in order. Claimed, completed, and empty buffers
+        // never become candidates again. Leave the first unscanned one for later.
+        const u64 start = targeted_wakes ? std::max({first, gpu, tail_seq, claim_from}) : first;
+        for (u64 offset = start - first; offset < submissions.size(); ++offset) {
+            const auto& submission = submissions[offset];
+            if (targeted_wakes && !submission->scanned.load(std::memory_order_acquire)) break;
+            if (targeted_wakes) claim_from = submission->seq + 1;
             if (submission->seq >= gpu && submission->seq >= tail_seq &&
                 submission->scanned.load(std::memory_order_acquire) &&
                 submission->draws && !submission->gpu_done.load(std::memory_order_acquire) &&
@@ -422,10 +469,13 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
         {
             std::unique_lock lk{mutex};
             // gpu_seq moves without the lock: keep the candidate the predicate found.
-            cv.wait(lk, stop, [&] {
-                target = baseline_ready ? claimable() : nullptr;
+            // Predicate checks can run more than once for a stop-aware wait.
+            // Never advance the cursor twice after finding a candidate.
+            const auto acquire = [&] {
+                if (!target && baseline_ready) target = claimable();
                 return target != nullptr;
-            });
+            };
+            if (!targeted_wakes || !acquire()) cv.wait(lk, stop, acquire);
             if (stop.stop_requested() || !target) {
                 return;
             }

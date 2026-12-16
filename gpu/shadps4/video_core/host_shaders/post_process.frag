@@ -12,6 +12,7 @@ layout (push_constant) uniform settings {
     float gamma;
     bool hdr;
     bool srgb_input;
+    uint encoded_copy;
 } pp;
 
 const float cutoff = 0.0031308, a = 1.055, b = 0.055, d = 12.92;
@@ -34,6 +35,12 @@ vec3 degamma(vec3 rgb) {
 }
 
 void main() {
+    // A matching UNORM view already contains the desired 8-bit sRGB codes.
+    // The viewport begins at (0,0) and covers exactly the source extent.
+    if (pp.encoded_copy != 0u) {
+        color = vec4(texelFetch(texSampler, ivec2(gl_FragCoord.xy), 0).rgb, 1.0);
+        return;
+    }
     vec4 color_linear = texture(texSampler, uv);
     if (pp.hdr) {
         color = color_linear;
