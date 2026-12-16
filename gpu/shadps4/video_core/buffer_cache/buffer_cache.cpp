@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/texture_cache/elden_coherence.h"
 #include "video_core/renderer_vulkan/elden_gpu_trail.h"
 #include <chrono>
 #include <array>
@@ -913,14 +914,15 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         const char* value = std::getenv("BB_ELDEN_STREAM_INPUTS");
         return !value || *value != '0';
     }();
-    const bool snapshot_input = mesh_input && dense_arenas && !is_written && !is_texel_buffer;
-    mesh_input = mesh_input && stream_inputs && !is_written && !is_texel_buffer &&
+    const bool snapshot_input = EldenCoherence::Snapshot(dense_arenas && BbSettings::Get().elden_ring,
+        !is_written, mesh_input, stream_scene_data && size > STREAM_THRESHOLD);
+    mesh_input = mesh_input && stream_inputs && !is_written &&
                  BbSettings::Get().elden_ring;
     if (stream_scene_data || mesh_input) {
         const u32 frame = g_guest_frames.load(std::memory_order_relaxed);
         if (scene_stream_frame != frame) {
             if (dense_arenas && frame % 300 == 0)
-                std::printf("ER208 mesh/material snapshots previous frame=%u KiB\n",
+                std::printf("ER209 mesh/material snapshots previous frame=%u KiB\n",
                             mesh_stream_bytes / 1024);
             scene_stream_frame = frame;
             scene_stream_bytes = 0;
@@ -958,6 +960,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     const bool dirty_candidate = scene_candidate && IsRegionCpuModified(device_addr, size);
     const bool snapshot_eligible = recurrent && !stream_buffer.mapped_data.empty() &&
         dirty_candidate && !IsRegionGpuModified(device_addr, size) &&
+        (!dense_arenas || !IsRangeGpuWritten(device_addr, size)) &&
         memory->IsHostMapped(device_addr, size);
     const auto guest_bytes = snapshot_eligible
         ? std::span<const u8>{reinterpret_cast<const u8*>(device_addr), size}
@@ -1015,8 +1018,8 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     const bool geometry_spill = spill_candidate && !fits_spill && extended && extend_geometry &&
         EldenPerf::OpenGeometrySpill(scene_stream_bytes, size, scheduler.StoredGeometry());
     const bool spill = spill_candidate && (fits_spill || geometry_spill);
-    const bool mesh = mesh_input && size > 16_KB && size <= 512_KB &&
-        mesh_stream_bytes + u64(size) <= 8_MB && IsRegionCpuModified(device_addr, size);
+    const bool mesh = mesh_input && EldenCoherence::StreamMesh(size, mesh_stream_bytes,
+        scheduler.IsRendering()) && IsRegionCpuModified(device_addr, size);
     if ((mesh || spill) && !stream_buffer.mapped_data.empty() &&
         !IsRegionGpuModified(device_addr, size) && !IsRangeGpuWritten(device_addr, size) &&
         memory->IsHostMapped(device_addr, size) &&
@@ -1039,7 +1042,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                 BbStats::scene_stream_count.fetch_add(1, std::memory_order_relaxed);
                 BbStats::scene_stream_size.fetch_add(size, std::memory_order_relaxed);
             }
-            if (mesh) {
+            if (mesh || snapshot_input) {
                 // A cloth update may recycle this mapped source before the worker runs.
                 auto* dst = stream_buffer.mapped_data.data() + *offset;
                 std::memcpy(dst, reinterpret_cast<const void*>(device_addr), size);
@@ -1068,6 +1071,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
     if (!is_written && (size <= STREAM_THRESHOLD || large_scene_stream) &&
         !IsRegionGpuModified(device_addr, size) &&
+        (!dense_arenas || !IsRangeGpuWritten(device_addr, size)) &&
         (!is_texel_buffer || (!texture_cache.IsMeta(device_addr) &&
                               !texture_cache.FindImageFromRange(device_addr, size)))) {
         if (ClobberCheckEnabled() && gpu_modified_ranges.Intersects(device_addr, size)) {
@@ -1147,7 +1151,8 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
 }
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_addr, u32 size) {
-    if (IsRegionGpuModified(device_addr, size)) {
+    if (IsRegionGpuModified(device_addr, size) ||
+        (dense_arenas && IsRangeGpuWritten(device_addr, size))) {
         return ObtainBuffer(device_addr, size, false);
     }
     const auto staging = staging_pool.Request(size, VideoCore::MemoryType::HostUncached,

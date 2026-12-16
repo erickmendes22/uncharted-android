@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/texture_cache/elden_coherence.h"
 #include <cstdlib>
 #include <boost/container/static_vector.hpp>
 #include <xxhash.h>
@@ -347,7 +348,7 @@ u64 TextureCache::MaybeDirtyHash(const Image& image) {
 }
 
 void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
-    if (image.hash == 0 || (BbSettings::Get().elden_ring && image.info.props.is_block &&
+    if (image.hash == 0 || (BbSettings::Get().elden_ring &&
         False(image.flags & ImageFlagBits::MaybeCpuDirty))) {
         // Initialize hash
         image.hash = MaybeDirtyHash(image);
@@ -368,7 +369,8 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
             // Untrack the image, so that the range is unprotected and the guest can write freely.
             image.flags |= ImageFlagBits::CpuDirty;
             UntrackImage(image_id);
-        } else if (BbSettings::Get().elden_ring && image.info.props.is_block &&
+        } else if (BbSettings::Get().elden_ring && !image.info.props.is_depth && image.info.num_samples == 1 &&
+                   (image.info.props.is_block || image.info.guest_size <= 2_MB) &&
                    False(image.flags & (ImageFlagBits::GpuModified | ImageFlagBits::CpuDirty)) &&
                    image.IsTracked() &&
                    Core::Memory::Instance()->IsHostMapped(image_begin, image.info.guest_size)) {
@@ -414,6 +416,17 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size, bool 
         VAddr next_end = next;
         ForEachImageInRegion(next, 1, [&](ImageId, Image& image) {
             if (image.info.guest_address != next) {
+                if (next == address && BbSettings::Get().elden_ring &&
+                    EldenCoherence::InteriorWrite(image.info.guest_address, image.info.guest_size,
+                        address, max_size, image.usage.texture && image.info.num_samples == 1 &&
+                        !image.info.props.is_depth, image.usage.storage || image.usage.render_target ||
+                        image.usage.depth_target || True(image.flags & ImageFlagBits::GpuModified))) {
+                    image.flags |= ImageFlagBits::GpuDirty;
+                    static unsigned partial;
+                    if ((++partial & 255u) == 1)
+                        std::printf("ER209 interior texture writes=%u BC=%u bytes=%zu\n",
+                                    partial, unsigned(image.info.props.is_block), max_size);
+                }
                 return;
             }
             image.flags |= ImageFlagBits::GpuDirty;
@@ -893,7 +906,9 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt, TargetProof* pr
     const bool elden_exact = elden && key_matches &&
         ImageIdentity::CanReuseExact(cached, desc, slot_images, local_epoch);
     const auto compatible_tiles = [&](ImageId id) {
-        if (!elden || desc.type != BindingType::Texture || !info.props.is_block) return true;
+        if (!elden || desc.type != BindingType::Texture) return true;
+        const auto& prev = slot_images[id].info;
+        if (!info.props.is_block && !prev.props.is_block) return true;
         return EldenTiles::SameLayout(slot_images[id].info, info);
     };
     if (key_matches && (elden ? elden_exact :

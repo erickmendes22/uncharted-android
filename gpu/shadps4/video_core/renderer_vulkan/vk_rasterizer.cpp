@@ -4207,7 +4207,7 @@ void Rasterizer::ResolveIndexBuffer(u32 index_offset) {
     const auto [buffer, offset] =
         buffer_cache.ObtainBuffer(index_address, index_buffer_size, false, false, false,
             !force_ib_upload && !ForceUploadVs(true) && BbSettings::Get().elden_ring &&
-            index_buffer_size > VideoCore::BufferCache::STREAM_THRESHOLD &&
+            index_buffer_size != 0 &&
             memory->ClampRangeSize(index_address, index_buffer_size) == index_buffer_size);
     needs_barrier |= runtime.IsBufferAccessed(buffer, offset, index_buffer_size);
     if (TrackEldenInputs() && index_buffer_size)
@@ -4740,7 +4740,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 const auto [buffer, offset] = buffer_cache.ObtainBuffer(
                     vsharp.base_address, size, desc.is_written, desc.is_formatted,
                     stream_scene_data && size == vsharp.GetSize(),
-                    BbSettings::Get().elden_ring && !desc.is_written && !desc.is_formatted &&
+                    BbSettings::Get().elden_ring && !desc.is_written &&
                     stage.sw_stage != Shader::SwStage::Compute && size == vsharp.GetSize() &&
                     (!stream_scene_data || size > 64_KB) && size > 16_KB);
                 const u64 offset_aligned = Common::AlignDown(offset, alignment);
@@ -4751,7 +4751,12 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 }
                 push_data.AddOffset(binding.buffer, adjust);
                 buffer_infos.emplace_back(buffer->Handle(), offset_aligned, size + adjust);
-                bound_buffers.emplace_back(buffer, offset, size, desc.is_written);
+                // Host stream reservations are private to the consuming draw and
+                // retired by the stream fence. They never alias writable guest arenas.
+                const bool private_stream = !desc.is_written && BbSettings::Get().elden_ring &&
+                    buffer == &buffer_cache.GetStreamBuffer();
+                if (!private_stream)
+                    bound_buffers.emplace_back(buffer, offset, size, desc.is_written);
                 if (Trail::collect_resources) {
                     Trail::direct_resources.Add({vsharp.base_address, vsharp.GetSize(), offset,
                         size, buffer->SizeBytes(), 0, binding.buffer, u32(vsharp.GetStride()),
@@ -4770,7 +4775,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                     // Raw storage-buffer writes can also make an aliased cached image stale.
                     texture_cache.InvalidateMemoryFromGPU(vsharp.base_address, size);
                 }
-                needs_barrier |= runtime.IsBufferAccessed(buffer, offset, size, desc.is_written);
+                if (!private_stream)
+                    needs_barrier |= runtime.IsBufferAccessed(buffer, offset, size, desc.is_written);
                 if (const VAddr watch = WatchedGpuWrite();
                     watch && desc.is_written && vsharp.base_address < watch + 0x1000 &&
                     watch < vsharp.base_address + size) {

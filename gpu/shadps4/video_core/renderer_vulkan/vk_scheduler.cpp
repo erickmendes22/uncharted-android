@@ -187,6 +187,24 @@ void Scheduler::BeginRendering(const RenderState& new_state, vk::Image depth_tar
         return;
     }
     EndRendering(BbStats::RenderBreak::State);
+    // A reopened color view may have no layout transition. Order its previous
+    // STORE before LOAD or CLEAR even when no texture barrier was generated.
+    if (BbSettings::Get().elden_ring && new_state.num_color_attachments &&
+        color_stores.Begin(new_state)) {
+        Record([](vk::CommandBuffer cmd) {
+            constexpr auto stage = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
+            constexpr auto write = vk::AccessFlagBits2::eColorAttachmentWrite;
+            const vk::MemoryBarrier2 color{
+                .srcStageMask = stage, .srcAccessMask = write,
+                .dstStageMask = stage,
+                .dstAccessMask = write | vk::AccessFlagBits2::eColorAttachmentRead,
+            };
+            cmd.pipelineBarrier2(vk::DependencyInfo{
+                .dependencyFlags = vk::DependencyFlagBits::eByRegion,
+                .memoryBarrierCount = 1, .pMemoryBarriers = &color,
+            });
+        });
+    }
     if (depth_target && depth_stores.Begin(depth_target,
             new_state.depth_store_op == vk::AttachmentStoreOp::eStore)) {
         // Both the direct and deferred paths record this outside rendering.

@@ -38,6 +38,7 @@
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 #include "video_core/renderer_vulkan/elden_depth_reuse.h"
+#include "video_core/texture_cache/elden_coherence.h"
 
 namespace tracy {
 class VkCtxScope;
@@ -1126,6 +1127,7 @@ private:
     std::condition_variable_any priority_pending_ops_cv;
     std::jthread priority_pending_ops_thread;
     EldenDepth::Stores<vk::Image> depth_stores;
+    EldenCoherence::ColorStores<vk::ImageView> color_stores;
     EldenWork::ShadowScopeHistory shadow_history;
     RenderState render_state;
     bool is_rendering = false;
