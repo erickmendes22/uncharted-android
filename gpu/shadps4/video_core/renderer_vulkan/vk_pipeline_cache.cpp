@@ -1,3 +1,5 @@
+#include "elden211.h"
+#include <cstdlib>
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -1001,7 +1003,7 @@ std::tuple<vk::ShaderModule, bool, bool> PipelineCache::CompileModule(
     }
 
     if (!is_patched && !Shader::Backend::SPIRV::IsForcedShader(info.pgm_hash)) {
-        RememberEldenModule(module, spv, info.hw_stage);
+        RememberEldenModule(module, spv, info.hw_stage, u32(info.pgm_hash));
         if(BbSettings::Get().elden_ring && info.hw_stage==HwStage::Fragment)
             Shader::EldenDiagnostics::Report(u32(info.pgm_hash),spv,
                 Shader::AllowsEldenCoarseShading(info,runtime_info.hw.fs),false);
@@ -1215,7 +1217,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
 }
 
 void PipelineCache::RememberEldenModule(vk::ShaderModule module, std::span<const u32> words,
-                                        Shader::HwStage stage) {
+                                        Shader::HwStage stage, u32 hash) {
     if (!BbSettings::Get().elden_ring || words.empty()) {
         return;
     }
@@ -1231,8 +1233,12 @@ void PipelineCache::RememberEldenModule(vk::ShaderModule module, std::span<const
         ? Shader::EldenDiagnostics::InspectFragment(words)
         : Shader::EldenDiagnostics::FragmentModule{};
     source.pixel_rate_safe = proof.PixelRateSafe();
+    // A cache hit can have no effect metadata and no Sample decorations.
+    // Preserve only modules actually required by an opt-in transformation.
+    const bool keep_hot = stage == Shader::HwStage::Fragment &&
+        Er211::KeepSource(hash, std::getenv("BB_ELDEN_GPU211"));
     if (instance.GetDriverID() == vk::DriverId::eQualcommProprietary ||
-        (source.lane_independent && proof.sample_decorations > 0)) {
+        keep_hot || (source.lane_independent && proof.sample_decorations > 0)) {
         source.words.assign(words.begin(), words.end());
     }
 }

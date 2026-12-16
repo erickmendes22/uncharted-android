@@ -10,6 +10,13 @@ inline bool Enabled(const char* key) {
     const char* value = std::getenv(key);
     return !value || *value != '0';
 }
+inline bool GeometryReplay() {
+    static const bool on = [] {
+        const char* p = std::getenv("BB_ELDEN_GEOMETRY211");
+        return p && *p == '1';
+    }();
+    return on;
+}
 inline bool Fast() {
     static const bool on = Enabled("BB_ELDEN_FAST_SETS");
     return on;
@@ -43,14 +50,72 @@ constexpr bool Atlas(bool block, bool writable, unsigned long long bytes) {
 constexpr bool Refresh(unsigned prevFrame, unsigned long long oldHash, unsigned long long hash) {
     return prevFrame==~0u || oldHash!=hash;
 }
+// Bound diagnostic output even when the scene has many material permutations.
+struct GeometryLog {
+    struct Entry { unsigned vs{}, ps{}, count{}, none{}, front{}, back{}, both{}, clockwise{}, killed{}; };
+    Entry entries[64]{};
+    unsigned used{}, overflow{};
+    void Add(unsigned vs,unsigned ps,unsigned mask,bool cw,bool killed) {
+        unsigned i=0;
+        while(i<used && (entries[i].vs!=vs || entries[i].ps!=ps)) ++i;
+        if(i==64){++overflow;return;}
+        if(i==used) {entries[i].vs=vs;entries[i].ps=ps;++used;}
+        auto& e=entries[i];
+        ++e.count;
+        e.none+=mask==0; e.front+=mask==1; e.back+=mask==2; e.both+=mask==3;
+        e.clockwise+=cw; e.killed+=killed;
+    }
+    void Report() {
+        if (!used) return;
+        std::printf("Elden211 geometry groups=%u untracked=%u\n",used,overflow);
+        for (unsigned i=0;i<used;++i) {
+            const auto& e=entries[i];
+            std::printf("ER211 geo %08x/%08x draws=%u cull=%u/%u/%u/%u cw=%u discard=%u\n",
+                e.vs,e.ps,e.count,e.none,e.front,e.back,e.both,e.clockwise,e.killed);
+        }
+        *this={};
+    }
+};
+inline thread_local GeometryLog geometry_log;
 struct Stats {
-    unsigned paired{}, resident{}, calls{}, keys{}, readonly{}, negative{}, hud{}, checks{}, changed{}, snapshots{};
+    unsigned slice_candidates{}, slice_open{}, slice_formatted{}, slice_fallback{};
+    unsigned clean{}, slices{}; unsigned long long slice_bytes{};
+    unsigned first_frame{}, draws{}, tested{}, optimized{}, groups[3]{};
+    void Draw(bool tried, bool applied, unsigned group) {
+        ++draws;
+        tested+=tried;
+        if (applied) { ++optimized; ++groups[group<3 ? group : 2]; }
+    }
+    unsigned drawTests{}, adjacentDraws{}, pendingBreaks{}, isolatedDraws{}, isolatedGbuffer{};
+    void ProbeDraw(bool inPass, bool pending, bool adjacent, bool gbuffer) {
+        ++drawTests;
+        pendingBreaks += inPass && pending;
+        adjacentDraws += adjacent;
+        if (inPass && !pending && adjacent) {
+            ++isolatedDraws;
+            isolatedGbuffer += gbuffer;
+        }
+    }
+    unsigned vbMerged{}, vbStream{}, vbTracked{}, shaderClamps{}, shaderPrivate{}, shaderReads{}, shaderWrites{};
+    unsigned geometry{}, resident{}, calls{}, keys{}, readonly{}, negative{}, hud{}, checks{}, changed{}, snapshots{};
     unsigned long long pool_bytes{}, copied{}, hashed{};
     std::chrono::steady_clock::time_point start=std::chrono::steady_clock::now();
-    void Tick() {
+    void Tick(unsigned frame) {
+        if (!calls) first_frame=frame;
         if ((++calls & 1023) || std::chrono::steady_clock::now()-start < std::chrono::seconds(5)) return;
-        std::printf("Elden210 binds=%u pairedStores=%u residentHits=%u prepKeys=%u sameRead=%u noWrite=%u hud=%u atlas=%u changed=%u bytes=%llu snapshots=%u copied=%llu poolBytes=%llu\n",
-            calls,paired,resident,keys,readonly,negative,hud,checks,changed,hashed,snapshots,copied,pool_bytes);
+        std::printf("Elden210 binds=%u geometryReissues=%u residentHits=%u prepKeys=%u sameRead=%u noWrite=%u hud=%u atlas=%u changed=%u bytes=%llu snapshots=%u copied=%llu poolBytes=%llu\n",
+            calls,geometry,resident,keys,readonly,negative,hud,checks,changed,hashed,snapshots,copied,pool_bytes);
+        std::printf("ER211 window frames=%u elapsed=%.3f draws=%u tested=%u optimized=%u depth=%u gbuffer=%u color=%u\n",
+            frame-first_frame,std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count(),
+            draws,tested,optimized,groups[0],groups[1],groups[2]);
+        std::printf("ER211 ranges mergedVB=%u streamVB=%u trackedVB=%u shaderClamps=%u private=%u arenaRO=%u arenaRW=%u\n",
+            vbMerged,vbStream,vbTracked,shaderClamps,shaderPrivate,shaderReads,shaderWrites);
+        std::printf("ER211 draw probes=%u pendingInPass=%u adjacent=%u isolatedInPass=%u isolatedGB=%u\n",
+            drawTests,pendingBreaks,adjacentDraws,isolatedDraws,isolatedGbuffer);
+        std::printf("ER211 additional slices=%u bytes=%llu clean=%u\n",slices,slice_bytes,clean);
+        std::printf("ER211 slice candidates=%u open=%u formatted=%u fallback=%u\n",
+                    slice_candidates, slice_open, slice_formatted, slice_fallback);
+        if (geometry) geometry_log.Report();
         *this=Stats{};
     }
 };

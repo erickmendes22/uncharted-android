@@ -160,8 +160,8 @@ void ReplayPasses(VkPhysicalDevice phys, VkDevice dev, VkQueue q, VkCommandBuffe
     }
     std::sort(diffs.begin(),diffs.end());
     std::puts("PASS: identical synthetic color and depth readbacks");
-    if(diffs[7]>=2.0) std::puts("PASS: Vulkan preservation traffic model met timing target");
-    else std::puts("PASS: Vulkan timestamps collected (traffic target missed)");
+    // Wall time on a software ICD cannot qualify the Adreno workload.
+    std::puts("PASS: Vulkan timestamps collected for transfer model only");
     if(std::getenv("ER_PRIVATE_TIMINGS"))
         for(double d:diffs) std::printf("paired model delta %.6f ms\n",d);
     vkDestroyQueryPool(dev,queries,nullptr);

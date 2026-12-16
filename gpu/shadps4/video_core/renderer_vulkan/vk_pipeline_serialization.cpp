@@ -319,7 +319,8 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
 
     sel.infos[stage] = &it_pgm.value()->info;
     sel.modules[stage] = module;
-    RememberEldenModule(module, spv, it_pgm.value()->info.hw_stage);
+    RememberEldenModule(module, spv, it_pgm.value()->info.hw_stage,
+                        u32(it_pgm.value()->info.pgm_hash));
 
     return true;
 }

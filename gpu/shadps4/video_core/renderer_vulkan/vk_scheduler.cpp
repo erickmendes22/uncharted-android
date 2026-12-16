@@ -195,11 +195,7 @@ void Scheduler::BeginRendering(const RenderState& new_state, vk::Image depth_tar
     const bool depth_order = depth_target && depth_stores.Begin(depth_target,
         new_state.depth_store_op == vk::AttachmentStoreOp::eStore);
     if (color_order || depth_order) {
-        // Same command boundary, same BY_REGION flag. Preserve independent
-        // scopes as two MemoryBarrier2 entries when both targets are reused.
-        static const bool batch = Er210::Enabled("BB_ELDEN_BATCH_STORES");
-        if (depth_order && color_order && batch) ++Er210::stats.paired;
-        Record([color_order, depth_order](vk::CommandBuffer cmd) {
+        RecordGuest([color_order, depth_order](vk::CommandBuffer cmd) {
             vk::MemoryBarrier2 dep[2]{};
             u32 n=0;
             if (color_order) {
@@ -218,8 +214,7 @@ void Scheduler::BeginRendering(const RenderState& new_state, vk::Image depth_tar
                     .memoryBarrierCount = count, .pMemoryBarriers = dep+start,
                 });
             };
-            if (!batch && n==2) { emit(0,1); emit(1,1); }
-            else emit(0,n);
+            for (u32 i=0; i<n; ++i) emit(i,1);
         });
         if (depth_order && Trail::Active(*this)) {
             Trail::depth_orders.fetch_add(1, std::memory_order_relaxed);
@@ -291,7 +286,7 @@ void Scheduler::BeginRendering(const RenderState& new_state, vk::Image depth_tar
         return;
     }
     // The attachment infos live on this stack frame: the recorded closure keeps copies.
-    Record([info = rendering_info, color_attachments, depth_attachment,
+    RecordGuest([info = rendering_info, color_attachments, depth_attachment,
             stencil_attachment](vk::CommandBuffer cmdbuf) mutable {
         info.pColorAttachments = color_attachments.data();
         if (info.pDepthAttachment) {
@@ -325,16 +320,22 @@ bool Scheduler::ContinueClearedRendering(const RenderState& next) {
 
 void Scheduler::EndRendering(BbStats::RenderBreak reason) {
     FrontCheck check{this, "EndRendering"};
+    // A rendering boundary does not reset vertex input or push descriptors.
+    // Still invalidate on direct access, new command buffers and unknown work.
     guest_graphics_bind.Invalidate();
-    guest_vertex_layout.Invalidate();
-    guest_descriptor_memo.Invalidate();
+    static const bool preserve = Er210::Enabled("BB_ELDEN_PASS_STATE");
+    if (!preserve || !BbSettings::Get().elden_ring || !IsRecordingDeferred() ||
+        Er210::GeometryReplay()) {
+        guest_vertex_layout.Invalidate();
+        guest_descriptor_memo.Invalidate();
+    }
     if (!is_rendering) {
         return;
     }
     is_rendering = false;
     if (BbStats::Enabled())
         BbStats::render_breaks[static_cast<unsigned>(reason)].fetch_add(1, std::memory_order_relaxed);
-    Record([](vk::CommandBuffer cmdbuf) { cmdbuf.endRendering(); });
+    RecordGuest([](vk::CommandBuffer cmdbuf) { cmdbuf.endRendering(); });
     if (Trail::Active(*this)) Trail::Boundary(*this);
 }
 

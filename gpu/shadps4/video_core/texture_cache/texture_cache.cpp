@@ -895,8 +895,12 @@ void PoolLog(const char* what, const ImageInfo& info, u32 binding, u32 image_ind
 
 } // namespace
 
-ImageId TextureCache::ReuseTarget(const TargetProof& proof, const ImageDesc& desc) {
-    std::scoped_lock lock{mutex};
+ImageId TextureCache::ReuseTarget(const TargetProof& proof, const ImageDesc& desc,
+                                  std::unique_lock<std::mutex>* batch) {
+    std::unique_lock<std::mutex> local;
+    auto& guard = batch ? *batch : local;
+    if (!guard.owns_lock()) guard = std::unique_lock<std::mutex>{mutex};
+    ASSERT(guard.mutex() == &mutex);
     const u64 epoch = image_epochs.Get(desc.info.guest_address, desc.info.guest_size,
                                        registry_generation.load(std::memory_order_relaxed));
     if (!ImageIdentity::KeyMatches(proof, desc, false) ||

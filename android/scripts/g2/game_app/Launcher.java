@@ -498,18 +498,11 @@ public class Launcher extends Activity {
             options.addView(choices);
             LinearLayout optional = card(patches, "Optional patches");
             check(optional, "60 FPS", "elden_patch_60fps", true);
-            check(optional, "Pré-calcular chaves de textura e filtrar páginas", "er_FAST_SETS", true);
-            check(optional, "Copiar materiais e índices em paralelo", "er_pool", true);
-            check(optional, "Reutilizar blocos residentes", "er_resident", true);
-            check(optional, "Agrupar barreiras de cor e profundidade", "er_pair", true);
-            check(optional, "Evitar segundo envio e interrupção de passe", "er_FEED210", true);
-            check(optional, "Revalidar atlas da interface", "er_HUD210", true);
-            check(optional, "Validar dados de animação", "er_MESH210", true);
             check(optional, "ARM64 AOT sem TSO (experimental, compila no aparelho)", "er_aot", false);
             check(optional, "VRS 2×2 (Vulkan)", "elden_vrs", false);
             check(optional, "VRS 2×2 on cutout materials (coarser edges)", "elden_vrs_cutout", false);
-            check(optional, "Experimental: reuse graphics pipeline binds", "elden_graphics_bind_ab", true);
-            check(optional, "Experimental: skip read-only depth draws", "elden_depth_test_draw_ab", false);
+            check(optional, "Teste da capa · reaplicar estado de geometria", "er_geometry211", false);
+            check(optional, "Teste GPU · eliminar redundâncias de shaders", "er_gpu211", false);
             LinearLayout effects = card(patches, "Effects");
             for (PatchRecipe.EldenEffect effect : PatchRecipe.EldenEffect.values()) {
                 if (effect == PatchRecipe.EldenEffect.ONE_SHADOW_CASCADE ||
@@ -1516,17 +1509,14 @@ public class Launcher extends Activity {
         if (spiderMan60Hz && spiderman) e.append("BB_SPIDERMAN_FRAME_PACING=1\n");
         if (elden) {
             boolean cutoutVrs = prefs.getBoolean("elden_vrs_cutout", false);
-            e.append("BB_ELDEN_FAST_SETS=").append(prefs.getBoolean("er_FAST_SETS",true)?1:0).append('\n');
-            e.append("BB_ELDEN_MATERIAL_POOL=").append(prefs.getBoolean("er_pool",true)?1:0).append('\n');
-            e.append("BB_ELDEN_BATCH_STORES=").append(prefs.getBoolean("er_pair",true)?1:0).append('\n');
-            e.append("BB_ELDEN_RESIDENT210=").append(prefs.getBoolean("er_resident",true)?1:0).append('\n');
-            e.append(prefs.getBoolean("er_FEED210",true) ? "BB_ELDEN_SECOND_CLOSED_FEED=0\nBB_ELDEN_FEED_STORED=0\n" : "BB_ELDEN_SECOND_CLOSED_FEED=1\nBB_ELDEN_FEED_STORED=1\n");
-            e.append("BB_ELDEN_HUD210=").append(prefs.getBoolean("er_HUD210",true)?1:0).append('\n');
-            e.append("BB_ELDEN_MESH210=").append(prefs.getBoolean("er_MESH210",true)?1:0).append('\n');
+            // Fixed settings ignore stale preferences from 0.2.10.
+            e.append("BB_ELDEN_FAST_SETS=1\nBB_ELDEN_RESIDENT210=1\nBB_ELDEN_MATERIAL_POOL=1\n");
+            e.append("BB_ELDEN_SECOND_CLOSED_FEED=0\nBB_ELDEN_FEED_STORED=0\nBB_ELDEN_HUD210=1\n");
+            e.append("BB_ELDEN_GEOMETRY211=").append(prefs.getBoolean("er_geometry211",false)?1:0).append('\n');
+            e.append("BB_ELDEN_GPU211=").append(prefs.getBoolean("er_gpu211",false)?1:0).append('\n');
             e.append("BB_ELDEN_VRS=").append(cutoutVrs || prefs.getBoolean("elden_vrs", false) ? 1 : 0).append('\n');
             e.append("BB_ELDEN_VRS_CUTOUT=").append(cutoutVrs ? 1 : 0).append('\n');
-            e.append("BB_ELDEN_GRAPHICS_BIND_AB=").append(prefs.getBoolean("elden_graphics_bind_ab", true) ? 1 : 0).append('\n');
-            e.append("BB_ELDEN_DEPTH_TEST_DRAW_AB=").append(prefs.getBoolean("elden_depth_test_draw_ab", false) ? 1 : 0).append('\n');
+            e.append("BB_ELDEN_GRAPHICS_BIND_AB=1\nBB_ELDEN_DEPTH_TEST_DRAW_AB=0\n");
             e.append("BB_ELDEN_DRAW_WORK_PROFILE=0\n");
             e.append("BB_ELDEN_DRAW_CLUSTER=1\n");
         }

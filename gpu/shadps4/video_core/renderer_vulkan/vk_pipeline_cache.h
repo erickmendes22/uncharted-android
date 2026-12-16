@@ -177,7 +177,7 @@ private:
     bool RefreshComputeKey();
 
     void RememberEldenModule(vk::ShaderModule module, std::span<const u32> words,
-                             Shader::HwStage stage);
+                             Shader::HwStage stage, u32 hash);
     GraphicsPipeline::EldenModules SelectedEldenModules() const;
     std::span<const u32> StartupWords(vk::ShaderModule module) const;
     void DumpShader(std::span<const u32> code, u64 hash, Shader::HwStage stage, size_t perm_idx,

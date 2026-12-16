@@ -115,6 +115,9 @@ public:
         return key;
     }
 
+    bool TriedHotShader() const noexcept { return er211_tried; }
+    bool UsesHotShader() const noexcept { return er211_optimized; }
+
     bool UsesEldenVrs() const noexcept { return uses_elden_vrs; }
 
     bool IsEldenGbuffer() const {
@@ -137,6 +140,7 @@ private:
 
 private:
     GraphicsPipelineKey key;
+    bool er211_tried{}, er211_optimized{};
     bool elden_gbuffer{};
     bool uses_elden_vrs{};
     bool omit_elden_fragment{};

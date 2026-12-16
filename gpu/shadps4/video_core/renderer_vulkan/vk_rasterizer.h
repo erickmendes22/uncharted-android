@@ -287,7 +287,8 @@ private:
     void BindBuffers(const Shader::Info& stage, const PreparedStage* prepared,
                      Shader::Backend::Bindings& binding,
                      Shader::PushData& push_data, u32& write_index, u32 copy_records = 0,
-                     u32 copy_slot = ~0u, bool stream_scene_data = false);
+                     u32 copy_slot = ~0u, bool stream_scene_data = false,
+                     const GraphicsPipeline* graphics_scope = nullptr);
     u32 BoundEldenCopyDestination(const Shader::Info& stage, const PreparedStage* prepared,
                                   u32& destination_slot);
     /// `on_helper`: run by the texture binding helper; out-of-date images are not refreshed.
@@ -465,7 +466,7 @@ private:
     };
     std::array<LastTarget, AmdGpu::NUM_COLOR_BUFFERS + 1> last_targets{}; ///< CBs, then DB
     template <typename... Parts>
-    VideoCore::ImageId FindTargetMemoized(VideoCore::TextureCache::ImageDesc& desc,
+    VideoCore::ImageId FindTargetMemoized(std::unique_lock<std::mutex>& batch, VideoCore::TextureCache::ImageDesc& desc,
                                           LastTarget& last, auto&& make_desc,
                                           const Parts&... parts);
     /// The prepared draw whose pipeline the current Draw uses (its sharps are valid), or null.

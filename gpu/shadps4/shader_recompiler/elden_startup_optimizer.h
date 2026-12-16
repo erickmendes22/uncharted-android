@@ -97,7 +97,7 @@ inline void PruneUnusedIntegerTypes(std::vector<std::uint32_t>& words) {
 }
 
 inline CleanupResult CleanModule(std::span<const std::uint32_t> input, CleanupOptions features={},
-                                 CleanupMode mode=CleanupMode::Conservative, bool graphics=false) {
+                                 CleanupMode mode=CleanupMode::Conservative, bool graphics=false, bool hot_ps=false) {
     CleanupResult result;
     if (input.size()<5 || input[0]!=0x07230203u) {
         result.error="invalid SPIR-V header";
@@ -146,6 +146,12 @@ inline CleanupResult CleanModule(std::span<const std::uint32_t> input, CleanupOp
     // For the targeted compute, remove unused aliases even if their binding
     // numbers coincide with a live resource; leave the host layout unchanged.
     if(remove_interfaces) optimizer.RegisterPass(spvtools::CreateRemoveUnusedInterfaceVariablesPass());
+    if (hot_ps && graphics && !canonical) {
+        // No fast math, FP16 conversion or changes to rasterization.
+        optimizer.RegisterPass(spvtools::CreateLocalSingleBlockLoadStoreElimPass());
+        optimizer.RegisterPass(spvtools::CreateRedundancyEliminationPass());
+        optimizer.RegisterPass(spvtools::CreateDeadInsertElimPass());
+    }
     optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass(!remove_interfaces));
     optimizer.RegisterPass(spvtools::CreateEliminateDeadConstantPass());
     optimizer.RegisterPass(spvtools::CreateCompactIdsPass());

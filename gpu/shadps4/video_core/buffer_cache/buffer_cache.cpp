@@ -1,3 +1,4 @@
+#include "video_core/renderer_vulkan/elden_dynamic_slice.h"
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -732,6 +733,14 @@ struct BufferStats {
         u64 stream_count{}, stream_bytes{}, arena_count{}, arena_bytes{}, upload_bytes{};
     };
     std::map<u64, Region> regions;
+    // Map references stay valid until clear. Preserve the fine hot-window keys.
+    struct Hint { u64 key{}; Region* region{}; };
+    std::array<Hint,64> hints{};
+    Region& Lookup(u64 key) {
+        auto& h=hints[key & 63];
+        if (!h.region || h.key!=key) h={key, &regions[key]};
+        return *h.region;
+    }
     /// Hot window: frame of the last binding per 64 KiB block, and the distribution of the
     /// frames between uses (1, 2, 3, 4, 5-8, 9-16, 17+): the ring's reuse distance.
     std::unordered_map<u64, u64> last_use;
@@ -800,6 +809,7 @@ void PrintBufferStats() {
                     r.arena_bytes / seconds / 1e6,
                     r.upload_bytes / seconds / 1e6);
     }
+    st.hints = {};
     st.regions.clear();
     st.window = now;
 }
@@ -900,7 +910,7 @@ void BufferCache::CheckStableBindings() {
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
                                                         bool is_written, bool is_texel_buffer,
-                                                        bool stream_scene_data, bool mesh_input, bool pool_input) {
+                                                        bool stream_scene_data, bool mesh_input, bool pool_input, bool compute_slice) {
     const bool stats = BufferStatsEnabled();
     if (stats) {
         PrintBufferStats();
@@ -919,16 +929,60 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     const bool snapshot_input = mesh_input && BbSettings::Get().elden_ring && dense_arenas && !is_written && !is_texel_buffer;
     mesh_input = mesh_input && stream_inputs && !is_written && !is_texel_buffer &&
                  BbSettings::Get().elden_ring;
-    if (stream_scene_data || mesh_input) {
+    static const bool hot_slices=Er210::Enabled("BB_ELDEN_DYNAMIC_SLICES");
+    // A dispatch can have closed the previous render pass already. No
+    // writeable dispatch, forced upload, DMA or aliased binding is eligible.
+    static const bool compute_enabled = Er210::Enabled("BB_ELDEN_COMPUTE_SLICE");
+    const bool compute_read = compute_slice && compute_enabled && dense_arenas &&
+        !is_written && (device_addr >> 28) == 0x107;
+    static const bool closed_hot = Er210::Enabled("BB_ELDEN_CLOSED_SLICE");
+    const bool in_hot = (device_addr >> 28) == 0x107;
+    const bool try_slice = hot_slices && dense_arenas && stream_inputs &&
+        (compute_read || ((stream_scene_data || mesh_input) &&
+         (scheduler.IsRendering() || (closed_hot && in_hot))));
+    if (stream_scene_data || mesh_input || compute_read) {
         const u32 frame = g_guest_frames.load(std::memory_order_relaxed);
         if (scene_stream_frame != frame) {
             if (dense_arenas && frame % 300 == 0)
                 std::printf("ER210 mesh/material snapshots previous frame=%u KiB\n",
                             mesh_stream_bytes / 1024);
+            slice_bytes = 0;
             scene_stream_frame = frame;
             scene_stream_bytes = 0;
             mesh_stream_bytes = 0;
             scene_stream_cache.NewFrame();
+        }
+    }
+    // A dense allocation whose whole range is already published can
+    // bypass the upload builder on a clean read. As in ForEachUploadRange,
+    // a CPU fault publishes the dirty bit before the guest write. Keep
+    // the lock-based override and every writable or image-backed path.
+    // Dirty is monotonic during selection on the owning renderer. A
+    // positive query may be reused, never a negative across a later probe.
+    bool known_dirty = false;
+    const auto dirty = [&] {
+        if (!known_dirty) known_dirty = IsRegionCpuModified(device_addr, size);
+        return known_dirty;
+    };
+    static const bool clean_read = Er210::Enabled("BB_ELDEN_CLEAN_READ");
+    if (dense_arenas && clean_read && !is_written && !is_texel_buffer &&
+        size > STREAM_THRESHOLD && device_addr + size > device_addr &&
+        !BbToggle::Disabled(BbToggle::LockFreeUploadCheck)) {
+        const auto end = device_addr + size - 1;
+        const u64 lo = device_addr >> arena_page_bits, hi = end >> arena_page_bits;
+        if (hi < num_arena_pages && address_space[lo] &&
+            address_space[lo] == address_space[hi] &&
+            dense_residency.Covers(device_addr >> block_shift, end >> block_shift) &&
+            !dirty()) {
+            const auto* arena = address_space[lo];
+            ++Er210::stats.resident;
+            ++Er210::stats.clean;
+            if (stats) {
+                auto& region = Stats().Lookup(RegionKey(device_addr));
+                ++region.arena_count;
+                region.arena_bytes += size;
+            }
+            return {arena, arena->Offset(device_addr)};
         }
     }
     const bool scene_candidate = stream_scene_data && !is_written &&
@@ -958,7 +1012,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     // previous immutable snapshot even when the budget is exhausted.
     const bool recurrent = reuse_scene_stream && scene_candidate && !is_texel_buffer &&
         scene_stream_cache.Observe(device_addr, size);
-    const bool dirty_candidate = scene_candidate && IsRegionCpuModified(device_addr, size);
+    const bool dirty_candidate = scene_candidate && dirty();
     const bool snapshot_eligible = recurrent && !stream_buffer.mapped_data.empty() &&
         dirty_candidate && !IsRegionGpuModified(device_addr, size) &&
         (!dense_arenas || !IsRangeGpuWritten(device_addr, size)) &&
@@ -1020,14 +1074,29 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         EldenPerf::OpenGeometrySpill(scene_stream_bytes, size, scheduler.StoredGeometry());
     const bool spill = spill_candidate && (fits_spill || geometry_spill);
     const bool mesh = mesh_input && EldenCoherence::StreamMesh(size, mesh_stream_bytes,
-        false) && IsRegionCpuModified(device_addr, size);
-    if ((mesh || spill) && !stream_buffer.mapped_data.empty() &&
+        false) && dirty();
+    // Only consider a missed stream opportunity. Never consume the material
+    // budget or change the capture instant for existing vertex snapshots.
+    const bool slice = !mesh && !spill && !(dirty_candidate && budget_ok) &&
+        Er211::DynamicSlice(size, slice_bytes, try_slice, !is_written,
+                            !is_texel_buffer || compute_read,true) &&
+        dirty();
+    // Formatted SSBOs remain on the image path on any overlap, including
+    // depth metadata. An explicit format alone does not imply an image.
+    if (slice) ++Er210::stats.slice_candidates;
+    if ((mesh || spill || slice) && !stream_buffer.mapped_data.empty() &&
         !IsRegionGpuModified(device_addr, size) && !IsRangeGpuWritten(device_addr, size) &&
         memory->IsHostMapped(device_addr, size) &&
         !texture_cache.HasImageOrMetadataInRange(device_addr, size)) {
         const u64 alignment = std::max(instance.UniformMinAlignment(), instance.StorageMinAlignment());
         if (const auto offset = stream_buffer.Reserve(size, alignment, false)) {
-            if (mesh) {
+            if (slice) {
+                slice_bytes += size;
+                ++Er210::stats.slices;
+                Er210::stats.slice_open += scheduler.IsRendering();
+                Er210::stats.slice_formatted += is_texel_buffer;
+                Er210::stats.slice_bytes += size;
+            } else if (mesh) {
                 mesh_stream_bytes += size;
             } else {
                 if (geometry_spill && BbStats::Enabled()) {
@@ -1047,11 +1116,15 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             // Keep vertex snapshots immediate. Only coherent
             // private slices may join the existing fenced host copy batch.
             static const bool parallel_material=Er210::Enabled("BB_ELDEN_MATERIAL_POOL");
-            const bool pooled = mesh && pool_input && parallel_material &&
+            // For read-only compute inputs use the same fenced worker queue as
+            // the arena staging upload. Do not defer a vertex snapshot.
+            static const bool async_slice = Er210::Enabled("BB_ELDEN_ASYNC_SLICE");
+            const bool pooled = ((mesh && pool_input) ||
+                (slice && compute_read && async_slice && !snapshot_input)) && parallel_material &&
                 stream_buffer.is_coherent && scheduler.IsRecordingDeferred() &&
                 !BbToggle::Disabled(BbToggle::PoolSmallCopies) && BbCopy::Enabled();
             if (pooled) Er210::stats.pool_bytes+=size;
-            if (mesh && !pooled) {
+            if ((mesh || (slice && (snapshot_input || compute_read))) && !pooled) {
                 ++Er210::stats.snapshots;
                 Er210::stats.copied+=size;
                 // A cloth update may recycle this mapped source before the worker runs.
@@ -1067,13 +1140,14 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                 .extra = reinterpret_cast<u64>(static_cast<Buffer*>(&stream_buffer)),
             });
             if (stats) {
-                auto& region = Stats().regions[RegionKey(device_addr)];
+                auto& region = Stats().Lookup(RegionKey(device_addr));
                 ++region.stream_count;
                 region.stream_bytes += size;
             }
             return {&stream_buffer, *offset};
         }
     }
+    if (slice) ++Er210::stats.slice_fallback;
     const bool large_scene_stream = dirty_candidate && budget_ok;
     if (dirty_candidate && !large_scene_stream) {
         BbStats::scene_stream_budget_denied.fetch_add(1,std::memory_order_relaxed);
@@ -1089,7 +1163,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             ReportClobber("stream copy", device_addr, size, device_addr, size, false);
         }
         if (stats) {
-            auto& region = Stats().regions[RegionKey(device_addr)];
+            auto& region = Stats().Lookup(RegionKey(device_addr));
             ++region.stream_count;
             region.stream_bytes += size;
         }
@@ -1157,7 +1231,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     const u64 uploaded_before = BbStats::buffer_upload_bytes.load(std::memory_order_relaxed);
     SynchronizeMemory(arena, device_addr, size, is_written, is_texel_buffer);
     if (stats) {
-        auto& region = Stats().regions[RegionKey(device_addr)];
+        auto& region = Stats().Lookup(RegionKey(device_addr));
         ++region.arena_count;
         region.arena_bytes += size;
         region.upload_bytes +=

@@ -82,7 +82,7 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
     // for the common deferred path. Record owns the descriptor pointees.
     if (uses_push_descriptors && !set_writes.empty() && scheduler.IsRecordingDeferred()) {
         if (push_template) {
-            // Keep identical layouts only; unknown commands, render boundaries,
+            // Keep identical layouts only; unknown commands, submissions,
             // and raw command-buffer access invalidate this front-end memo.
             static const bool delta_enabled = [] {
                 const auto* env = std::getenv("BB_ELDEN_DELTA_DESCRIPTORS");
@@ -96,10 +96,14 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
                 const auto* env = std::getenv("BB_ELDEN_PACKED_PUSH");
                 return !env || *env != '0';
             }();
+            static const bool keep_pass = [] {
+                const auto* value = std::getenv("BB_ELDEN_PASS_STATE");
+                return !value || *value != '0';
+            }();
             const bool packed = packed_enabled && !partial_enabled;
             std::optional<std::uint64_t> delta;
             if (delta_enabled && !IsCompute() && BbSettings::Get().elden_ring &&
-                scheduler.IsRendering() && set_writes.size() == push_template_types.size()) {
+                (scheduler.IsRendering() || keep_pass) && set_writes.size() == push_template_types.size()) {
                 if (packed) {
                     delta = scheduler.GuestDescriptorMemo().packed.Update(layout,
                         std::span<const vk::WriteDescriptorSet>{set_writes.data(), set_writes.size()},
@@ -147,7 +151,14 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
                 }
             }
             if (incremental) {
-                if (!push && !changed) return;
+                if (!changed) {
+                    if (push) {
+                        scheduler.RecordGuest([layout, stage_flags, push_data](vk::CommandBuffer cmd) {
+                            cmd.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
+                        });
+                    }
+                    return;
+                }
                 boost::container::static_vector<vk::WriteDescriptorSet, 64> dirty;
                 for (size_t i = 0; i < set_writes.size(); ++i) {
                     if (((*delta >> i) & 1) == 0) continue;

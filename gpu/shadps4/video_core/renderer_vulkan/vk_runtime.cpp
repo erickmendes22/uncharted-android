@@ -106,6 +106,9 @@ static u64 BufferImageCopySize(const vk::BufferImageCopy& copy, const vk::Format
 
 Runtime::Runtime(const Instance& instance_, Scheduler& scheduler_)
     : instance{instance_}, scheduler{scheduler_}, staging_pool{instance_, scheduler_} {
+    const auto* er_exact = std::getenv("BB_ELDEN_EXACT_READS");
+    exact_reads = BbSettings::Get().elden_ring && (!er_exact || *er_exact == '1');
+    narrow_war = exact_reads && Er210::Enabled("BB_ELDEN_WAR211");
     blit_helper = std::make_unique<VideoCore::BlitHelper>(instance, scheduler);
 
     memory_barrier.dstStageMask = vk::PipelineStageFlagBits2::eAllCommands;
@@ -118,6 +121,17 @@ void Runtime::TickFrame() {
     if (BbSettings::Get().elden_ring && ++input_frames == 300) {
         std::printf("ER77 previously untracked input conflicts over 300 frames: %llu\n",
                     static_cast<unsigned long long>(input_conflicts));
+        if (exact_reads) {
+            std::printf("ER211 over 300 frames pureWAR=%u narrow=%u disjointQueries=%u\n",
+                        pure_war_count, narrow_count, candidate_pages);
+            for (unsigned i = 0; i < 2; ++i) {
+                auto& p = probes[i];
+                std::printf("ER211 %s queries=%u priorWrite=%u shaderRead=%u inputRead=%u adjacent=%u\n",
+                            i ? "shader" : "other", p.tested, p.prior_write, p.shader, p.input, p.adjacent);
+                p = {};
+            }
+            pure_war_count = narrow_count = candidate_pages = 0;
+        }
         if (Trail::Active(scheduler))
             Trail::PeriodicDepth(scheduler.GetWorkSemaphore()->KnownGpuTick());
         input_frames = 0;
@@ -127,10 +141,9 @@ void Runtime::TickFrame() {
 
 void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* dst,
                          std::span<const vk::BufferCopy> copies) {
-    scheduler.EndRendering(BbStats::RenderBreak::Transfer);
-
-    const auto plan = EldenWork::PlanCopies(copies);
     if (copies.empty()) return;
+    scheduler.EndRendering(BbStats::RenderBreak::Transfer);
+    const auto plan = EldenWork::PlanCopies(copies);
     bool needs_flush = false;
     EldenWork::VisitCopySide<false>(copies, plan.source, [&](u64 offset, u64 size) {
         if (!needs_flush) needs_flush = IsBufferAccessed(src, offset, size);
@@ -140,7 +153,7 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
     });
     if (needs_flush) FlushBarriers();
 
-    scheduler.Record([src_handle = src->Handle(), dst_handle = dst->Handle(),
+    scheduler.RecordGuest([src_handle = src->Handle(), dst_handle = dst->Handle(),
                       regions = scheduler.RecordData(copies)](vk::CommandBuffer cmdbuf) {
         cmdbuf.copyBuffer(src_handle, dst_handle, regions.size(), regions.data());
     });
@@ -788,16 +801,23 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
 }
 
 bool Runtime::IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
-                               bool check_read_access) {
+                               bool check_read_access, bool shader_write) {
     const AddressRange range = {
         .resource = reinterpret_cast<u64>(handle),
         .range_start = offset,
         .range_end = offset + size - 1,
     };
-    bool has_access = barrier_tracker.FindRange(range, Access::Write);
+    bool has_access = !barrier_tracker.Empty() && barrier_tracker.FindRange(range, Access::Write);
+    auto& probe = probes[shader_write ? 1 : 0];
+    if (exact_reads && check_read_access && size) {
+        ++probe.tested;
+        probe.prior_write += has_access;
+    }
     if (check_read_access && !has_access) {
-        has_access |= barrier_tracker.FindRange(range, Access::Read);
-        if (!has_access && size && input_reads.Overlaps(range)) {
+        has_access = exact_reads ? exact_buffers.Overlaps(range) : barrier_tracker.FindRange(range, Access::Read);
+        if (exact_reads && size) probe.shader += has_access;
+        if (!has_access && size && (exact_reads ? exact_inputs.Overlaps(range) : input_reads.Overlaps(range))) {
+            if (exact_reads) ++probe.input;
             ++input_conflicts;
             if (Trail::Active(scheduler)) {
                 Trail::input_tick.store(scheduler.CurrentTick(), std::memory_order_relaxed);
@@ -806,6 +826,13 @@ bool Runtime::IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 
             }
             return true;
         }
+    }
+    // A counterfactual lookup, not a count of barriers actually removed.
+    if (exact_reads && check_read_access && !has_access && size) {
+        const AddressRange page{range.resource, offset & ~u64{4095}, range.range_end | 4095};
+        const bool adjacent = exact_buffers.Overlaps(page);
+        probe.adjacent += adjacent;
+        candidate_pages += adjacent;
     }
     return has_access;
 }
@@ -834,7 +861,7 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
     // at a new offset every draw; rounded, they land in ranges already present and the
     // insert returns early instead of growing the tree until the next barrier flush.
     // Wider read ranges only add barriers, never drop one.
-    if (!(src_access & WRITE_MASK) && !BbToggle::Disabled(BbToggle::CoarseReadTracking)) {
+    if (!exact_reads && !(src_access & WRITE_MASK) && !BbToggle::Disabled(BbToggle::CoarseReadTracking)) {
         range.range_start &= ~u64{0xFFF};
         range.range_end |= 0xFFF;
     }
@@ -859,7 +886,8 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
         insert(Access::Write);
     }
     if (src_access & READ_MASK) {
-        insert(Access::Read);
+        if (exact_reads) exact_buffers.Add(range);
+        else insert(Access::Read);
     }
 
     memory_barrier.srcStageMask |= src_stage;
@@ -878,8 +906,19 @@ void Runtime::FlushBarriers(bool buffer_dependency) {
     vk::DependencyInfo dep_info{};
 
     if (flush_buffer_history && memory_barrier.srcStageMask) {
-        // Buffer tracker only. Keep ALL_COMMANDS execution ordering; image
-        // dependencies retain their separate barriers and attachment scopes.
+        using S = vk::PipelineStageFlagBits2;
+        memory_barrier.dstStageMask = S::eAllCommands;
+        if (exact_reads && buffer_dependency && !memory_barrier.srcAccessMask &&
+            image_barriers.empty() && barrier_tracker.Empty()) {
+            ++pure_war_count;
+            // Execution only. Every buffer writer used here executes in a
+            // shader or transfer. Indirect argument fetch is read-only.
+            if (narrow_war) {
+                memory_barrier.dstStageMask = S::ePreRasterizationShaders |
+                    S::eFragmentShader | S::eComputeShader | S::eAllTransfer;
+                ++narrow_count;
+            }
+        }
         if (BbSettings::Get().elden_ring) {
             using A = vk::AccessFlagBits2;
             memory_barrier.dstAccessMask = !memory_barrier.srcAccessMask
@@ -901,7 +940,7 @@ void Runtime::FlushBarriers(bool buffer_dependency) {
     }
 
     scheduler.EndRendering(BbStats::RenderBreak::Barrier);
-    scheduler.Record([memory = memory_barrier, has_memory = dep_info.memoryBarrierCount != 0,
+    scheduler.RecordGuest([memory = memory_barrier, has_memory = dep_info.memoryBarrierCount != 0,
                       images = scheduler.RecordData(std::span<const vk::ImageMemoryBarrier2>(
                           image_barriers.data(), image_barriers.size()))](vk::CommandBuffer cmdbuf) {
         const vk::DependencyInfo info = {
@@ -918,7 +957,10 @@ void Runtime::FlushBarriers(bool buffer_dependency) {
         memory_barrier.srcStageMask = vk::PipelineStageFlagBits2::eNone;
         memory_barrier.srcAccessMask = vk::AccessFlagBits2::eNone;
         barrier_tracker.Clear();
-        input_reads.Clear();
+        if (exact_reads) {
+            exact_buffers.Clear();
+            exact_inputs.Clear();
+        } else input_reads.Clear();
         ++access_epoch;
         retained_image_flushes = 0;
     } else {
