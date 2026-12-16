@@ -4096,7 +4096,9 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
             (pipeline->GetGraphicsKey().mrt_mask & 0xff) && !FrameCapture::Active();
         std::tie(range.buffer, range.offset) =
             buffer_cache.ObtainBuffer(range.base_address, size, false, false, false,
-                !force_this_draw && size == range.GetSize() && (pipeline->IsEldenGbuffer() || color));
+                !force_this_draw && size == range.GetSize() && (pipeline->IsEldenGbuffer() || color ||
+                    (mesh && BbSettings::Get().elden_ring && !FrameCapture::Active() &&
+                     pipeline->GetGraphicsKey().num_color_attachments == 0)));
         if (Trail::collecting_inputs) {
             // Merged vertex ranges as resolved by the existing cache. No guest reads.
             Trail::inputs.Add({range.base_address, range.GetSize(), range.offset, size,
@@ -4737,7 +4739,10 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 }
                 const auto [buffer, offset] = buffer_cache.ObtainBuffer(
                     vsharp.base_address, size, desc.is_written, desc.is_formatted,
-                    stream_scene_data && size == vsharp.GetSize());
+                    stream_scene_data && size == vsharp.GetSize(),
+                    BbSettings::Get().elden_ring && !desc.is_written && !desc.is_formatted &&
+                    stage.sw_stage != Shader::SwStage::Compute && size == vsharp.GetSize() &&
+                    (!stream_scene_data || size > 64_KB) && size > 16_KB);
                 const u64 offset_aligned = Common::AlignDown(offset, alignment);
                 const u64 adjust = offset - offset_aligned;
                 if (adjust % 4 != 0) {

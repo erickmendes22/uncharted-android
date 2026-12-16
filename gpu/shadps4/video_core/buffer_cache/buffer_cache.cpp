@@ -913,11 +913,15 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         const char* value = std::getenv("BB_ELDEN_STREAM_INPUTS");
         return !value || *value != '0';
     }();
+    const bool snapshot_input = mesh_input && dense_arenas && !is_written && !is_texel_buffer;
     mesh_input = mesh_input && stream_inputs && !is_written && !is_texel_buffer &&
                  BbSettings::Get().elden_ring;
     if (stream_scene_data || mesh_input) {
         const u32 frame = g_guest_frames.load(std::memory_order_relaxed);
         if (scene_stream_frame != frame) {
+            if (dense_arenas && frame % 300 == 0)
+                std::printf("ER208 mesh/material snapshots previous frame=%u KiB\n",
+                            mesh_stream_bytes / 1024);
             scene_stream_frame = frame;
             scene_stream_bytes = 0;
             mesh_stream_bytes = 0;
@@ -1011,8 +1015,8 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     const bool geometry_spill = spill_candidate && !fits_spill && extended && extend_geometry &&
         EldenPerf::OpenGeometrySpill(scene_stream_bytes, size, scheduler.StoredGeometry());
     const bool spill = spill_candidate && (fits_spill || geometry_spill);
-    const bool mesh = mesh_input && EldenPerf::CanStreamMesh(
-        mesh_stream_bytes, size, scheduler.IsRendering()) && IsRegionCpuModified(device_addr, size);
+    const bool mesh = mesh_input && size > 16_KB && size <= 512_KB &&
+        mesh_stream_bytes + u64(size) <= 8_MB && IsRegionCpuModified(device_addr, size);
     if ((mesh || spill) && !stream_buffer.mapped_data.empty() &&
         !IsRegionGpuModified(device_addr, size) && !IsRangeGpuWritten(device_addr, size) &&
         memory->IsHostMapped(device_addr, size) &&
@@ -1035,7 +1039,12 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                 BbStats::scene_stream_count.fetch_add(1, std::memory_order_relaxed);
                 BbStats::scene_stream_size.fetch_add(size, std::memory_order_relaxed);
             }
-            SmallGuestCopy({
+            if (mesh) {
+                // A cloth update may recycle this mapped source before the worker runs.
+                auto* dst = stream_buffer.mapped_data.data() + *offset;
+                std::memcpy(dst, reinterpret_cast<const void*>(device_addr), size);
+                stream_buffer.Flush(*offset, size);
+            } else SmallGuestCopy({
                 .run = &RunGuestCopy,
                 .context = this,
                 .source = device_addr,
@@ -1093,7 +1102,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         }
         // bbport: the guest data is copied on a copy thread, started now; submission and
         // guest-visible fences wait for it (Scheduler::WaitHostCopies).
-        if (!stream_buffer.mapped_data.empty() &&
+        if (!snapshot_input && !stream_buffer.mapped_data.empty() &&
             !BbToggle::Disabled(BbToggle::DeferredStreamCopies)) {
             if (const auto offset = stream_buffer.Reserve(size, alignment)) {
                 SmallGuestCopy({

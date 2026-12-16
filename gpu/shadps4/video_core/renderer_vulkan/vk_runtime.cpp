@@ -867,6 +867,16 @@ void Runtime::FlushBarriers(bool buffer_dependency) {
     vk::DependencyInfo dep_info{};
 
     if (flush_buffer_history && memory_barrier.srcStageMask) {
+        // Buffer tracker only. Keep ALL_COMMANDS execution ordering; image
+        // dependencies retain their separate barriers and attachment scopes.
+        if (BbSettings::Get().elden_ring) {
+            using A = vk::AccessFlagBits2;
+            memory_barrier.dstAccessMask = !memory_barrier.srcAccessMask
+                ? vk::AccessFlags2{}
+                : A::eIndirectCommandRead | A::eIndexRead | A::eVertexAttributeRead |
+                  A::eUniformRead | A::eShaderRead | A::eShaderWrite |
+                  A::eTransferRead | A::eTransferWrite;
+        }
         dep_info.pMemoryBarriers = &memory_barrier;
         dep_info.memoryBarrierCount = 1U;
     }

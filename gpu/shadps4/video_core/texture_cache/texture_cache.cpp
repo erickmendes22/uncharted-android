@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <boost/container/static_vector.hpp>
 #include <xxhash.h>
+#include "video_core/texture_cache/elden_tiles.h"
 
 #include "bbport_settings.h"
 #include "bbport_toggles.h"
@@ -346,7 +347,8 @@ u64 TextureCache::MaybeDirtyHash(const Image& image) {
 }
 
 void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
-    if (image.hash == 0) {
+    if (image.hash == 0 || (BbSettings::Get().elden_ring && image.info.props.is_block &&
+        False(image.flags & ImageFlagBits::MaybeCpuDirty))) {
         // Initialize hash
         image.hash = MaybeDirtyHash(image);
     }
@@ -366,6 +368,13 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
             // Untrack the image, so that the range is unprotected and the guest can write freely.
             image.flags |= ImageFlagBits::CpuDirty;
             UntrackImage(image_id);
+        } else if (BbSettings::Get().elden_ring && image.info.props.is_block &&
+                   False(image.flags & (ImageFlagBits::GpuModified | ImageFlagBits::CpuDirty)) &&
+                   image.IsTracked() &&
+                   Core::Memory::Instance()->IsHostMapped(image_begin, image.info.guest_size)) {
+            // Losing protection on even one shared edge lets later writes bypass
+            // the fault handler. Revalidate all mip bytes before sampling again.
+            MarkAsMaybeDirty(image_id, image);
         } else if (pages_end < image_end) {
             // This page access may or may not modify the image.
             // We should not mark it as dirty now. If it really was modified
@@ -598,6 +607,15 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
     const bool safe_to_delete =
         scheduler.CurrentTick() - cache_image.tick_accessed_last >
         NumFramesBeforeRemoval(cache_image.info);
+
+    if (BbSettings::Get().elden_ring && binding == BindingType::Texture &&
+        image_info.guest_address == cache_image.info.guest_address &&
+        (image_info.props.is_block || cache_image.info.props.is_block) &&
+        !cache_image.SafeToDownload() && !EldenTiles::SameLayout(cache_image.info, image_info)) {
+        // A recycled atlas can have a different pitch, format or mip tail.
+        // Do not mutate an in-flight view or copy stale texels into the new one.
+        return {merged_image_id, -1, -1};
+    }
 
     // An incompatible Vulkan view dimension needs another backing.
     if (!IsViewTypeCompatible(image_info.type, cache_image.info.type) &&
@@ -874,8 +892,13 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt, TargetProof* pr
     // Texture and target callers still refresh contents, views and metadata.
     const bool elden_exact = elden && key_matches &&
         ImageIdentity::CanReuseExact(cached, desc, slot_images, local_epoch);
+    const auto compatible_tiles = [&](ImageId id) {
+        if (!elden || desc.type != BindingType::Texture || !info.props.is_block) return true;
+        return EldenTiles::SameLayout(slot_images[id].info, info);
+    };
     if (key_matches && (elden ? elden_exact :
             (cached.generation == generation || still_exact())) &&
+        compatible_tiles(cached.image_id) &&
         (!info.props.is_volume || SameVolumeTiling(slot_images[cached.image_id].info, info))) {
         BbStats::find_image_hits.fetch_add(1, std::memory_order_relaxed);
         if (elden) {
@@ -919,6 +942,12 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt, TargetProof* pr
             info, view_type, exact_fmt, page_table, slot_images, image_ids,
             image_lookup_sample_sequence);
         image_id = result.exact;
+        if (image_id && !compatible_tiles(image_id)) {
+            image_id = {};
+            for (auto id : image_ids)
+                if (compatible_tiles(id) && ImageLookup::IsPerfectMatch(
+                        slot_images[id].info, info, view_type, exact_fmt)) image_id = id;
+        }
     } else {
         ForEachImageInRegion(info.guest_address, info.guest_size,
                              [&](ImageId id, Image&) { image_ids.push_back(id); });
@@ -1394,6 +1423,46 @@ void TextureCache::RefreshImage(Image& image) {
     }
     const auto& upload = window ? *window : image.info;
     BbStats::image_upload_bytes.fetch_add(upload.guest_size, std::memory_order_relaxed);
+    // Snapshot and linearize CPU-owned microtiles directly into transfer memory.
+    // All other layouts and data with pending GPU writes keep the device path.
+    if (BbSettings::Get().elden_ring && upload.tile_mode == AmdGpu::TileMode::Thin1DThin &&
+        !is_gpu_modified && upload.props.is_tiled && !upload.props.is_depth &&
+        !upload.props.is_volume && !upload.props.has_stencil && upload.num_samples == 1 &&
+        upload.guest_size && upload.guest_size <= 2_MB &&
+        !buffer_cache.IsRegionGpuModified(upload.guest_address, upload.guest_size) &&
+        !buffer_cache.IsRangeGpuWritten(upload.guest_address, upload.guest_size) &&
+        Core::Memory::Instance()->IsHostMapped(upload.guest_address, upload.guest_size)) {
+        const u32 div = upload.props.is_block ? 4 : 1;
+        const u32 bytes = upload.num_bits / 8;
+        u64 end = 0;
+        bool valid = true;
+        for (u32 i=0; i<upload.resources.levels; ++i) {
+            const auto& m = upload.mips_layout[i];
+            valid &= m.offset == end && !(m.pitch%div) && !(m.height%div) &&
+                EldenTiles::Packed(m.pitch/div, m.height/div, upload.resources.layers, bytes, m.size);
+            end += m.size;
+        }
+        if (valid && end == upload.guest_size) {
+            const auto stage = runtime.GetStagingPool().Request(end, MemoryType::HostUncached, 16);
+            for (u32 i=0; i<upload.resources.levels; ++i) {
+                const auto& m = upload.mips_layout[i];
+                const auto* src = reinterpret_cast<const unsigned char*>(upload.guest_address + m.offset);
+                auto* dst = reinterpret_cast<unsigned char*>(stage.mapped + m.offset);
+                const u32 w = m.pitch/div, h = (m.height/div)*upload.resources.layers;
+                if (bytes == 16) EldenTiles::Linearize<16>(src,dst,w,h);
+                else if (bytes == 8) EldenTiles::Linearize<8>(src,dst,w,h);
+                else EldenTiles::Linearize<4>(src,dst,w,h);
+            }
+            stage.Flush();
+            for (auto& copy : image_copies) copy.bufferOffset += stage.offset;
+            runtime.UploadImage(&image, stage.buffer, image_copies);
+            static unsigned direct_count;
+            if ((++direct_count & 255u) == 1)
+                std::printf("ER208 direct texture uploads=%u bytes=%u BC=%u\n",
+                            direct_count, upload.guest_size, unsigned(upload.props.is_block));
+            return;
+        }
+    }
     const auto [in_buffer, in_offset] =
         buffer_cache.ObtainBufferForImage(upload.guest_address, upload.guest_size);
     const auto [buffer, offset] = tile_manager.DetileImage(in_buffer, in_offset, upload);

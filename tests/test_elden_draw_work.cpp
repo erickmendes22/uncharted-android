@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <cassert>
+#include <array>
+#include <vector>
+#include "video_core/texture_cache/elden_tiles.h"
 #include <cstdint>
 #include <cstdio>
 #include "video_core/renderer_vulkan/elden_draw_work.h"
@@ -71,7 +74,56 @@ static void CheckVertexStreams() {
     std::printf("PASS: 614400 vertex layouts, %u redundant commands avoided\n",saved);
 }
 
+// Reference scatter in hardware tile order. Compare every color and alpha byte,
+// including the clear border around an icon and the padding at the end of a mip.
+template<unsigned B>
+static void Atlas(unsigned w, unsigned h, unsigned layers) {
+    const unsigned size=w*h*layers*B;
+    std::vector<unsigned char> expected(size), tiled(size), out(size+16,0xca);
+    assert(EldenTiles::Packed(w,h,layers,B,size));
+    assert(!EldenTiles::Packed(w,h,layers,B,size-1));
+    for(unsigned p=0;p<size/B;p++){
+        const unsigned code=p%64, tile=p/64;
+        unsigned x=(tile%(w/8))*8, y=(tile/(w/8))*8;
+        for (unsigned bit=0;bit<3;bit++) {
+            x|=((code>>(2*bit))&1)<<bit;
+            y|=((code>>(2*bit+1))&1)<<bit;
+        }
+        for(unsigned k=0;k<B;k++){
+            const unsigned value=(x*37+y*89+k*11)^(x*y+13);
+            tiled[p*B+k]=expected[(y*w+x)*B+k]=static_cast<unsigned char>(value);
+        }
+    }
+    EldenTiles::Linearize<B>(tiled.data(),out.data(),w,h*layers);
+    assert(std::memcmp(expected.data(),out.data(),size)==0);
+    for(unsigned i=size;i<out.size();i++) assert(out[i]==0xca);
+}
+static void TestAtlas() {
+    for(unsigned w:{8u,24u,64u,128u,256u}) for(unsigned h:{8u,48u,128u})
+        for(unsigned n:{1u,2u,6u}){
+            Atlas<4>(w,h,n); Atlas<8>(w,h,n); Atlas<16>(w,h,n);
+        }
+    struct Info {
+        unsigned pitch=64,tile_mode=13,array_mode=2,num_bits=128,bank_swizzle=0,alt_tile=0,size=64;
+        struct { bool is_block=true,is_tiled=true,is_pow2=false; } props;
+        struct { unsigned layers=1,levels=2; } resources;
+        struct Mip {unsigned pitch,height,size,offset;};
+        Mip mips_layout[2]={{64,64,4096,0},{32,32,1024,4096}};
+    } a,b;
+    assert(EldenTiles::SameLayout(a,b));
+    b.mips_layout[1].offset++;
+    assert(!EldenTiles::SameLayout(a,b));
+    b=a; b.bank_swizzle=1;
+    assert(!EldenTiles::SameLayout(a,b));
+    b=a; b.tile_mode=8;
+    assert(!EldenTiles::SameLayout(a,b));
+    b=a; b.pitch=128;
+    assert(!EldenTiles::SameLayout(a,b));
+    assert(!EldenTiles::Packed(7,8,1,16,896));
+    std::puts("PASS: 135 atlas layouts, mip alias checks, guards");
+}
 int main() {
+    TestAtlas();
     using Vulkan::EldenWork::CopySlices;
     static_assert(CopySlices(8, 6, 4) == 2 && CopySlices(2, 1, 1) == 0);
     static_assert(CopySlices(1, 6, 2) == 1);
