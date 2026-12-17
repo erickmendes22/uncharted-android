@@ -25,6 +25,7 @@
 #include "video_core/renderer_vulkan/elden_pass_bounds.h"
 #include "bbport_completion.h"
 #include "elden_copy_batch.h"
+#include "elden_delivery.h"
 #include "bbport_tsc.h"
 #include "common/assert.h"
 #include "common/interval_set.h"
@@ -815,6 +816,8 @@ public:
     template <typename Func>
     void Record(Func&& func) {
         pass_bounds = nullptr;
+        // A raw callback may bind a graphics pipeline outside the guest path.
+        guest_graphics_bind.Invalidate();
         // Unclassified commands may change dynamic vertex or descriptor state.
         guest_vertex_layout.Invalidate();
         guest_descriptor_memo.Invalidate();
@@ -1034,12 +1037,15 @@ public:
     }
 
     // Only used by guest graphics draws. This decision belongs to the recording front end,
-    // not the asynchronous worker. A new rendering scope starts with an invalid memo.
+    // not the asynchronous worker. Only audited commands may preserve the binding.
     auto& GuestVertexLayout() noexcept { return guest_vertex_layout; }
     auto& GuestDescriptorMemo() noexcept { return guest_descriptor_memo; }
 
     bool ShouldBindGuestGraphics(vk::Pipeline handle, bool enabled) noexcept {
-        return guest_graphics_bind.ShouldBind(handle, enabled && is_rendering);
+        const bool bind = guest_graphics_bind.ShouldBind(handle, enabled && is_rendering);
+        if (reopened_graphics && !bind) ++cross_pass_skips;
+        reopened_graphics = false;
+        return bind;
     }
 
     /// Whether BeginRendering(state) would start a new render pass.
@@ -1172,6 +1178,9 @@ private:
     std::atomic<size_t> queued_chunks{0}; ///< recorder_queue.size() for lock-free polling
     bool recorder_sleeping = false; ///< waiting on recorder_cv (guarded by recorder_mutex)
     bool direct_mode = false; ///< the command buffer is recorded on the caller's thread
+    u64 direct_labels{}, queued_labels{}, label_waits{}, label_ns{};
+    u64 cross_pass_skips{};
+    bool reopened_graphics{};
     u64 host_copies_issued = 0;
     BbCompletion::Counter host_copies_done;
     u64 deferred_submits_issued = 0; ///< g2-arm64: by the thread recording (A or B)

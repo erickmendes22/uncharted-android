@@ -135,6 +135,8 @@ void Runtime::TickFrame() {
             std::printf("ER216 d32275e0 45x1x1 input WAR checked=%u scoped=%u over 300 frames\n",
                         input_checks, input_scoped);
             std::printf("ER216 shader buffer barriers scoped=%u over 300 frames\n", shader_scoped);
+            std::printf("ER219 scoped copy barriers=%u over 300 frames\n", scoped_copies);
+            scoped_copies = 0;
             shader_scoped = input_checks = input_scoped = 0;
         }
         if (Trail::Active(scheduler))
@@ -925,6 +927,46 @@ bool Runtime::OrderInputBeforeWrite(const VideoCore::Buffer* buffer, u64 offset,
         cmdbuf.pipelineBarrier2(dep);
     });
     return true;
+}
+
+// Called immediately after OrderInputBeforeWrite accepted a single output.
+// At that point no write or image dependency is outstanding. Retire older
+// reads with execution ordering only. Publish memory for the exact copied
+// span to every possible buffer consumer, including later transfers.
+void Runtime::PublishInputCopy(vk::Buffer src, vk::Buffer dst, vk::BufferCopy region) {
+    ASSERT(exact_reads && barrier_tracker.Empty() && !memory_barrier.srcAccessMask &&
+           image_barriers.empty() && !scheduler.IsRendering());
+    scheduler.RecordGuest([src, dst, region, reads = memory_barrier.srcStageMask](vk::CommandBuffer cmd) {
+        using S = vk::PipelineStageFlagBits2;
+        using A = vk::AccessFlagBits2;
+        cmd.copyBuffer(src, dst, 1, &region);
+        constexpr auto writers = S::ePreRasterizationShaders | S::eFragmentShader |
+                                 S::eComputeShader | S::eAllTransfer;
+        const vk::MemoryBarrier2 prior_reads{
+            .srcStageMask = reads, .dstStageMask = writers,
+        };
+        const vk::BufferMemoryBarrier2 output{
+            .srcStageMask = S::eCopy, .srcAccessMask = A::eTransferWrite,
+            .dstStageMask = writers | S::eVertexInput | S::eDrawIndirect,
+            .dstAccessMask = A::eIndirectCommandRead | A::eIndexRead | A::eVertexAttributeRead |
+                             A::eUniformRead | A::eShaderRead | A::eShaderWrite |
+                             A::eTransferRead | A::eTransferWrite,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = dst, .offset = region.dstOffset, .size = region.size,
+        };
+        cmd.pipelineBarrier2(vk::DependencyInfo{
+            .memoryBarrierCount = 1, .pMemoryBarriers = &prior_reads,
+            .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &output,
+        });
+    });
+    memory_barrier.srcStageMask = {};
+    exact_buffers.Clear();
+    exact_inputs.Clear();
+    input_stages = {};
+    ++access_epoch;
+    retained_image_flushes = 0;
+    ++scoped_copies;
 }
 
 void Runtime::FlushBarriers(bool buffer_dependency) {

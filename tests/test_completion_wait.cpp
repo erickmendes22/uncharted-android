@@ -4,6 +4,7 @@
 // Input sizes/delays are caller supplied; no device timing or FPS is simulated.
 #include "bbport_completion.h"
 #include "bbport_copy.h"
+#include "video_core/renderer_vulkan/elden_delivery.h"
 #include "bbport_owner_wait.h"
 
 #include <algorithm>
@@ -296,6 +297,67 @@ static void Benchmark(const Options& options, const char* mode) {
     producer.join();
 }
 
+static void OrderedDelivery() {
+    using namespace EldenDelivery;
+    static_assert(KeepGraphics(true, true, false, 3, 1280, 720));
+    static_assert(!KeepGraphics(false, true, false, 3, 1280, 720));
+    static_assert(!KeepGraphics(true, false, false, 3, 1280, 720));
+    static_assert(!KeepGraphics(true, true, true, 3, 1280, 720));
+    static_assert(!KeepGraphics(true, true, false, 2, 1280, 720));
+    static_assert(!KeepGraphics(true, true, false, 3, 1280, 719));
+
+    assert(!CanPublish(true, true, 1, 1, 0, 0));
+    assert(!CanPublish(true, false, 0, 1, 0, 0));
+    assert(!CanPublish(false, false, 1, 1, 0, 0));
+    assert(CanPublish(true, false, 1, 1, 0, 0));
+    assert(!CanPublish(true, false, 1, 1, 2, 3));
+    BbCopy::WaitAsync();
+    assert(BbCopy::TryIdleSignal());
+    if (BbCopy::Enabled()) {
+        std::latch release{1};
+        BbCopy::Async([&] { release.wait(); });
+        assert(!BbCopy::TryIdleSignal());
+        release.count_down();
+        BbCopy::WaitAsync();
+        assert(BbCopy::TryIdleSignal());
+    }
+    // Delay the recorder relative to the producer. Mix recorder-only
+    // copies, pool work and direct labels. No label may pass either kind.
+    constexpr unsigned n = 4096;
+    std::vector<unsigned> copied(n), recorded(n);
+    std::atomic<unsigned> next{};
+    BbCompletion::Counter done;
+    std::vector<std::function<void()>> delayed;
+    for (unsigned i = 0; i < n; ++i) {
+        BbCopy::Async([&, i] { copied[i] = i + 1; });
+        const bool pending = i % 7 == 5;
+        auto label = [&, i, pending] {
+            assert(copied[i] == i + 1);
+            assert(!pending || recorded[i] == i + 1);
+            const auto previous = next.fetch_add(1);
+            assert(previous == i);
+            done.CompleteOne();
+        };
+        if (CanPublish(true, i % 11 == 6, !pending, 1, done.Load(), i) && BbCopy::TryIdleSignal()) {
+            assert(delayed.empty());
+            label();
+        } else {
+            delayed.emplace_back([&, i, label = std::move(label)] {
+                recorded[i] = i + 1;
+                BbCopy::AfterCopies(label);
+            });
+            assert(!CanPublish(true, false, 1, 1, done.Load(), i + 1));
+        }
+        if (i % 17 == 16 || i + 1 == n) {
+            for (auto& task : delayed) task();
+            delayed.clear();
+        }
+    }
+    BbCopy::WaitAsync();
+    done.Wait(n);
+    assert(next == n);
+}
+
 int main(int argc, char** argv) {
     alarm(40); // A lost wakeup or owner/helper deadlock fails the test.
     if (argc > 1) {
@@ -326,5 +388,6 @@ int main(int argc, char** argv) {
     OwnerHandoff();
     PoolCorrectness();
     ScopedCopyFenceCorrectness();
+    OrderedDelivery();
     std::puts("completion counter, owner handoff and production copy pool: PASS");
 }

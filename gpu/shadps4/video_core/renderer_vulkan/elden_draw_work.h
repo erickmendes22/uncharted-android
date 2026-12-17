@@ -66,8 +66,8 @@ private:
     bool valid{};
 };
 
-// Only identical guest graphics pipelines in the same rendering scope may reuse a bind.
-// Direct command-buffer access and scope/submission boundaries invalidate the memo.
+// Only identical guest graphics pipelines in the same command buffer may reuse a bind.
+// Raw access, unknown commands and submission boundaries invalidate the memo.
 template <class Handle>
 class GraphicsBindMemo {
 public:

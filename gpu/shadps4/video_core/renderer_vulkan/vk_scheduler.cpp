@@ -206,6 +206,10 @@ void Scheduler::BeginRendering(const RenderState& new_state, vk::Image depth_tar
         return;
     }
     EndRendering(BbStats::RenderBreak::State);
+    if (reopened_graphics && (!native_load_scope || new_state.num_color_attachments < 3)) {
+        guest_graphics_bind.Invalidate();
+        reopened_graphics = false;
+    }
     // A reopened color view may have no layout transition. Order its previous
     // STORE before LOAD or CLEAR even when no texture barrier was generated.
     const bool color_order = BbSettings::Get().elden_ring && new_state.num_color_attachments &&
@@ -410,7 +414,20 @@ void Scheduler::EndRendering(BbStats::RenderBreak reason) {
     FrontCheck check{this, "EndRendering"};
     // A rendering boundary does not reset vertex input or push descriptors.
     // Still invalidate on direct access, new command buffers and unknown work.
-    guest_graphics_bind.Invalidate();
+    // Ending dynamic rendering does not unbind a graphics pipeline.
+    // Preserve it only across a native G-buffer break in this command buffer.
+    // Record(), raw access, and submit all invalidate it independently.
+    static const bool keep = Er210::Enabled("BB_ELDEN_GBUFFER219");
+    if (is_rendering) {
+        reopened_graphics = EldenDelivery::KeepGraphics(
+            keep && BbSettings::Get().elden_ring && EldenPair::Use(),
+            IsRecordingDeferred(), Er210::GeometryReplay(), render_state.num_color_attachments,
+            render_state.width, render_state.height);
+    }
+    if (!reopened_graphics || reason == BbStats::RenderBreak::Submit) {
+        guest_graphics_bind.Invalidate();
+        reopened_graphics = false;
+    }
     static const bool preserve = Er210::Enabled("BB_ELDEN_PASS_STATE");
     if (!preserve || !BbSettings::Get().elden_ring || !IsRecordingDeferred() ||
         Er210::GeometryReplay()) {
@@ -555,12 +572,26 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
         return;
     }
     BbCopy::FlushBatch();
-    deferred_signals_issued.fetch_add(1, std::memory_order_relaxed);
-    Record([signal = std::move(signal), done = deferred_signals_done](vk::CommandBuffer) mutable {
-        BbCopy::AfterCopies([signal = std::move(signal), done = std::move(done)] {
-            signal();
-            done->CompleteOne();
-        });
+    static const bool front = Er210::Enabled("BB_ELDEN_SIGNALS219");
+    const auto id = deferred_signals_issued.fetch_add(1, std::memory_order_relaxed) + 1;
+    auto complete = [signal = std::move(signal), done = deferred_signals_done] {
+        signal();
+        done->CompleteOne();
+    };
+    // No recorder dependencies, copy tasks or earlier callbacks may be
+    // outstanding. Never move the pool's callback queue onto the front.
+    const bool enabled = front && use_record_queue && BbSettings::Get().elden_ring && EldenPair::Use();
+    if (EldenDelivery::CanPublish(enabled, DeferredSubmitsPending(), host_copies_done.Load(),
+                                  host_copies_issued, deferred_signals_done->Load(), id - 1) &&
+        BbCopy::TryIdleSignal()) {
+        ++direct_labels;
+        complete();
+        KickRecording();
+        return;
+    }
+    ++queued_labels;
+    Record([complete = std::move(complete)](vk::CommandBuffer) mutable {
+        BbCopy::AfterCopies(std::move(complete));
     });
     KickRecording(true);
 }
@@ -571,6 +602,7 @@ void Scheduler::WaitDeferredSignals() {
         BbToggle::Disabled(BbToggle::OrderedGuestWrites)) {
         return;
     }
+    const auto start = std::chrono::steady_clock::now();
     BbStats::CompletionWaitTimer timer{BbStats::signal_completion_wait};
     const BbOwnerWait::Scope owner_waits; // g2-arm64: the signals may need the owner
     KickRecording(true);
@@ -579,6 +611,9 @@ void Scheduler::WaitDeferredSignals() {
     // the ordered signal completion wakes us, with owner_waits still active.
     BbCopy::WaitAsync();
     timer.Parked(deferred_signals_done->Wait(issued));
+    ++label_waits;
+    label_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - start).count();
 }
 
 void Scheduler::WaitHostCopies() {
@@ -664,6 +699,13 @@ void Scheduler::KickRecording(bool force) {
             const auto now = std::chrono::steady_clock::now();
             const double elapsed = std::chrono::duration<double>(now - start).count();
             if (elapsed >= 5.) {
+                std::printf("ER219 delivery seconds=%.3f idle=%llu recorder=%llu waits=%llu "
+                            "wait_ms=%.3f samePipeline=%llu\n",
+                    elapsed,
+                    (unsigned long long)direct_labels, (unsigned long long)queued_labels,
+                    (unsigned long long)label_waits, double(label_ns) / 1e6,
+                    (unsigned long long)cross_pass_skips);
+                direct_labels = queued_labels = label_waits = label_ns = cross_pass_skips = 0;
                 std::printf("ER216 recorder queue=%d seconds=%.3f kicks=%u forced=%u notify=%u\n",
                             int(use_record_queue), elapsed, kicks, forced, wakes);
                 kicks = forced = wakes = 0;

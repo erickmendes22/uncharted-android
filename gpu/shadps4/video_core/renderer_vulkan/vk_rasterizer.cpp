@@ -3688,11 +3688,16 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         }
         const vk::BufferCopy region{
             .srcOffset = src.offset, .dstOffset = dst.offset, .size = EldenVertex::Bytes};
-        scheduler.RecordGuest([from = src.buffer, to = dst.buffer->Handle(), region](vk::CommandBuffer cmd) {
-            cmd.copyBuffer(from, to, 1, &region);
-        });
-        runtime.AccessBuffer(dst.buffer, dst.offset, dst.size, vk::PipelineStageFlagBits2::eCopy,
-                             vk::AccessFlagBits2::eTransferWrite);
+        static const bool precise = Er210::Enabled("BB_ELDEN_RANGE219");
+        if (precise) {
+            runtime.PublishInputCopy(src.buffer, dst.buffer->Handle(), region);
+        } else {
+            scheduler.RecordGuest([from = src.buffer, to = dst.buffer->Handle(), region](vk::CommandBuffer cmd) {
+                cmd.copyBuffer(from, to, 1, &region);
+            });
+            runtime.AccessBuffer(dst.buffer, dst.offset, dst.size, vk::PipelineStageFlagBits2::eCopy,
+                                 vk::AccessFlagBits2::eTransferWrite);
+        }
         // The only tracked descriptor was the destination, now recorded as
         // transfer, so ResetBindings must not register a second shader write.
         bound_buffers.clear();

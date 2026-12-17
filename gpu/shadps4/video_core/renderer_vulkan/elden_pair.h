@@ -83,7 +83,7 @@ struct Pairs {
         }
         if (guard.Observe((now.active + now.idle) - (old.active + old.idle),
                           lo, old.eligible, now.eligible)) {
-            std::printf("ER218 matched slowdown, reverting immediate copy to compute\n");
+            std::printf("ER218 matched slowdown, reverting graphics and signal experiment to control\n");
         }
         before += old.active;
         after += now.active;

@@ -87,7 +87,10 @@ public:
         head += pending_size;
         published.store(head, std::memory_order_seq_cst);
         ++packets;
-        if (sleeping.load(std::memory_order_seq_cst)) {
+        // Claim one wake per sleep. Further packets remain visible through
+        // published. The consumer re-arms before its final SC recheck.
+        if (sleeping.load(std::memory_order_seq_cst) &&
+            sleeping.exchange(false, std::memory_order_seq_cst)) {
             wake.fetch_add(1, std::memory_order_seq_cst);
             wake.notify_one();
         }
