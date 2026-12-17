@@ -805,13 +805,6 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
     backing = new_backing;
 }
 
-bool Runtime::CanDeferVertexWrite(const VideoCore::Buffer* dst, u64 offset) {
-    if (!exact_reads || !barrier_tracker.Empty() || memory_barrier.srcAccessMask ||
-        !image_barriers.empty() || !scheduler.IsRendering()) return false;
-    const AddressRange out{reinterpret_cast<u64>(dst),offset,offset+EldenVertex::Bytes-1};
-    return !exact_buffers.Overlaps(out);
-}
-
 bool Runtime::IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
                                bool check_read_access, bool shader_write) {
     const AddressRange range = {
@@ -819,8 +812,6 @@ bool Runtime::IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 
         .range_start = offset,
         .range_end = offset + size - 1,
     };
-    if (handle && scheduler.vertex_copies.count && scheduler.vertex_copies.Hits(handle->Handle(),offset,size))
-        return true;
     bool has_access = !barrier_tracker.Empty() && barrier_tracker.FindRange(range, Access::Write);
     auto& probe = probes[shader_write ? 1 : 0];
     if (exact_reads && check_read_access && size) {
@@ -910,11 +901,10 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
 
 // Only the one validated output is writable. A previous writer or any
 // overlapping non-input read needs the normal dependency. Keep ALL tracking
-// alive: this execution barrier orders only input fetch before this compute,
+// alive: this execution barrier orders only input fetch before this write,
 // and must not count as synchronizing unrelated ranges or later writers.
-bool Runtime::OrderInputBeforeCompute(const VideoCore::Buffer* buffer, u64 offset, u64 size) {
+bool Runtime::OrderInputBeforeWrite(const VideoCore::Buffer* buffer, u64 offset, u64 size, bool copy) {
     BeforeImageAccess();
-    if (scheduler.vertex_copies.count) return false;
     ++input_checks;
     if (!narrow_war || !exact_reads || !buffer || !size || offset + size < offset ||
         !input_stages || !image_barriers.empty() || memory_barrier.srcAccessMask ||
@@ -925,10 +915,11 @@ bool Runtime::OrderInputBeforeCompute(const VideoCore::Buffer* buffer, u64 offse
     ++pure_war_count;
     ++narrow_count;
     scheduler.EndRendering(BbStats::RenderBreak::Barrier);
-    scheduler.RecordGuest([src = input_stages](vk::CommandBuffer cmdbuf) {
+    scheduler.RecordGuest([src = input_stages, copy](vk::CommandBuffer cmdbuf) {
         const vk::MemoryBarrier2 order{
             .srcStageMask = src,
-            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .dstStageMask = copy ? vk::PipelineStageFlagBits2::eCopy
+                                 : vk::PipelineStageFlagBits2::eComputeShader,
         };
         const vk::DependencyInfo dep{.memoryBarrierCount = 1U, .pMemoryBarriers = &order};
         cmdbuf.pipelineBarrier2(dep);
@@ -938,8 +929,6 @@ bool Runtime::OrderInputBeforeCompute(const VideoCore::Buffer* buffer, u64 offse
 
 void Runtime::FlushBarriers(bool buffer_dependency) {
     BeforeImageAccess();
-    if (scheduler.vertex_copies.count && buffer_dependency)
-        scheduler.EndRendering(BbStats::RenderBreak::Barrier);
     static const bool enabled = [] {
         const char* env = std::getenv("BB_ELDEN_SPLIT_IMAGE_BARRIERS");
         return !env || env[0] != '0';

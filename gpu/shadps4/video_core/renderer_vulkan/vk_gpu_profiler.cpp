@@ -72,18 +72,25 @@ void GpuProfiler::BeginFrame() {
     std::scoped_lock lock{mutex};
     const bool was_active = sample_active.load(std::memory_order_relaxed);
     const auto frame = frame_index++;
-    const auto choice = sample_stride == 16
+    auto choice = sample_stride == 16
         ? EldenPair::Select(frame, EldenPair::Enabled())
         : EldenPair::Choice{0,true,false,true};
+    // Collect() and BeginFrame() share the profiler mutex. Change paths
+    // only at a frame boundary, including when a previous pair trips the guard.
+    if (pairs.guard.off) {
+        choice.optimized = false;
+        choice.pair = 0;
+    }
     const bool next_active = choice.sample;
     const unsigned work = EldenPair::Enabled() ? guest_work : marks;
-    guest_work=0;
+    const unsigned copies = eligible;
+    guest_work = eligible = 0;
     marks = 0;
     if (was_active) {
         scheduler.EndRendering(BbStats::RenderBreak::Profile);
         scheduler.Record([this, label = sample_stride == 1 ? current : 0,
-                          choice, work](vk::CommandBuffer cmdbuf) {
-            NextSlice(cmdbuf, label, choice, work);
+                          choice, work, copies](vk::CommandBuffer cmdbuf) {
+            NextSlice(cmdbuf, label, choice, work, copies);
         });
     } else if (next_active) {
         scheduler.Record([this,choice](vk::CommandBuffer) {
@@ -101,7 +108,7 @@ void GpuProfiler::BeginFrame() {
     sample_active.store(next_active, std::memory_order_relaxed);
 }
 
-void GpuProfiler::NextSlice(vk::CommandBuffer cmdbuf, u64 label, EldenPair::Choice choice, unsigned work) {
+void GpuProfiler::NextSlice(vk::CommandBuffer cmdbuf, u64 label, EldenPair::Choice choice, unsigned work, unsigned copies) {
 
     std::scoped_lock lock{mutex};
     // Close the frame: one more timestamp without a label.
@@ -110,6 +117,7 @@ void GpuProfiler::NextSlice(vk::CommandBuffer cmdbuf, u64 label, EldenPair::Choi
         cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *pool, query);
         pending[slice] = true;
         loads[slice] = work;
+        opportunities[slice] = copies;
     }
     slice = (slice + 1) % NumSlices;
     // The oldest slice: its frame was submitted eight profiler frames ago.
@@ -166,7 +174,7 @@ bool GpuProfiler::Collect(u32 which) {
         }
         const double gap = control_gap - prev_gap;
         pairs.Add({tags[which], double(stamps.back()-stamps.front())*period_ns/1e6-gap,
-                   gap, loads[which]});
+                   gap, loads[which], opportunities[which]});
         return true;
     }
     detail_marks += count;

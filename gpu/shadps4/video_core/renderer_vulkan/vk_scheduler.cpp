@@ -415,7 +415,6 @@ void Scheduler::EndRendering(BbStats::RenderBreak reason) {
     if (!preserve || !BbSettings::Get().elden_ring || !IsRecordingDeferred() ||
         Er210::GeometryReplay()) {
         guest_vertex_layout.Invalidate();
-        vertex_bindings.Invalidate();
         guest_descriptor_memo.Invalidate();
     }
     if (!is_rendering) {
@@ -453,29 +452,6 @@ void Scheduler::EndRendering(BbStats::RenderBreak reason) {
     if (BbStats::Enabled())
         BbStats::render_breaks[static_cast<unsigned>(reason)].fetch_add(1, std::memory_order_relaxed);
     RecordGuest([](vk::CommandBuffer cmdbuf) { cmdbuf.endRendering(); });
-    if (vertex_copies.count) {
-        // Materialize before any subsequent command, including transfers,
-        // profile splits, raw access or submission. All destinations disjoint.
-        const auto copies = RecordData(std::span<const EldenVertex::Pending<vk::Buffer>::Copy>{
-            vertex_copies.entries.data(),vertex_copies.count});
-        vertex_copies.count=0;
-        RecordGuest([copies](vk::CommandBuffer cmd) {
-            using S=vk::PipelineStageFlagBits2;
-            using A=vk::AccessFlagBits2;
-            const vk::MemoryBarrier2 before{
-                .srcStageMask=S::eAllCommands, .srcAccessMask=A::eMemoryWrite,
-                .dstStageMask=S::eCopy, .dstAccessMask=A::eTransferRead|A::eTransferWrite};
-            cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount=1,.pMemoryBarriers=&before});
-            for (auto& c:copies) {
-                const vk::BufferCopy range{.srcOffset=c.from,.dstOffset=c.to,.size=EldenVertex::Bytes};
-                cmd.copyBuffer(c.src,c.dst,1,&range);
-            }
-            const vk::MemoryBarrier2 after{
-                .srcStageMask=S::eCopy, .srcAccessMask=A::eTransferWrite,
-                .dstStageMask=S::eAllCommands, .dstAccessMask=A::eMemoryRead|A::eMemoryWrite};
-            cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount=1,.pMemoryBarriers=&after});
-        });
-    }
     if (Trail::Active(*this)) Trail::Boundary(*this);
 }
 
@@ -580,9 +556,7 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
     }
     BbCopy::FlushBatch();
     deferred_signals_issued.fetch_add(1, std::memory_order_relaxed);
-    // This callback issues no Vulkan command. Preserve the input/descriptor
-    // memos just as for an audited draw. Kick still publishes immediately.
-    RecordGuest([signal = std::move(signal), done = deferred_signals_done](vk::CommandBuffer) mutable {
+    Record([signal = std::move(signal), done = deferred_signals_done](vk::CommandBuffer) mutable {
         BbCopy::AfterCopies([signal = std::move(signal), done = std::move(done)] {
             signal();
             done->CompleteOne();
@@ -774,9 +748,9 @@ void Scheduler::RecorderThread(std::stop_token stoken) {
     BbOwnerWait::helper_thread = true; // g2-arm64: writes fence labels (RecorderFences)
     if (use_record_queue) {
         if (BbSettings::Get().elden_ring)
-            std::printf("ER217 queue=1 handoff216=%d wfe=%d prepPool=%d vertex=%d\n",
+            std::printf("ER218 queue=1 handoff216=%d wfe=%d prepPool=%d immediateCopy=%d\n",
                 int(Er210::Enabled("BB_ELDEN_HANDOFF216")),int(bb_wfe_enabled()),
-                int(Er210::Enabled("BB_ELDEN_PREP_POOL217")),int(Er210::Enabled("BB_ELDEN_VERTEX217")));
+                int(Er210::Enabled("BB_ELDEN_PREP_POOL217")),int(Er210::Enabled("BB_ELDEN_COPY218")));
         record_queue.Run([this](RecordChunk& chunk) {
             if (FrontCheck::Wanted() && direct_mode)
                 ReportFront("recording thread runs commands", "direct mode (raw command buffer held)");
@@ -907,7 +881,6 @@ void Scheduler::PopPendingOperations() {
 void Scheduler::AllocateWorkerCommandBuffers() {
     guest_graphics_bind.Invalidate();
     guest_vertex_layout.Invalidate();
-    vertex_bindings.Invalidate();
     guest_descriptor_memo.Invalidate();
     const vk::CommandBufferBeginInfo begin_info = {
         .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,

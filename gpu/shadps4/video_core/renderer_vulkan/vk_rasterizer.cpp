@@ -22,6 +22,7 @@
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/renderer_vulkan/elden_copy.h"
+#include "video_core/renderer_vulkan/elden_vertex_copy.h"
 #include "video_core/renderer_vulkan/elden_effects.h"
 #include "video_core/renderer_vulkan/elden_perf.h"
 #include "video_core/renderer_vulkan/elden_image_cache.h"
@@ -3554,7 +3555,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     // Startup exhausts the generic trace long before gameplay. Count every
     // shape separately, without extra memory probes or guest addresses.
     struct CopyShapeStats {
-        u64 all{}, target{}, source{}, destination{}, both{}, dependency{}, image{}, scoped{};
+        u64 all{}, target{}, source{}, destination{}, both{}, dependency{}, image{}, scoped{}, eligible{}, copied{}, control{};
         std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
     };
     static thread_local CopyShapeStats shape_stats;
@@ -3578,24 +3579,18 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     }
     if (profile_shape && shape45) {
         ++shape_stats.target;
-        vertex_candidates += compatible_pair && scheduler.IsRendering() && EldenPair::Use();
-        vertex_private += compatible_pair && scheduler.IsRendering() && EldenPair::Use() &&
-                          bound_buffers.size() == 1;
         shape_stats.dependency += needs_barrier;
         shape_stats.image += needs_image_barrier || runtime.HasImageBarriers();
     }
-    // A verified identity dispatch into an input-only arena range can
-    // become a vertex binding to the already immutable upload. Materialize
-    // the final value before leaving rendering, even for a dead output.
-    static const bool forward = Er210::Enabled("BB_ELDEN_VERTEX217");
+    // Only replace an identity dispatch in place. Preserve the original
+    // render boundary and let the ordinary tracker order its next reader.
+    static const bool immediate = Er210::Enabled("BB_ELDEN_COPY218");
+    bool copy = false;
     static const bool debug_barriers = std::getenv("BB_FULL_BARRIER") ||
         std::getenv("BB_CS_NO_BARRIER") || std::getenv("BB_FORCE_VB_UPLOAD");
-    const auto defer_vertex = [&]() {
-        if (!compatible_pair || !forward || !EldenPair::Use() ||
-            !scheduler.IsRendering() || !scheduler.IsRecordingDeferred() ||
-            !TrackEldenInputs() || needs_image_barrier || runtime.HasImageBarriers() ||
-            fault_process_pending || cs.uses_dma || cs.translation_failed || !cs.images.empty() ||
-            !bound_images.empty() || FrameCapture::Active() || Trail::Active(scheduler) ||
+    const auto can_copy = [&]() {
+        if (!scheduler.IsRendering() || !scheduler.IsRecordingDeferred() ||
+            !TrackEldenInputs() ||
             debug_barriers || g_gpu_checkpoints || trace_cs || EmulatorSettings.IsPatchShaders() ||
             Shader::Backend::SPIRV::IsForcedShader(cs.pgm_hash) ||
             buffer_infos.size()!=2 || bound_buffers.size()!=1 || !bound_buffers.front().is_written ||
@@ -3615,26 +3610,17 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                 std::memcmp(&sharp,ud.data()+4*i,16)!=0) return false;
         }
         if ((ud[3]^ud[7]) & 0x7f000u) return false;
-        const auto& src=buffer_infos[0];
-        const auto& dst=bound_buffers.front();
-        if (src.range!=EldenVertex::Bytes || dst.size!=EldenVertex::Bytes ||
-            (src.buffer!=buffer_cache.GetStreamBuffer().Handle() &&
-             (!constant_ring || src.buffer!=constant_ring->Handle())) ||
-            dst.buffer->Handle()!=buffer_infos[1].buffer ||
-            !runtime.CanDeferVertexWrite(dst.buffer,dst.offset)) return false;
-        return scheduler.vertex_copies.Add({src.buffer,dst.buffer->Handle(),src.offset,dst.offset});
+        const auto& src = buffer_infos[0];
+        const auto& dst = bound_buffers.front();
+        // The descriptor offset can be rounded down. Require an exact
+        // source and use the actual bound byte offset for the destination.
+        return src.range == EldenVertex::Bytes && dst.size == EldenVertex::Bytes &&
+               (src.buffer == buffer_cache.GetStreamBuffer().Handle() ||
+                (constant_ring && src.buffer == constant_ring->Handle())) &&
+               dst.buffer->Handle() == buffer_infos[1].buffer &&
+               src.buffer != dst.buffer->Handle() &&
+               EldenVertex::Aligned(src.offset, dst.offset);
     };
-    if (defer_vertex()) {
-        ++vertex_deferred;
-        // BindResources already reserved and dirtied the original output.
-        // No shader descriptors were consumed and no shader writes occurred.
-        bound_buffers.clear();
-        num_checkpoint_buffers=0;
-        needs_barrier=false;
-        DebugState.IncDispatch();
-        scheduler.KickRecording();
-        return;
-    }
     if (needs_image_barrier || runtime.HasImageBarriers() ||
         (needs_barrier &&
          std::find(no_barrier.begin(), no_barrier.end(), u64(u32(cs.pgm_hash))) ==
@@ -3653,8 +3639,21 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                 if (output || b.size != 11520) return false;
                 output = &b;
             }
-            return output && runtime.OrderInputBeforeCompute(output->buffer, output->offset,
-                                                            output->size);
+            if (!output) return false;
+            const bool eligible = immediate && can_copy();
+            const bool use_copy = eligible && EldenPair::Use();
+            if (!runtime.OrderInputBeforeWrite(output->buffer, output->offset, output->size,
+                                               use_copy)) return false;
+            copy = use_copy;
+            if (eligible) {
+                if (auto* timing = GpuProfiler::Get()) timing->EligibleCopy();
+            }
+            if (profile_shape) {
+                shape_stats.eligible += eligible;
+                shape_stats.copied += copy;
+                shape_stats.control += eligible && !copy;
+            }
+            return true;
         };
         if (!scoped()) runtime.FlushBarriers(needs_barrier || fault_process_pending);
         else if (profile_shape) ++shape_stats.scoped;
@@ -3663,13 +3662,12 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         const auto now = std::chrono::steady_clock::now();
         const double elapsed = std::chrono::duration<double>(now - shape_stats.start).count();
         if (elapsed >= 5.) {
-            std::printf("ER217 vertex open=%llu private=%llu deferred=%llu redirected=%llu enabled=%d vbRepeat=%llu/%llu\n",
-                (unsigned long long)vertex_candidates,(unsigned long long)vertex_private,
-                (unsigned long long)vertex_deferred,(unsigned long long)vertex_forwarded,int(forward),
-                (unsigned long long)vertex_saved,(unsigned long long)vertex_attempts);
-            vertex_attempts=vertex_saved=0;
-            vertex_deferred=vertex_forwarded=vertex_candidates=vertex_private=0;
             auto& t = shape_stats;
+            std::printf("ER218 immediate seconds=%.3f shape45=%llu scoped=%llu eligible=%llu "
+                        "copied=%llu control=%llu enabled=%d\n", elapsed,
+                        (unsigned long long)t.target, (unsigned long long)t.scoped,
+                        (unsigned long long)t.eligible, (unsigned long long)t.copied,
+                        (unsigned long long)t.control, int(immediate));
             std::printf("ER216 d32275e0 seconds=%.3f all=%llu shape45=%llu src11520=%llu "
                         "dst11520=%llu disjointPairs=%llu bufferHazards=%llu imageHazards=%llu "
                         "inputScoped=%llu\n", elapsed, (unsigned long long)t.all,
@@ -3682,6 +3680,27 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     }
 
     scheduler.EndRendering();
+    if (copy) {
+        const auto& src = buffer_infos[0];
+        const auto& dst = bound_buffers.front();
+        if (auto* profiler = GpuProfiler::Get()) {
+            profiler->Mark(0xe2180000d32275e0ULL, [] { return "copy d32275e0 11520 bytes"; });
+        }
+        const vk::BufferCopy region{
+            .srcOffset = src.offset, .dstOffset = dst.offset, .size = EldenVertex::Bytes};
+        scheduler.RecordGuest([from = src.buffer, to = dst.buffer->Handle(), region](vk::CommandBuffer cmd) {
+            cmd.copyBuffer(from, to, 1, &region);
+        });
+        runtime.AccessBuffer(dst.buffer, dst.offset, dst.size, vk::PipelineStageFlagBits2::eCopy,
+                             vk::AccessFlagBits2::eTransferWrite);
+        // The only tracked descriptor was the destination, now recorded as
+        // transfer, so ResetBindings must not register a second shader write.
+        bound_buffers.clear();
+        ResetBindings(true);
+        DebugState.IncDispatch();
+        scheduler.KickRecording();
+        return;
+    }
     mark();
     pipeline->BindResources(set_writes, push_data);
 
@@ -3970,7 +3989,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, bool direct_compute) {
              : graphics->IsEldenGbuffer() ? BbStats::CpuLoad::Gbuffer
              : BbStats::CpuLoad::OtherGraphics;
     }
-    if (auto* timing=GpuProfiler::Get()) timing->GuestWork();
+    if (auto* timing = GpuProfiler::Get()) timing->GuestWork();
     BbStats::WorkloadTimer binding_timer{load, elden_profile};
     if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
         IsComputeImageClear(pipeline)) {
@@ -4130,7 +4149,6 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, bool direct_compute) {
     }
 
     if (uses_dma) {
-        if (scheduler.vertex_copies.count) scheduler.EndRendering(BbStats::RenderBreak::Barrier);
         buffer_cache.SynchronizeDmaBuffers();
         fault_process_pending = true;
     }
@@ -4157,21 +4175,6 @@ void Rasterizer::EmitVertexBuffers() {
         auto& stats = BbStats::LocalBinds();
         stats.vertices += num_buffers;
         stats.layouts += !set_layout;
-    }
-    static const bool memo = Er210::Enabled("BB_ELDEN_VB217");
-    if (elden && memo && dynamic_input && num_buffers && scheduler.IsRecordingDeferred() &&
-        !Er210::GeometryReplay() && !FrameCapture::Active() && EldenPair::Use() &&
-        v.host_buffers.size()==num_buffers && v.host_offsets.size()==num_buffers &&
-        v.host_sizes.size()==num_buffers) {
-        if (set_layout) scheduler.vertex_bindings.Invalidate();
-        ++vertex_attempts;
-        if (scheduler.vertex_bindings.Repeat(v.host_buffers.data(),v.host_offsets.data(),
-                                             v.host_sizes.data(),num_buffers)) {
-            ++vertex_saved;
-            return;
-        }
-    } else {
-        scheduler.vertex_bindings.Invalidate();
     }
     const auto layout_bytes = set_layout ? v.bindings.size() * sizeof(v.bindings[0]) +
         v.attributes.size() * sizeof(v.attributes[0]) : 0;
@@ -4325,7 +4328,6 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
         const VideoCore::Buffer* buffer{};
         u64 offset{};
         u64 mapped{};
-        vk::Buffer forwarded{};
 
         [[nodiscard]] size_t GetSize() const {
             return end_address - base_address;
@@ -4397,17 +4399,6 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
             ++Er210::stats.vbStream;
             return;
         }
-        if (scheduler.vertex_copies.count && size==range.GetSize() && !force_this_draw) {
-            auto src=range.buffer->Handle();
-            EldenVertex::U at=range.offset;
-            if (scheduler.vertex_copies.Redirect(src,at,size)) {
-                // Private allocations stay pinned until this submission retires.
-                range.forwarded=src;
-                range.offset=at;
-                ++vertex_forwarded;
-                return;
-            }
-        }
         needs_barrier |= runtime.IsBufferAccessed(range.buffer, range.offset, size);
         if (TrackEldenInputs() && size) {
             if (elden) ++Er210::stats.vbTracked;
@@ -4446,7 +4437,7 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
             if (elden && bytes != buffer.GetSize() && BbStats::Enabled())
                 BbStats::vertex_clamps.fetch_add(1, std::memory_order_relaxed);
             if (bytes) {
-                host_buffers.emplace_back(range->forwarded ? range->forwarded : range->buffer->Handle());
+                host_buffers.emplace_back(range->buffer->Handle());
                 host_offsets.push_back(range->offset + delta);
                 host_sizes.push_back(elden ? bytes : buffer.GetSize());
                 host_strides.push_back(buffer.GetStride());

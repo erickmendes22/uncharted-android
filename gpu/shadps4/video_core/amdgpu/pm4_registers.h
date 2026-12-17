@@ -53,7 +53,16 @@ bool ApplyGraphicsRegisterPacket(Regs& regs, std::span<const u32> packet, u64& c
         if (first >= regs.reg_array.size() || size > regs.reg_array.size() - first) {
             return false;
         }
-        std::memcpy(regs.reg_array.data() + first, packet.data() + 2, size * sizeof(u32));
+        auto* dst = regs.reg_array.data() + first;
+        const auto* src = packet.data() + 2;
+        // Avoid a variable-size libc call for short SET packets.
+        if (size == 1) {
+            *dst = *src;
+        } else if (size == 2) {
+            std::memcpy(dst, src, 2 * sizeof(u32));
+        } else {
+            std::memcpy(dst, src, size * sizeof(u32));
+        }
         mark(first, size);
         return true;
     };

@@ -66,16 +66,17 @@ public:
     /// At the display pass: closes the frame's last segment, reads an old frame's results.
     void BeginFrame();
     // Pair by guest work. Mark count is itself changed by pass fusion.
+    void EligibleCopy() { ++eligible; }
     void GuestWork() { ++guest_work; }
 
 private:
     GpuProfiler(const Instance& instance, Scheduler& scheduler, u32 stride);
-    unsigned guest_work{};
+    unsigned guest_work{}, eligible{};
     bool control_recording{}, started{};
     void WriteTimestamp(u64 key);
     /// g2-arm64: on the thread recording the command buffer, in stream order.
     void Stamp(vk::CommandBuffer cmdbuf, u64 key);
-    void NextSlice(vk::CommandBuffer cmdbuf, u64 label, EldenPair::Choice choice, unsigned work);
+    void NextSlice(vk::CommandBuffer cmdbuf, u64 label, EldenPair::Choice choice, unsigned work, unsigned copies);
     bool Collect(u32 slice);
     void Print();
 
@@ -95,7 +96,7 @@ private:
     // first mark, boundaries of idle gaps and the end of the interval.
     std::array<bool, NumSlices> is_control{};
     std::array<EldenPair::Choice, NumSlices> tags{};
-    std::array<unsigned, NumSlices> loads{};
+    std::array<unsigned, NumSlices> loads{}, opportunities{};
     unsigned marks{};
     EldenPair::Pairs pairs;
     u64 controls{}, control_marks{}, detail_marks{};

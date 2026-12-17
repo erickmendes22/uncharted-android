@@ -111,8 +111,7 @@ public:
 
     u32 TraceAccessEpoch() const { return access_epoch; }
     void FlushBarriers(bool buffer_dependency = true);
-    bool CanDeferVertexWrite(const VideoCore::Buffer*, u64 offset);
-    bool OrderInputBeforeCompute(const VideoCore::Buffer* buffer, u64 offset, u64 size);
+    bool OrderInputBeforeWrite(const VideoCore::Buffer* buffer, u64 offset, u64 size, bool copy);
     /// g2-arm64: image barriers are waiting for the next FlushBarriers.
     [[nodiscard]] bool HasImageBarriers() const noexcept {
         return !image_barriers.empty();

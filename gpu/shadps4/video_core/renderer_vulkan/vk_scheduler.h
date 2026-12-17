@@ -25,7 +25,6 @@
 #include "video_core/renderer_vulkan/elden_pass_bounds.h"
 #include "bbport_completion.h"
 #include "elden_copy_batch.h"
-#include "elden_vertex_copy.h"
 #include "bbport_tsc.h"
 #include "common/assert.h"
 #include "common/interval_set.h"
@@ -762,7 +761,6 @@ public:
     void SelectShadowArea(RenderState& next);
 
     /// Ends current rendering scope.
-    EldenVertex::Pending<vk::Buffer> vertex_copies{};
     void CountOpening(const RenderState&, u64 vs, u64 ps);
     void EndRendering(BbStats::RenderBreak reason = BbStats::RenderBreak::Other);
 
@@ -792,12 +790,10 @@ public:
     /// records directly (Record() included, so callers may mix both) until the next
     /// KickRecording() or submission.
     [[gnu::noinline]] vk::CommandBuffer CommandBuffer() {
-        if (vertex_copies.count) EndRendering();
         FrontCheck check{this, "CommandBuffer"};
         pass_bounds = nullptr;
         guest_graphics_bind.Invalidate();
         guest_vertex_layout.Invalidate();
-        vertex_bindings.Invalidate();
         guest_descriptor_memo.Invalidate();
         if (check.on && recording_threaded) {
             CheckDirectOwner("CommandBuffer");
@@ -821,7 +817,6 @@ public:
         pass_bounds = nullptr;
         // Unclassified commands may change dynamic vertex or descriptor state.
         guest_vertex_layout.Invalidate();
-        vertex_bindings.Invalidate();
         guest_descriptor_memo.Invalidate();
         RecordGuest(std::forward<Func>(func));
     }
@@ -1040,7 +1035,6 @@ public:
 
     // Only used by guest graphics draws. This decision belongs to the recording front end,
     // not the asynchronous worker. A new rendering scope starts with an invalid memo.
-    EldenVertex::Bindings<vk::Buffer,vk::DeviceSize> vertex_bindings;
     auto& GuestVertexLayout() noexcept { return guest_vertex_layout; }
     auto& GuestDescriptorMemo() noexcept { return guest_descriptor_memo; }
 
