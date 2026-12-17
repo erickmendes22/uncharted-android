@@ -39,6 +39,8 @@ jobs:
         run: |
           cc -std=c11 -Wall -Wextra -Werror -Isrc tests/test_guest_fix_patterns.c src/runtime_guest_fixes.c -o "$RUNNER_TEMP/guest-pattern-tests"
           "$RUNNER_TEMP/guest-pattern-tests"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=undefined -Igpu/shadps4 tests/test_er223.cpp -o "$RUNNER_TEMP/er223-test"
+          "$RUNNER_TEMP/er223-test"
           g++ -std=c++20 -Wall -Wextra -Werror -I. tests/test_ui_composition.cpp -o "$RUNNER_TEMP/ui-composition-test"
           "$RUNNER_TEMP/ui-composition-test"
           g++ -std=c++20 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_pm4_stream.cpp -o "$RUNNER_TEMP/pm4-stream-test"
@@ -499,3 +501,4 @@ jobs:
         with:
           path: .android-work
           key: android-native-v1-${{ runner.os }}-${{ hashFiles('android/scripts/build_all.sh', 'android/scripts/port-arm64/**', '.gitmodules') }}
+

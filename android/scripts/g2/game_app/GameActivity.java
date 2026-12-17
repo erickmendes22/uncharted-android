@@ -216,6 +216,11 @@ public class GameActivity extends SDLActivity {
                 Os.setenv("BB_ELDEN_AB216","1",true);
                 int savedProfile = getSharedPreferences("launcher", MODE_PRIVATE).getInt("er_profile221", 0);
                 int profile = savedProfile == 1 || savedProfile == 2 ? savedProfile : 0;
+                boolean reads223 = getSharedPreferences("launcher", MODE_PRIVATE).getBoolean("er_reads223", true);
+                boolean pending223 = getSharedPreferences("launcher", MODE_PRIVATE).getBoolean("er_pending223", true);
+                Os.setenv("BB_ELDEN_NATIVE_READ223", reads223 ? "1" : "0", true);
+                Os.setenv("BB_ELDEN_PENDING223", pending223 ? "1" : "0", true);
+                LogExport.note(this, "ER223 base=274 nativeReads=" + reads223 + " pending=" + pending223 + "\n");
                 Os.setenv("BB_ELDEN_PROFILE221", Integer.toString(profile), true);
                 Os.setenv("BB_ELDEN_VRS","0",true);
                 Os.setenv("BB_ELDEN_VRS_CUTOUT","0",true);

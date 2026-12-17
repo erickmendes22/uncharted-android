@@ -97,12 +97,14 @@ struct Stats {
         }
     }
     unsigned vbMerged{}, vbStream{}, vbTracked{}, shaderClamps{}, shaderPrivate{}, shaderReads{}, shaderWrites{};
+    unsigned native_sets{}, native_images{};
     unsigned geometry{}, resident{}, calls{}, keys{}, readonly{}, negative{}, hud{}, checks{}, changed{}, snapshots{};
     unsigned long long pool_bytes{}, copied{}, hashed{};
     std::chrono::steady_clock::time_point start=std::chrono::steady_clock::now();
     void Tick(unsigned frame) {
         if (!calls) first_frame=frame;
         if ((++calls & 1023) || std::chrono::steady_clock::now()-start < std::chrono::seconds(5)) return;
+        std::printf("ER223 native sets=%u images=%u\n", native_sets, native_images);
         std::printf("Elden210 binds=%u geometryReissues=%u residentHits=%u prepKeys=%u sameRead=%u noWrite=%u hud=%u atlas=%u changed=%u bytes=%llu snapshots=%u copied=%llu poolBytes=%llu\n",
             calls,geometry,resident,keys,readonly,negative,hud,checks,changed,hashed,snapshots,copied,pool_bytes);
         std::printf("ER211 window frames=%u elapsed=%.3f draws=%u tested=%u optimized=%u depth=%u gbuffer=%u color=%u\n",

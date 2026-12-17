@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
+#include "er223_pending.h"
 #include "elden_scalar_writes.h"
 #include "elden_instance_range.h"
 #include <chrono>
@@ -585,6 +586,8 @@ private:
     std::vector<PendingWrite> pending_writes;
     VAddr pending_min = ~VAddr{0}, pending_max = 0; ///< bounds of pending_writes
     u32 pending_checks = 0;
+    Elden223::PendingMiss pending_miss;
+    u64 pending_probes{}, pending_hits{};
     u64 proxy_samples = 0; ///< texture bindings that read a scene proxy (statistics)
     bool elden_material = false;
     float sampler_lod_bias = 0.0f; ///< bbport: extra bias of this draw's samplers

@@ -596,6 +596,8 @@ public class Launcher extends Activity {
                 }).setNegativeButton(AppLanguage.text("Cancel"),null).show());
             note(performance221,er("Enabled tests faster draw preparation and rendering. Automatic switches back for this session if paired GPU timings get worse. Restart the game to apply.",
                 "Ativado testa o preparo e a renderização otimizados. Automático volta ao perfil original nesta sessão se as medições pareadas da GPU piorarem. Reinicie o jogo para aplicar."));
+            check(performance221,er("Reuse native texture reads","Reutilizar leituras de texturas nativas"),"er_reads223",true);
+            check(performance221,er("Cache negative buffer checks","Reutilizar verificações de buffers sem conflito"),"er_pending223",true);
             LinearLayout detail=card(patches,er("WORLD DETAIL","DETALHES DO CENÁRIO"));
             erPatch(detail,PatchRecipe.EldenEffect.MESH_LOD,"Usar o menor nível de detalhe das malhas");
             final String title=er("Grass instances","Instâncias de grama")+"  ·  ";
