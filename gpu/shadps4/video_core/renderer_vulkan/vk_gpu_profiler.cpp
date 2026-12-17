@@ -76,7 +76,8 @@ void GpuProfiler::BeginFrame() {
         ? EldenPair::Select(frame, EldenPair::Enabled())
         : EldenPair::Choice{0,true,false,true};
     const bool next_active = choice.sample;
-    const unsigned work = marks;
+    const unsigned work = EldenPair::Enabled() ? guest_work : marks;
+    guest_work=0;
     marks = 0;
     if (was_active) {
         scheduler.EndRendering(BbStats::RenderBreak::Profile);

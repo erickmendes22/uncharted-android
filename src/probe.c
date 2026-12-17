@@ -734,6 +734,35 @@ static int mapped(Segment *segments, uint64_t count, uint64_t address, uint64_t 
             address - segments[i].address <= segments[i].size - bytes) return 1;
     return 0;
 }
+/* Optional frame statistics for the verified 01.00 grass budget. The
+ * counter is remaining capacity, not a count of visible blades. Check
+ * both code sites and the writable segment before exposing it to flips. */
+static const uint32_t *grass_budget;
+static uint32_t grass_site(const unsigned char *code) {
+    uint32_t h=2166136261u;
+    for (int i=0;i<21;++i) h=(h^code[i])*16777619u;
+    return h;
+}
+static void register_grass_budget(Segment *segments,uint64_t n) {
+    const uint64_t offset=0x3f60c20;
+    if (!mapped(segments,n,0x1997fca,21) || !mapped(segments,n,0x19a8beb,21) ||
+        grass_site(image+0x1997fca)!=0x759a0deau || grass_site(image+0x19a8beb)!=0xe5e57567u)
+        return;
+    for (uint64_t i=0;i<n;++i) {
+        if (segments[i].flags==6 && mapped(&segments[i],1,offset,8)) {
+            __atomic_store_n(&grass_budget,(const uint32_t *)(image+offset),__ATOMIC_RELEASE);
+            break;
+        }
+    }
+}
+uint64_t runtime_elden_grass_sample(void) {
+    const uint32_t *p=__atomic_load_n(&grass_budget,__ATOMIC_ACQUIRE);
+    if (!p) return 0;
+    const uint32_t limit=__atomic_load_n(p,__ATOMIC_RELAXED);
+    const uint32_t left=__atomic_load_n(p+1,__ATOMIC_RELAXED);
+    if (!limit || limit>65536 || left>limit || limit!=__atomic_load_n(p,__ATOMIC_RELAXED)) return 0;
+    return ((uint64_t)limit<<32)|(limit-left);
+}
 /* BBPATCH2 (patches.py): the patches' image base, then byte writes at image offsets, applied
  * after relocation. A write may replace a whole base-relative pointer slot (60/90 FPS++ swap
  * function pointers): the patch holds the address at the patches' base, rebased here. */
@@ -1723,6 +1752,7 @@ int main(int argc, char **argv) {
     } else if (game_profile == BB_PROFILE_ELDEN_RING) {
         printf("Patches: none requested by launcher\n");
     }
+    if (game_profile == BB_PROFILE_ELDEN_RING) register_grass_budget(segments,ns);
     if (patch_labels && !patch_file) fail("patch labels without patch file");
     install_guest_hooks(segments, ns);
     if (uncharted_fixes) {

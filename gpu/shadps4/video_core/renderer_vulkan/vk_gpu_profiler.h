@@ -65,9 +65,12 @@ public:
 
     /// At the display pass: closes the frame's last segment, reads an old frame's results.
     void BeginFrame();
+    // Pair by guest work. Mark count is itself changed by pass fusion.
+    void GuestWork() { ++guest_work; }
 
 private:
     GpuProfiler(const Instance& instance, Scheduler& scheduler, u32 stride);
+    unsigned guest_work{};
     bool control_recording{}, started{};
     void WriteTimestamp(u64 key);
     /// g2-arm64: on the thread recording the command buffer, in stream order.

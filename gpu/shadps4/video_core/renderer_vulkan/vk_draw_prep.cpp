@@ -408,7 +408,13 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
             submission->num_draws = static_cast<u32>(stamps.size());
             const bool obsolete = submission->gpu_done.load(std::memory_order_acquire) ||
                 submission->progress.AllConsumed(submission->num_draws);
-            submission->draws = EldenCpu::BuildStampedDraws<PreparedDraw>(stamps, obsolete);
+            static const bool recycle=Er210::Enabled("BB_ELDEN_PREP_POOL217");
+            if (recycle && !obsolete && !stamps.empty()) {
+                submission->pool=pool;
+                submission->draws=pool->Acquire(stamps);
+            } else {
+                submission->draws = EldenCpu::BuildStampedDraws<PreparedDraw>(stamps, obsolete);
+            }
         }
         submission->delta.Capture(*regs, dirty);
         submission->end_checksum = checksum;

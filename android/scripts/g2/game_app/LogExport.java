@@ -174,7 +174,7 @@ final class EldenCpuMonitor {
      if(worker!=self)return;
      double cores=(used-cpu)/(double)dt;
      String value=String.format(Locale.ROOT,"%s · %.2f núcleos em uso",phase,cores);
-     record(display!=null,String.format(Locale.ROOT,"App CPU %s elapsed=%dms window=%dms cores=%.3f top (100%%=1 core, last CPU): %s",phase,now,dt,cores,top));
+     record(display!=null,String.format(Locale.ROOT,"App CPU %s elapsed=%dms window=%dms cores=%.3f top (100%%=1 core, last CPU): %s",phase,now,dt,cores,top)+(display==null?conditions(activity):""));
      if(display!=null)activity.runOnUiThread(()->{if(worker==self)display.accept(value+(top.isEmpty()||top.equals("unavailable")?"":" · "+top.split(", ",2)[0]));});
      last=now;cpu=used;prev=next;
     }
@@ -183,6 +183,25 @@ final class EldenCpuMonitor {
   },"EldenCpuSample");
   worker=t;
   t.start();
+ }
+ private static String freq(String path) {
+  try(BufferedReader in=new BufferedReader(new FileReader(path),64)){
+   long value=Long.parseLong(in.readLine().trim());
+   if(value>0)return Long.toString(value);
+  }catch(Exception unavailable){}
+  return "na";
+ }
+ private static String conditions(Activity activity) {
+  int thermal=-1;
+  if(android.os.Build.VERSION.SDK_INT>=29)try{
+   thermal=activity.getSystemService(android.os.PowerManager.class).getCurrentThermalStatus();
+  }catch(RuntimeException ignored){}
+  String cpu="na";
+  for(int i=Runtime.getRuntime().availableProcessors()-1;i>=0;i--){
+   String f=freq("/sys/devices/system/cpu/cpu"+i+"/cpufreq/scaling_cur_freq");
+   if(!"na".equals(f)){cpu=i+"@"+f;break;}
+  }
+  return " thermalStatus="+thermal+" cpuAtKHz="+cpu+" gpuHz="+freq("/sys/class/kgsl/kgsl-3d0/gpuclk");
  }
  static String sample(Map<String,Long> next,Map<String,Long> prev,long ms,long hz){
   File[] tasks=new File("/proc/self/task").listFiles();

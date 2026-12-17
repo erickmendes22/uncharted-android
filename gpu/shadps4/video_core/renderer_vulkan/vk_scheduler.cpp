@@ -213,7 +213,7 @@ void Scheduler::BeginRendering(const RenderState& new_state, vk::Image depth_tar
     const bool depth_order = depth_target && depth_stores.Begin(depth_target,
         new_state.depth_store_op == vk::AttachmentStoreOp::eStore);
     if (color_order || depth_order) {
-        RecordGuest([color_order, depth_order, optimize = EldenPair::Use()](vk::CommandBuffer cmd) {
+        RecordGuest([color_order, depth_order, optimize = EldenPair::Baseline216()](vk::CommandBuffer cmd) {
             vk::MemoryBarrier2 dep[2]{};
             u32 n=0;
             if (color_order) {
@@ -360,6 +360,52 @@ bool Scheduler::ContinueClearedRendering(const RenderState& next) {
     return is_rendering && ContinueClearedRenderState(render_state, next);
 }
 
+void Scheduler::CountOpening(const RenderState& state, u64 vs, u64 ps) {
+    // Inspect before BeginRendering closes an incompatible state. Distinguish
+    // target changes from fresh clears and incompatible layouts/store ops.
+    struct Counts {
+        u64 opened{}, target{}, incompatible{}, same{}, reasons[unsigned(BbStats::RenderBreak::Count)]{};
+    };
+    static thread_local Counts groups[3]{};
+    static thread_local auto start = std::chrono::steady_clock::now();
+    if (state.num_color_attachments >= 3 && state.width == 1280 && state.height == 720) {
+        const unsigned group = ps == 0xb572822e ? 0 :
+            (vs == 0x3e561c71 && ps == 0x9c0e8998 ? 1 : 2);
+        auto& g = groups[group];
+        ++g.opened;
+        auto old = render_state;
+        bool changed = !had_pass || old.num_color_attachments != state.num_color_attachments ||
+            old.depth_stencil_attachment.image_view != state.depth_stencil_attachment.image_view;
+        for (unsigned i=0;!changed && i<state.num_color_attachments;++i)
+            changed = old.color_attachments[i].image_view != state.color_attachments[i].image_view;
+        bool clear = state.depth_stencil_attachment.depth_clear || state.depth_stencil_attachment.stencil_clear;
+        for (unsigned i=0;i<state.num_color_attachments;++i) clear |= state.color_attachments[i].is_clear != 0;
+        if (changed) ++g.target;
+        else if (clear || (!(old == state) && !ContinueClearedRenderState(old,state))) ++g.incompatible;
+        else {
+            ++g.same;
+            ++g.reasons[unsigned(is_rendering ? BbStats::RenderBreak::State : last_end)];
+        }
+        if ((g.opened & 127) == 0) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now-start >= std::chrono::seconds(5)) {
+                for (unsigned i=0;i<3;++i) {
+                    const auto& a=groups[i];
+                    std::printf("ER217 Gbuffer %s opens=%lu target=%lu incompatible=%lu same=%lu "
+                                "state/submit/profile/transfer/barrier/other=%lu/%lu/%lu/%lu/%lu/%lu\n",
+                        i==0?"b572822e":i==1?"3e561c71+9c0e8998":"rest",
+                        (unsigned long)a.opened,(unsigned long)a.target,(unsigned long)a.incompatible,
+                        (unsigned long)a.same,(unsigned long)a.reasons[0],(unsigned long)a.reasons[1],
+                        (unsigned long)a.reasons[2],(unsigned long)a.reasons[3],
+                        (unsigned long)a.reasons[4],(unsigned long)a.reasons[5]);
+                }
+                for(auto& a:groups) a={};
+                start=now;
+            }
+        }
+    }
+}
+
 void Scheduler::EndRendering(BbStats::RenderBreak reason) {
     FrontCheck check{this, "EndRendering"};
     // A rendering boundary does not reset vertex input or push descriptors.
@@ -369,6 +415,7 @@ void Scheduler::EndRendering(BbStats::RenderBreak reason) {
     if (!preserve || !BbSettings::Get().elden_ring || !IsRecordingDeferred() ||
         Er210::GeometryReplay()) {
         guest_vertex_layout.Invalidate();
+        vertex_bindings.Invalidate();
         guest_descriptor_memo.Invalidate();
     }
     if (!is_rendering) {
@@ -401,9 +448,34 @@ void Scheduler::EndRendering(BbStats::RenderBreak reason) {
         }
     }
     is_rendering = false;
+    last_end = reason;
+    had_pass = true;
     if (BbStats::Enabled())
         BbStats::render_breaks[static_cast<unsigned>(reason)].fetch_add(1, std::memory_order_relaxed);
     RecordGuest([](vk::CommandBuffer cmdbuf) { cmdbuf.endRendering(); });
+    if (vertex_copies.count) {
+        // Materialize before any subsequent command, including transfers,
+        // profile splits, raw access or submission. All destinations disjoint.
+        const auto copies = RecordData(std::span<const EldenVertex::Pending<vk::Buffer>::Copy>{
+            vertex_copies.entries.data(),vertex_copies.count});
+        vertex_copies.count=0;
+        RecordGuest([copies](vk::CommandBuffer cmd) {
+            using S=vk::PipelineStageFlagBits2;
+            using A=vk::AccessFlagBits2;
+            const vk::MemoryBarrier2 before{
+                .srcStageMask=S::eAllCommands, .srcAccessMask=A::eMemoryWrite,
+                .dstStageMask=S::eCopy, .dstAccessMask=A::eTransferRead|A::eTransferWrite};
+            cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount=1,.pMemoryBarriers=&before});
+            for (auto& c:copies) {
+                const vk::BufferCopy range{.srcOffset=c.from,.dstOffset=c.to,.size=EldenVertex::Bytes};
+                cmd.copyBuffer(c.src,c.dst,1,&range);
+            }
+            const vk::MemoryBarrier2 after{
+                .srcStageMask=S::eCopy, .srcAccessMask=A::eTransferWrite,
+                .dstStageMask=S::eAllCommands, .dstAccessMask=A::eMemoryRead|A::eMemoryWrite};
+            cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount=1,.pMemoryBarriers=&after});
+        });
+    }
     if (Trail::Active(*this)) Trail::Boundary(*this);
 }
 
@@ -508,7 +580,9 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
     }
     BbCopy::FlushBatch();
     deferred_signals_issued.fetch_add(1, std::memory_order_relaxed);
-    Record([signal = std::move(signal), done = deferred_signals_done](vk::CommandBuffer) mutable {
+    // This callback issues no Vulkan command. Preserve the input/descriptor
+    // memos just as for an audited draw. Kick still publishes immediately.
+    RecordGuest([signal = std::move(signal), done = deferred_signals_done](vk::CommandBuffer) mutable {
         BbCopy::AfterCopies([signal = std::move(signal), done = std::move(done)] {
             signal();
             done->CompleteOne();
@@ -699,6 +773,10 @@ void Scheduler::RecorderThread(std::stop_token stoken) {
     Common::SetCurrentThreadName("bb:VkRecorder");
     BbOwnerWait::helper_thread = true; // g2-arm64: writes fence labels (RecorderFences)
     if (use_record_queue) {
+        if (BbSettings::Get().elden_ring)
+            std::printf("ER217 queue=1 handoff216=%d wfe=%d prepPool=%d vertex=%d\n",
+                int(Er210::Enabled("BB_ELDEN_HANDOFF216")),int(bb_wfe_enabled()),
+                int(Er210::Enabled("BB_ELDEN_PREP_POOL217")),int(Er210::Enabled("BB_ELDEN_VERTEX217")));
         record_queue.Run([this](RecordChunk& chunk) {
             if (FrontCheck::Wanted() && direct_mode)
                 ReportFront("recording thread runs commands", "direct mode (raw command buffer held)");
@@ -829,6 +907,7 @@ void Scheduler::PopPendingOperations() {
 void Scheduler::AllocateWorkerCommandBuffers() {
     guest_graphics_bind.Invalidate();
     guest_vertex_layout.Invalidate();
+    vertex_bindings.Invalidate();
     guest_descriptor_memo.Invalidate();
     const vk::CommandBufferBeginInfo begin_info = {
         .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,

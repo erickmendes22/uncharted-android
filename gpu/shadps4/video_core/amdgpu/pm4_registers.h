@@ -23,7 +23,7 @@ inline u64 HashGraphicsRegisterPacket(u64 checksum, const u32* words, u32 count)
     return checksum;
 }
 
-template <bool TrackChecksum = true>
+template <bool TrackChecksum = true, auto Digest = HashGraphicsRegisterPacket>
 bool ApplyGraphicsRegisterPacket(Regs& regs, std::span<const u32> packet, u64& checksum,
                                  RegDirty* dirty = nullptr) {
     const auto* header = reinterpret_cast<const PM4Header*>(packet.data());
@@ -38,7 +38,7 @@ bool ApplyGraphicsRegisterPacket(Regs& regs, std::span<const u32> packet, u64& c
         }
         mark(Pm4Type0Base(packet.front()), packet.size() - 1);
         if constexpr (TrackChecksum) {
-            checksum = HashGraphicsRegisterPacket(checksum, packet.data(), packet.size());
+            checksum = Digest(checksum, packet.data(), packet.size());
         }
         return true;
     }
@@ -170,7 +170,7 @@ bool ApplyGraphicsRegisterPacket(Regs& regs, std::span<const u32> packet, u64& c
         return true;
     }
     if constexpr (TrackChecksum) {
-        checksum = HashGraphicsRegisterPacket(checksum, packet.data(), packet.size());
+        checksum = Digest(checksum, packet.data(), packet.size());
     }
     return true;
 }

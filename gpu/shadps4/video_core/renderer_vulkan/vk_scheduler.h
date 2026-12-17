@@ -25,6 +25,7 @@
 #include "video_core/renderer_vulkan/elden_pass_bounds.h"
 #include "bbport_completion.h"
 #include "elden_copy_batch.h"
+#include "elden_vertex_copy.h"
 #include "bbport_tsc.h"
 #include "common/assert.h"
 #include "common/interval_set.h"
@@ -761,6 +762,8 @@ public:
     void SelectShadowArea(RenderState& next);
 
     /// Ends current rendering scope.
+    EldenVertex::Pending<vk::Buffer> vertex_copies{};
+    void CountOpening(const RenderState&, u64 vs, u64 ps);
     void EndRendering(BbStats::RenderBreak reason = BbStats::RenderBreak::Other);
 
     /// Sets a function to be called on every scheduler submission.
@@ -789,10 +792,12 @@ public:
     /// records directly (Record() included, so callers may mix both) until the next
     /// KickRecording() or submission.
     [[gnu::noinline]] vk::CommandBuffer CommandBuffer() {
+        if (vertex_copies.count) EndRendering();
         FrontCheck check{this, "CommandBuffer"};
         pass_bounds = nullptr;
         guest_graphics_bind.Invalidate();
         guest_vertex_layout.Invalidate();
+        vertex_bindings.Invalidate();
         guest_descriptor_memo.Invalidate();
         if (check.on && recording_threaded) {
             CheckDirectOwner("CommandBuffer");
@@ -816,6 +821,7 @@ public:
         pass_bounds = nullptr;
         // Unclassified commands may change dynamic vertex or descriptor state.
         guest_vertex_layout.Invalidate();
+        vertex_bindings.Invalidate();
         guest_descriptor_memo.Invalidate();
         RecordGuest(std::forward<Func>(func));
     }
@@ -1034,6 +1040,7 @@ public:
 
     // Only used by guest graphics draws. This decision belongs to the recording front end,
     // not the asynchronous worker. A new rendering scope starts with an invalid memo.
+    EldenVertex::Bindings<vk::Buffer,vk::DeviceSize> vertex_bindings;
     auto& GuestVertexLayout() noexcept { return guest_vertex_layout; }
     auto& GuestDescriptorMemo() noexcept { return guest_descriptor_memo; }
 
@@ -1135,9 +1142,11 @@ private:
     EldenDepth::Stores<vk::Image> depth_stores;
     EldenCoherence::ColorStores<vk::ImageView> color_stores;
     EldenWork::ShadowScopeHistory shadow_history;
-    RenderState render_state;
+    RenderState render_state{};
     // Front-only pointer into the unpublished begin command's storage.
     EldenCpu::PassBounds* pass_bounds{};
+    BbStats::RenderBreak last_end = BbStats::RenderBreak::Other;
+    bool had_pass{};
     bool is_rendering = false;
     EldenWork::VertexLayoutMemo<vk::VertexInputBindingDescription2EXT,
                                 vk::VertexInputAttributeDescription2EXT, 32> guest_vertex_layout;

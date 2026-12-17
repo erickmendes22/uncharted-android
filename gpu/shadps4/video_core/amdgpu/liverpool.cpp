@@ -12,6 +12,8 @@
 #endif
 #include <time.h>
 #include "bbport_copy.h"
+#include "bbport_settings.h"
+#include "video_core/amdgpu/elden_register_digest.h"
 #include "bbport_toggles.h"
 #include <cstdio>
 #include <boost/preprocessor/stringize.hpp>
@@ -1082,12 +1084,24 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
 
 // The GPU and scanner compute independent checksums. Workers replay the same
 // immutable command copy and receive each draw's scanner stamp through publication.
+static bool UsePacketDigest() {
+    static const bool enabled=[] {
+        const auto* value=std::getenv("BB_ELDEN_DIGEST217");
+        return (!value || *value!='0') && BbSettings::Get().elden_ring;
+    }();
+    return enabled;
+}
+
 u64 Liverpool::HashRegisterPacket(u64 checksum, const u32* words, u32 count) {
+    if (UsePacketDigest()) return EldenRegisterDigest(checksum,words,count);
     return AmdGpu::HashGraphicsRegisterPacket(checksum, words, count);
 }
 
 bool Liverpool::ApplyGraphicsRegisterPacket(Regs& regs, std::span<const u32> packet, u64& checksum,
                                             RegDirty* dirty) {
+    if (UsePacketDigest()) {
+        return AmdGpu::ApplyGraphicsRegisterPacket<true,EldenRegisterDigest>(regs,packet,checksum,dirty);
+    }
     return AmdGpu::ApplyGraphicsRegisterPacket<true>(regs, packet, checksum, dirty);
 }
 

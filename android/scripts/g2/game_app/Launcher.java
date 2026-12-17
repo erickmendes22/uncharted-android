@@ -579,7 +579,23 @@ public class Launcher extends Activity {
             erPatch(effects,PatchRecipe.EldenEffect.DECALS,"Desativar marcas nas superfícies");
             LinearLayout detail=card(patches,er("WORLD DETAIL","DETALHES DO CENÁRIO"));
             erPatch(detail,PatchRecipe.EldenEffect.MESH_LOD,"Usar o menor nível de detalhe das malhas");
-            erPatch(detail,PatchRecipe.EldenEffect.GRASS_LIMIT,"Limitar a grama a 2.048 instâncias");
+            final String title=er("Grass instances","Instâncias de grama")+"  ·  ";
+            final String[] grassLabels=new String[EldenGrass.LEVELS.size()];
+            grassLabels[0]=er("Original (off)","Original (desligado)");
+            for (int n=1;n<grassLabels.length;n++) {
+                int limit=EldenGrass.LEVELS.get(n);
+                grassLabels[n]=String.format(java.util.Locale.getDefault(),"%,d  (−%.2f%%)",limit,100.0-limit/163.84);
+            }
+            Button grassButton=button(detail,title+grassLabels[EldenGrass.LEVELS.indexOf(grassLimit())],null);
+            grassButton.setOnClickListener(v -> new ExpeditionDialog(this)
+                .setTitle(er("Grass instances","Instâncias de grama"))
+                .setSingleChoiceItems(grassLabels,EldenGrass.LEVELS.indexOf(grassLimit()),(dialog,n)->{
+                    prefs.edit().putInt("er_grass217",EldenGrass.LEVELS.get(n)).apply();
+                    grassButton.setText(title+grassLabels[n]);
+                    dialog.dismiss();
+                }).setNegativeButton(AppLanguage.text("Cancel"),null).show());
+            note(detail,er("Experimental. Lower limits can leave gaps in dense fields. Restart the game to apply.",
+                           "Experimental. Limites menores podem deixar falhas em campos densos. Reinicie o jogo para aplicar."));
         }
         else if (!standalone) {
             root = card(patches, "RESOLUTION PATCHES"); // the settings widgets below go into the card
@@ -829,6 +845,11 @@ public class Launcher extends Activity {
 
     private static String er(String english,String portuguese) {
         return "pt".equals(AppLanguage.code()) ? portuguese : AppLanguage.text(english);
+    }
+
+    private int grassLimit() {
+        int value=prefs.getInt("er_grass217",0);
+        return EldenGrass.LEVELS.contains(value) ? value : 0;
     }
 
     private void erPatch(LinearLayout group,PatchRecipe.EldenEffect patch,String pt) {
@@ -1579,10 +1600,10 @@ public class Launcher extends Activity {
                 java.util.EnumSet<PatchRecipe.EldenEffect> effects =
                     java.util.EnumSet.noneOf(PatchRecipe.EldenEffect.class);
                 for (PatchRecipe.EldenEffect effect : PatchRecipe.EldenEffect.values()) {
-                    if (prefs.getBoolean(effect.preference, false)) effects.add(effect);
+                    if (effect != PatchRecipe.EldenEffect.GRASS_LIMIT && prefs.getBoolean(effect.preference, false)) effects.add(effect);
                 }
-                made = PatchRecipe.eldenRing(new File(dir, g[1]), boot, width, height,
-                    elden60, effects, includedPatches);
+                made = EldenGrass.recipe(new File(dir, g[1]), boot, width, height,
+                    elden60, effects, grassLimit(), includedPatches);
                 if (made == null) {
                     LogExport.start(this);
                     LogExport.note(this, "Elden Ring patch verification failed: " + PatchRecipe.eldenFailure + "\n");

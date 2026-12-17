@@ -16,6 +16,11 @@ inline bool Enabled() {
 }
 inline std::atomic<bool> candidate{true};
 inline bool Use() { return candidate.load(std::memory_order_relaxed); }
+inline bool Baseline216() {
+    // A/B in this version compares against the complete 216 draw path.
+    static const bool legacy = std::getenv("BB_ELDEN_LEGACY_AB216") != nullptr;
+    return !legacy || Use();
+}
 struct Choice {
     std::uint64_t pair{};
     bool sample{}, control{}, optimized{true};

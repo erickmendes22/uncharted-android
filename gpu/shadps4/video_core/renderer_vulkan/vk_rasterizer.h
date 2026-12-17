@@ -414,6 +414,8 @@ private:
     boost::container::static_vector<BoundBuffer, Shader::NUM_BUFFERS> bound_buffers;
 
     EldenCpu::SamplerMemo<vk::Sampler> elden_sampler_memo;
+    u64 vertex_attempts{},vertex_saved{};
+    u64 vertex_deferred{}, vertex_forwarded{}, vertex_candidates{}, vertex_private{};
     u32 set_write_index{};
     Pipeline::DescriptorWrites set_writes;
     DescriptorRecording::ScalarWrites scalar_writes;

@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "common/types.h"
+#include "elden_draw_pool.h"
 #include "video_core/amdgpu/regs.h"
 #include "video_core/renderer_vulkan/vk_draw_prep_state.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
@@ -128,6 +129,10 @@ public:
         u64 seq{};
         std::vector<u32> commands;
         std::unique_ptr<PreparedDraw[]> draws;
+        std::shared_ptr<EldenCpu::DrawPool<PreparedDraw>> pool;
+        ~Submission() {
+            if (pool) pool->Release(std::move(draws),num_draws);
+        }
         u32 num_draws{};
         bool lazy_draws{}; ///< immutable after enqueue; draws/count published by scanned
         DrawPrep::Progress progress; ///< consumed ordinals, published only by the GPU thread
@@ -145,6 +150,8 @@ private:
     void Collect();
 
     PipelineCache& pipeline_cache;
+    std::shared_ptr<EldenCpu::DrawPool<PreparedDraw>> pool =
+        std::make_shared<EldenCpu::DrawPool<PreparedDraw>>();
     std::unique_ptr<AmdGpu::Regs> initial_regs; ///< state at the start of `baseline_seq`
     u64 initial_checksum{};
     u64 baseline_seq{};
