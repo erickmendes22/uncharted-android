@@ -214,8 +214,9 @@ public class GameActivity extends SDLActivity {
             if (game.equals("elden-ring")) {
                 // Keep the original 0.2.16 sampling policy after reading env.txt.
                 Os.setenv("BB_ELDEN_AB216","1",true);
-                int profile = getSharedPreferences("launcher", MODE_PRIVATE).getInt("er_profile221", 0);
-                Os.setenv("BB_ELDEN_PROFILE221", profile==1 ? "1" : profile==2 ? "2" : "0", true);
+                int savedProfile = getSharedPreferences("launcher", MODE_PRIVATE).getInt("er_profile221", 0);
+                int profile = savedProfile == 1 || savedProfile == 2 ? savedProfile : 0;
+                Os.setenv("BB_ELDEN_PROFILE221", Integer.toString(profile), true);
                 Os.setenv("BB_ELDEN_VRS","0",true);
                 Os.setenv("BB_ELDEN_VRS_CUTOUT","0",true);
                 String dir=getIntent().getStringExtra("er_aot_dir");
@@ -233,9 +234,10 @@ public class GameActivity extends SDLActivity {
                     erAot=true;
                 }
                 int p = bootArgs.indexOf("--patches"), label = bootArgs.indexOf("--patch-labels");
-                LogExport.note(this, "ER221 profile=0.2.16 entry=" +
+                String profileName = profile == 1 ? "enabled" : profile == 2 ? "automatic" : "0.2.16";
+                LogExport.note(this, "ER221 profile=" + profileName + " entry=" +
                     (erAot ? "libmain_aot.so" : "libmain.so") +
-                    " renderer=libbbgpu.so experimental=0\n");
+                    " renderer=libbbgpu.so experimental=" + (profile == 0 ? 0 : 1) + " mode=" + profile + "\n");
                 LogExport.note(this, EldenCpuMonitor.launcherSummary());
                 LogExport.note(this, "Launcher patch arguments: " +
                     (p >= 0 && p+1 < bootArgs.size()
