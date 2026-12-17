@@ -306,10 +306,7 @@ void SetCurrentThreadName(const char* name) {
     const auto* split = std::getenv("BB_ELDEN_COMMAND_CLUSTER");
     const bool command = truncated == "shadPS4:GpuComm" && split && *split=='1' &&
                          !std::getenv("BB_RENDER_CPUS");
-    const auto* record_split = std::getenv("BB_ELDEN_RECORDER_CLUSTER");
-    const bool recorder = truncated == "bb:VkRecorder" && record_split &&
-                          *record_split == '1' && !std::getenv("BB_RENDER_CPUS");
-    if ((truncated == "bb:DrawRec" || command || recorder) && prefer && *prefer == '1') {
+    if ((truncated == "bb:DrawRec" || command) && prefer && *prefer == '1') {
         cpu_set_t allowed;
         CPU_ZERO(&allowed);
         if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
@@ -324,7 +321,7 @@ void SetCurrentThreadName(const char* name) {
                 if (std::fscanf(file, "%u", &khz[i]) != 1) khz[i] = 0;
                 std::fclose(file);
             }
-            const auto mask = (command || recorder)
+            const auto mask = command
                 ? (CPU_COUNT(&allowed) == 8 ? CommandCluster(khz) : 0)
                 : DrawCluster(khz);
             if (mask) {
@@ -333,7 +330,7 @@ void SetCurrentThreadName(const char* name) {
                 for (unsigned i=0; i<khz.size() && i<CPU_SETSIZE; ++i)
                     if (mask & (std::uint64_t{1} << i)) CPU_SET(i, &fastest);
                 if (sched_setaffinity(0, sizeof(fastest), &fastest) == 0)
-                    std::printf("Elden %s cluster mask 0x%llx\n",recorder ? "VkRecorder" : command ? "GpuComm" : "DrawRec",
+                    std::printf("Elden %s cluster mask 0x%llx\n",command ? "GpuComm" : "DrawRec",
                                 static_cast<unsigned long long>(mask));
             }
         }

@@ -544,59 +544,35 @@ GraphicsPipeline::GraphicsPipeline(
             const auto* value = std::getenv("BB_ELDEN_GPU211");
             return value && *value == '1';
         }();
-        // Single-sample G-buffer pipelines also take the center path below.
-        // Optimize the exact same source it would use, never switch a pipeline
-        // to pixel rate without the original proof or a validated rewrite.
-        static const bool combine = [] {
-            const auto* flag = std::getenv("BB_ELDEN_CENTER215");
-            return !flag || *flag != '0';
-        }();
-        const bool center = center_sample && elden_gbuffer && sdata.multisampling.sampleShadingEnable;
         if (optimize_hot && elden && fragment && !use_vrs && !sdata.omit_elden_fragment &&
             key.num_samples == 1 && !sdata.multisampling.alphaToCoverageEnable &&
-            (!center || (combine && instance.GetLimits().standardSampleLocations &&
-                         !color_blending.logicOpEnable)) &&
+            !(center_sample && elden_gbuffer && sdata.multisampling.sampleShadingEnable) &&
             Er211::Target(u32(fragment->pgm_hash),elden_gbuffer,key.num_color_attachments)) {
             er211_tried = true;
-            auto words = words_for(vk::ShaderStageFlagBits::eFragment);
-            std::vector<u32> centered;
-            if (center && (instance.IsEldenVrsEnabled() ||
-                           !Shader::EldenCutoutVrsShader(fragment->pgm_hash) ||
-                           !elden_modules[u32(Shader::SwStage::Fragment)].pixel_rate_safe)) {
-                centered = Shader::EldenGraphics::CenterSampleInterpolation(words);
-                words = centered;
-            }
-            if (!words.empty()) {
-                const Shader::EldenStartup::CleanupOptions features{
-                    instance.IsScalarBlockLayoutEnabled(),instance.IsUniformBufferStandardLayoutEnabled(),
-                    instance.IsMaintenance4Enabled()};
-                const auto variant=Shader::EldenStartup::CleanModule(words,features,
-                    Shader::EldenStartup::CleanupMode::Conservative,true,true);
-                auto ps=std::ranges::find(shader_stages,vk::ShaderStageFlagBits::eFragment,
-                                         &vk::PipelineShaderStageCreateInfo::stage);
-                const auto before = Er211::Inspect(words);
-                const auto after = Er211::Inspect(variant.words);
-                if (ps!=shader_stages.end() && variant.output_valid && !variant.words.empty() &&
-                    variant.bindings_before==variant.bindings_after && Er211::Candidate(before,after)) {
-                    const vk::ShaderModuleCreateInfo ci{.codeSize=variant.words.size()*sizeof(u32),
-                                                       .pCode=variant.words.data()};
-                    auto [status,module]=device.createShaderModuleUnique(ci);
-                    if(status==vk::Result::eSuccess) {
-                        const auto original=std::exchange(ps->module,*module);
-                        auto info = pipeline_info;
-                        auto sampling = sdata.multisampling;
-                        if (center) {
-                            sampling.sampleShadingEnable = false;
-                            info.pMultisampleState = &sampling;
-                        }
-                        auto candidate=device.createGraphicsPipelineUnique(pipeline_cache,info);
-                        ps->module=original;
-                        std::printf("Elden211 hot PS %08x ops=%u->%u result=%d\n",
-                            u32(fragment->pgm_hash),before.ops,after.ops,int(candidate.result));
-                        er211_optimized = candidate.result==vk::Result::eSuccess;
-                        if(er211_optimized ||
-                           candidate.result==vk::Result::eErrorDeviceLost) return candidate;
-                    }
+            const auto words = words_for(vk::ShaderStageFlagBits::eFragment);
+            const Shader::EldenStartup::CleanupOptions features{
+                instance.IsScalarBlockLayoutEnabled(),instance.IsUniformBufferStandardLayoutEnabled(),
+                instance.IsMaintenance4Enabled()};
+            const auto variant=Shader::EldenStartup::CleanModule(words,features,
+                Shader::EldenStartup::CleanupMode::Conservative,true,true);
+            auto ps=std::ranges::find(shader_stages,vk::ShaderStageFlagBits::eFragment,
+                                     &vk::PipelineShaderStageCreateInfo::stage);
+            const auto before = Er211::Inspect(words);
+            const auto after = Er211::Inspect(variant.words);
+            if (ps!=shader_stages.end() && variant.output_valid && !variant.words.empty() &&
+                variant.bindings_before==variant.bindings_after && Er211::Candidate(before,after)) {
+                const vk::ShaderModuleCreateInfo ci{.codeSize=variant.words.size()*sizeof(u32),
+                                                   .pCode=variant.words.data()};
+                auto [status,module]=device.createShaderModuleUnique(ci);
+                if(status==vk::Result::eSuccess) {
+                    const auto original=std::exchange(ps->module,*module);
+                    auto candidate=device.createGraphicsPipelineUnique(pipeline_cache,pipeline_info);
+                    ps->module=original;
+                    std::printf("Elden211 hot PS %08x ops=%u->%u result=%d\n",
+                        u32(fragment->pgm_hash),before.ops,after.ops,int(candidate.result));
+                    er211_optimized = candidate.result==vk::Result::eSuccess;
+                    if(er211_optimized ||
+                       candidate.result==vk::Result::eErrorDeviceLost) return candidate;
                 }
             }
         }

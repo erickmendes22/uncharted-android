@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "elden_pair.h"
 #include "video_core/renderer_vulkan/elden_gpu_trail.h"
 #include <thread>
 #include <chrono>
@@ -154,6 +155,8 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
     // bbport: BB_VK_RECORD_THREAD=0 records on the calling thread.
     const char* env = std::getenv("BB_VK_RECORD_THREAD");
     if (threaded_recording && !(env && env[0] == '0')) {
+        use_record_queue = BbSettings::Get().elden_ring && Er210::Enabled("BB_ELDEN_QUEUE216") &&
+                           !std::getenv("BB_RECORDER_SPIN_US");
         record_chunk = AcquireChunk();
         recorder_thread = std::jthread(std::bind_front(&Scheduler::RecorderThread, this));
         recording_threaded = true;
@@ -173,6 +176,7 @@ Scheduler::~Scheduler() {
     }
     if (recorder_thread.joinable()) {
         SyncRecording();
+        if (use_record_queue) record_queue.Close();
         recorder_thread.request_stop();
         recorder_cv.notify_all();
         recorder_thread.join();
@@ -182,9 +186,23 @@ Scheduler::~Scheduler() {
 #endif
 }
 
-void Scheduler::BeginRendering(const RenderState& new_state, vk::Image depth_target) {
+void Scheduler::BeginRendering(const RenderState& new_state, vk::Image depth_target,
+                               bool native_load_scope) {
     FrontCheck check{this, "BeginRendering"};
+    const auto include_draw = [&] {
+        if (!pass_bounds) return;
+        if (!native_load_scope || dynamic_state.feedback_loop_enabled ||
+            dynamic_state.scissors.size() != 1 || dynamic_state.viewports.size() != 1) {
+            pass_bounds = nullptr;
+            return;
+        }
+        const auto& sc = dynamic_state.scissors.front();
+        if (!pass_bounds->Include(sc.offset.x, sc.offset.y, sc.extent.width, sc.extent.height,
+                                  new_state.width, new_state.height, dynamic_state.stencil_test_enabled))
+            pass_bounds = nullptr;
+    };
     if (is_rendering && render_state == new_state) {
+        include_draw();
         return;
     }
     EndRendering(BbStats::RenderBreak::State);
@@ -195,7 +213,7 @@ void Scheduler::BeginRendering(const RenderState& new_state, vk::Image depth_tar
     const bool depth_order = depth_target && depth_stores.Begin(depth_target,
         new_state.depth_store_op == vk::AttachmentStoreOp::eStore);
     if (color_order || depth_order) {
-        RecordGuest([color_order, depth_order](vk::CommandBuffer cmd) {
+        RecordGuest([color_order, depth_order, optimize = EldenPair::Use()](vk::CommandBuffer cmd) {
             vk::MemoryBarrier2 dep[2]{};
             u32 n=0;
             if (color_order) {
@@ -214,7 +232,11 @@ void Scheduler::BeginRendering(const RenderState& new_state, vk::Image depth_tar
                     .memoryBarrierCount = count, .pMemoryBarriers = dep+start,
                 });
             };
-            for (u32 i=0; i<n; ++i) emit(i,1);
+            // Each entry already carries its own Sync2 stage and access
+            // masks. Both have the same BY_REGION flag and are independent.
+            static const bool combine = Er210::Enabled("BB_ELDEN_JOIN216");
+            if (combine && optimize && color_order && depth_order) emit(0, n);
+            else for (u32 i=0; i<n; ++i) emit(i,1);
         });
         if (depth_order && Trail::Active(*this)) {
             Trail::depth_orders.fetch_add(1, std::memory_order_relaxed);
@@ -224,9 +246,11 @@ void Scheduler::BeginRendering(const RenderState& new_state, vk::Image depth_tar
     is_rendering = true;
     render_state = new_state;
 
-    std::array<vk::RenderingAttachmentInfo, 8> color_attachments;
+    std::array<vk::RenderingAttachmentInfo, 8> color_attachments{};
+    bool color_clear = false;
     for (u32 i = 0; i < render_state.num_color_attachments; ++i) {
         const auto& cb = render_state.color_attachments[i];
+        color_clear |= cb.is_clear != 0;
         color_attachments[i] = vk::RenderingAttachmentInfo{
             .imageView = cb.image_view,
             .imageLayout = cb.image_layout,
@@ -286,8 +310,23 @@ void Scheduler::BeginRendering(const RenderState& new_state, vk::Image depth_tar
         return;
     }
     // The attachment infos live on this stack frame: the recorded closure keeps copies.
-    RecordGuest([info = rendering_info, color_attachments, depth_attachment,
-            stencil_attachment](vk::CommandBuffer cmdbuf) mutable {
+    if (native_load_scope && IsRecordingDeferred() && !restricted && !color_clear &&
+        !db.depth_clear && !db.stencil_clear) {
+        using Plan = EldenCpu::PassBounds;
+        pass_bounds = new (AllocateRecordData(sizeof(Plan), alignof(Plan))) Plan{};
+        include_draw();
+    }
+    auto begin_pass = [info = rendering_info, color_attachments, depth_attachment,
+            stencil_attachment = stencil_attachment, plan = pass_bounds](vk::CommandBuffer cmdbuf) mutable {
+        if (plan && plan->sealed) {
+            if (plan->partial) {
+                info.renderArea = vk::Rect2D{
+                    .offset = {s32(plan->x0), s32(plan->y0)},
+                    .extent = {plan->x1-plan->x0, plan->y1-plan->y0}};
+            }
+            if (info.pStencilAttachment && !plan->stencil)
+                stencil_attachment.storeOp = vk::AttachmentStoreOp::eNone;
+        }
         info.pColorAttachments = color_attachments.data();
         if (info.pDepthAttachment) {
             info.pDepthAttachment = &depth_attachment;
@@ -296,7 +335,10 @@ void Scheduler::BeginRendering(const RenderState& new_state, vk::Image depth_tar
             info.pStencilAttachment = &stencil_attachment;
         }
         cmdbuf.beginRendering(info);
-    });
+    };
+    // AllocateRecordData reserves the next 1024 bytes in the same block.
+    static_assert(sizeof(begin_pass) + 64 <= 1024);
+    RecordGuest(std::move(begin_pass));
 }
 
 void Scheduler::SelectShadowArea(RenderState& next) {
@@ -331,6 +373,32 @@ void Scheduler::EndRendering(BbStats::RenderBreak reason) {
     }
     if (!is_rendering) {
         return;
+    }
+    if (auto* plan = std::exchange(pass_bounds, nullptr)) {
+        plan->Seal(render_state.width, render_state.height);
+        if (BbStats::Enabled() && plan->sealed) {
+            static thread_local u64 scopes{}, small{}, stencil{}, pixels{};
+            static thread_local auto start = std::chrono::steady_clock::now();
+            if (plan->partial) {
+                ++small;
+                pixels += u64(render_state.width)*render_state.height -
+                          u64(plan->x1-plan->x0)*(plan->y1-plan->y0);
+            }
+            stencil += render_state.depth_stencil_attachment.has_stencil && !plan->stencil &&
+                       render_state.stencil_store_op == vk::AttachmentStoreOp::eStore;
+            if ((++scopes & 127u) == 0) {
+                const auto now = std::chrono::steady_clock::now();
+                const double secs = std::chrono::duration<double>(now-start).count();
+                if (secs >= 5.) {
+                    std::printf("ER216 native scopes=%llu smaller=%llu stencilStoresAvoided=%llu "
+                                "areaPixelsAvoided=%llu seconds=%.3f\n",
+                                (unsigned long long)scopes, (unsigned long long)small,
+                                (unsigned long long)stencil, (unsigned long long)pixels, secs);
+                    scopes = small = stencil = pixels = 0;
+                    start = now;
+                }
+            }
+        }
     }
     is_rendering = false;
     if (BbStats::Enabled())
@@ -410,7 +478,8 @@ void Scheduler::CheckDirectOwner(const char* what) {
 
 void Scheduler::CheckDirect(const char* what) {
     bool busy;
-    {
+    if (use_record_queue) busy = record_queue.Busy();
+    else {
         std::scoped_lock lk{recorder_mutex};
         busy = recorder_busy || !recorder_queue.empty();
     }
@@ -420,6 +489,7 @@ void Scheduler::CheckDirect(const char* what) {
 }
 
 std::unique_ptr<RecordChunk> Scheduler::AcquireChunk() {
+    if (use_record_queue) return record_queue.Acquire();
     std::scoped_lock lk{recorder_mutex};
     if (free_chunks.empty()) {
         return std::make_unique<RecordChunk>();
@@ -477,7 +547,7 @@ void Scheduler::WaitHostCopies() {
     BbCopy::WaitAsync();
 }
 
-void Scheduler::KickRecording(bool force, bool draining) {
+void Scheduler::KickRecording(bool force) {
     FrontCheck check{this, "KickRecording"};
     if (!recording_threaded) {
         return;
@@ -494,23 +564,24 @@ void Scheduler::KickRecording(bool force, bool draining) {
         const auto* env = std::getenv("BB_ELDEN_PROMPT_RECORD");
         return !env || *env != '0';
     }();
-    // Keep fewer handoffs during regular drawing. While stage A drains, hand
-    // the tail to the recorder in smaller chunks before the ordered signal.
-    static const bool tune = Er210::Enabled("BB_ELDEN_RECORDER215");
     const bool er = BbSettings::Get().elden_ring;
-    const auto threshold = er && tune ? (draining ? 6u : 14u) : 12u;
+    constexpr auto threshold = 12u;
     if (!force && full_chunks.empty() && record_chunk->Size() < 32 * 1024 &&
         (record_chunk->Size() < threshold * 1024 || !prompt || !er ||
-         queued_chunks.load(std::memory_order_relaxed) != 0)) {
+         (use_record_queue ? record_queue.Queued() : queued_chunks.load(std::memory_order_relaxed) != 0))) {
         return;
     }
     if (full_chunks.empty() && record_chunk->Empty()) {
         return;
     }
+    // Once visible to the consumer, even an open scope must remain immutable.
+    pass_bounds = nullptr;
     // Recycle and publish under one lock. Keep the front chunk valid
     // throughout, including on allocation failure.
     bool wake;
-    {
+    if (use_record_queue) {
+        wake = record_queue.Publish(full_chunks, record_chunk);
+    } else {
         std::scoped_lock lk{recorder_mutex};
         std::unique_ptr<RecordChunk> next;
         if (!record_chunk->Empty()) {
@@ -532,23 +603,22 @@ void Scheduler::KickRecording(bool force, bool draining) {
     }
     full_chunks.clear();
     // A busy recorder picks the new chunks up by itself: waking it is a syscall per draw.
-    if (wake) {
+    if (wake && !use_record_queue) {
         recorder_cv.notify_one();
     }
     static const bool profile = std::getenv("BB_ELDEN_TASK_TIMING") != nullptr;
     if (er && profile) {
-        static thread_local unsigned kicks{}, tail{}, wakes{}, forced{};
+        static thread_local unsigned kicks{}, wakes{}, forced{};
         static thread_local auto start = std::chrono::steady_clock::now();
-        tail += draining;
         forced += force;
         wakes += wake;
         if ((++kicks & 255) == 0) {
             const auto now = std::chrono::steady_clock::now();
             const double elapsed = std::chrono::duration<double>(now - start).count();
             if (elapsed >= 5.) {
-                std::printf("ER215 recorder tuned=%d seconds=%.3f kicks=%u tail=%u forced=%u wake=%u\n",
-                            int(tune), elapsed, kicks, tail, forced, wakes);
-                kicks = tail = forced = wakes = 0;
+                std::printf("ER216 recorder queue=%d seconds=%.3f kicks=%u forced=%u notify=%u\n",
+                            int(use_record_queue), elapsed, kicks, forced, wakes);
+                kicks = forced = wakes = 0;
                 start = now;
             }
         }
@@ -571,12 +641,17 @@ void Scheduler::SyncRecording() {
             entry_bytes += chunk->Size();
         }
         entry_chunks = full_chunks.size() + !record_chunk->Empty();
-        std::scoped_lock lk{recorder_mutex};
-        for (const auto& chunk : recorder_queue) {
-            entry_bytes += chunk->Size();
+        if (use_record_queue) {
+            // Includes detached chunks still executing on the recorder.
+            entry_bytes += record_queue.Bytes();
+            entry_chunks += record_queue.Count();
+            entry_sleeping = record_queue.Sleeping();
+        } else {
+            std::scoped_lock lk{recorder_mutex};
+            for (const auto& chunk : recorder_queue) entry_bytes += chunk->Size();
+            entry_chunks += recorder_queue.size();
+            entry_sleeping = recorder_sleeping;
         }
-        entry_chunks += recorder_queue.size();
-        entry_sleeping = recorder_sleeping;
     }
     const auto start = stats ? std::chrono::steady_clock::now()
                              : std::chrono::steady_clock::time_point{};
@@ -585,8 +660,12 @@ void Scheduler::SyncRecording() {
         BbStats::WaitTimer timer{BbStats::sync_recording_ns};
         // g2-arm64: a fault on the recording thread may need the owner meanwhile.
         const BbOwnerWait::Scope owner_waits;
-        std::unique_lock lk{recorder_mutex};
-        recorder_idle_cv.wait(lk, [this] { return recorder_queue.empty() && !recorder_busy; });
+        if (use_record_queue) {
+            record_queue.Drain();
+        } else {
+            std::unique_lock lk{recorder_mutex};
+            recorder_idle_cv.wait(lk, [this] { return recorder_queue.empty() && !recorder_busy; });
+        }
     }
     if (stats) {
         static std::mutex stats_mutex;
@@ -619,21 +698,31 @@ void Scheduler::SyncRecording() {
 void Scheduler::RecorderThread(std::stop_token stoken) {
     Common::SetCurrentThreadName("bb:VkRecorder");
     BbOwnerWait::helper_thread = true; // g2-arm64: writes fence labels (RecorderFences)
+    if (use_record_queue) {
+        record_queue.Run([this](RecordChunk& chunk) {
+            if (FrontCheck::Wanted() && direct_mode)
+                ReportFront("recording thread runs commands", "direct mode (raw command buffer held)");
+            chunk.Execute(current_cmdbuf);
+        }, [](const std::atomic<std::uint32_t>& event) {
+            // Arm the word before rechecking ready. A kick or Close changes
+            // this same word. Never spin on machines without WFE.
+            static const bool short_wait = Er210::Enabled("BB_ELDEN_HANDOFF216");
+            if (!short_wait || !bb_wfe_enabled()) return;
+            const BbSpinDeadline until{12};
+            while (event.load(std::memory_order_acquire) && !until.Passed())
+                bb_wait_word(&event, std::uint32_t{1});
+        });
+        return;
+    }
     while (true) {
-        // Spin briefly before sleeping: the next chunk usually follows within microseconds,
-        // and a sleeping recorder costs the GPU thread a wake-up syscall per kick. With few
-        // hardware threads (Steam Deck: 8) the spin would take time from guest threads.
-        // g2-arm64: with wfe (bb_wait_word) the core idles until the queue's line is written,
-        // so the spin can cover the gaps between kicks within a frame: a sleeping recorder
-        // cost the draw recording thread a futex wake per fence it hands over (U1: ~4% of its
-        // profile). BB_RECORDER_SPIN_US overrides.
+        // WFE idles until publication. BB_RECORDER_SPIN_US overrides the handoff period.
         static const u64 spin_us = [] {
             if (const char* env = std::getenv("BB_RECORDER_SPIN_US")) {
                 return static_cast<u64>(std::max(0, std::atoi(env)));
             }
             // Keep a short handoff window for bursts, then park between batches.
             if (BbSettings::Get().elden_ring)
-                return Er210::Enabled("BB_ELDEN_RECORDER215") ? u64{0} : u64{12};
+                return u64{12};
             return u64{BbThreads::Available() >= 12 || bb_wfe_enabled() ? 200u : 20u};
         }();
         const BbSpinDeadline spin_until{spin_us};
@@ -720,9 +809,7 @@ void Scheduler::PopPendingOperations() {
         return; // every draw comes here
     }
     std::unique_lock lk(pending_ops_mutex);
-    // bbport: this runs on every draw and dispatch. Querying the timeline semaphore is an
-    // ioctl, so it is skipped when nothing waits and done once per 32 calls (~0.3 ms; reading
-    // the clock per draw instead was itself a hot spot).
+    // Avoid timeline semaphore queries when no work waits.
     if (pending_ops.empty()) {
         return;
     }
@@ -766,12 +853,7 @@ void Scheduler::AllocateWorkerCommandBuffers() {
 namespace {
 // g2-arm64: BB_DEFERRED_SUBMIT=1: a submission from a thread that records through the Vulkan
 // recording thread is itself recorded: that thread ends the command buffer, submits it and
-// begins the next once it has recorded everything before. The thread submitting went on at
-// once; before, it waited for the recording thread to catch up (SyncRecording). U1 720p:
-// ~250 submissions a second (mid-frame flushes), ~600 us each in SyncRecording, ~15% of the
-// time - mostly on the draw recording thread. Experimental, off by default: no frame rate
-// gained where measured (the flip waits for the GPU, BB_FRAMES_AHEAD), and the device was lost
-// in one run of six (2026-10-20; a wait on a tick still deferred?).
+// begins the next one. Experimental and disabled by default due to device-loss risk.
 bool DeferredSubmitWanted() {
     static const bool wanted = [] {
         const char* env = std::getenv("BB_DEFERRED_SUBMIT");

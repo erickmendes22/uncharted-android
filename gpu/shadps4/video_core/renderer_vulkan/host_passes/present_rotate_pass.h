@@ -20,7 +20,8 @@ public:
     /// `input` in ShaderReadOnlyOptimal, `target` in ColorAttachmentOptimal; `rect` is where the
     /// frame lands in the target (already rotated); `quarter_turns` clockwise.
     void Render(vk::CommandBuffer cmdbuf, vk::ImageView input, vk::ImageView target,
-                vk::Extent2D target_size, vk::Rect2D rect, u32 quarter_turns);
+                vk::Extent2D target_size, vk::Rect2D rect, u32 quarter_turns,
+                bool leave_open = false);
 
 private:
     vk::UniquePipeline pipeline{};

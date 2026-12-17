@@ -221,10 +221,11 @@ private:
     }
 
     void WaitForSpace(u64 at, u64 size) {
-        for (u64 run = consumed.load(std::memory_order_acquire); at + size - run > Capacity;
-             run = consumed.load(std::memory_order_acquire)) {
-            bb_wait_word(&consumed, run);
-        }
+        // Producer-only lower bound. An older value can only send us to
+        // the acquire below sooner. Never reclaim unconsumed bytes.
+        if (at + size - free_through <= Capacity) return;
+        while (at + size - (free_through = consumed.load(std::memory_order_acquire)) > Capacity)
+            bb_wait_word(&consumed, free_through);
     }
 
     void Run(std::stop_token stop) {
@@ -239,11 +240,11 @@ private:
             ~ClearCpuClock() { BbStats::draw_thread_clock.store(-1, std::memory_order_release); }
         } clear_cpu_clock;
 #endif
-        u64 at = 0;
+        u64 at = 0, available = 0, elapsed = 0, completed = 0;
         while (true) {
             // Packets follow each other within microseconds while a frame is decoded: spin,
             // and sleep only after a longer pause (between frames).
-            u64 available = published.load(std::memory_order_acquire);
+            if (at == available) available = published.load(std::memory_order_acquire);
             if (available == at) {
                 // With few hardware threads (Steam Deck: 8) a long spin takes time from the
                 // game's own threads. BB_PIPE_SPIN_US overrides.
@@ -291,10 +292,11 @@ private:
             }
             const u64 start = bb_rdtsc();
             handler(context, reinterpret_cast<const u8*>(header + 1), header->payload);
-            busy_cycles.fetch_add(bb_rdtsc() - start, std::memory_order_relaxed);
+            // Sole writer. Both counters remain observable after every packet.
+            elapsed += bb_rdtsc() - start;
+            busy_cycles.store(elapsed, std::memory_order_relaxed);
             at += header->size;
-            packets_run.store(packets_run.load(std::memory_order_relaxed) + 1,
-                              std::memory_order_release);
+            packets_run.store(++completed, std::memory_order_release);
             consumed.store(at, std::memory_order_seq_cst);
             WakeDrain();
         }
@@ -324,6 +326,7 @@ private:
     std::unique_ptr<u8[]> ring;
     IdleHandler idle_handler = nullptr;
     alignas(64) u64 head = 0; ///< stage A's write position
+    u64 free_through = 0;
     u32 pending_size = 0;
     // Stage A writes this line, stage B waits on it.
     alignas(64) std::atomic<u64> published{0};

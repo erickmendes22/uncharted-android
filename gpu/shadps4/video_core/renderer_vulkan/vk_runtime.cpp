@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "elden_pair.h"
 #include "video_core/renderer_vulkan/elden_gpu_trail.h"
 #include <cstdlib>
 #include "video_core/renderer_vulkan/elden210.h"
@@ -131,6 +132,10 @@ void Runtime::TickFrame() {
                 p = {};
             }
             pure_war_count = narrow_count = candidate_pages = 0;
+            std::printf("ER216 d32275e0 45x1x1 input WAR checked=%u scoped=%u over 300 frames\n",
+                        input_checks, input_scoped);
+            std::printf("ER216 shader buffer barriers scoped=%u over 300 frames\n", shader_scoped);
+            shader_scoped = input_checks = input_scoped = 0;
         }
         if (Trail::Active(scheduler))
             Trail::PeriodicDepth(scheduler.GetWorkSemaphore()->KnownGpuTick());
@@ -894,6 +899,33 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
     memory_barrier.srcAccessMask |= src_access & WRITE_MASK;
 }
 
+// Only the one validated output is writable. A previous writer or any
+// overlapping non-input read needs the normal dependency. Keep ALL tracking
+// alive: this execution barrier orders only input fetch before this compute,
+// and must not count as synchronizing unrelated ranges or later writers.
+bool Runtime::OrderInputBeforeCompute(const VideoCore::Buffer* buffer, u64 offset, u64 size) {
+    BeforeImageAccess();
+    ++input_checks;
+    if (!narrow_war || !exact_reads || !buffer || !size || offset + size < offset ||
+        !input_stages || !image_barriers.empty() || memory_barrier.srcAccessMask ||
+        !barrier_tracker.Empty()) return false;
+    const AddressRange out{reinterpret_cast<u64>(buffer), offset, offset+size-1};
+    if (!exact_inputs.Overlaps(out) || exact_buffers.Overlaps(out)) return false;
+    ++input_scoped;
+    ++pure_war_count;
+    ++narrow_count;
+    scheduler.EndRendering(BbStats::RenderBreak::Barrier);
+    scheduler.RecordGuest([src = input_stages](vk::CommandBuffer cmdbuf) {
+        const vk::MemoryBarrier2 order{
+            .srcStageMask = src,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+        };
+        const vk::DependencyInfo dep{.memoryBarrierCount = 1U, .pMemoryBarriers = &order};
+        cmdbuf.pipelineBarrier2(dep);
+    });
+    return true;
+}
+
 void Runtime::FlushBarriers(bool buffer_dependency) {
     BeforeImageAccess();
     static const bool enabled = [] {
@@ -908,6 +940,17 @@ void Runtime::FlushBarriers(bool buffer_dependency) {
     if (flush_buffer_history && memory_barrier.srcStageMask) {
         using S = vk::PipelineStageFlagBits2;
         memory_barrier.dstStageMask = S::eAllCommands;
+        static const bool scoped = Er210::Enabled("BB_ELDEN_BUFFER216");
+        // This dependency is for buffers only. Include *all* consumers in the
+        // buffer tracker's destination access mask, including future readers.
+        // Image transitions and unknown writers retain the conservative path.
+        if (scoped && EldenPair::Use() && exact_reads && buffer_dependency && image_barriers.empty() &&
+            memory_barrier.srcAccessMask == vk::AccessFlagBits2::eShaderWrite) {
+            memory_barrier.dstStageMask = S::eDrawIndirect | S::eVertexInput |
+                S::ePreRasterizationShaders | S::eFragmentShader | S::eComputeShader |
+                S::eAllTransfer;
+            ++shader_scoped;
+        }
         if (exact_reads && buffer_dependency && !memory_barrier.srcAccessMask &&
             image_barriers.empty() && barrier_tracker.Empty()) {
             ++pure_war_count;
@@ -960,6 +1003,7 @@ void Runtime::FlushBarriers(bool buffer_dependency) {
         if (exact_reads) {
             exact_buffers.Clear();
             exact_inputs.Clear();
+            input_stages = {};
         } else input_reads.Clear();
         ++access_epoch;
         retained_image_flushes = 0;

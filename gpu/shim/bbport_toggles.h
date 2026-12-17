@@ -65,13 +65,13 @@ enum : std::uint64_t {
     OrderedGuestWrites = 1ull << 49,
     SceneHalfRes = 1ull << 50, ///< live scaling also reduces the 960x540 post targets
     UpdateImageFastPath = 1u << 30,
-    // TAA A/B in one run: optional techniques, off by default (no measured gain, 2026-10-02).
+    // Optional TAA comparison modes are off by default.
     TaaTonemapBlend = 1ull << 51,
     TaaClip = 1ull << 52,
     TaaVariance = 1ull << 53,
     TaaFilter = 1ull << 54,
     // On by default (bit set: off): history of a thin feature this jitter phase missed is kept
-    // when nothing moves. Static-camera flicker of railings/window bars p99.9 -45% (2026-10-03).
+    // when nothing moves.
     TaaKeepNearerHistory = 1ull << 55,
     SceneMipBias = 1ull << 57, ///< negative LOD bias of G-buffer samplers at reduced scene sizes
     // g2-arm64 diagnosis: set to log the images at BB_POOL_LOG (texture_cache.cpp).
@@ -186,6 +186,53 @@ inline std::atomic<std::uint64_t> fault_buffer_lock_calls{0}, fault_buffer_lock_
     t_fault_buffer_lock_wait{0};
 enum class CpuLoad : unsigned { Compute, DepthOnly, Gbuffer, OtherGraphics, Count };
 inline std::array<std::atomic<std::uint64_t>, static_cast<unsigned>(CpuLoad::Count)> load_bind_ns{}, load_bind_count{};
+// A recorder owns its samples. Publish complete batches to the five-second
+// reader. At most 63 binds per active thread can cross the sampling boundary.
+struct BindBatch {
+    using Word = std::uint64_t;
+    Word samples{}, total{}, counts[4]{}, times[4]{}, groups[4]{};
+    Word calls{}, writes{}, bytes{}, attempts{}, candidates{}, skips{};
+    Word vertices{}, layouts{}, textures{}, images{}, regional{};
+    static void Add(std::atomic<Word>& dst, Word n) {
+        if (n) dst.fetch_add(n, std::memory_order_relaxed);
+    }
+    void Publish() {
+        Add(t_bind_resources,total);
+        for (unsigned i=0; i<4; ++i) {
+            Add(load_bind_count[i],counts[i]);
+            Add(load_bind_ns[i],times[i]);
+            Add(elden_draw_groups[i],groups[i]);
+        }
+        Add(descriptor_deferred_calls,calls);
+        Add(descriptor_deferred_writes,writes);
+        Add(descriptor_deferred_payloads,writes);
+        Add(descriptor_deferred_bytes,bytes);
+        Add(elden_graphics_bind_attempts,attempts);
+        Add(elden_graphics_bind_candidates,candidates);
+        Add(elden_graphics_binds_skipped,skips);
+        Add(vertex_bounded,vertices);
+        Add(vertex_layout_reuse,layouts);
+        Add(elden_texture_set_hits,textures);
+        Add(elden_texture_set_images,images);
+        Add(elden_texture_set_regional_hits,regional);
+        *this = {};
+    }
+    void Sample(unsigned i, Word ns) {
+        ++counts[i];
+        times[i] += ns;
+        total += ns;
+        if (++samples == 64) Publish();
+    }
+};
+static_assert(static_cast<unsigned>(CpuLoad::Count) == 4);
+struct BindBatchOwner {
+    BindBatch batch{};
+    ~BindBatchOwner() { batch.Publish(); }
+};
+inline BindBatch& LocalBinds() {
+    static thread_local BindBatchOwner owner;
+    return owner.batch;
+}
 struct WorkloadTimer {
     CpuLoad kind;
     bool enabled, classify;
@@ -196,12 +243,8 @@ struct WorkloadTimer {
         if (!enabled) return;
         const auto ns=std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now()-start).count();
-        t_bind_resources.fetch_add(ns,std::memory_order_relaxed);
-        if (classify) {
-            const auto i=static_cast<unsigned>(kind);
-            load_bind_count[i].fetch_add(1,std::memory_order_relaxed);
-            load_bind_ns[i].fetch_add(ns,std::memory_order_relaxed);
-        }
+        if (classify) LocalBinds().Sample(static_cast<unsigned>(kind), ns);
+        else t_bind_resources.fetch_add(ns,std::memory_order_relaxed);
     }
 };
 enum class RenderBreak : unsigned { State, Submit, Profile, Transfer, Barrier, Other, Count };

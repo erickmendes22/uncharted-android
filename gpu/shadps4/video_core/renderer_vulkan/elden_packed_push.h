@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "vk_common.h"
+#include "elden_scalar_writes.h"
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -23,6 +24,32 @@ struct PackedPush {
     unsigned active{};
     void Invalidate() { count = 0; }
     const std::byte* Data() const { return sets[active].data(); }
+    std::uint64_t UpdateScalar(vk::PipelineLayout next, const ScalarWrites& src) {
+        using Type = vk::DescriptorType;
+        using Image = vk::DescriptorImageInfo;
+        auto* out = sets[active ^ 1].data();
+        for (unsigned i = 0; i < src.used; ++i) {
+            auto* slot = out + i * Stride;
+            if (src.types[i] == Type::eStorageBuffer) {
+                std::memcpy(slot, src.info[i], Stride);
+            } else {
+                const auto& im = *static_cast<const Image*>(src.info[i]);
+                std::memset(slot, 0, Stride);
+                if (src.types[i] == Type::eSampler) {
+                    std::memcpy(slot + offsetof(Image, sampler), &im.sampler, sizeof(im.sampler));
+                } else {
+                    std::memcpy(slot + offsetof(Image, imageView), &im.imageView, sizeof(im.imageView));
+                    std::memcpy(slot + offsetof(Image, imageLayout), &im.imageLayout, sizeof(im.imageLayout));
+                }
+            }
+        }
+        const bool same = count == src.used && layout == next &&
+            std::memcmp(Data(), out, count * Stride) == 0;
+        active ^= 1;
+        count = src.used;
+        layout = next;
+        return same ? 0ULL : (~0ULL >> (64 - count));
+    }
     std::optional<std::uint64_t> Update(vk::PipelineLayout next,
             std::span<const vk::WriteDescriptorSet> writes,
             std::span<const vk::DescriptorType> types) {

@@ -1021,7 +1021,7 @@ static void TurnDrawData(ImDrawData* data, unsigned turns, float w, float h, ImV
 }
 
 void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent,
-            unsigned quarter_turns, vk::Extent2D window_size) {
+            unsigned quarter_turns, vk::Extent2D window_size, bool inside_rendering) {
     const float ms = last_present_ms;
     if (!Visible()) {
         return;
@@ -1077,24 +1077,26 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent,
                      float(logical.height), io.DisplaySize);
     }
 
-    const vk::RenderingAttachmentInfo attachment{
-        .imageView = view,
-        .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
-        .loadOp = vk::AttachmentLoadOp::eLoad,
-        .storeOp = vk::AttachmentStoreOp::eStore,
-    };
-    cmdbuf.beginRendering(vk::RenderingInfo{
-        .renderArea = {{0, 0}, extent},
-        .layerCount = 1,
-        .colorAttachmentCount = 1,
-        .pColorAttachments = &attachment,
-    });
+    if (!inside_rendering) {
+        const vk::RenderingAttachmentInfo attachment{
+            .imageView = view,
+            .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .loadOp = vk::AttachmentLoadOp::eLoad,
+            .storeOp = vk::AttachmentStoreOp::eStore,
+        };
+        cmdbuf.beginRendering(vk::RenderingInfo{
+            .renderArea = {{0, 0}, extent},
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &attachment,
+        });
+    }
     {
         // Font atlas uploads submit to the graphics queue themselves.
         std::scoped_lock submit_lock{Vulkan::Scheduler::submit_mutex};
         ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmdbuf);
     }
-    cmdbuf.endRendering();
+    if (!inside_rendering) cmdbuf.endRendering();
 }
 
 } // namespace BbOverlay

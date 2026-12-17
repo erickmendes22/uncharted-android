@@ -106,10 +106,12 @@ public:
         else input_reads.Add(reinterpret_cast<u64>(buffer), offset, size);
         // WAR needs an execution dependency only. FlushBarriers retains ordering for future writes.
         memory_barrier.srcStageMask |= stage;
+        if (exact_reads) input_stages |= stage;
     }
 
     u32 TraceAccessEpoch() const { return access_epoch; }
     void FlushBarriers(bool buffer_dependency = true);
+    bool OrderInputBeforeCompute(const VideoCore::Buffer* buffer, u64 offset, u64 size);
     /// g2-arm64: image barriers are waiting for the next FlushBarriers.
     [[nodiscard]] bool HasImageBarriers() const noexcept {
         return !image_barriers.empty();
@@ -139,6 +141,8 @@ private:
     ExactReads<> exact_inputs, exact_buffers;
     bool exact_reads{}, narrow_war{};
     u32 pure_war_count{}, narrow_count{}, candidate_pages{};
+    u32 input_checks{}, input_scoped{};
+    vk::PipelineStageFlags2 input_stages{};
     struct WriteProbe {
         u32 tested{}, prior_write{}, shader{}, input{}, adjacent{};
     } probes[2]{};
@@ -157,6 +161,7 @@ private:
     };
     std::array<AccessMemo, 512> access_memo{};
     u32 access_epoch = 1;
+    u32 shader_scoped{};
     unsigned retained_image_flushes = 0;
 };
 

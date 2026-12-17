@@ -21,6 +21,8 @@
 #include <queue>
 
 #include "bbport_toggles.h"
+#include "video_core/renderer_vulkan/elden_record_queue.h"
+#include "video_core/renderer_vulkan/elden_pass_bounds.h"
 #include "bbport_completion.h"
 #include "elden_copy_batch.h"
 #include "bbport_tsc.h"
@@ -621,6 +623,7 @@ using SubmitFunc = Common::UniqueFunction<void, SubmitInfo&>;
 /// fixed storage (no allocation per command) and run in order on the recording thread.
 class RecordChunk {
 public:
+    RecordChunk* queue_next{};
     static constexpr size_t Capacity = 128 * 1024;
 
     /// Returns false (and leaves `func` untouched) when the chunk has no room.
@@ -665,8 +668,7 @@ public:
     void Execute(const vk::CommandBuffer& cmdbuf) {
         for (CommandBase* command = first; command;) {
             CommandBase* const next = command->next;
-            command->Execute(cmdbuf);
-            command->~CommandBase();
+            command->ExecuteAndDestroy(cmdbuf);
             command = next;
         }
         first = last = nullptr;
@@ -695,15 +697,16 @@ private:
 
     struct CommandBase {
         virtual ~CommandBase() = default;
-        virtual void Execute(vk::CommandBuffer cmdbuf) = 0;
+        virtual void ExecuteAndDestroy(vk::CommandBuffer cmdbuf) = 0;
         CommandBase* next{};
     };
     template <typename Func>
     struct TypedCommand final : CommandBase {
         explicit TypedCommand(Func&& func_) : func{std::move(func_)} {}
         explicit TypedCommand(const Func& func_) : func{func_} {}
-        void Execute(vk::CommandBuffer cmdbuf) override {
+        void ExecuteAndDestroy(vk::CommandBuffer cmdbuf) override {
             func(cmdbuf);
+            this->~TypedCommand();
         }
         Func func;
     };
@@ -748,7 +751,8 @@ public:
     void PopPendingOperations();
 
     /// Starts a new rendering scope with provided state.
-    void BeginRendering(const RenderState& new_state, vk::Image depth_target = {});
+    void BeginRendering(const RenderState& new_state, vk::Image depth_target = {},
+                        bool native_load_scope = false);
 
     /// Continue a pass after its load-op clear, provided every attachment and layout matches.
     bool ContinueClearedRendering(const RenderState& next);
@@ -786,6 +790,7 @@ public:
     /// KickRecording() or submission.
     [[gnu::noinline]] vk::CommandBuffer CommandBuffer() {
         FrontCheck check{this, "CommandBuffer"};
+        pass_bounds = nullptr;
         guest_graphics_bind.Invalidate();
         guest_vertex_layout.Invalidate();
         guest_descriptor_memo.Invalidate();
@@ -808,6 +813,7 @@ public:
     /// everything it uses (capture by value): it may run later on the recording thread.
     template <typename Func>
     void Record(Func&& func) {
+        pass_bounds = nullptr;
         // Unclassified commands may change dynamic vertex or descriptor state.
         guest_vertex_layout.Invalidate();
         guest_descriptor_memo.Invalidate();
@@ -922,7 +928,7 @@ public:
 
     /// Hands recorded commands to the recording thread. Called at points where no caller holds
     /// the raw command buffer (end of draws and dispatches); small batches are kept.
-    void KickRecording(bool force = false, bool draining = false);
+    void KickRecording(bool force = false);
 
     /// g2-arm64 diagnosis: BB_RECORD_CHECK=1 reports two threads in the recording front end of
     /// one scheduler at once (Record, CommandBuffer, KickRecording, SyncRecording,
@@ -1130,6 +1136,8 @@ private:
     EldenCoherence::ColorStores<vk::ImageView> color_stores;
     EldenWork::ShadowScopeHistory shadow_history;
     RenderState render_state;
+    // Front-only pointer into the unpublished begin command's storage.
+    EldenCpu::PassBounds* pass_bounds{};
     bool is_rendering = false;
     EldenWork::VertexLayoutMemo<vk::VertexInputBindingDescription2EXT,
                                 vk::VertexInputAttributeDescription2EXT, 32> guest_vertex_layout;
@@ -1147,6 +1155,8 @@ private:
     EldenCopyBatch scene_copies;
     std::unique_ptr<RecordChunk> record_chunk;
     std::vector<std::unique_ptr<RecordChunk>> full_chunks;
+    bool use_record_queue{};
+    EldenCpu::RecordQueue<RecordChunk> record_queue;
     std::mutex recorder_mutex;
     std::condition_variable_any recorder_cv;
     std::condition_variable_any recorder_idle_cv;

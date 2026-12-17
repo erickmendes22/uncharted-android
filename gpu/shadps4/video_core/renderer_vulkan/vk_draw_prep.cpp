@@ -173,7 +173,6 @@ void PrepareVertexInputs(const Shader::Info& vs, const Shader::Gcn::FetchShaderD
 DrawPreparation::DrawPreparation(PipelineCache& pipeline_cache_)
     : pipeline_cache{pipeline_cache_} {
     targeted_wakes = BbSettings::Get().elden_ring && Er210::Enabled("BB_ELDEN_PREP214");
-    sparse_tail = BbSettings::Get().elden_ring && Er210::Enabled("BB_ELDEN_TAIL215");
     worker_count = DefaultWorkerCount();
     if (worker_count) {
         scanner = std::jthread([this](std::stop_token stop) { ScannerLoop(stop); });
@@ -244,15 +243,6 @@ void DrawPreparation::Enqueue(u64 seq, std::shared_ptr<Submission> submission) {
         ++calls;
         notifications += !targeted_wakes || wake_scanner;
         if (now-last >= std::chrono::seconds(5)) {
-            u64 partial, full;
-            {
-                std::scoped_lock lk{mutex};
-                partial = partial_restarts;
-                full = full_restarts;
-                partial_restarts = full_restarts = 0;
-            }
-            std::printf("ER215 register restarts sparse=%llu full=%llu\n",
-                static_cast<unsigned long long>(partial), static_cast<unsigned long long>(full));
             std::printf("ER214 prep targeted=%d enqueued=%llu notifications=%llu enqueue_ms=%.3f window=%.2fs\n",
                 int(targeted_wakes), static_cast<unsigned long long>(calls),
                 static_cast<unsigned long long>(notifications), nanos/1e6,
@@ -291,7 +281,6 @@ void DrawPreparation::BeginSubmission(u64 seq, const AmdGpu::Regs& regs, u64 reg
         while (!submissions.empty() && submissions.front()->seq < seq) {
             submissions.pop_front();
         }
-        history.Reset(seq);
         ++rebases;
         if (targeted_wakes) scan_cv.notify_one();
         else cv.notify_all();
@@ -349,7 +338,6 @@ void DrawPreparation::Collect() {
             if (!front->scanned.load(std::memory_order_acquire)) {
                 break;
             }
-            if (sparse_tail) history.Remember(front->seq, front->touched);
             front->delta.Apply(*tail_regs);
             tail_seq = front->seq + 1;
             tail_checksum = front->end_checksum;
@@ -421,14 +409,6 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
             const bool obsolete = submission->gpu_done.load(std::memory_order_acquire) ||
                 submission->progress.AllConsumed(submission->num_draws);
             submission->draws = EldenCpu::BuildStampedDraws<PreparedDraw>(stamps, obsolete);
-        }
-        if (sparse_tail) {
-            submission->touched = dirty;
-            // Reserve once. A scanner captures each delta exactly once.
-            std::size_t count = 0;
-            for (const auto bits : dirty.blocks.words) count += std::popcount(bits);
-            submission->delta.blocks.reserve(count);
-            submission->delta.words.reserve(count * AmdGpu::RegDirty::BlockWords);
         }
         submission->delta.Capture(*regs, dirty);
         submission->end_checksum = checksum;
@@ -503,13 +483,7 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
             // Buffers between this worker's state and the target: their deltas. A position
             // already collected (or past the target) restarts from the queue's tail state.
             if (position == NoPosition || position < tail_seq || position > target->seq) {
-                if (sparse_tail && position != NoPosition &&
-                    history.Refresh(*regs, *tail_regs, position, tail_seq)) {
-                    ++partial_restarts;
-                } else {
-                    *regs = *tail_regs;
-                    ++full_restarts;
-                }
+                *regs = *tail_regs;
                 position = tail_seq;
             }
             const u64 front = submissions.front()->seq;

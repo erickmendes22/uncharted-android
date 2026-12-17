@@ -73,11 +73,17 @@ void Pipeline::CreatePushTemplate(std::span<const vk::DescriptorSetLayoutBinding
 }
 
 void Pipeline::BindResources(DescriptorWrites& set_writes,
-                             const Shader::PushData& push_data) const {
+                             const Shader::PushData& push_data,
+                             DescriptorRecording::ScalarWrites* scalar) const {
     const auto bind_point =
         IsCompute() ? vk::PipelineBindPoint::eCompute : vk::PipelineBindPoint::eGraphics;
     const auto stage_flags = IsCompute() ? vk::ShaderStageFlagBits::eCompute : AllGraphicsStageBits;
     const vk::PipelineLayout layout = *pipeline_layout;
+    const auto restore = [&] {
+        if (scalar && scalar->used) scalar->Restore({set_writes.data(), set_writes.size()});
+    };
+    if (!uses_push_descriptors || !push_template || !scheduler.IsRecordingDeferred())
+        restore();
     // Keep the ordinary Vulkan commands in order, but dispatch a single closure
     // for the common deferred path. Record owns the descriptor pointees.
     if (uses_push_descriptors && !set_writes.empty() && scheduler.IsRecordingDeferred()) {
@@ -102,7 +108,14 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
             }();
             const bool packed = packed_enabled && !partial_enabled;
             std::optional<std::uint64_t> delta;
-            if (delta_enabled && !IsCompute() && BbSettings::Get().elden_ring &&
+            const bool dense = scalar && scalar->used && packed && delta_enabled &&
+                !IsCompute() && BbSettings::Get().elden_ring && (scheduler.IsRendering() || keep_pass) &&
+                scalar->used == set_writes.size() && scalar->used == push_template_types.size() &&
+                scalar->types.data() == push_template_types.data();
+            if (!dense) restore();
+            if (dense) {
+                delta = scheduler.GuestDescriptorMemo().packed.UpdateScalar(layout, *scalar);
+            } else if (delta_enabled && !IsCompute() && BbSettings::Get().elden_ring &&
                 (scheduler.IsRendering() || keep_pass) && set_writes.size() == push_template_types.size()) {
                 if (packed) {
                     delta = scheduler.GuestDescriptorMemo().packed.Update(layout,
@@ -194,11 +207,10 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
             }
             if (data) {
                 if (BbStats::Enabled()) {
-                    BbStats::descriptor_deferred_calls.fetch_add(1, std::memory_order_relaxed);
-                    BbStats::descriptor_deferred_writes.fetch_add(set_writes.size(), std::memory_order_relaxed);
-                    BbStats::descriptor_deferred_payloads.fetch_add(set_writes.size(), std::memory_order_relaxed);
-                    BbStats::descriptor_deferred_bytes.fetch_add(
-                        set_writes.size() * DescriptorRecording::TemplateStride, std::memory_order_relaxed);
+                    auto& stats = BbStats::LocalBinds();
+                    ++stats.calls;
+                    stats.writes += set_writes.size();
+                    stats.bytes += set_writes.size() * DescriptorRecording::TemplateStride;
                 }
                 auto record = [layout, stage_flags, push_data, update = *push_template, data, push](vk::CommandBuffer cmdbuf) {
                     if (push) cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);

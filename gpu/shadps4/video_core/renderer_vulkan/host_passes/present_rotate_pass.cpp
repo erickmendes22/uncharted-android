@@ -114,11 +114,14 @@ void PresentRotatePass::Create(vk::Device device, vk::Format swapchain_format) {
 }
 
 void PresentRotatePass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input, vk::ImageView target,
-                               vk::Extent2D target_size, vk::Rect2D rect, u32 quarter_turns) {
+                               vk::Extent2D target_size, vk::Rect2D rect, u32 quarter_turns,
+                               bool leave_open) {
+    // This opaque triangle has no discard. Only the bars need a clear.
+    const bool covers = rect.offset.x == 0 && rect.offset.y == 0 && rect.extent == target_size;
     const vk::RenderingAttachmentInfo attachment{
         .imageView = target,
         .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
-        .loadOp = vk::AttachmentLoadOp::eClear,
+        .loadOp = leave_open && covers ? vk::AttachmentLoadOp::eDontCare : vk::AttachmentLoadOp::eClear,
         .storeOp = vk::AttachmentStoreOp::eStore,
         .clearValue = vk::ClearColorValue{std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}},
     };
@@ -153,7 +156,7 @@ void PresentRotatePass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input, vk
     cmdbuf.pushConstants(*pipeline_layout, vk::ShaderStageFlagBits::eFragment, 0, sizeof(u32),
                          &quarter_turns);
     cmdbuf.draw(3, 1, 0, 0);
-    cmdbuf.endRendering();
+    if (!leave_open) cmdbuf.endRendering();
 }
 
 } // namespace Vulkan::HostPasses

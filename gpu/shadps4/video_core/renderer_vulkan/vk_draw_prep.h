@@ -26,7 +26,6 @@
 
 #include "common/types.h"
 #include "video_core/amdgpu/regs.h"
-#include "video_core/renderer_vulkan/elden_tail_history.h"
 #include "video_core/renderer_vulkan/vk_draw_prep_state.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 
@@ -134,7 +133,6 @@ public:
         DrawPrep::Progress progress; ///< consumed ordinals, published only by the GPU thread
         std::vector<std::unique_ptr<u32[]>> flat_chunks; ///< from the claiming worker
         u64 start_checksum{}, end_checksum{}; ///< set by the scanner
-        AmdGpu::RegDirty touched; // same immutable mask as the published delta
         AmdGpu::RegDelta delta;                ///< registers written, values at the end
         std::atomic<bool> scanned{false};
         std::atomic<bool> claimed{false};
@@ -161,9 +159,6 @@ private:
     std::condition_variable_any cv;
     std::condition_variable_any scan_cv;
     bool targeted_wakes{};
-    bool sparse_tail{};
-    EldenCpu::TailHistory<AmdGpu::RegDirty> history;
-    u64 partial_restarts{}, full_restarts{}; // protected by mutex
     bool scan_waiting{}; // Protected by mutex. One scanner drains the backlog.
     u64 claim_from{};    // Monotonic sequence of the first unexamined candidate.
     std::deque<std::shared_ptr<Submission>> submissions; ///< ordered by seq

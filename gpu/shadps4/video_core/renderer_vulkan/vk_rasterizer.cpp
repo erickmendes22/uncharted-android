@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "elden_pair.h"
 #include "video_core/renderer_vulkan/elden_gpu_trail.h"
 #include <map>
 #include "core/libraries/videoout/driver.h"
@@ -35,6 +36,8 @@
 #include "bbport_settings.h"
 #include "video_core/renderer_vulkan/elden_shadow_probe.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
+#include "video_core/renderer_vulkan/elden_vertex_streams.h"
+#include <vulkan/vulkan_format_traits.hpp>
 #include <vector>
 #include <algorithm>
 #include <dlfcn.h>
@@ -749,7 +752,7 @@ struct PacketStage {
     u32 ud_size;
     u32 flat_size;
     u32 num_ring;
-    u32 pad;
+    u32 prepared_flat; // one-based stage number, zero means inline
 };
 constexpr u32 AlignPacket(u32 size) {
     return (size + 7) & ~7u;
@@ -771,8 +774,7 @@ bool Rasterizer::DrawPipeWanted() {
     if (env && env[0]) {
         return env[0] == '1';
     }
-    // Stage B spins while draws flow. Measured ahead with 16 threads (+19%) and with 4 cores /
-    // 8 threads (taskset, Steam Deck-like: +18%).
+    // Reserve enough threads for stage B to spin while draws flow.
     return BbThreads::Available() >= 8;
 }
 
@@ -896,11 +898,10 @@ bool Rasterizer::CanSnapshotScatterControl(VAddr address, u64 size) {
 namespace {
 struct StageACopies {
     u64 packets, regs, user_data, ring_flat, ring_stream, reused, reused_bytes;
+    u64 flat_stages, shared_stages, shared_bytes, tasks, task_bytes;
 } g_stage_a_copies{};
 
-// g2-arm64: BB_STREAM_DEDUPE=1 — a stream-path buffer whose bytes (hashed) match a copy made
-// in the ring's current epoch binds that copy instead of copying again: U1 copies ~10 MB per
-// frame this way, ~97% of it the same bytes as the address's previous copy (stage A only).
+// BB_STREAM_DEDUPE reuses matching stream bytes within the current ring epoch.
 struct StreamDedupe {
     struct Entry {
         VAddr address;
@@ -919,11 +920,7 @@ struct StreamDedupe {
 };
 StreamDedupe g_stream_dedupe;
 
-// g2-arm64: on by default (BB_STREAM_DEDUPE=0 turns it off). U2's palace copied 1.37 GB/s of
-// streamed buffers into the ring, 80% of them bytes already in it: with the dedupe 0.27 GB/s
-// copied and the GPU 3 points less busy at the 30 FPS checkpoint (90-92% -> 83-88%, the
-// memory traffic); the same FPS within an interleaved A/B with cool-downs. The check against
-// guest memory (BB_STREAM_DEDUPE_CHECK=1) found 0 differences in 12.6 million reuses in U1.
+// Enabled by default. BB_STREAM_DEDUPE_CHECK=1 verifies matches against guest memory.
 bool StreamDedupeEnabled() {
     static const bool enabled = [] {
         const char* env = std::getenv("BB_STREAM_DEDUPE");
@@ -1251,6 +1248,14 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     thread_local std::array<boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>,
                             Shader::MaxStageTypes>
         rings;
+    // TryPreparedPipeline already matched every word of these immutable
+    // arrays. RetireSubmission keeps the same prepared draw alive through
+    // consumption, even when the worker has gone on to another submission.
+    static const bool borrow = Er210::Enabled("BB_ELDEN_FLAT216");
+    const bool share = borrow && used_prepared && !cs && !indirect &&
+                       BbSettings::Get().elden_ring && !FrameCapture::Active();
+    std::array<u32, Shader::MaxStageTypes> flat_indices{};
+    u32 inline_bytes = 0;
     u32 num_stages = 0;
     u32 size = sizeof(DrawPacket) + AlignPacket(num_blocks * sizeof(u16)) +
                num_blocks * AmdGpu::RegDirty::BlockWords * sizeof(u32);
@@ -1269,10 +1274,26 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
             if (constant_ring && !BbToggle::Disabled(BbToggle::ConstantRing)) {
                 CollectRingBindings(*stage, used_prepared, ring);
             }
-            ++num_stages;
-            size += sizeof(PacketStage) +
-                    AlignPacket(u32(stage->user_data.size() + stage->flattened_ud_buf.size()) *
-                                sizeof(u32)) +
+            auto& flat_index = flat_indices[num_stages++];
+            if (share && !stage->flattened_ud_buf.empty()) {
+                for (u32 i = 0; i < used_prepared->num_stages; ++i) {
+                    const auto& ps = used_prepared->stages[i];
+                    if (&ps.program->info == stage && ps.pgm_base == stage->pgm_base &&
+                        ps.flat && ps.flat_size == stage->flattened_ud_buf.size()) {
+                        flat_index = i + 1;
+                        break;
+                    }
+                }
+            }
+            const u32 bytes = u32(stage->user_data.size() +
+                                  (flat_index ? 0 : stage->flattened_ud_buf.size())) * sizeof(u32);
+            inline_bytes += bytes;
+            g_stage_a_copies.flat_stages += !stage->flattened_ud_buf.empty();
+            if (flat_index) {
+                ++g_stage_a_copies.shared_stages;
+                g_stage_a_copies.shared_bytes += stage->flattened_ud_buf.size() * sizeof(u32);
+            }
+            size += sizeof(PacketStage) + AlignPacket(bytes) +
                     u32(ring.size() * sizeof(RingBinding));
         }
     }
@@ -1320,6 +1341,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         if (!stage) {
             continue;
         }
+        const auto flat_index = flat_indices[stage_index];
         const auto& ring = rings[stage_index++];
         auto& header = *reinterpret_cast<PacketStage*>(out);
         header = {stage,
@@ -1327,13 +1349,15 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                   static_cast<u32>(stage->user_data.size()),
                   static_cast<u32>(stage->flattened_ud_buf.size()),
                   static_cast<u32>(ring.size()),
-                  0};
+                  flat_index};
         out += sizeof(PacketStage);
         std::memcpy(out, ring.data(), ring.size() * sizeof(RingBinding));
         out += ring.size() * sizeof(RingBinding);
         std::memcpy(out, stage->user_data.data(), stage->user_data.size_bytes());
-        std::memcpy(out + stage->user_data.size_bytes(), stage->flattened_ud_buf.data(),
-                    stage->flattened_ud_buf.size() * sizeof(u32));
+        if (!flat_index && !stage->flattened_ud_buf.empty()) {
+            std::memcpy(out + stage->user_data.size_bytes(), stage->flattened_ud_buf.data(),
+                        stage->flattened_ud_buf.size() * sizeof(u32));
+        }
         if (ConstCheckHash() && u32(stage->pgm_hash) == ConstCheckHash()) {
             ConstSnapshot snapshot{
                 {stage->user_data.begin(), stage->user_data.end()},
@@ -1351,7 +1375,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
             std::scoped_lock lk{const_mutex};
             const_pending.push_back(std::move(snapshot));
         }
-        out += AlignPacket(u32(stage->user_data.size() + stage->flattened_ud_buf.size()) *
+        out += AlignPacket(u32(stage->user_data.size() + (flat_index ? 0 : stage->flattened_ud_buf.size())) *
                            sizeof(u32));
     }
     if (cs) {
@@ -1370,12 +1394,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     draw_pipe->Commit(static_cast<u32>(out - start));
     g_stage_a_copies.packets += static_cast<u64>(out - start);
     g_stage_a_copies.regs += num_blocks * AmdGpu::RegDirty::BlockWords * sizeof(u32);
-    for (const auto* stage : stages) {
-        if (stage) {
-            g_stage_a_copies.user_data +=
-                (stage->user_data.size() + stage->flattened_ud_buf.size()) * sizeof(u32);
-        }
-    }
+    g_stage_a_copies.user_data += inline_bytes;
     PrintPipeStats();
 }
 
@@ -1403,13 +1422,13 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
     *reinterpret_cast<TaskPacket*>(out) = {PacketKind::Task, size, task, passes_skin_batch};
     std::memcpy(out + sizeof(TaskPacket), data, size);
     draw_pipe->Commit(total);
+    ++g_stage_a_copies.tasks;
+    g_stage_a_copies.task_bytes += total;
     return true;
 }
 
 namespace {
-// g2-arm64 diagnosis: BB_SLOW_PACKETS=1 prints every 5 s the draw pipe packets that took the
-// recording thread over 200 us, by task function or pipeline (U1: the ~57 packets left when
-// stage A ends a frame take ~155 us each, the end-of-frame drain ~9 ms).
+// BB_SLOW_PACKETS groups slow recording tasks by function or pipeline.
 struct SlowPackets {
     struct Entry {
         u64 count = 0, ticks = 0, max_ticks = 0;
@@ -1550,9 +1569,12 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
                                stage.num_ring};
         in += stage.num_ring * sizeof(RingBinding);
         const auto* words = reinterpret_cast<const u32*>(in);
-        Shader::Info::ud_snapshots[i] = {stage.info, words, stage.ud_size, words + stage.ud_size,
+        const u32* flat = stage.prepared_flat
+                            ? packet.prepared->stages[stage.prepared_flat - 1].flat
+                            : words + stage.ud_size;
+        Shader::Info::ud_snapshots[i] = {stage.info, words, stage.ud_size, flat,
                                          stage.flat_size, stage.pgm_base};
-        in += AlignPacket((stage.ud_size + stage.flat_size) * sizeof(u32));
+        in += AlignPacket((stage.ud_size + (stage.prepared_flat ? 0 : stage.flat_size)) * sizeof(u32));
     }
     Shader::Info::num_ud_snapshots = packet.num_stages;
     self.num_ring_stages = packet.num_stages;
@@ -1839,6 +1861,14 @@ void Rasterizer::PrintPipeStats() {
                 mbs(g_stage_a_copies.ring_stream), double(g_stage_a_copies.reused) / seconds,
                 mbs(g_stage_a_copies.reused_bytes));
     g_stage_a_copies.reused = 0;
+    if (BbSettings::Get().elden_ring) {
+        auto& a = g_stage_a_copies;
+        std::printf("\nER216 flat stages=%llu shared=%llu bytes=%llu tasks=%llu taskBytes=%llu seconds=%.3f",
+                    (unsigned long long)a.flat_stages, (unsigned long long)a.shared_stages,
+                    (unsigned long long)a.shared_bytes, (unsigned long long)a.tasks,
+                    (unsigned long long)a.task_bytes, seconds);
+        a.flat_stages = a.shared_stages = a.shared_bytes = a.tasks = a.task_bytes = 0;
+    }
     std::printf("\n  stage A waits over 0.5%%:");
     for (const auto& [function, lines] : drain_sites) {
         for (const auto& [line, waited] : lines) {
@@ -2375,7 +2405,7 @@ void Rasterizer::CountEldenDrawWork(const GraphicsPipeline* pipeline) {
         }
     }
     Er210::stats.Draw(pipeline->TriedHotShader(),pipeline->UsesHotShader(),group<2?0:group-1);
-    BbStats::elden_draw_groups[group].fetch_add(1, std::memory_order_relaxed);
+    ++BbStats::LocalBinds().groups[group];
 }
 
 // Sample the emitted Vulkan call on the recording thread, not the guest draw
@@ -2428,9 +2458,10 @@ bool Rasterizer::ShouldBindEldenGraphics(vk::Pipeline handle) {
     const bool candidate = !scheduler.ShouldBindGuestGraphics(handle, eligible);
     const bool skip = enabled && candidate && !Er210::GeometryReplay();
     if (BbStats::Enabled() && BbSettings::Get().elden_ring) {
-        BbStats::elden_graphics_bind_attempts.fetch_add(1, std::memory_order_relaxed);
-        if (candidate) BbStats::elden_graphics_bind_candidates.fetch_add(1, std::memory_order_relaxed);
-        if (skip) BbStats::elden_graphics_binds_skipped.fetch_add(1, std::memory_order_relaxed);
+        auto& stats = BbStats::LocalBinds();
+        ++stats.attempts;
+        stats.candidates += candidate;
+        stats.skips += skip;
     }
     return !skip;
 }
@@ -2510,7 +2541,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         bind_prepared = nullptr;
         ResetBindings(false);
         DebugState.IncDrawCall();
-        scheduler.KickRecording(false, draw_pipe && draw_pipe->ProducerDraining());
+        scheduler.KickRecording();
         return;
     }
     if (upscaler->Enabled() && std::popcount(pipeline->GetGraphicsKey().mrt_mask) == 1) {
@@ -2775,7 +2806,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             });
         }
     }
-    pipeline->BindResources(set_writes, push_data);
+    pipeline->BindResources(set_writes, push_data, &scalar_writes);
     // bbport: jitter geometry drawn with the scene depth, not full-screen passes (a shifted
     // full-screen quad leaves an edge column unwritten).
     draw_jitter = {};
@@ -2848,8 +2879,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             state.height = 1080;
         }
     }
-    // g2-arm64 diagnosis: the render pass of the BB_TRACE_SHADER pixel shader's draws (read
-    // once: a getenv per draw scanned the environment, ~1% of the draw recording thread).
+    // Read the pixel shader tracing filter once.
     static const char* const trace = std::getenv("BB_TRACE_SHADER");
     if (trace) {
         const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
@@ -3069,7 +3099,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     DebugState.IncDrawCall();
 
     ResetBindings(false);
-    scheduler.KickRecording(false, draw_pipe && draw_pipe->ProducerDraining());
+    scheduler.KickRecording();
 }
 
 void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 stride,
@@ -3165,7 +3195,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     push_data.xoffset *= target_scale[0];
     push_data.yscale *= target_scale[1];
     push_data.yoffset *= target_scale[1];
-    pipeline->BindResources(set_writes, push_data);
+    pipeline->BindResources(set_writes, push_data, &scalar_writes);
     draw_jitter = {};
     if (upscaler->Enabled() && db_desc.first && db_desc.first == camera_motion->Depth()) {
         draw_jitter = upscaler->Jitter();
@@ -3231,7 +3261,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     DebugState.IncDrawCall();
 
     ResetBindings(false);
-    scheduler.KickRecording(false, draw_pipe && draw_pipe->ProducerDraining());
+    scheduler.KickRecording();
     SyncCheckpoint(scheduler);
 }
 
@@ -3290,9 +3320,21 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     if (SkipShader(cs.pgm_hash)) {
         return;
     }
+    const bool d322 = cs.pgm_hash == 0xd32275e0ULL && BbSettings::Get().elden_ring;
+    const bool shape45 = d322 && cs_program.dim_x == 45 && cs_program.dim_y == 1 &&
+                         cs_program.dim_z == 1;
     // After the resource binding: its transfers (image uploads, downloads) mark themselves.
     const auto mark = [&] {
         if (auto* profiler = GpuProfiler::Get()) {
+            // One key per shape for this shader. The first dispatch is usually
+            // NOT the size of the repeated 45-group work between passes.
+            if (d322) {
+                profiler->Mark(shape45 ? 0xe2160000d32275e0ULL : 0xe2160001d32275e0ULL, [&] {
+                    return shape45 ? "dispatch cs 00000000d32275e0 (45x1x1 groups)" :
+                                   "dispatch cs 00000000d32275e0 (other shapes)";
+                });
+                return;
+            }
             profiler->Mark(cs.pgm_hash ^ 0xD15Aull, [&] {
                 return fmt::format("dispatch cs {:016x} ({}x{}x{} groups)", cs.pgm_hash,
                                    cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
@@ -3507,11 +3549,74 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             stats.clear();
         }
     }
+    // Startup exhausts the generic trace long before gameplay. Count every
+    // shape separately, without extra memory probes or guest addresses.
+    struct CopyShapeStats {
+        u64 all{}, target{}, source{}, destination{}, both{}, dependency{}, image{}, scoped{};
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    };
+    static thread_local CopyShapeStats shape_stats;
+    const bool profile_shape = d322 && BbStats::Enabled();
+    bool compatible_pair = false;
+    if (shape45 && cs.buffers.size() == 2 && !cs.buffers[0].IsSpecial() &&
+        !cs.buffers[1].IsSpecial() && cs.buffers[0].is_written != cs.buffers[1].is_written) {
+        const unsigned dst = cs.buffers[0].is_written ? 0u : 1u;
+        const auto src_buf = cs.buffers[1-dst].GetSharp(cs);
+        const auto dst_buf = cs.buffers[dst].GetSharp(cs);
+        const bool src_ok = src_buf.GetSize() == 11520 && src_buf.GetStride() == 4;
+        const bool dst_ok = dst_buf.GetSize() == 11520 && dst_buf.GetStride() == 4;
+        compatible_pair = src_ok && dst_ok && src_buf.base_address && dst_buf.base_address &&
+            (src_buf.base_address + 11520 <= dst_buf.base_address ||
+             dst_buf.base_address + 11520 <= src_buf.base_address);
+        if (profile_shape) {
+            shape_stats.source += src_ok;
+            shape_stats.destination += dst_ok;
+            shape_stats.both += compatible_pair;
+        }
+    }
+    if (profile_shape && shape45) {
+        ++shape_stats.target;
+        shape_stats.dependency += needs_barrier;
+        shape_stats.image += needs_image_barrier || runtime.HasImageBarriers();
+    }
     if (needs_image_barrier || runtime.HasImageBarriers() ||
         (needs_barrier &&
          std::find(no_barrier.begin(), no_barrier.end(), u64(u32(cs.pgm_hash))) ==
              no_barrier.end())) {
-        runtime.FlushBarriers(needs_barrier || fault_process_pending);
+        static const bool scope_inputs = Er210::Enabled("BB_ELDEN_INPUT216");
+        const auto scoped = [&] {
+            if (!scope_inputs || !EldenPair::Use() || !BbSettings::Get().elden_ring || !needs_barrier ||
+                needs_image_barrier || runtime.HasImageBarriers() || fault_process_pending ||
+                !compatible_pair || cs.uses_dma || cs.translation_failed ||
+                !cs.images.empty() ||
+                !bound_images.empty() || FrameCapture::Active() || Trail::Active(scheduler) ||
+                g_gpu_checkpoints) return false;
+            const BoundBuffer* output = nullptr;
+            for (const auto& b : bound_buffers) {
+                if (!b.is_written) continue;
+                if (output || b.size != 11520) return false;
+                output = &b;
+            }
+            return output && runtime.OrderInputBeforeCompute(output->buffer, output->offset,
+                                                            output->size);
+        };
+        if (!scoped()) runtime.FlushBarriers(needs_barrier || fault_process_pending);
+        else if (profile_shape) ++shape_stats.scoped;
+    }
+    if (profile_shape && (++shape_stats.all & 127u) == 0) {
+        const auto now = std::chrono::steady_clock::now();
+        const double elapsed = std::chrono::duration<double>(now - shape_stats.start).count();
+        if (elapsed >= 5.) {
+            auto& t = shape_stats;
+            std::printf("ER216 d32275e0 seconds=%.3f all=%llu shape45=%llu src11520=%llu "
+                        "dst11520=%llu disjointPairs=%llu bufferHazards=%llu imageHazards=%llu "
+                        "inputScoped=%llu\n", elapsed, (unsigned long long)t.all,
+                        (unsigned long long)t.target, (unsigned long long)t.source,
+                        (unsigned long long)t.destination, (unsigned long long)t.both,
+                        (unsigned long long)t.dependency, (unsigned long long)t.image,
+                        (unsigned long long)t.scoped);
+            t = {};
+        }
     }
 
     scheduler.EndRendering();
@@ -3568,7 +3673,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     DebugState.IncDispatch();
 
     ResetBindings(true);
-    scheduler.KickRecording(false, draw_pipe && draw_pipe->ProducerDraining());
+    scheduler.KickRecording();
     SyncCheckpoint(scheduler);
 }
 
@@ -3629,7 +3734,7 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     DebugState.IncDispatch();
 
     ResetBindings(true);
-    scheduler.KickRecording(false, draw_pipe && draw_pipe->ProducerDraining());
+    scheduler.KickRecording();
     SyncCheckpoint(scheduler);
 }
 
@@ -3809,6 +3914,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, bool direct_compute) {
         return false;
     }
 
+    scalar_writes.Begin();
     set_write_index = 0;
     // Serial Elden draws rewrite every active slot. Do not reconstruct
     // the common prefix. Helper recording keeps its original sizing.
@@ -3864,6 +3970,10 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, bool direct_compute) {
         const auto* graphics = pipeline->IsCompute() ? nullptr
                                                      : static_cast<const GraphicsPipeline*>(pipeline);
         const bool stream_scene_data = graphics && IsEldenGbufferDraw(graphics);
+        static const bool dense = Er210::Enabled("BB_ELDEN_DENSE216") &&
+                                   !std::getenv("BB_TRACE_SHADER");
+        if (dense && graphics && reuse && scheduler.IsRecordingDeferred() && !FrameCapture::Active())
+            scalar_writes.Begin(pipeline->ScalarTypes());
         ++helper_serial;
         for (const auto* stage : pipeline->GetStages()) {
             if (!stage) {
@@ -3980,8 +4090,9 @@ void Rasterizer::EmitVertexBuffers() {
         {v.bindings.data(), v.bindings.size()}, {v.attributes.data(), v.attributes.size()},
         elden && !Er210::GeometryReplay() && scheduler.IsRendering() && !FrameCapture::Active());
     if (elden && dynamic_input && BbStats::Enabled()) {
-        BbStats::vertex_bounded.fetch_add(num_buffers, std::memory_order_relaxed);
-        if (!set_layout) BbStats::vertex_layout_reuse.fetch_add(1, std::memory_order_relaxed);
+        auto& stats = BbStats::LocalBinds();
+        stats.vertices += num_buffers;
+        stats.layouts += !set_layout;
     }
     const auto layout_bytes = set_layout ? v.bindings.size() * sizeof(v.bindings[0]) +
         v.attributes.size() * sizeof(v.attributes[0]) : 0;
@@ -4119,6 +4230,13 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
                           (unsigned long long)vb.base_address, u32(vb.GetSize()),
                           u32(vb.GetStride()));
             FrameCapture::Note(note);
+            const auto i = static_cast<size_t>(&vb - guest_buffers.data());
+            if (i < attributes.size() && i < bindings.size()) {
+                std::snprintf(note, sizeof(note), " binding %u width %u rate %u divisor %u",
+                              u32(bindings[i].binding), u32(vk::blockSize(attributes[i].format)),
+                              u32(bindings[i].inputRate), u32(bindings[i].divisor));
+                FrameCapture::Note(note);
+            }
         }
     }
 
@@ -4271,6 +4389,33 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
     }
 
     v.num_buffers = static_cast<u32>(guest_buffers.size());
+    // Opt-in until the target driver shows a repeatable win.
+    static const bool compact = [] {
+        const char* opt = std::getenv("BB_ELDEN_STREAMS216");
+        return opt && *opt == '1';
+    }();
+    if (elden && compact && instance.IsVertexInputDynamicState() && !FrameCapture::Active() &&
+        !Er210::GeometryReplay() && !motion_draw) {
+        const u32 removed = EldenCpu::CompactStreams(v, [](vk::Format f) {
+            return vk::blockSize(f);
+        });
+        if (BbStats::Enabled()) {
+            static thread_local u64 saved{}, total{}, draws{};
+            static thread_local auto start = std::chrono::steady_clock::now();
+            saved += removed;
+            total += guest_buffers.size();
+            if ((++draws & 4095) == 0) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now - start >= std::chrono::seconds(5)) {
+                    std::printf("ER216 vertex bindings draws=%llu before=%llu saved=%llu\n",
+                                (unsigned long long)draws, (unsigned long long)total,
+                                (unsigned long long)saved);
+                    draws = saved = total = 0;
+                    start = now;
+                }
+            }
+        }
+    }
 }
 
 void Rasterizer::BindIndexBuffer(u32 index_offset) {
@@ -4324,9 +4469,15 @@ void Rasterizer::ResetBindings(bool is_compute) {
     for (auto& image_id : bound_images) {
         texture_cache.GetImage(image_id).binding = {};
     }
+    // Only shader descriptors are in bound_buffers. Vertex, index and
+    // indirect reads are registered separately through Runtime::InputRead.
+    using Stage = vk::PipelineStageFlagBits2;
+    static const bool shader_scope = Er210::Enabled("BB_ELDEN_BUFFER216");
+    vk::PipelineStageFlags2 dst_stage = is_compute ? Stage::eComputeShader : Stage::eAllGraphics;
+    if (!is_compute && shader_scope && EldenPair::Use() && BbSettings::Get().elden_ring && TrackEldenInputs() &&
+        !fault_process_pending && !g_gpu_checkpoints && !FrameCapture::Active())
+        dst_stage = Stage::ePreRasterizationShaders | Stage::eFragmentShader;
     for (const auto [buffer, offset, size, is_written] : bound_buffers) {
-        const auto dst_stage = is_compute ? vk::PipelineStageFlagBits2::eComputeShader
-                                          : vk::PipelineStageFlagBits2::eAllGraphics;
         const auto write_flag =
             is_written ? vk::AccessFlagBits2::eShaderWrite : vk::AccessFlagBits2::eNone;
         runtime.AccessBuffer(buffer, offset, size, dst_stage,
@@ -4698,7 +4849,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             // Copied by the GPU command thread into the constant ring (read-only).
             if (!desc.IsSpecial() && FrameCapture::RecordingNow() &&
                 (stage.pgm_hash == 0xe09fa4e6 || stage.pgm_hash == 0xd2375388 ||
-                 stage.pgm_hash == 0xc51e2e1e) && BbSettings::Get().elden_ring) {
+                 stage.pgm_hash == 0xc51e2e1e || stage.pgm_hash == 0xd32275e0) &&
+                BbSettings::Get().elden_ring) {
                 FrameCapture::Buffer(stage.pgm_hash, binding.buffer, ring->address,
                                      constant_ring->Data(ring->offset), ring->size);
             }
@@ -4934,14 +5086,20 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             }
         }
 
-        auto& set_write = set_writes[write_index++];
-        set_write.dstSet = VK_NULL_HANDLE;
-        set_write.dstBinding = binding.unified++;
-        set_write.dstArrayElement = 0;
-        set_write.descriptorCount = 1;
-        set_write.descriptorType = vk::DescriptorType::eStorageBuffer;
-        set_write.pImageInfo = nullptr;
-        set_write.pBufferInfo = &buffer_infos.back();
+        if (!scalar_writes.Append(set_writes, write_index, binding.unified,
+                                  vk::DescriptorType::eStorageBuffer,
+                                  &buffer_infos.back(), 1)) {
+            auto& set_write = set_writes[write_index];
+            set_write.dstSet = VK_NULL_HANDLE;
+            set_write.dstBinding = binding.unified;
+            set_write.dstArrayElement = 0;
+            set_write.descriptorCount = 1;
+            set_write.descriptorType = vk::DescriptorType::eStorageBuffer;
+            set_write.pImageInfo = nullptr;
+            set_write.pBufferInfo = &buffer_infos.back();
+        }
+        ++write_index;
+        ++binding.unified;
         ++binding.buffer;
     }
 }
@@ -5132,14 +5290,20 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     if (set_hit) {
         // Descriptor writes: one per image (no mip arrays in a memoized set).
         for (u32 i = 0; i < stage.images.size(); ++i) {
-            auto& set_write = set_writes[write_index++];
-            set_write.dstSet = VK_NULL_HANDLE;
-            set_write.dstBinding = binding.unified++;
-            set_write.dstArrayElement = 0;
-            set_write.descriptorCount = 1;
-            set_write.descriptorType = vk::DescriptorType::eSampledImage;
-            set_write.pBufferInfo = nullptr;
-            set_write.pImageInfo = &image_infos[first_image_idx + i];
+            if (!scalar_writes.Append(set_writes, write_index, binding.unified,
+                                      vk::DescriptorType::eSampledImage,
+                                      &image_infos[first_image_idx + i], 1)) {
+                auto& set_write = set_writes[write_index];
+                set_write.dstSet = VK_NULL_HANDLE;
+                set_write.dstBinding = binding.unified;
+                set_write.dstArrayElement = 0;
+                set_write.descriptorCount = 1;
+                set_write.descriptorType = vk::DescriptorType::eSampledImage;
+                set_write.pBufferInfo = nullptr;
+                set_write.pImageInfo = &image_infos[first_image_idx + i];
+            }
+            ++write_index;
+            ++binding.unified;
         }
         BindSamplers(stage, sampler_source, binding, write_index);
         return;
@@ -5547,15 +5711,20 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     for (u32 array_size : image_descriptor_array_sizes) {
         const auto& desc = *image_bindings[image_binding_idx].second;
         const bool is_storage = desc.type == VideoCore::TextureCache::BindingType::Storage;
-        auto& set_write = set_writes[write_index++];
-        set_write.dstSet = VK_NULL_HANDLE;
-        set_write.dstBinding = binding.unified;
-        set_write.dstArrayElement = 0;
-        set_write.descriptorCount = array_size;
-        set_write.descriptorType =
-            is_storage ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eSampledImage;
-        set_write.pBufferInfo = nullptr;
-        set_write.pImageInfo = &image_infos[image_info_idx];
+        if (!scalar_writes.Append(set_writes, write_index, binding.unified,
+                                  is_storage ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eSampledImage,
+                                  &image_infos[image_info_idx], array_size)) {
+            auto& set_write = set_writes[write_index];
+            set_write.dstSet = VK_NULL_HANDLE;
+            set_write.dstBinding = binding.unified;
+            set_write.dstArrayElement = 0;
+            set_write.descriptorCount = array_size;
+            set_write.descriptorType =
+                is_storage ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eSampledImage;
+            set_write.pBufferInfo = nullptr;
+            set_write.pImageInfo = &image_infos[image_info_idx];
+        }
+        ++write_index;
 
         image_info_idx += array_size;
         image_binding_idx += array_size;
@@ -5603,14 +5772,20 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
             prev = ssharp;
         }
         image_infos.emplace_back(last_handle, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
-        auto& set_write = set_writes[write_index++];
-        set_write.dstSet = VK_NULL_HANDLE;
-        set_write.dstBinding = binding.unified++;
-        set_write.dstArrayElement = 0;
-        set_write.descriptorCount = 1;
-        set_write.descriptorType = vk::DescriptorType::eSampler;
-        set_write.pBufferInfo = nullptr;
-        set_write.pImageInfo = &image_infos.back();
+        if (!scalar_writes.Append(set_writes, write_index, binding.unified,
+                                  vk::DescriptorType::eSampler,
+                                  &image_infos.back(), 1)) {
+            auto& set_write = set_writes[write_index];
+            set_write.dstSet = VK_NULL_HANDLE;
+            set_write.dstBinding = binding.unified;
+            set_write.dstArrayElement = 0;
+            set_write.descriptorCount = 1;
+            set_write.descriptorType = vk::DescriptorType::eSampler;
+            set_write.pBufferInfo = nullptr;
+            set_write.pImageInfo = &image_infos.back();
+        }
+        ++write_index;
+        ++binding.unified;
     }
 }
 
@@ -5758,9 +5933,10 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
     if(regional)set.generation=generation;
     ++texture_set_hits;
     if (elden && BbStats::Enabled()) {
-        if(regional)BbStats::elden_texture_set_regional_hits.fetch_add(1,std::memory_order_relaxed);
-        BbStats::elden_texture_set_hits.fetch_add(1, std::memory_order_relaxed);
-        BbStats::elden_texture_set_images.fetch_add(count, std::memory_order_relaxed);
+        auto& stats = BbStats::LocalBinds();
+        stats.regional += regional;
+        ++stats.textures;
+        stats.images += count;
     }
     slot = nullptr;
     for (u32 i = 0; i < count; ++i) {
@@ -6885,7 +7061,13 @@ void Rasterizer::BeginGuestRendering(const GraphicsPipeline* pipeline, RenderSta
         const auto& image = texture_cache.GetImage(db_desc.first);
         if (image.info.pixel_format == vk::Format::eD16Unorm) target = image.GetImage();
     }
-    scheduler.BeginRendering(state, target);
+    static const bool bounded = Er210::Enabled("BB_ELDEN_BOUNDS216");
+    const bool native_load_scope = bounded && EldenPair::Use() && BbSettings::Get().elden_ring &&
+        state.num_color_attachments && state.width == 1280 && state.height == 720 &&
+        state.num_layers == 1 && pipeline->GetGraphicsKey().num_samples == 1 &&
+        !upscaler->Enabled() && !scene_targets->Reduced() && !attachment_feedback_loop &&
+        !FrameCapture::Active() && !g_gpu_checkpoints && !Trail::Active(scheduler);
+    scheduler.BeginRendering(state, target, native_load_scope);
 }
 
 void Rasterizer::PrepareEldenRendering(const GraphicsPipeline* pipeline, RenderState& state) {

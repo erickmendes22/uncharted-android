@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "elden_pair.h"
 #include <array>
 #include <atomic>
 #include <mutex>
@@ -67,10 +68,11 @@ public:
 
 private:
     GpuProfiler(const Instance& instance, Scheduler& scheduler, u32 stride);
+    bool control_recording{}, started{};
     void WriteTimestamp(u64 key);
     /// g2-arm64: on the thread recording the command buffer, in stream order.
     void Stamp(vk::CommandBuffer cmdbuf, u64 key);
-    void NextSlice(vk::CommandBuffer cmdbuf, u64 label);
+    void NextSlice(vk::CommandBuffer cmdbuf, u64 label, EldenPair::Choice choice, unsigned work);
     bool Collect(u32 slice);
     void Print();
 
@@ -86,6 +88,15 @@ private:
     const u32 sample_stride;
     std::atomic<bool> sample_active{false};
     u64 frame_index = 0;
+    // Sample adjacent intervals in both orders. The control keeps only the
+    // first mark, boundaries of idle gaps and the end of the interval.
+    std::array<bool, NumSlices> is_control{};
+    std::array<EldenPair::Choice, NumSlices> tags{};
+    std::array<unsigned, NumSlices> loads{};
+    unsigned marks{};
+    EldenPair::Pairs pairs;
+    u64 controls{}, control_marks{}, detail_marks{};
+    double control_ms{}, control_gap{}, detail_gap{};
     std::array<std::vector<u64>, NumSlices> keys; ///< label of each timestamp but the last
     std::array<u32, NumSlices> used{};
     std::array<bool, NumSlices> pending{};

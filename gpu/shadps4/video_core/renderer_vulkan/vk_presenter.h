@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "elden_pair.h"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -149,6 +150,16 @@ private:
     AmdGpu::Liverpool* liverpool;
     Scheduler draw_scheduler;
     std::deque<u64> recent_frame_ticks; ///< bbport: BB_FRAMES_AHEAD bound (PrepareFrame)
+    // Presentation is a separate queue submission. Keep its results out of
+    // the guest draw profiler, even if both use the same physical queue.
+    vk::UniqueQueryPool display_queries;
+    struct DisplayStamp { EldenPair::Choice choice{}; unsigned workload{}; };
+    std::array<DisplayStamp, 8> display_stamps{};
+    EldenPair::Pairs display_pairs;
+    double display_period{};
+    u64 display_sequence{};
+    u32 display_slot{};
+    std::chrono::steady_clock::time_point display_start{};
     Scheduler present_scheduler;
     Scheduler flip_scheduler;
     Swapchain swapchain;

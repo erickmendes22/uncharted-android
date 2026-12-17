@@ -38,10 +38,14 @@ GpuProfiler::GpuProfiler(const Instance& instance, Scheduler& scheduler_, u32 st
 
 void GpuProfiler::WriteTimestamp(u64 key) {
     std::scoped_lock lock{mutex};
+    if (key != IdleKey) ++marks;
+    const auto previous = current;
+    current = key;
+    if (control_recording && started && key != IdleKey && previous != IdleKey) return;
+    started = true;
     // Outside render passes: radv_CmdWriteTimestamp2 crashed inside some. Marks sit where a
     // pass, dispatch or submission ends anyway.
     scheduler.EndRendering(BbStats::RenderBreak::Profile);
-    current = key;
     // g2-arm64: the query and its label are taken when the command reaches the command buffer
     // (the Vulkan recording thread, in stream order). The GPU command thread and the draw
     // recording thread both mark segments: queries taken in call order came out of order, and
@@ -57,6 +61,8 @@ void GpuProfiler::Stamp(vk::CommandBuffer cmdbuf, u64 key) {
         if (!pending[slice]) truncated[slice] = true;
         return;
     }
+    if (is_control[slice] && !keys[slice].empty() &&
+        key != IdleKey && keys[slice].back() != IdleKey) return;
     const u32 query = slice * SliceQueries + used[slice]++;
     keys[slice].push_back(key);
     cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *pool, query);
@@ -65,25 +71,44 @@ void GpuProfiler::Stamp(vk::CommandBuffer cmdbuf, u64 key) {
 void GpuProfiler::BeginFrame() {
     std::scoped_lock lock{mutex};
     const bool was_active = sample_active.load(std::memory_order_relaxed);
-    const bool next_active = (frame_index++ % sample_stride) == 0;
+    const auto frame = frame_index++;
+    const auto choice = sample_stride == 16
+        ? EldenPair::Select(frame, EldenPair::Enabled())
+        : EldenPair::Choice{0,true,false,true};
+    const bool next_active = choice.sample;
+    const unsigned work = marks;
+    marks = 0;
     if (was_active) {
         scheduler.EndRendering(BbStats::RenderBreak::Profile);
-        // Sampled intervals must not charge unsampled gaps to the final label.
-        scheduler.Record([this, label = sample_stride == 1 ? current : 0](vk::CommandBuffer cmdbuf) {
-            NextSlice(cmdbuf, label);
+        scheduler.Record([this, label = sample_stride == 1 ? current : 0,
+                          choice, work](vk::CommandBuffer cmdbuf) {
+            NextSlice(cmdbuf, label, choice, work);
+        });
+    } else if (next_active) {
+        scheduler.Record([this,choice](vk::CommandBuffer) {
+            std::scoped_lock guard{mutex};
+            if (!pending[slice]) {
+                is_control[slice] = choice.control;
+                tags[slice] = choice;
+            }
         });
     }
+    control_recording = choice.control;
+    EldenPair::candidate.store(choice.optimized, std::memory_order_relaxed);
+    started = false;
     if (sample_stride != 1) current = 0;
     sample_active.store(next_active, std::memory_order_relaxed);
 }
 
-void GpuProfiler::NextSlice(vk::CommandBuffer cmdbuf, u64 label) {
+void GpuProfiler::NextSlice(vk::CommandBuffer cmdbuf, u64 label, EldenPair::Choice choice, unsigned work) {
+
     std::scoped_lock lock{mutex};
     // Close the frame: one more timestamp without a label.
     if (!pending[slice] && used[slice] > 0 && used[slice] < SliceQueries) {
         const u32 query = slice * SliceQueries + used[slice]++;
         cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *pool, query);
         pending[slice] = true;
+        loads[slice] = work;
     }
     slice = (slice + 1) % NumSlices;
     // The oldest slice: its frame was submitted eight profiler frames ago.
@@ -100,6 +125,8 @@ void GpuProfiler::NextSlice(vk::CommandBuffer cmdbuf, u64 label) {
     keys[slice].clear();
     pending[slice] = false;
     truncated[slice] = false;
+    is_control[slice] = choice.control;
+    tags[slice] = choice;
     if (label) {
         Stamp(cmdbuf, label);
     }
@@ -127,6 +154,21 @@ bool GpuProfiler::Collect(u32 which) {
         ++discarded_samples;
         return true;
     }
+    if (is_control[which]) {
+        const double prev_gap = control_gap;
+        ++controls;
+        control_marks += count;
+        control_ms += double(stamps.back() - stamps.front()) * period_ns / 1e6;
+        for (u32 i = 0; i + 1 < count; ++i) {
+            if (keys[which][i] == IdleKey)
+                control_gap += double(stamps[i + 1] - stamps[i]) * period_ns / 1e6;
+        }
+        const double gap = control_gap - prev_gap;
+        pairs.Add({tags[which], double(stamps.back()-stamps.front())*period_ns/1e6-gap,
+                   gap, loads[which]});
+        return true;
+    }
+    detail_marks += count;
     std::vector<Gap> gaps;
     for (u32 i = 0; i + 1 < count; ++i) {
         const double ms = double(stamps[i + 1] - stamps[i]) * period_ns / 1e6;
@@ -134,6 +176,7 @@ bool GpuProfiler::Collect(u32 which) {
         total.ms += ms;
         ++total.segments;
         if (keys[which][i] == IdleKey) {
+            detail_gap += ms;
             const size_t bucket = std::ranges::upper_bound(IdleBounds, ms) - IdleBounds.begin();
             idle_lengths[bucket].ms += ms;
             ++idle_lengths[bucket].segments;
@@ -170,6 +213,17 @@ void GpuProfiler::Print() {
     for (const auto& [key, total] : sorted) {
         sum += total.ms;
     }
+    pairs.Report("draw_active_est");
+    if (controls) {
+        std::printf("ER216 sampled GPU intervals: control=%llu marks=%.1f active_est=%.3f gap=%.3f "
+                    "detailed=%llu marks=%.1f active_est=%.3f gap=%.3f ms/interval\n",
+                    static_cast<unsigned long long>(controls), double(control_marks) / controls,
+                    (control_ms - control_gap) / controls, control_gap / controls,
+                    static_cast<unsigned long long>(frames), double(detail_marks) / frames,
+                    (sum - detail_gap) / frames, detail_gap / frames);
+    }
+    controls = control_marks = detail_marks = 0;
+    control_ms = control_gap = detail_gap = 0;
     // g2-arm64: a profiler frame runs from one display pass to the next (U1 has more than one
     // per guest frame); ms per second divided by the frame rate is ms per guest frame.
     const double secs = std::chrono::duration<double>(now - window_start).count();
@@ -188,7 +242,8 @@ void GpuProfiler::Print() {
     constexpr std::array<std::string_view,4> hot_hashes{"455f6cb8","9c0e8998","b572822e","8fb80459"};
     std::array<Total,4> hot_ps{};
     for (const auto& [key,total] : sorted) {
-        if ((described[key] == "ER215 SDR transfer" || described[key] == "ER215 SDR shader") &&
+        if ((described[key] == "ER215 SDR transfer" || described[key] == "ER215 SDR shader" ||
+             described[key].starts_with("dispatch cs 00000000d32275e0 (")) &&
             total.segments) {
             std::printf("%s: %.4f ms/pass over %llu segments, %.4f ms/sampled interval\n",
                         described[key].c_str(), total.ms / total.segments,

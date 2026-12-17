@@ -25,6 +25,9 @@
 #include "shader_recompiler/elden_fragment_rate.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/recompiler.h"
+#include "shader_recompiler/frontend/decode.h"
+#include "elden_pair.h"
+#include <magic_enum/magic_enum.hpp>
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/cache_storage.h"
@@ -916,6 +919,41 @@ bool PipelineCache::RefreshComputeKey() {
     Shader::Backend::Bindings binding{};
     const auto& cs_pgm = liverpool->GetCsRegs();
     const auto cs_params = AmdGpu::GetParams(cs_pgm);
+    // GetParams is also reached for a warm pipeline. Export one bounded
+    // data-flow trace with the ordinary app log, without buffer addresses,
+    // shader binaries, constant payloads or per-dispatch printing.
+    if (cs_params.hash == 0xd32275e0ULL && BbSettings::Get().elden_ring &&
+        EldenPair::Enabled() && !cs_params.code.empty()) {
+        static std::atomic_flag traced{};
+        if (!traced.test_and_set(std::memory_order_relaxed)) {
+            Shader::Gcn::GcnCodeSlice input(cs_params.code.data(),
+                                           cs_params.code.data()+cs_params.code.size());
+            Shader::Gcn::GcnDecodeContext decoder;
+            unsigned count = 0;
+            while (!input.atEnd() && count < 64) {
+                const auto inst = decoder.decodeInstruction(input);
+                std::string line{magic_enum::enum_name(inst.opcode)};
+                const auto operand = [&](const Shader::Gcn::InstOperand& value) {
+                    using Field = Shader::Gcn::OperandField;
+                    line += " ";
+                    line += magic_enum::enum_name(value.field);
+                    if (value.field == Field::ScalarGPR || value.field == Field::VectorGPR)
+                        line += std::to_string(value.code);
+                    if (value.input_modifier.neg) line += " neg";
+                    if (value.input_modifier.abs) line += " abs";
+                    if (value.output_modifier.clamp) line += " clamp";
+                    if (value.output_modifier.multiplier != 0.f &&
+                        value.output_modifier.multiplier != 1.f) line += " scale";
+                };
+                for (unsigned i=0; i<inst.dst_count; ++i) operand(inst.dst[i]);
+                line += " <-";
+                for (unsigned i=0; i<inst.src_count; ++i) operand(inst.src[i]);
+                std::printf("ER216 d322 op=%u code=%u %s\n", count++, unsigned(inst.opcode),
+                            line.c_str());
+            }
+            std::printf("ER216 d322 dataflow ops=%u complete=%d\n", count, int(input.atEnd()));
+        }
+    }
     compute_split = compute_direct ? CsSplitRequest(cs_params.hash, cs_pgm) : 1;
     std::tie(sel.infos[0], sel.modules[0], sel.fetch_shader, compute_key.value) =
         GetProgram(sel, HwStage::Compute, SwStage::Compute, cs_params, binding);

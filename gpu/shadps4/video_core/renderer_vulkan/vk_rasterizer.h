@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
+#include "elden_scalar_writes.h"
 
 #include "common/recursive_lock.h"
 #include "common/shared_first_mutex.h"
@@ -415,6 +416,7 @@ private:
     EldenCpu::SamplerMemo<vk::Sampler> elden_sampler_memo;
     u32 set_write_index{};
     Pipeline::DescriptorWrites set_writes;
+    DescriptorRecording::ScalarWrites scalar_writes;
     Shader::PushData push_data;
 
     // bbport: bindings point at their description instead of copying it (a hot spot): into

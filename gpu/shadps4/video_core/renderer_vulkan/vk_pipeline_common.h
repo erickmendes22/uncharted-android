@@ -5,6 +5,7 @@
 
 #include <cstdlib>
 #include <span>
+#include "elden_scalar_writes.h"
 
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/runtime_info.h"
@@ -21,8 +22,7 @@ namespace Vulkan {
 
 /// g2-arm64: whether the pipeline must run with 64-wide subgroups (GCN's wave64). Only shaders
 /// that see other lanes (lane id, shuffles/swizzles/readlane, ballots) depend on it; for the rest
-/// the driver picks (Adreno: 128-wide waves for fragment shaders, else they ran half-wide).
-/// Measured neutral on the G2 (U1 water room, 2026-10-19): off unless BB_SUBGROUP_AUTO=1.
+/// the driver can pick the width when BB_SUBGROUP_AUTO=1.
 inline bool NeedsWave64(std::span<const Shader::Info* const> infos) {
     static const bool all = [] {
         const char* env = std::getenv("BB_SUBGROUP_AUTO");
@@ -98,7 +98,11 @@ public:
     }
 
     using DescriptorWrites = std::vector<vk::WriteDescriptorSet>;
-    void BindResources(DescriptorWrites& set_writes, const Shader::PushData& push_data) const;
+    std::span<const vk::DescriptorType> ScalarTypes() const {
+        return {push_template_types.data(), push_template_types.size()};
+    }
+    void BindResources(DescriptorWrites& set_writes, const Shader::PushData& push_data,
+                       DescriptorRecording::ScalarWrites* scalar = nullptr) const;
 
 protected:
     [[nodiscard]] std::string GetDebugString() const;

@@ -16,12 +16,23 @@ layout (push_constant) uniform params {
 } pc;
 
 void main() {
+    // The bottom two bits are the surface transform. Bit 2 is supplied
+    // only for a 1:1, unscaled SDR snapshot. UV already excludes the bars.
+    uint turns = pc.quarter_turns & 3u;
+    if ((pc.quarter_turns & 4u) != 0u) {
+        // Viewport width is exactly 720. Outer bars are in Y only.
+        ivec2 p = ivec2(gl_FragCoord.yx) - ivec2(int(pc.quarter_turns >> 3u), 0);
+        if (turns == 1u) p.y = 719 - p.y;
+        else p.x = 1279 - p.x;
+        color = vec4(texelFetch(frame_image, p, 0).rgb, 1.0);
+        return;
+    }
     vec2 src = uv;
-    if (pc.quarter_turns == 1u) {
+    if (turns == 1u) {
         src = vec2(uv.y, 1.0 - uv.x);
-    } else if (pc.quarter_turns == 2u) {
+    } else if (turns == 2u) {
         src = vec2(1.0 - uv.x, 1.0 - uv.y);
-    } else if (pc.quarter_turns == 3u) {
+    } else if (turns == 3u) {
         src = vec2(1.0 - uv.y, uv.x);
     }
     color = vec4(texture(frame_image, src).rgb, 1.0);

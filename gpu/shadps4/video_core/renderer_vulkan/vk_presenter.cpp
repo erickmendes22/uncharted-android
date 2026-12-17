@@ -175,6 +175,23 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     // blitted into the swapchain's format.
     pp_pass.Create(device, FrameGenerator::ColorFormat);
     rotate_pass.Create(device, swapchain.GetSurfaceFormat().format); // g2-arm64
+    if (BbSettings::Get().elden_ring && EldenPair::Enabled() &&
+        GpuProfiler::GetForFrameBoundary()) {
+        const auto props = instance.GetPhysicalDevice().getProperties();
+        if (props.limits.timestampComputeAndGraphics) {
+            const vk::QueryPoolCreateInfo qinfo{
+                .queryType = vk::QueryType::eTimestamp, .queryCount = 16,
+            };
+            auto [status, qpool] = device.createQueryPoolUnique(qinfo);
+            if (status == vk::Result::eSuccess) {
+                display_queries = std::move(qpool);
+                display_period = props.limits.timestampPeriod;
+                device.resetQueryPool(*display_queries, 0, 16);
+                display_start = std::chrono::steady_clock::now();
+            }
+        }
+        std::printf("ER216 AB display timestamps=%d\n", int(bool(display_queries)));
+    }
     BbOverlay::Init(instance, swapchain.GetSurfaceFormat().format, num_images);
 
     frame_generator = std::make_unique<FrameGenerator>(instance, draw_scheduler);
@@ -727,11 +744,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     SubmitInfo info{};
     draw_scheduler.Flush(info);
 
-    // bbport: the GPU command thread runs at most BB_FRAMES_AHEAD (default 1) guest frames
-    // ahead of the GPU: it waits here for the frame that many flips back. When the GPU is the
-    // bottleneck it finishes frames at an even rate; without this bound the command thread ran
-    // ahead and then blocked wherever a resource ran out, so flips (and the guest's frame
-    // timing) came in bursts: 12.5/25 ms alternation at 80 FPS. 0 turns it off.
+    // BB_FRAMES_AHEAD limits the guest lead to avoid bursts when resources run out. Zero disables the limit.
     static const u32 frames_ahead = [] {
         const char* env = std::getenv("BB_FRAMES_AHEAD");
         return env ? u32(std::max(0, std::atoi(env))) : 1u;
@@ -1025,10 +1038,69 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool orig
         } else {
             rx0 = y0, rx1 = y1, ry0 = w - x1, ry1 = w - x0;
         }
+        // The swapchain image, format, sample count and render area match.
+        // Keep the output tile through ImGui blending, even if visibility
+        // changes during Render(). The caller always closes this scope.
+        static const bool single_scope = [] {
+            const auto* flag = std::getenv("BB_ELDEN_PRESENT216");
+            return !flag || *flag != '0';
+        }();
+        const auto choice = display_queries && original && last && single_scope && frame->raw_sdr
+            ? EldenPair::Select(display_sequence++, true) : EldenPair::Choice{};
+        const bool shared = single_scope && BbSettings::Get().elden_ring && choice.optimized;
+        const u32 first = 2 * display_slot;
+        bool measure = choice.control;
+        if (measure) {
+            auto& old = display_stamps[display_slot];
+            const auto gpu = instance.GetDevice();
+            if (old.choice.pair) {
+                u64 stamps[2]{};
+                const auto result = gpu.getQueryPoolResults(*display_queries, first, 2,
+                    sizeof(stamps), stamps, sizeof(u64), vk::QueryResultFlagBits::e64);
+                if (result != vk::Result::eSuccess) {
+                    measure = false; // Never wait for or overwrite an active slot.
+                } else {
+                    if (stamps[1] > stamps[0]) {
+                        display_pairs.Add({old.choice, (stamps[1]-stamps[0])*display_period/1e6,
+                                           0., old.workload});
+                    }
+                    gpu.resetQueryPool(*display_queries, first, 2);
+                }
+            }
+            if (measure) {
+                const unsigned workload = 1 + unsigned(BbOverlay::Visible()) +
+                    2 * unsigned(rx1-rx0 == s32(extent.width) && ry1-ry0 == s32(extent.height));
+                old = {choice,workload};
+                cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *display_queries, first);
+                display_slot = (display_slot + 1) % display_stamps.size();
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now-display_start >= std::chrono::seconds(5)) {
+                display_pairs.Report("presentation");
+                display_start = now;
+            }
+        }
+        static const bool exact_pixels = [] {
+            const auto* flag = std::getenv("BB_ELDEN_TEXEL216");
+            return !flag || *flag != '0';
+        }();
+        const bool one_to_one = shared && exact_pixels && original && frame->raw_sdr &&
+            image == frame->image && frame->width == 1280 && frame->height == 720 &&
+            (turns == 1 || turns == 3) && extent.width == 720 &&
+            rx0 == 0 && ry0 >= 0 && ry0 <= 65535 && rx1 == 720 && ry1-ry0 == 1280 &&
+            x1 - x0 == s32(frame->width) && y1 - y0 == s32(frame->height);
+        const u32 transform = one_to_one ? turns | 4u | (u32(ry0) << 3) : turns;
         rotate_pass.Render(cmdbuf, input_view, swapchain.ImageView(), extent,
-                           vk::Rect2D{{rx0, ry0}, {u32(rx1 - rx0), u32(ry1 - ry0)}}, turns);
+                           vk::Rect2D{{rx0, ry0}, {u32(rx1 - rx0), u32(ry1 - ry0)}},
+                           transform, shared);
         BbOverlay::NotePresent();
-        if (BbOverlay::Visible()) {
+        if (shared) {
+            if (BbOverlay::Visible()) {
+                BbOverlay::Render(cmdbuf, swapchain.ImageView(), extent, turns,
+                                  swapchain.UiExtent(), true);
+            }
+            cmdbuf.endRendering();
+        } else if (BbOverlay::Visible()) {
             const vk::ImageMemoryBarrier frame_drawn{
                 .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
                 .dstAccessMask =
@@ -1045,6 +1117,8 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool orig
                                    vk::DependencyFlagBits::eByRegion, {}, {}, frame_drawn);
             BbOverlay::Render(cmdbuf, swapchain.ImageView(), extent, turns, swapchain.UiExtent());
         }
+        if (measure)
+            cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *display_queries, first+1);
         const std::array post_barriers{
             vk::ImageMemoryBarrier{
                 .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,

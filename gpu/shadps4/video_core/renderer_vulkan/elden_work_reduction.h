@@ -132,7 +132,9 @@ template <class Stage, std::size_t Slots = 128>
 class StagePayloadCache {
 public:
     const Stage* Find(const Stage& key) const {
-        const auto& entry = entries[Index(key)];
+        const auto i = Index(key);
+        if (!(present[i/64] & (std::uint64_t{1} << (i%64)))) return nullptr;
+        const auto& entry = entries[i];
         if (!entry.program || entry.program != key.program || entry.hash != key.hash ||
             entry.hw_stage != key.hw_stage || entry.pgm_base != key.pgm_base ||
             entry.flat_size != key.flat_size ||
@@ -142,8 +144,12 @@ public:
         }
         return &entry;
     }
-    void Store(const Stage& stage) { entries[Index(stage)] = stage; }
-    void Clear() { entries.fill(Stage{}); }
+    void Store(const Stage& stage) {
+        const auto i = Index(stage);
+        entries[i] = stage;
+        present[i/64] |= std::uint64_t{1} << (i%64);
+    }
+    void Clear() { present.fill(0); }
 
 private:
     static std::size_t Index(const Stage& key) {
@@ -151,6 +157,7 @@ private:
         h = (h ^ (h >> 33)) * 0xff51afd7ed558ccdULL;
         return std::size_t((h ^ (h >> 33)) % Slots);
     }
+    std::array<std::uint64_t, (Slots+63)/64> present{};
     std::array<Stage, Slots> entries{};
 };
 
