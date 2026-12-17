@@ -22,6 +22,7 @@
 #include "bbport_settings.h"
 #include "video_core/renderer_vulkan/vk_temporal_upscaler.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
+#include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/texture_cache/image.h"
 
@@ -193,8 +194,9 @@ Presenter::~Presenter() {
     const vk::Device device = instance.GetDevice();
     for (auto& frame : present_frames) {
         DestroyGenerated(&frame);
-        vmaDestroyImage(instance.GetAllocator(), frame.image, frame.allocation);
+        if (frame.rb_view) device.destroyImageView(frame.rb_view);
         device.destroyImageView(frame.image_view);
+        vmaDestroyImage(instance.GetAllocator(), frame.image, frame.allocation);
         device.destroyFence(frame.present_done);
     }
     if (hudless_frame.image) {
@@ -261,6 +263,10 @@ bool Presenter::IsVideoOutSurface(const AmdGpu::ColorBuffer& color_buffer) const
 
 void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
     const vk::Device device = instance.GetDevice();
+    if (frame->rb_view) {
+        device.destroyImageView(frame->rb_view);
+        frame->rb_view = nullptr;
+    }
     if (frame->image_view) {
         device.destroyImageView(frame->image_view);
     }
@@ -462,7 +468,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         .layerCount = VK_REMAINING_ARRAY_LAYERS,
     };
 
-    const auto pre_barrier = vk::ImageMemoryBarrier2{
+    auto pre_barrier = vk::ImageMemoryBarrier2{
         .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
         .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentRead,
         .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
@@ -475,11 +481,6 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 
     draw_scheduler.EndRendering();
     const auto cmdbuf = draw_scheduler.CommandBuffer();
-    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-        .imageMemoryBarrierCount = 1,
-        .pImageMemoryBarriers = &pre_barrier,
-    });
-
     VideoCore::ImageViewInfo view_info{};
     view_info.format = GetFrameViewFormat(attribute.attrib.pixel_format);
     // Exclude alpha from output frame to avoid blending with UI.
@@ -539,36 +540,114 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
                 view_info.format = rgba ? vk::Format::eR8G8B8A8Unorm : vk::Format::eB8G8R8A8Unorm;
                 settings.encoded_copy = 1;
             }
-            static thread_local unsigned copies{}, total{};
+            // Preserve the snapshot and the producer fence. Copy the encoded
+            // bytes once, then let the rotation pass apply the channel mapping.
+            // That pass always writes opaque alpha, including the zero-turn case.
+            static const bool transfer = [] {
+                const char* flag = std::getenv("BB_ELDEN_TRANSFER215");
+                return !flag || *flag != '0';
+            }();
+            const auto fmt = image.info.pixel_format;
+            const bool color8 = fmt == vk::Format::eR8G8B8A8Srgb ||
+                fmt == vk::Format::eR8G8B8A8Unorm || fmt == vk::Format::eB8G8R8A8Srgb ||
+                fmt == vk::Format::eB8G8R8A8Unorm;
+            if (transfer && settings.encoded_copy && color8 && image.info.num_samples == 1 &&
+                image.info.resources.layers == 1 && image.backing->num_samples == 1 &&
+                swapchain.QuarterTurns() && rotate_pass.Ready()) {
+                if (bgra && !frame->rb_view) {
+                    const vk::ImageViewCreateInfo desc{
+                        .image = frame->image,
+                        .viewType = vk::ImageViewType::e2D,
+                        .format = FrameGenerator::ColorFormat,
+                        .components = {vk::ComponentSwizzle::eB, vk::ComponentSwizzle::eG,
+                                       vk::ComponentSwizzle::eR, vk::ComponentSwizzle::eOne},
+                        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+                    };
+                    const auto [result, view] = instance.GetDevice().createImageView(desc);
+                    if (result == vk::Result::eSuccess) frame->rb_view = view;
+                }
+                frame->raw_sdr = !bgra || bool(frame->rb_view);
+                frame->raw_bgra = frame->raw_sdr && bgra;
+            }
+            static thread_local unsigned copies{}, total{}, transfers{};
+            transfers += frame->raw_sdr;
             static thread_local auto last = std::chrono::steady_clock::now();
             copies += settings.encoded_copy;
             ++total;
             const auto now = std::chrono::steady_clock::now();
             if (now - last >= std::chrono::seconds(5)) {
-                std::printf("ER214 SDR direct=%u/%u src=%ux%u dst=%ux%u gamma=%.3f format=%u\n",
-                    copies,total,image_size.width,image_size.height,frame->width,frame->height,
+                std::printf("ER215 SDR direct=%u/%u transfer=%u src=%ux%u dst=%ux%u gamma=%.3f format=%u\n",
+                    copies,total,transfers,image_size.width,image_size.height,frame->width,frame->height,
                     settings.gamma,unsigned(attribute.attrib.pixel_format));
-                copies = total = 0;
+                copies = total = transfers = 0;
                 last = now;
             }
         }
-        image_view = *image.FindView(view_info).image_view;
-        runtime.Transit(&image, vk::ImageLayout::eShaderReadOnlyOptimal,
-                        vk::PipelineStageFlagBits2::eFragmentShader,
-                        vk::AccessFlagBits2::eShaderRead);
-        runtime.FlushBarriers();
+        if (settings.encoded_copy) {
+            if (auto* profiler = GpuProfiler::Get(); profiler && profiler->Records(&draw_scheduler)) {
+                if (frame->raw_sdr)
+                    profiler->Mark(0x4552323135435059ULL, [] { return std::string{"ER215 SDR transfer"}; });
+                else
+                    profiler->Mark(0x4552323135505053ULL, [] { return std::string{"ER215 SDR shader"}; });
+            }
+        }
+        if (frame->raw_sdr) {
+            runtime.Transit(&image, vk::ImageLayout::eTransferSrcOptimal,
+                            vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead);
+            runtime.FlushBarriers();
+            pre_barrier.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands;
+            pre_barrier.srcAccessMask = vk::AccessFlags2{};
+            pre_barrier.dstStageMask = vk::PipelineStageFlagBits2::eTransfer;
+            pre_barrier.dstAccessMask = vk::AccessFlagBits2::eTransferWrite;
+            pre_barrier.newLayout = vk::ImageLayout::eTransferDstOptimal;
+            cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &pre_barrier});
+            const vk::ImageCopy region{
+                .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                .extent = {frame->width, frame->height, 1},
+            };
+            cmdbuf.copyImage(image.GetImage(), vk::ImageLayout::eTransferSrcOptimal,
+                             frame->image, vk::ImageLayout::eTransferDstOptimal, region);
+            const vk::ImageMemoryBarrier2 finish{
+                .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                .dstAccessMask = vk::AccessFlagBits2::eMemoryRead,
+                .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .image = frame->image, .subresourceRange = frame_subresources,
+            };
+            cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &finish});
+        } else {
+            image_view = *image.FindView(view_info).image_view;
+            runtime.Transit(&image, vk::ImageLayout::eShaderReadOnlyOptimal,
+                            vk::PipelineStageFlagBits2::eFragmentShader,
+                            vk::AccessFlagBits2::eShaderRead);
+            runtime.FlushBarriers();
+        }
     }
     expected_ratio = static_cast<float>(image_size.width) / static_cast<float>(image_size.height);
 
-    image_view = fsr_pass.Render(cmdbuf, image_view, image_size, {frame->width, frame->height},
-                                 fsr_settings, frame->is_hdr);
+    if (!frame->raw_sdr) {
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &pre_barrier});
+        image_view = fsr_pass.Render(cmdbuf, image_view, image_size, {frame->width, frame->height},
+                                     fsr_settings, frame->is_hdr);
 
-    // Vulkan has no sRGB variant of the 10-bit format, so an A2R10G10B10Srgb buffer reaches
-    // the post process pass still sRGB encoded and has to be decoded there instead.
-    pp_settings.srgb_input =
-        attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb;
-    settings.srgb_input = pp_settings.srgb_input;
-    pp_pass.Render(cmdbuf, image_view, image_size, *frame, settings);
+        // Vulkan has no sRGB variant of the 10-bit format, so an A2R10G10B10Srgb buffer reaches
+        // the post process pass still sRGB encoded and has to be decoded there instead.
+        pp_settings.srgb_input =
+            attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb;
+        settings.srgb_input = pp_settings.srgb_input;
+        pp_pass.Render(cmdbuf, image_view, image_size, *frame, settings);
+    }
+
+    if (settings.encoded_copy) {
+        if (auto* profiler = GpuProfiler::Get(); profiler && profiler->Records(&draw_scheduler))
+            profiler->Mark(0x4552323135454e44ULL, [] { return std::string{"ER215 post snapshot"}; });
+    }
 
     // bbport: frame generation: the frames between the previous frame and this one.
     frame->generated_count = 0;
@@ -580,7 +659,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         reported_fast = true;
         std::printf("Frame generation: paused while the game runs above 165 FPS\n");
     }
-    if (frame_generator->Wanted() && !frame->is_hdr && (!upscaled || BbSettings::Get().frame_gen == BbSettings::FrameGenLsfg) && !fast_game) {
+    if (!frame->raw_sdr && frame_generator->Wanted() && !frame->is_hdr && (!upscaled || BbSettings::Get().frame_gen == BbSettings::FrameGenLsfg) && !fast_game) {
         EnsureGenerated(frame);
         // The picture before the UI, composed like the frame (equal outside the UI).
         vk::Image hudless{};
@@ -885,14 +964,14 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool orig
         });
     }
 
-    if (const u32 turns = swapchain.QuarterTurns(); turns != 0 && rotate_pass.Ready()) {
+    if (const u32 turns = swapchain.QuarterTurns(); (turns != 0 || frame->raw_sdr) && rotate_pass.Ready()) {
         // g2-arm64: Android pre-rotation (vk_swapchain.cpp): the frame is drawn turned into the
         // image in the panel's orientation, black around it; the overlay's draw data is turned
         // the same way. The compositor then shows the image as it is.
         const vk::Extent2D extent = swapchain.GetExtent();
         const vk::Extent2D logical = swapchain.LogicalExtent();
         SetExpectedGameSize(s32(logical.width), s32(logical.height));
-        vk::ImageView input_view = frame->image_view;
+        vk::ImageView input_view = frame->raw_bgra ? frame->rb_view : frame->image_view;
         for (const auto& generated : frame->generated) {
             if (generated.image && generated.image == image) {
                 input_view = generated.view;
@@ -916,7 +995,8 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool orig
             },
             vk::ImageMemoryBarrier{
                 .srcAccessMask =
-                    vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eShaderWrite,
+                    vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eShaderWrite |
+                    vk::AccessFlagBits::eTransferWrite,
                 .dstAccessMask = vk::AccessFlagBits::eShaderRead,
                 .oldLayout = vk::ImageLayout::eGeneral,
                 .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
@@ -936,7 +1016,9 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool orig
         const s32 x1 = fit.dstOffsets[1].x, y1 = fit.dstOffsets[1].y;
         const s32 w = s32(logical.width), h = s32(logical.height);
         s32 rx0, ry0, rx1, ry1;
-        if (turns == 1) {
+        if (turns == 0) {
+            rx0 = x0; rx1 = x1; ry0 = y0; ry1 = y1;
+        } else if (turns == 1) {
             rx0 = h - y1, rx1 = h - y0, ry0 = x0, ry1 = x1;
         } else if (turns == 2) {
             rx0 = w - x1, rx1 = w - x0, ry0 = h - y1, ry1 = h - y0;
@@ -1166,6 +1248,7 @@ Frame* Presenter::GetRenderFrame() {
         RecreateFrame(frame, expected_frame_width, expected_frame_height);
     }
 
+    frame->raw_sdr = frame->raw_bgra = false;
     return frame;
 }
 

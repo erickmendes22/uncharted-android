@@ -38,6 +38,9 @@ struct Frame {
     VmaAllocation allocation;
     vk::Image image;
     vk::ImageView image_view;
+    vk::ImageView rb_view{}; // sampling only, never used for attachments
+    bool raw_sdr{};
+    bool raw_bgra{};
     vk::Fence present_done;
     vk::Semaphore ready_semaphore;
     u64 ready_tick;

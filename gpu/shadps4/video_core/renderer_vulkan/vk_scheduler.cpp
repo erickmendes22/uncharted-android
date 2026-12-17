@@ -477,7 +477,7 @@ void Scheduler::WaitHostCopies() {
     BbCopy::WaitAsync();
 }
 
-void Scheduler::KickRecording(bool force) {
+void Scheduler::KickRecording(bool force, bool draining) {
     FrontCheck check{this, "KickRecording"};
     if (!recording_threaded) {
         return;
@@ -494,8 +494,13 @@ void Scheduler::KickRecording(bool force) {
         const auto* env = std::getenv("BB_ELDEN_PROMPT_RECORD");
         return !env || *env != '0';
     }();
+    // Keep fewer handoffs during regular drawing. While stage A drains, hand
+    // the tail to the recorder in smaller chunks before the ordered signal.
+    static const bool tune = Er210::Enabled("BB_ELDEN_RECORDER215");
+    const bool er = BbSettings::Get().elden_ring;
+    const auto threshold = er && tune ? (draining ? 6u : 14u) : 12u;
     if (!force && full_chunks.empty() && record_chunk->Size() < 32 * 1024 &&
-        (record_chunk->Size() < 12 * 1024 || !prompt || !BbSettings::Get().elden_ring ||
+        (record_chunk->Size() < threshold * 1024 || !prompt || !er ||
          queued_chunks.load(std::memory_order_relaxed) != 0)) {
         return;
     }
@@ -529,6 +534,24 @@ void Scheduler::KickRecording(bool force) {
     // A busy recorder picks the new chunks up by itself: waking it is a syscall per draw.
     if (wake) {
         recorder_cv.notify_one();
+    }
+    static const bool profile = std::getenv("BB_ELDEN_TASK_TIMING") != nullptr;
+    if (er && profile) {
+        static thread_local unsigned kicks{}, tail{}, wakes{}, forced{};
+        static thread_local auto start = std::chrono::steady_clock::now();
+        tail += draining;
+        forced += force;
+        wakes += wake;
+        if ((++kicks & 255) == 0) {
+            const auto now = std::chrono::steady_clock::now();
+            const double elapsed = std::chrono::duration<double>(now - start).count();
+            if (elapsed >= 5.) {
+                std::printf("ER215 recorder tuned=%d seconds=%.3f kicks=%u tail=%u forced=%u wake=%u\n",
+                            int(tune), elapsed, kicks, tail, forced, wakes);
+                kicks = tail = forced = wakes = 0;
+                start = now;
+            }
+        }
     }
 }
 
@@ -609,11 +632,12 @@ void Scheduler::RecorderThread(std::stop_token stoken) {
                 return static_cast<u64>(std::max(0, std::atoi(env)));
             }
             // Keep a short handoff window for bursts, then park between batches.
-            if (BbSettings::Get().elden_ring) return u64{12};
+            if (BbSettings::Get().elden_ring)
+                return Er210::Enabled("BB_ELDEN_RECORDER215") ? u64{0} : u64{12};
             return u64{BbThreads::Available() >= 12 || bb_wfe_enabled() ? 200u : 20u};
         }();
         const BbSpinDeadline spin_until{spin_us};
-        for (u32 spins = 1; queued_chunks.load(std::memory_order_acquire) == 0; ++spins) {
+        for (u32 spins = 1; spin_us && queued_chunks.load(std::memory_order_acquire) == 0; ++spins) {
             bb_wait_word(&queued_chunks, size_t{0});
             // Without wfe the clock is read every 256 pauses, not per iteration.
             if ((bb_wfe_enabled() || !(spins & 255)) &&
@@ -624,9 +648,11 @@ void Scheduler::RecorderThread(std::stop_token stoken) {
         std::unique_ptr<RecordChunk> chunk;
         {
             std::unique_lock lk{recorder_mutex};
-            recorder_sleeping = true;
-            recorder_cv.wait(lk, stoken, [this] { return !recorder_queue.empty(); });
-            recorder_sleeping = false;
+            if (recorder_queue.empty()) {
+                recorder_sleeping = true;
+                recorder_cv.wait(lk, stoken, [this] { return !recorder_queue.empty(); });
+                recorder_sleeping = false;
+            }
             if (recorder_queue.empty()) {
                 return; // stop requested
             }

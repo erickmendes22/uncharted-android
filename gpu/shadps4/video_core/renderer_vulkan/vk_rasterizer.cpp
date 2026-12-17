@@ -2510,7 +2510,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         bind_prepared = nullptr;
         ResetBindings(false);
         DebugState.IncDrawCall();
-        scheduler.KickRecording();
+        scheduler.KickRecording(false, draw_pipe && draw_pipe->ProducerDraining());
         return;
     }
     if (upscaler->Enabled() && std::popcount(pipeline->GetGraphicsKey().mrt_mask) == 1) {
@@ -3069,7 +3069,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     DebugState.IncDrawCall();
 
     ResetBindings(false);
-    scheduler.KickRecording();
+    scheduler.KickRecording(false, draw_pipe && draw_pipe->ProducerDraining());
 }
 
 void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 stride,
@@ -3231,7 +3231,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     DebugState.IncDrawCall();
 
     ResetBindings(false);
-    scheduler.KickRecording();
+    scheduler.KickRecording(false, draw_pipe && draw_pipe->ProducerDraining());
     SyncCheckpoint(scheduler);
 }
 
@@ -3568,7 +3568,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     DebugState.IncDispatch();
 
     ResetBindings(true);
-    scheduler.KickRecording();
+    scheduler.KickRecording(false, draw_pipe && draw_pipe->ProducerDraining());
     SyncCheckpoint(scheduler);
 }
 
@@ -3629,7 +3629,7 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     DebugState.IncDispatch();
 
     ResetBindings(true);
-    scheduler.KickRecording();
+    scheduler.KickRecording(false, draw_pipe && draw_pipe->ProducerDraining());
     SyncCheckpoint(scheduler);
 }
 

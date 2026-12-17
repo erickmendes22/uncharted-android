@@ -922,7 +922,7 @@ public:
 
     /// Hands recorded commands to the recording thread. Called at points where no caller holds
     /// the raw command buffer (end of draws and dispatches); small batches are kept.
-    void KickRecording(bool force = false);
+    void KickRecording(bool force = false, bool draining = false);
 
     /// g2-arm64 diagnosis: BB_RECORD_CHECK=1 reports two threads in the recording front end of
     /// one scheduler at once (Record, CommandBuffer, KickRecording, SyncRecording,

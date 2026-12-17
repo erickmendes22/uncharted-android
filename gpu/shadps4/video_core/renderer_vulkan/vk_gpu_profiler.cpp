@@ -188,6 +188,12 @@ void GpuProfiler::Print() {
     constexpr std::array<std::string_view,4> hot_hashes{"455f6cb8","9c0e8998","b572822e","8fb80459"};
     std::array<Total,4> hot_ps{};
     for (const auto& [key,total] : sorted) {
+        if ((described[key] == "ER215 SDR transfer" || described[key] == "ER215 SDR shader") &&
+            total.segments) {
+            std::printf("%s: %.4f ms/pass over %llu segments, %.4f ms/sampled interval\n",
+                        described[key].c_str(), total.ms / total.segments,
+                        static_cast<unsigned long long>(total.segments), total.ms / frames);
+        }
         const auto classification = EldenWorkload::Classify(described[key]);
         if (classification == EldenWorkload::GpuLoad::DepthOnly) {
             auto& detail = EldenWorkload::IsShadowAtlas(described[key]) ? shadow_atlas : other_depth;
