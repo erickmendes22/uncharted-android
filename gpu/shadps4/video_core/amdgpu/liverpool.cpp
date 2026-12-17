@@ -1,8 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// Inline xxHash short inputs in both register replay paths.
-#define XXH_INLINE_ALL
 #include <chrono>
 #include <algorithm>
 #include <vector>
@@ -14,8 +12,6 @@
 #endif
 #include <time.h>
 #include "bbport_copy.h"
-#include "bbport_settings.h"
-#include "video_core/amdgpu/elden_register_digest.h"
 #include "bbport_toggles.h"
 #include <cstdio>
 #include <boost/preprocessor/stringize.hpp>
@@ -1086,24 +1082,12 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
 
 // The GPU and scanner compute independent checksums. Workers replay the same
 // immutable command copy and receive each draw's scanner stamp through publication.
-static bool UsePacketDigest() {
-    static const bool enabled=[] {
-        const auto* value=std::getenv("BB_ELDEN_DIGEST217");
-        return (!value || *value!='0') && BbSettings::Get().elden_ring;
-    }();
-    return enabled;
-}
-
 u64 Liverpool::HashRegisterPacket(u64 checksum, const u32* words, u32 count) {
-    if (UsePacketDigest()) return EldenRegisterDigest(checksum,words,count);
     return AmdGpu::HashGraphicsRegisterPacket(checksum, words, count);
 }
 
 bool Liverpool::ApplyGraphicsRegisterPacket(Regs& regs, std::span<const u32> packet, u64& checksum,
                                             RegDirty* dirty) {
-    if (UsePacketDigest()) {
-        return AmdGpu::ApplyGraphicsRegisterPacket<true,EldenRegisterDigest>(regs,packet,checksum,dirty);
-    }
     return AmdGpu::ApplyGraphicsRegisterPacket<true>(regs, packet, checksum, dirty);
 }
 
@@ -1244,6 +1228,19 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
         }
     }
 
+#if defined(BB_ELDEN_PM4_SHORT)
+    // This submission finishes on the path it started with. Rollback applies
+    // to the next command buffer. Always calculate the original checksum.
+    const bool fast_pm4 = EldenCandidate::Enabled();
+    const auto apply_packet = [&](auto packet) {
+        if (fast_pm4) return AmdGpu::ScanRegisterStep(regs, packet, gfx_reg_checksum, &pipe_dirty);
+        return AmdGpu::ApplyGeneralRegisterPacket(regs, packet, gfx_reg_checksum, &pipe_dirty);
+    };
+#else
+    const auto apply_packet = [&](auto packet) {
+        return ApplyGraphicsRegisterPacket(regs, packet, gfx_reg_checksum, &pipe_dirty);
+    };
+#endif
     auto base_addr = reinterpret_cast<uintptr_t>(dcb.data());
     while (!dcb.empty()) {
         ProcessCommands();
@@ -1264,7 +1261,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
         case 0: {
             const u32 first = Pm4Type0Base(packet.front());
             const u32 end = first + packet.size() - 1;
-            if (ApplyGraphicsRegisterPacket(regs, packet, gfx_reg_checksum, &pipe_dirty)) {
+            if (apply_packet(packet)) {
                 constexpr u32 cs_first = Regs::ShRegWordOffset + 0x200;
                 constexpr u32 cs_end = cs_first + sizeof(ComputeProgram) / sizeof(u32);
                 const u32 overlap_first = std::max(first, cs_first);
@@ -1314,7 +1311,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
         case 3:
             const u32 count = header->type3.NumWords();
             const PM4ItOpcode opcode = header->type3.opcode;
-            if (!ApplyGraphicsRegisterPacket(regs, packet, gfx_reg_checksum, &pipe_dirty)) {
+            if (!apply_packet(packet)) {
                 LOG_ERROR(Lib_GnmDriver, "Invalid graphics PM4 register write {:#010x}", packet[0]);
                 dcb = NextPacket(dcb, packet.size());
                 continue;

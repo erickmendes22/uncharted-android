@@ -212,6 +212,12 @@ public class GameActivity extends SDLActivity {
             // old per-game environment files so their stale defaults cannot force English.
             Os.setenv("BB_LANGUAGE",Integer.toString(GameLanguage.id(AppLanguage.code(),android.content.res.Resources.getSystem().getConfiguration().getLocales().get(0))),true);
             if (game.equals("elden-ring")) {
+                // Keep the original 0.2.16 sampling policy after reading env.txt.
+                Os.setenv("BB_ELDEN_AB216","1",true);
+                int profile = getSharedPreferences("launcher", MODE_PRIVATE).getInt("er_profile221", 0);
+                Os.setenv("BB_ELDEN_PROFILE221", profile==1 ? "1" : profile==2 ? "2" : "0", true);
+                Os.setenv("BB_ELDEN_VRS","0",true);
+                Os.setenv("BB_ELDEN_VRS_CUTOUT","0",true);
                 String dir=getIntent().getStringExtra("er_aot_dir");
                 if (dir!=null) {
                     File work=new File(dir).getCanonicalFile();
@@ -227,6 +233,9 @@ public class GameActivity extends SDLActivity {
                     erAot=true;
                 }
                 int p = bootArgs.indexOf("--patches"), label = bootArgs.indexOf("--patch-labels");
+                LogExport.note(this, "ER221 profile=0.2.16 entry=" +
+                    (erAot ? "libmain_aot.so" : "libmain.so") +
+                    " renderer=libbbgpu.so experimental=0\n");
                 LogExport.note(this, EldenCpuMonitor.launcherSummary());
                 LogExport.note(this, "Launcher patch arguments: " +
                     (p >= 0 && p+1 < bootArgs.size()

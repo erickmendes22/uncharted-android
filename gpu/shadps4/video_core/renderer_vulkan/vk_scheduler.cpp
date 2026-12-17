@@ -206,10 +206,6 @@ void Scheduler::BeginRendering(const RenderState& new_state, vk::Image depth_tar
         return;
     }
     EndRendering(BbStats::RenderBreak::State);
-    if (reopened_graphics && (!native_load_scope || new_state.num_color_attachments < 3)) {
-        guest_graphics_bind.Invalidate();
-        reopened_graphics = false;
-    }
     // A reopened color view may have no layout transition. Order its previous
     // STORE before LOAD or CLEAR even when no texture barrier was generated.
     const bool color_order = BbSettings::Get().elden_ring && new_state.num_color_attachments &&
@@ -217,7 +213,7 @@ void Scheduler::BeginRendering(const RenderState& new_state, vk::Image depth_tar
     const bool depth_order = depth_target && depth_stores.Begin(depth_target,
         new_state.depth_store_op == vk::AttachmentStoreOp::eStore);
     if (color_order || depth_order) {
-        RecordGuest([color_order, depth_order, optimize = EldenPair::Baseline216()](vk::CommandBuffer cmd) {
+        RecordGuest([color_order, depth_order, optimize = EldenPair::Use()](vk::CommandBuffer cmd) {
             vk::MemoryBarrier2 dep[2]{};
             u32 n=0;
             if (color_order) {
@@ -364,70 +360,11 @@ bool Scheduler::ContinueClearedRendering(const RenderState& next) {
     return is_rendering && ContinueClearedRenderState(render_state, next);
 }
 
-void Scheduler::CountOpening(const RenderState& state, u64 vs, u64 ps) {
-    // Inspect before BeginRendering closes an incompatible state. Distinguish
-    // target changes from fresh clears and incompatible layouts/store ops.
-    struct Counts {
-        u64 opened{}, target{}, incompatible{}, same{}, reasons[unsigned(BbStats::RenderBreak::Count)]{};
-    };
-    static thread_local Counts groups[3]{};
-    static thread_local auto start = std::chrono::steady_clock::now();
-    if (state.num_color_attachments >= 3 && state.width == 1280 && state.height == 720) {
-        const unsigned group = ps == 0xb572822e ? 0 :
-            (vs == 0x3e561c71 && ps == 0x9c0e8998 ? 1 : 2);
-        auto& g = groups[group];
-        ++g.opened;
-        auto old = render_state;
-        bool changed = !had_pass || old.num_color_attachments != state.num_color_attachments ||
-            old.depth_stencil_attachment.image_view != state.depth_stencil_attachment.image_view;
-        for (unsigned i=0;!changed && i<state.num_color_attachments;++i)
-            changed = old.color_attachments[i].image_view != state.color_attachments[i].image_view;
-        bool clear = state.depth_stencil_attachment.depth_clear || state.depth_stencil_attachment.stencil_clear;
-        for (unsigned i=0;i<state.num_color_attachments;++i) clear |= state.color_attachments[i].is_clear != 0;
-        if (changed) ++g.target;
-        else if (clear || (!(old == state) && !ContinueClearedRenderState(old,state))) ++g.incompatible;
-        else {
-            ++g.same;
-            ++g.reasons[unsigned(is_rendering ? BbStats::RenderBreak::State : last_end)];
-        }
-        if ((g.opened & 127) == 0) {
-            const auto now = std::chrono::steady_clock::now();
-            if (now-start >= std::chrono::seconds(5)) {
-                for (unsigned i=0;i<3;++i) {
-                    const auto& a=groups[i];
-                    std::printf("ER217 Gbuffer %s opens=%lu target=%lu incompatible=%lu same=%lu "
-                                "state/submit/profile/transfer/barrier/other=%lu/%lu/%lu/%lu/%lu/%lu\n",
-                        i==0?"b572822e":i==1?"3e561c71+9c0e8998":"rest",
-                        (unsigned long)a.opened,(unsigned long)a.target,(unsigned long)a.incompatible,
-                        (unsigned long)a.same,(unsigned long)a.reasons[0],(unsigned long)a.reasons[1],
-                        (unsigned long)a.reasons[2],(unsigned long)a.reasons[3],
-                        (unsigned long)a.reasons[4],(unsigned long)a.reasons[5]);
-                }
-                for(auto& a:groups) a={};
-                start=now;
-            }
-        }
-    }
-}
-
 void Scheduler::EndRendering(BbStats::RenderBreak reason) {
     FrontCheck check{this, "EndRendering"};
     // A rendering boundary does not reset vertex input or push descriptors.
     // Still invalidate on direct access, new command buffers and unknown work.
-    // Ending dynamic rendering does not unbind a graphics pipeline.
-    // Preserve it only across a native G-buffer break in this command buffer.
-    // Record(), raw access, and submit all invalidate it independently.
-    static const bool keep = Er210::Enabled("BB_ELDEN_GBUFFER219");
-    if (is_rendering) {
-        reopened_graphics = EldenDelivery::KeepGraphics(
-            keep && BbSettings::Get().elden_ring && EldenPair::Use(),
-            IsRecordingDeferred(), Er210::GeometryReplay(), render_state.num_color_attachments,
-            render_state.width, render_state.height);
-    }
-    if (!reopened_graphics || reason == BbStats::RenderBreak::Submit) {
-        guest_graphics_bind.Invalidate();
-        reopened_graphics = false;
-    }
+    guest_graphics_bind.Invalidate();
     static const bool preserve = Er210::Enabled("BB_ELDEN_PASS_STATE");
     if (!preserve || !BbSettings::Get().elden_ring || !IsRecordingDeferred() ||
         Er210::GeometryReplay()) {
@@ -464,11 +401,47 @@ void Scheduler::EndRendering(BbStats::RenderBreak reason) {
         }
     }
     is_rendering = false;
-    last_end = reason;
-    had_pass = true;
     if (BbStats::Enabled())
         BbStats::render_breaks[static_cast<unsigned>(reason)].fetch_add(1, std::memory_order_relaxed);
     RecordGuest([](vk::CommandBuffer cmdbuf) { cmdbuf.endRendering(); });
+    auto& stream = versions;
+    if (stream.count) {
+        const auto n = std::exchange(stream.count, 0u);
+        ++stream.boundaries;
+        stream.repeated += n - 1;
+        // Restore every original dispatch in order, including overwritten
+        // versions. A single fence out of the scope covers all later readers.
+        for (unsigned i=0; i<n; ++i) {
+            const auto& job=stream.entries[i];
+            Record([job, last=i+1==n](vk::CommandBuffer cmd) {
+                using S=vk::PipelineStageFlagBits2;
+                using A=vk::AccessFlagBits2;
+                const vk::MemoryBarrier2 before{
+                    .srcStageMask=S::eAllCommands, .srcAccessMask=A::eMemoryWrite,
+                    .dstStageMask=S::eComputeShader, .dstAccessMask=A::eShaderRead|A::eShaderWrite};
+                cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount=1,.pMemoryBarriers=&before});
+                const vk::DescriptorBufferInfo info[]{job.source, job.destination};
+                std::array<vk::WriteDescriptorSet,2> writes{};
+                for (unsigned j=0; j<2; ++j) {
+                    writes[j].dstBinding=j;
+                    writes[j].descriptorCount=1;
+                    writes[j].descriptorType=vk::DescriptorType::eStorageBuffer;
+                    writes[j].pBufferInfo=&info[j];
+                }
+                cmd.bindPipeline(vk::PipelineBindPoint::eCompute,job.pipeline);
+                cmd.pushConstants(job.layout,vk::ShaderStageFlagBits::eCompute,0u,
+                                  sizeof(job.constants),job.constants.data());
+                cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,job.layout,0,writes);
+                cmd.dispatch(45,1,1);
+                if (last) {
+                    const vk::MemoryBarrier2 after{
+                        .srcStageMask=S::eComputeShader,.srcAccessMask=A::eShaderWrite,
+                        .dstStageMask=S::eAllCommands,.dstAccessMask=A::eMemoryRead|A::eMemoryWrite};
+                    cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount=1,.pMemoryBarriers=&after});
+                }
+            });
+        }
+    }
     if (Trail::Active(*this)) Trail::Boundary(*this);
 }
 
@@ -572,26 +545,12 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
         return;
     }
     BbCopy::FlushBatch();
-    static const bool front = Er210::Enabled("BB_ELDEN_SIGNALS219");
-    const auto id = deferred_signals_issued.fetch_add(1, std::memory_order_relaxed) + 1;
-    auto complete = [signal = std::move(signal), done = deferred_signals_done] {
-        signal();
-        done->CompleteOne();
-    };
-    // No recorder dependencies, copy tasks or earlier callbacks may be
-    // outstanding. Never move the pool's callback queue onto the front.
-    const bool enabled = front && use_record_queue && BbSettings::Get().elden_ring && EldenPair::Use();
-    if (EldenDelivery::CanPublish(enabled, DeferredSubmitsPending(), host_copies_done.Load(),
-                                  host_copies_issued, deferred_signals_done->Load(), id - 1) &&
-        BbCopy::TryIdleSignal()) {
-        ++direct_labels;
-        complete();
-        KickRecording();
-        return;
-    }
-    ++queued_labels;
-    Record([complete = std::move(complete)](vk::CommandBuffer) mutable {
-        BbCopy::AfterCopies(std::move(complete));
+    deferred_signals_issued.fetch_add(1, std::memory_order_relaxed);
+    Record([signal = std::move(signal), done = deferred_signals_done](vk::CommandBuffer) mutable {
+        BbCopy::AfterCopies([signal = std::move(signal), done = std::move(done)] {
+            signal();
+            done->CompleteOne();
+        });
     });
     KickRecording(true);
 }
@@ -602,7 +561,6 @@ void Scheduler::WaitDeferredSignals() {
         BbToggle::Disabled(BbToggle::OrderedGuestWrites)) {
         return;
     }
-    const auto start = std::chrono::steady_clock::now();
     BbStats::CompletionWaitTimer timer{BbStats::signal_completion_wait};
     const BbOwnerWait::Scope owner_waits; // g2-arm64: the signals may need the owner
     KickRecording(true);
@@ -611,9 +569,6 @@ void Scheduler::WaitDeferredSignals() {
     // the ordered signal completion wakes us, with owner_waits still active.
     BbCopy::WaitAsync();
     timer.Parked(deferred_signals_done->Wait(issued));
-    ++label_waits;
-    label_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now() - start).count();
 }
 
 void Scheduler::WaitHostCopies() {
@@ -699,13 +654,6 @@ void Scheduler::KickRecording(bool force) {
             const auto now = std::chrono::steady_clock::now();
             const double elapsed = std::chrono::duration<double>(now - start).count();
             if (elapsed >= 5.) {
-                std::printf("ER219 delivery seconds=%.3f idle=%llu recorder=%llu waits=%llu "
-                            "wait_ms=%.3f samePipeline=%llu\n",
-                    elapsed,
-                    (unsigned long long)direct_labels, (unsigned long long)queued_labels,
-                    (unsigned long long)label_waits, double(label_ns) / 1e6,
-                    (unsigned long long)cross_pass_skips);
-                direct_labels = queued_labels = label_waits = label_ns = cross_pass_skips = 0;
                 std::printf("ER216 recorder queue=%d seconds=%.3f kicks=%u forced=%u notify=%u\n",
                             int(use_record_queue), elapsed, kicks, forced, wakes);
                 kicks = forced = wakes = 0;
@@ -789,10 +737,6 @@ void Scheduler::RecorderThread(std::stop_token stoken) {
     Common::SetCurrentThreadName("bb:VkRecorder");
     BbOwnerWait::helper_thread = true; // g2-arm64: writes fence labels (RecorderFences)
     if (use_record_queue) {
-        if (BbSettings::Get().elden_ring)
-            std::printf("ER218 queue=1 handoff216=%d wfe=%d prepPool=%d immediateCopy=%d\n",
-                int(Er210::Enabled("BB_ELDEN_HANDOFF216")),int(bb_wfe_enabled()),
-                int(Er210::Enabled("BB_ELDEN_PREP_POOL217")),int(Er210::Enabled("BB_ELDEN_COPY218")));
         record_queue.Run([this](RecordChunk& chunk) {
             if (FrontCheck::Wanted() && direct_mode)
                 ReportFront("recording thread runs commands", "direct mode (raw command buffer held)");

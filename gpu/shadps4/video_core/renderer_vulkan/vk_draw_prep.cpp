@@ -16,6 +16,7 @@
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/amdgpu/pm4_stream.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
+#include "elden_vertex_packet.h"
 #include "video_core/renderer_vulkan/elden_work_reduction.h"
 #include "video_core/renderer_vulkan/elden_cpu_sync.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
@@ -95,6 +96,30 @@ void PrepareResources(const Shader::Info& info, PreparedStage& stage, FlatArena&
 void PrepareVertexInputs(const Shader::Info& vs, const Shader::Gcn::FetchShaderData& fetch,
                          const AmdGpu::Regs& regs, PreparedVertexInputs& out, FlatArena& arena) {
     using InstanceIdType = Shader::Gcn::VertexAttribute::InstanceIdType;
+    if (EldenCandidate::Enabled() && !fetch.attributes.empty() && fetch.attributes.size()<=32) {
+        // Keep the format probe even on a prepared draw. Source descriptors
+        // can still be changing and the GPU thread must retry on failure.
+        out.valid=DrawPrep::BuildVertexPacket(arena,out,fetch.attributes.size(),[&](unsigned i) {
+            const auto& attr=fetch.attributes[i];
+            const auto rate=attr.GetStepRate();
+            const auto buffer=attr.GetSharp(vs);
+            const auto format=LiverpoolToVK::TrySurfaceFormat(buffer.GetDataFmt(),buffer.GetNumberFmt());
+            const bool valid=format!=vk::Format::eUndefined ||
+                             buffer.GetDataFmt()==AmdGpu::DataFormat::FormatInvalid;
+            const vk::VertexInputAttributeDescription2EXT attribute{
+                .location=attr.semantic,.binding=attr.semantic,.format=format,.offset=0};
+            const vk::VertexInputBindingDescription2EXT binding{
+                .binding=attr.semantic,.stride=buffer.GetStride(),
+                .inputRate=rate==InstanceIdType::None ? vk::VertexInputRate::eVertex
+                                                      : vk::VertexInputRate::eInstance,
+                .divisor=rate==InstanceIdType::OverStepRate0 ? regs.vgt_instance_step_rate_0
+                         : rate==InstanceIdType::OverStepRate1 ? regs.vgt_instance_step_rate_1 : 1u};
+            return std::tuple{attribute,binding,buffer,valid};
+        });
+        if (out.valid)
+            out.buffers_hash=XXH3_64bits(out.buffers,out.count*sizeof(AmdGpu::Buffer));
+        return;
+    }
     thread_local std::vector<vk::VertexInputAttributeDescription2EXT> attributes;
     thread_local std::vector<vk::VertexInputBindingDescription2EXT> bindings;
     thread_local std::vector<AmdGpu::Buffer> buffers;
@@ -395,8 +420,24 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
         dirty.Clear();
         u32 ordinal = 0;
         stamps.clear();
+#if defined(BB_ELDEN_PM4_SHORT)
+        const bool plan = EldenCandidate::Enabled() && submission->lazy_draws && submission->commands.size() <= UINT32_MAX;
+        if (plan) submission->steps.reserve(submission->commands.size() / 3);
+#endif
         ForEachPacket(submission->commands, [&](std::span<const u32> packet, const auto* header) {
+#if defined(BB_ELDEN_PM4_SHORT)
+            if (plan) {
+                AmdGpu::RegisterStep step{};
+                AmdGpu::ScanRegisterStep(*regs, packet, checksum, &dirty, &step);
+                const auto pos = static_cast<u32>(packet.data() - submission->commands.data());
+                submission->steps.push_back({pos, step});
+                if (step.Prefix()) return; // A short register store cannot be a draw.
+            } else {
+                AmdGpu::ApplyGeneralRegisterPacket(*regs, packet, checksum, &dirty);
+            }
+#else
             AmdGpu::Liverpool::ApplyGraphicsRegisterPacket(*regs, packet, checksum, &dirty);
+#endif
             if (!IsDirectDraw(header)) return;
             if (submission->lazy_draws) {
                 stamps.push_back(checksum);
@@ -408,13 +449,7 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
             submission->num_draws = static_cast<u32>(stamps.size());
             const bool obsolete = submission->gpu_done.load(std::memory_order_acquire) ||
                 submission->progress.AllConsumed(submission->num_draws);
-            static const bool recycle=Er210::Enabled("BB_ELDEN_PREP_POOL217");
-            if (recycle && !obsolete && !stamps.empty()) {
-                submission->pool=pool;
-                submission->draws=pool->Acquire(stamps);
-            } else {
-                submission->draws = EldenCpu::BuildStampedDraws<PreparedDraw>(stamps, obsolete);
-            }
+            submission->draws = EldenCpu::BuildStampedDraws<PreparedDraw>(stamps, obsolete);
         }
         submission->delta.Capture(*regs, dirty);
         submission->end_checksum = checksum;
@@ -510,9 +545,7 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
             return target->seq < gpu_seq.load(std::memory_order_acquire) ||
                    target->progress.AllConsumed(target->num_draws);
         };
-        const bool replayed = !obsolete() &&
-            DrawPrep::ForEachPacketWhile(target->commands,
-                [&](std::span<const u32> packet, const auto* header) {
+        const auto replay = [&](std::span<const u32> packet, const auto* header) {
             const bool direct = IsDirectDraw(header);
             if (direct && obsolete()) return false;
             // The scanner already stamped the draws and captured every register
@@ -572,7 +605,27 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
             }
             ++ordinal;
             return true;
-        });
+        };
+        const auto walk = [&] {
+#if defined(BB_ELDEN_PM4_SHORT)
+            if (!target->steps.empty()) {
+                auto words = std::span<const u32>{target->commands};
+                // Scanner offsets refer to this immutable buffer and already
+                // skip TYPE2 padding and stop at an indirect chain.
+                for (const auto [pos, step] : target->steps) {
+                    if (step.Prefix()) {
+                        step.Store(*regs, words.data() + pos);
+                    } else if (!replay(words.subspan(pos, step.Words()),
+                                       reinterpret_cast<const AmdGpu::PM4Header*>(words.data() + pos))) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+#endif
+            return DrawPrep::ForEachPacketWhile(target->commands, replay);
+        };
+        const bool replayed = !obsolete() && walk();
         if (!replayed) {
             // Applying the scanner's final block values is equivalent to the
             // remaining immutable packet replay, including ClearState.

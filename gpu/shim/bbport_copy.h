@@ -55,8 +55,4 @@ std::uint64_t ActivitySerial(); ///< activity of the calling producer only
 /// Callbacks run in the order they were registered.
 void AfterCopies(std::function<void()> callback);
 
-/// For a serialized producer with no outstanding labels. Acquire completed
-/// copy writes and account for a signal the caller will run synchronously.
-bool TryIdleSignal();
-
 } // namespace BbCopy

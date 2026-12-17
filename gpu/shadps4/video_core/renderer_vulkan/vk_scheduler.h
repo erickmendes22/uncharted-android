@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
+#include "elden_versioned_input.h"
 
 #include <atomic>
 #include <chrono>
@@ -25,7 +26,6 @@
 #include "video_core/renderer_vulkan/elden_pass_bounds.h"
 #include "bbport_completion.h"
 #include "elden_copy_batch.h"
-#include "elden_delivery.h"
 #include "bbport_tsc.h"
 #include "common/assert.h"
 #include "common/interval_set.h"
@@ -761,8 +761,32 @@ public:
     // Only for validated depth-only, single-sample 4096x4096 atlas draws.
     void SelectShadowArea(RenderState& next);
 
+    // A version lives no longer than the current dynamic rendering scope.
+    // It owns values, never descriptor pointers from the next packet.
+    struct InputVersion {
+        vk::Pipeline pipeline;
+        vk::PipelineLayout layout;
+        vk::DescriptorBufferInfo source, destination;
+        std::array<u32,32> constants;
+        u64 tick;
+    };
+    struct VersionStream {
+        std::array<InputVersion, 32> entries{};
+        unsigned count{};
+        u64 tested{}, queued{}, reads{}, boundaries{}, repeated{}, misses{};
+        bool Hits(vk::Buffer buffer, u64 offset, u64 bytes) const {
+            if (!count) return false;
+            const auto& dst = entries[count-1].destination;
+            return dst.buffer == buffer &&
+                   EldenInstance::Overlap(offset, bytes, dst.offset, EldenInstance::Bytes);
+        }
+        bool Same(const vk::DescriptorBufferInfo& dst, u64 tick) const {
+            if (!count) return true;
+            const auto& last = entries[count-1];
+            return last.tick == tick && last.destination == dst;
+        }
+    } versions;
     /// Ends current rendering scope.
-    void CountOpening(const RenderState&, u64 vs, u64 ps);
     void EndRendering(BbStats::RenderBreak reason = BbStats::RenderBreak::Other);
 
     /// Sets a function to be called on every scheduler submission.
@@ -791,6 +815,7 @@ public:
     /// records directly (Record() included, so callers may mix both) until the next
     /// KickRecording() or submission.
     [[gnu::noinline]] vk::CommandBuffer CommandBuffer() {
+        if (versions.count) EndRendering(BbStats::RenderBreak::Barrier);
         FrontCheck check{this, "CommandBuffer"};
         pass_bounds = nullptr;
         guest_graphics_bind.Invalidate();
@@ -816,8 +841,6 @@ public:
     template <typename Func>
     void Record(Func&& func) {
         pass_bounds = nullptr;
-        // A raw callback may bind a graphics pipeline outside the guest path.
-        guest_graphics_bind.Invalidate();
         // Unclassified commands may change dynamic vertex or descriptor state.
         guest_vertex_layout.Invalidate();
         guest_descriptor_memo.Invalidate();
@@ -1037,15 +1060,12 @@ public:
     }
 
     // Only used by guest graphics draws. This decision belongs to the recording front end,
-    // not the asynchronous worker. Only audited commands may preserve the binding.
+    // not the asynchronous worker. A new rendering scope starts with an invalid memo.
     auto& GuestVertexLayout() noexcept { return guest_vertex_layout; }
     auto& GuestDescriptorMemo() noexcept { return guest_descriptor_memo; }
 
     bool ShouldBindGuestGraphics(vk::Pipeline handle, bool enabled) noexcept {
-        const bool bind = guest_graphics_bind.ShouldBind(handle, enabled && is_rendering);
-        if (reopened_graphics && !bind) ++cross_pass_skips;
-        reopened_graphics = false;
-        return bind;
+        return guest_graphics_bind.ShouldBind(handle, enabled && is_rendering);
     }
 
     /// Whether BeginRendering(state) would start a new render pass.
@@ -1142,11 +1162,9 @@ private:
     EldenDepth::Stores<vk::Image> depth_stores;
     EldenCoherence::ColorStores<vk::ImageView> color_stores;
     EldenWork::ShadowScopeHistory shadow_history;
-    RenderState render_state{};
+    RenderState render_state;
     // Front-only pointer into the unpublished begin command's storage.
     EldenCpu::PassBounds* pass_bounds{};
-    BbStats::RenderBreak last_end = BbStats::RenderBreak::Other;
-    bool had_pass{};
     bool is_rendering = false;
     EldenWork::VertexLayoutMemo<vk::VertexInputBindingDescription2EXT,
                                 vk::VertexInputAttributeDescription2EXT, 32> guest_vertex_layout;
@@ -1178,9 +1196,6 @@ private:
     std::atomic<size_t> queued_chunks{0}; ///< recorder_queue.size() for lock-free polling
     bool recorder_sleeping = false; ///< waiting on recorder_cv (guarded by recorder_mutex)
     bool direct_mode = false; ///< the command buffer is recorded on the caller's thread
-    u64 direct_labels{}, queued_labels{}, label_waits{}, label_ns{};
-    u64 cross_pass_skips{};
-    bool reopened_graphics{};
     u64 host_copies_issued = 0;
     BbCompletion::Counter host_copies_done;
     u64 deferred_submits_issued = 0; ///< g2-arm64: by the thread recording (A or B)

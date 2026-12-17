@@ -23,8 +23,12 @@ inline u64 HashGraphicsRegisterPacket(u64 checksum, const u32* words, u32 count)
     return checksum;
 }
 
-template <bool TrackChecksum = true, auto Digest = HashGraphicsRegisterPacket>
+template <bool TrackChecksum = true>
+#if defined(BB_ELDEN_PM4_SHORT)
+bool ApplyGeneralRegisterPacket(Regs& regs, std::span<const u32> packet, u64& checksum,
+#else
 bool ApplyGraphicsRegisterPacket(Regs& regs, std::span<const u32> packet, u64& checksum,
+#endif
                                  RegDirty* dirty = nullptr) {
     const auto* header = reinterpret_cast<const PM4Header*>(packet.data());
     const auto mark = [&](u32 word, u32 words) {
@@ -38,7 +42,7 @@ bool ApplyGraphicsRegisterPacket(Regs& regs, std::span<const u32> packet, u64& c
         }
         mark(Pm4Type0Base(packet.front()), packet.size() - 1);
         if constexpr (TrackChecksum) {
-            checksum = Digest(checksum, packet.data(), packet.size());
+            checksum = HashGraphicsRegisterPacket(checksum, packet.data(), packet.size());
         }
         return true;
     }
@@ -53,16 +57,7 @@ bool ApplyGraphicsRegisterPacket(Regs& regs, std::span<const u32> packet, u64& c
         if (first >= regs.reg_array.size() || size > regs.reg_array.size() - first) {
             return false;
         }
-        auto* dst = regs.reg_array.data() + first;
-        const auto* src = packet.data() + 2;
-        // Avoid a variable-size libc call for short SET packets.
-        if (size == 1) {
-            *dst = *src;
-        } else if (size == 2) {
-            std::memcpy(dst, src, 2 * sizeof(u32));
-        } else {
-            std::memcpy(dst, src, size * sizeof(u32));
-        }
+        std::memcpy(regs.reg_array.data() + first, packet.data() + 2, size * sizeof(u32));
         mark(first, size);
         return true;
     };
@@ -179,9 +174,87 @@ bool ApplyGraphicsRegisterPacket(Regs& regs, std::span<const u32> packet, u64& c
         return true;
     }
     if constexpr (TrackChecksum) {
-        checksum = Digest(checksum, packet.data(), packet.size());
+        checksum = HashGraphicsRegisterPacket(checksum, packet.data(), packet.size());
     }
     return true;
 }
+
+#if defined(BB_ELDEN_PM4_SHORT)
+
+// A plan only describes a short, validated store in an immutable submission.
+// General packets retain their length and are decoded normally by the worker.
+struct RegisterStep {
+    u32 bits;
+    constexpr u32 Prefix() const { return bits >> 24; }
+    constexpr u32 Count() const { return (bits >> 16) & 255; }
+    constexpr u32 First() const { return bits & 0xffff; }
+    constexpr u32 Words() const { return Prefix() ? Prefix() + Count() : bits; }
+    static constexpr RegisterStep Decode(std::span<const u32> packet) {
+        const RegisterStep general{static_cast<u32>(packet.size())};
+        if (packet.empty()) return general;
+        const u32 h = packet.front();
+        const bool type0 = (h >> 30) == 0;
+        const u32 prefix = type0 ? 1 : 2;
+        if (packet.size() <= prefix || packet.size() > prefix + 3 ||
+            Pm4PacketDwords(h) != packet.size()) return general;
+        const u32 n = static_cast<u32>(packet.size()) - prefix;
+        u32 first = Pm4Type0Base(h);
+        if (!type0) {
+            if ((h >> 30) != 3) return general;
+            const auto op = PM4ItOpcode((h >> 8) & 255);
+            first = packet[1] & 0xffff;
+            if (op == PM4ItOpcode::SetShReg && first < 0x200) {
+                first += Regs::ShRegWordOffset;
+            } else if (op == PM4ItOpcode::SetContextReg) {
+                first += Regs::ContextRegWordOffset;
+            } else if (op == PM4ItOpcode::SetUconfigReg) {
+                first += Regs::UconfigRegWordOffset;
+            } else {
+                return general;
+            }
+        }
+        static_assert(Regs::NumRegs <= 65536);
+        if (first > Regs::NumRegs - n) return general;
+        return {(prefix << 24) | (n << 16) | first};
+    }
+    // Even a one-word store stays inside the packet and dirties at most two blocks.
+    void Store(Regs& regs, const u32* packet, RegDirty* dirty = nullptr) const {
+        const auto n = Count(), first = First();
+        const auto* src = packet + Prefix();
+        auto* dst = regs.reg_array.data() + first;
+        dst[0] = src[0];
+        dst[n >> 1] = src[n >> 1];
+        dst[n - 1] = src[n - 1];
+        if (dirty) {
+            dirty->blocks.set(first / RegDirty::BlockWords);
+            dirty->blocks.set((first + n - 1) / RegDirty::BlockWords);
+        }
+    }
+};
+
+template <bool TrackChecksum = true>
+[[gnu::always_inline]] inline bool ScanRegisterStep(
+    Regs& regs, std::span<const u32> packet, u64& checksum, RegDirty* dirty = nullptr,
+    RegisterStep* plan = nullptr) {
+    if (packet.empty()) return false;
+    const auto step = RegisterStep::Decode(packet);
+    if (plan) *plan = step;
+    if (!step.Prefix())
+        return ApplyGeneralRegisterPacket<TrackChecksum>(regs, packet, checksum, dirty);
+    step.Store(regs, packet.data(), dirty);
+    if constexpr (TrackChecksum) {
+        checksum = HashGraphicsRegisterPacket(checksum, packet.data(), packet.size());
+    }
+    return true;
+}
+
+template <bool TrackChecksum = true>
+[[gnu::always_inline]] inline bool ApplyGraphicsRegisterPacket(
+    Regs& regs, std::span<const u32> packet, u64& checksum, RegDirty* dirty = nullptr) {
+    if (!EldenCandidate::Enabled())
+        return ApplyGeneralRegisterPacket<TrackChecksum>(regs, packet, checksum, dirty);
+    return ScanRegisterStep<TrackChecksum>(regs, packet, checksum, dirty);
+}
+#endif
 
 } // namespace AmdGpu

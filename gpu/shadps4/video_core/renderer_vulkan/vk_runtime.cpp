@@ -135,8 +135,6 @@ void Runtime::TickFrame() {
             std::printf("ER216 d32275e0 45x1x1 input WAR checked=%u scoped=%u over 300 frames\n",
                         input_checks, input_scoped);
             std::printf("ER216 shader buffer barriers scoped=%u over 300 frames\n", shader_scoped);
-            std::printf("ER219 scoped copy barriers=%u over 300 frames\n", scoped_copies);
-            scoped_copies = 0;
             shader_scoped = input_checks = input_scoped = 0;
         }
         if (Trail::Active(scheduler))
@@ -814,6 +812,8 @@ bool Runtime::IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 
         .range_start = offset,
         .range_end = offset + size - 1,
     };
+    if (scheduler.versions.count && handle && scheduler.versions.Hits(handle->Handle(),offset,size))
+        return true;
     bool has_access = !barrier_tracker.Empty() && barrier_tracker.FindRange(range, Access::Write);
     auto& probe = probes[shader_write ? 1 : 0];
     if (exact_reads && check_read_access && size) {
@@ -903,25 +903,29 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
 
 // Only the one validated output is writable. A previous writer or any
 // overlapping non-input read needs the normal dependency. Keep ALL tracking
-// alive: this execution barrier orders only input fetch before this write,
+// alive: this execution barrier orders only input fetch before this compute,
 // and must not count as synchronizing unrelated ranges or later writers.
-bool Runtime::OrderInputBeforeWrite(const VideoCore::Buffer* buffer, u64 offset, u64 size, bool copy) {
+bool Runtime::CanVersionInput(const VideoCore::Buffer* buffer, u64 offset, u64 size) {
     BeforeImageAccess();
-    ++input_checks;
     if (!narrow_war || !exact_reads || !buffer || !size || offset + size < offset ||
         !input_stages || !image_barriers.empty() || memory_barrier.srcAccessMask ||
         !barrier_tracker.Empty()) return false;
     const AddressRange out{reinterpret_cast<u64>(buffer), offset, offset+size-1};
     if (!exact_inputs.Overlaps(out) || exact_buffers.Overlaps(out)) return false;
+    return true;
+}
+
+bool Runtime::OrderInputBeforeCompute(const VideoCore::Buffer* buffer, u64 offset, u64 size) {
+    ++input_checks;
+    if (!CanVersionInput(buffer,offset,size)) return false;
     ++input_scoped;
     ++pure_war_count;
     ++narrow_count;
     scheduler.EndRendering(BbStats::RenderBreak::Barrier);
-    scheduler.RecordGuest([src = input_stages, copy](vk::CommandBuffer cmdbuf) {
+    scheduler.RecordGuest([src = input_stages](vk::CommandBuffer cmdbuf) {
         const vk::MemoryBarrier2 order{
             .srcStageMask = src,
-            .dstStageMask = copy ? vk::PipelineStageFlagBits2::eCopy
-                                 : vk::PipelineStageFlagBits2::eComputeShader,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
         };
         const vk::DependencyInfo dep{.memoryBarrierCount = 1U, .pMemoryBarriers = &order};
         cmdbuf.pipelineBarrier2(dep);
@@ -929,47 +933,8 @@ bool Runtime::OrderInputBeforeWrite(const VideoCore::Buffer* buffer, u64 offset,
     return true;
 }
 
-// Called immediately after OrderInputBeforeWrite accepted a single output.
-// At that point no write or image dependency is outstanding. Retire older
-// reads with execution ordering only. Publish memory for the exact copied
-// span to every possible buffer consumer, including later transfers.
-void Runtime::PublishInputCopy(vk::Buffer src, vk::Buffer dst, vk::BufferCopy region) {
-    ASSERT(exact_reads && barrier_tracker.Empty() && !memory_barrier.srcAccessMask &&
-           image_barriers.empty() && !scheduler.IsRendering());
-    scheduler.RecordGuest([src, dst, region, reads = memory_barrier.srcStageMask](vk::CommandBuffer cmd) {
-        using S = vk::PipelineStageFlagBits2;
-        using A = vk::AccessFlagBits2;
-        cmd.copyBuffer(src, dst, 1, &region);
-        constexpr auto writers = S::ePreRasterizationShaders | S::eFragmentShader |
-                                 S::eComputeShader | S::eAllTransfer;
-        const vk::MemoryBarrier2 prior_reads{
-            .srcStageMask = reads, .dstStageMask = writers,
-        };
-        const vk::BufferMemoryBarrier2 output{
-            .srcStageMask = S::eCopy, .srcAccessMask = A::eTransferWrite,
-            .dstStageMask = writers | S::eVertexInput | S::eDrawIndirect,
-            .dstAccessMask = A::eIndirectCommandRead | A::eIndexRead | A::eVertexAttributeRead |
-                             A::eUniformRead | A::eShaderRead | A::eShaderWrite |
-                             A::eTransferRead | A::eTransferWrite,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .buffer = dst, .offset = region.dstOffset, .size = region.size,
-        };
-        cmd.pipelineBarrier2(vk::DependencyInfo{
-            .memoryBarrierCount = 1, .pMemoryBarriers = &prior_reads,
-            .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &output,
-        });
-    });
-    memory_barrier.srcStageMask = {};
-    exact_buffers.Clear();
-    exact_inputs.Clear();
-    input_stages = {};
-    ++access_epoch;
-    retained_image_flushes = 0;
-    ++scoped_copies;
-}
-
 void Runtime::FlushBarriers(bool buffer_dependency) {
+    if (scheduler.versions.count) scheduler.EndRendering(BbStats::RenderBreak::Barrier);
     BeforeImageAccess();
     static const bool enabled = [] {
         const char* env = std::getenv("BB_ELDEN_SPLIT_IMAGE_BARRIERS");
@@ -987,7 +952,7 @@ void Runtime::FlushBarriers(bool buffer_dependency) {
         // This dependency is for buffers only. Include *all* consumers in the
         // buffer tracker's destination access mask, including future readers.
         // Image transitions and unknown writers retain the conservative path.
-        if (scoped && EldenPair::Baseline216() && exact_reads && buffer_dependency && image_barriers.empty() &&
+        if (scoped && EldenPair::Use() && exact_reads && buffer_dependency && image_barriers.empty() &&
             memory_barrier.srcAccessMask == vk::AccessFlagBits2::eShaderWrite) {
             memory_barrier.dstStageMask = S::eDrawIndirect | S::eVertexInput |
                 S::ePreRasterizationShaders | S::eFragmentShader | S::eComputeShader |

@@ -52,14 +52,12 @@ public:
         return !threads.empty();
     }
 
-    bool Idle() const { return idle.load(std::memory_order_acquire); }
-
     void Async(std::function<void()> task) {
         {
             std::scoped_lock lk{mutex};
             const u64 epoch = epoch_base + epochs.size() - 1;
             ++epochs.back().pending;
-            if (pending++ == 0) idle.store(false, std::memory_order_release);
+            ++pending;
             async_tasks.push_back({std::move(task), epoch});
         }
         cv.notify_one();
@@ -213,7 +211,6 @@ private:
         }
         draining = false;
         if (pending == 0 && epochs.size() == 1) {
-            idle.store(true, std::memory_order_release);
             done_cv.notify_all();
         }
     }
@@ -268,7 +265,6 @@ private:
     u64 epoch_base = 0;       ///< epoch number of epochs.front()
     std::size_t pending = 0;
     bool draining = false;
-    std::atomic<bool> idle{true};
 };
 
 Pool& GetPool() {
@@ -324,12 +320,6 @@ void QueueCopy(const Item& item) {
     if (batch.bytes >= 512 * 1024 || batch.items.size() >= 256) {
         FlushBatch();
     }
-}
-
-bool TryIdleSignal() {
-    if (!batch.items.empty() || !GetPool().Idle()) return false;
-    ++activity_serial;
-    return true;
 }
 
 void AfterCopies(std::function<void()> callback) {

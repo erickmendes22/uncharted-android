@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
+#include "elden_candidate.h"
 
 #include <algorithm>
 #include <atomic>
@@ -106,6 +107,11 @@ Result PrepareIfNeeded(const Progress& progress, u32 ordinal, Select&& select, S
 /// capacity. The worker transfers chunk ownership to its still-live submission at the end.
 struct FlatArena {
     static constexpr size_t ChunkWords = 16 * 1024;
+#if defined(BB_ELDEN_PM4_SHORT)
+    size_t capacity = EldenCandidate::Enabled() ? 4096 : ChunkWords;
+#else
+    static constexpr size_t capacity = ChunkWords;
+#endif
     std::vector<std::unique_ptr<u32[]>> chunks;
     size_t used = ChunkWords;
 
@@ -132,14 +138,18 @@ struct FlatArena {
         return reinterpret_cast<const T*>(dst);
     }
 
+    std::byte* AllocateVertexBytes(size_t count) {
+        return reinterpret_cast<std::byte*>(Reserve<std::byte>(count));
+    }
+
 private:
     template <typename T>
     u32* Reserve(size_t count) {
         static_assert(std::is_trivially_copyable_v<T> && alignof(T) <= 8);
         const size_t words = (count * sizeof(T) + sizeof(u32) - 1) / sizeof(u32);
         used = (used + 1) & ~size_t(1);
-        if (chunks.empty() || used > ChunkWords || words > ChunkWords - used) {
-            chunks.push_back(std::make_unique_for_overwrite<u32[]>(std::max(ChunkWords, words)));
+        if (chunks.empty() || used > capacity || words > capacity - used) {
+            chunks.push_back(std::make_unique_for_overwrite<u32[]>(std::max(capacity, words)));
             used = 0;
         }
         u32* dst = chunks.back().get() + used;

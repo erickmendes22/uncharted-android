@@ -93,6 +93,8 @@ public:
         return *stages[u32(stage)];
     }
 
+    bool HasPushDescriptors() const { return uses_push_descriptors; }
+
     bool IsCompute() const {
         return is_compute;
     }

@@ -19,7 +19,6 @@
 #ifdef __ANDROID__
 #include "bbport_adpf.h"
 extern "C" void runtime_mobile_action(int);
-extern "C" uint64_t runtime_elden_grass_sample(void);
 #endif
 #include "bbport_toggles.h"
 #include "bbport_settings.h"
@@ -438,32 +437,6 @@ void VideoOutDriver::Flip(const Request& req) {
         last_buffer_bytes = buffer_bytes;
         ++frames;
         const double window = std::chrono::duration<double>(now - window_start).count();
-#ifdef __ANDROID__
-        if (BbSettings::Get().elden_ring) {
-            static constexpr unsigned caps[]{15360,14336,12288,10240,8192,6144,4096};
-            static unsigned over[7]{}, samples{}, peak{}, active{}, full{};
-            const auto value=runtime_elden_grass_sample();
-            if (value) {
-                const unsigned limit=unsigned(value>>32), used=unsigned(value);
-                if (active!=limit) {
-                    std::fill_n(over,7,0u);
-                    samples=peak=full=0;
-                    active=limit;
-                }
-                ++samples;
-                peak=std::max(peak,used);
-                full+=used==limit;
-                for (unsigned i=0;i<7;++i) over[i]+=used>caps[i];
-            }
-            if (window>=5.0) {
-                std::printf("ER217 grass limit=%u samples=%u peakUsed=%u full=%u "
-                            "above15360/14336/12288/10240/8192/6144/4096=%u/%u/%u/%u/%u/%u/%u\n",
-                            active,samples,peak,full,over[0],over[1],over[2],over[3],over[4],over[5],over[6]);
-                std::fill_n(over,7,0u);
-                samples=peak=full=0;
-            }
-        }
-#endif
         if (window >= 5.0) {
             const u32 compiles = Vulkan::g_bb_compiles.exchange(0);
             const u64 compile_ns = Vulkan::g_bb_compile_ns.exchange(0);

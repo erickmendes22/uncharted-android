@@ -150,6 +150,10 @@ public class Launcher extends Activity {
             return;
         }
         prefs = getSharedPreferences("launcher", MODE_PRIVATE);
+        // Discard the retired switch on upgrade without resetting game or driver settings.
+        if (eldenRingApp() && prefs.contains("er_profile220")) {
+            prefs.edit().remove("er_profile220").apply();
+        }
         if (eldenRingApp() && !prefs.getBoolean("er_shadows214", false)) {
             // Old hidden options may still exist after an in-place upgrade.
             prefs.edit().putBoolean("er_shadows214", true)
@@ -554,6 +558,8 @@ public class Launcher extends Activity {
         LinearLayout page = root;
         if (spiderMan) buildSpiderManPatchOptions(patches);
         else if (eldenRingApp()) {
+            note(patches,er("Performance profile · 0.2.16 (stable)",
+                            "Perfil de desempenho · 0.2.16 (estável)"));
             LinearLayout options=card(patches,er("RESOLUTION & FPS","RESOLUÇÃO E FPS"));
             final String[] sizes=PatchRecipe.ELDEN_RESOLUTIONS.toArray(new String[0]);
             String[] labels=new String[sizes.length];
@@ -577,6 +583,19 @@ public class Launcher extends Activity {
             erPatch(effects,PatchRecipe.EldenEffect.BLOOM,"Desativar brilho difuso (bloom)");
             erPatch(effects,PatchRecipe.EldenEffect.SSAO,"Desativar oclusão de ambiente (SSAO)");
             erPatch(effects,PatchRecipe.EldenEffect.DECALS,"Desativar marcas nas superfícies");
+            LinearLayout performance221=card(patches,er("PERFORMANCE","DESEMPENHO"));
+            final String[] profiles221={"0.2.16",er("Enabled","Ativado"),er("Automatic","Automático")};
+            final String profileTitle=er("Rendering profile","Perfil de renderização")+"  ·  ";
+            int savedProfile=prefs.getInt("er_profile221",0);
+            Button profileButton=button(performance221,profileTitle+profiles221[savedProfile==1 || savedProfile==2 ? savedProfile : 0],null);
+            profileButton.setOnClickListener(v -> new ExpeditionDialog(this)
+                .setSingleChoiceItems(profiles221,prefs.getInt("er_profile221",0),(dialog,n)->{
+                    prefs.edit().putInt("er_profile221",n).apply();
+                    profileButton.setText(profileTitle+profiles221[n]);
+                    dialog.dismiss();
+                }).setNegativeButton(AppLanguage.text("Cancel"),null).show());
+            note(performance221,er("Enabled tests faster draw preparation and rendering. Automatic switches back for this session if paired GPU timings get worse. Restart the game to apply.",
+                "Ativado testa o preparo e a renderização otimizados. Automático volta ao perfil original nesta sessão se as medições pareadas da GPU piorarem. Reinicie o jogo para aplicar."));
             LinearLayout detail=card(patches,er("WORLD DETAIL","DETALHES DO CENÁRIO"));
             erPatch(detail,PatchRecipe.EldenEffect.MESH_LOD,"Usar o menor nível de detalhe das malhas");
             final String title=er("Grass instances","Instâncias de grama")+"  ·  ";

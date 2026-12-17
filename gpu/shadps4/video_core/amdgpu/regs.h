@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
+#include "video_core/renderer_vulkan/elden_candidate.h"
 
 #include <algorithm>
 #include <array>
@@ -268,6 +269,15 @@ struct RegDelta {
         reset = dirty.reset;
         blocks.clear();
         words.clear();
+#if defined(BB_ELDEN_PM4_SHORT)
+        // Count once on first use. Keep the original block order and payload.
+        if (EldenCandidate::Enabled() && blocks.capacity() < RegDirty::NumBlocks) {
+            std::size_t count = 0;
+            for (const u64 mask : dirty.blocks.words) count += std::popcount(mask);
+            blocks.reserve(count);
+            words.reserve(count * RegDirty::BlockWords);
+        }
+#endif
         dirty.blocks.ForEach([&](u32 block) {
             blocks.push_back(u16(block));
             const u32* src = regs.reg_array.data() + block * RegDirty::BlockWords;

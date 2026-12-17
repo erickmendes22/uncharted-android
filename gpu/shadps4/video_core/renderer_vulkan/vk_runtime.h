@@ -111,8 +111,8 @@ public:
 
     u32 TraceAccessEpoch() const { return access_epoch; }
     void FlushBarriers(bool buffer_dependency = true);
-    bool OrderInputBeforeWrite(const VideoCore::Buffer* buffer, u64 offset, u64 size, bool copy);
-    void PublishInputCopy(vk::Buffer src, vk::Buffer dst, vk::BufferCopy region);
+    bool CanVersionInput(const VideoCore::Buffer* buffer, u64 offset, u64 size);
+    bool OrderInputBeforeCompute(const VideoCore::Buffer* buffer, u64 offset, u64 size);
     /// g2-arm64: image barriers are waiting for the next FlushBarriers.
     [[nodiscard]] bool HasImageBarriers() const noexcept {
         return !image_barriers.empty();
@@ -162,7 +162,7 @@ private:
     };
     std::array<AccessMemo, 512> access_memo{};
     u32 access_epoch = 1;
-    u32 shader_scoped{}, scoped_copies{};
+    u32 shader_scoped{};
     unsigned retained_image_flushes = 0;
 };
 

@@ -95,6 +95,12 @@ javac -nowarn -source 11 -target 11 -classpath "$JAR" -d classes \
 "$BT/aapt2" link -o base.apk -I "$JAR" --manifest "$MANIFEST" \
     --min-sdk-version 33 --target-sdk-version 35 "${LINK_EXTRA[@]}" "$W/resources.zip"
 STRIP=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip
+# Pinned comparison package. A normal source build uses the same stable renderer sources.
+if [ "$ELDEN_RING" = 1 ] && [ -n "${ER_BASE216_APK:-}" ]; then
+    : "${ER_BASE216_APK:?Set ER_BASE216_APK to the original 0.2.16 Actions APK}"
+    printf '%s  %s\n' 4de1ebb187c5bb0d1fcccffa3788e6b186984ea785a36d67df45a63fd23fe641 "$ER_BASE216_APK" | sha256sum -c -
+    unzip -oq "$ER_BASE216_APK" 'lib/arm64-v8a/*.so'
+else
 for lib in "$BUILD/libmain.so" "$BUILD/libbbgpu.so" "$BUILD/libbbprepare.so" "$DEPS"/lib/{libSDL3,libavutil,libswresample,libswscale,libavcodec,libavformat}.so \
            "$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"; do
     "$STRIP" -o "lib/arm64-v8a/$(basename "$lib")" "$lib"
@@ -110,6 +116,15 @@ if [ -n "${ER_BBR_SRC:-}" ]; then
         "$STRIP" -o "lib/arm64-v8a/$soname" "$BUILD/$soname"
     done
     cp "$WORK/elden-bbr/out/android-aot/jniLibs/arm64-v8a/libbbrecomp.so" lib/arm64-v8a/
+fi
+fi
+if [ "$ELDEN_RING" = 1 ]; then
+    # A reused native build directory must never reintroduce a second renderer.
+    for so in lib/arm64-v8a/*.so; do
+        case "$(basename "$so")" in
+            liber[0-9]*.so) echo "Unexpected renderer variant: $so" >&2; exit 1 ;;
+        esac
+    done
 fi
 zip -q base.apk classes.dex
 zip -q -0 -r base.apk lib

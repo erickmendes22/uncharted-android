@@ -3,6 +3,8 @@
 
 #pragma once
 #include "elden_scalar_writes.h"
+#include "elden_instance_range.h"
+#include <chrono>
 
 #include "common/recursive_lock.h"
 #include "common/shared_first_mutex.h"
@@ -491,6 +493,25 @@ private:
     };
     // One merged range per vertex binding at most, plus one index buffer.
     boost::container::static_vector<InputRange, MaxVertexBufferCount + 1> draw_reads;
+    // Diagnostic only. One immediately preceding compute dispatch. Never
+    // dereference saved resources or use observations to suppress a barrier.
+    struct InstanceTrace {
+        u64 output{}, tick{};
+        bool eligible_shape{}, open{}, indirect{}, vertex{}, outside{}, merged{}, index{}, shader{}, args{};
+        bool Hits(u64 base, u64 bytes) const {
+            return output && EldenInstance::Overlap(base, bytes, output, EldenInstance::Bytes);
+        }
+    } instance_trace;
+    struct InstanceWindow {
+        struct Group {
+            u64 opens{}, same{}, previous{}, scope{}, moved{}, vertex{}, merged{}, outside{};
+            u64 index{}, shader{}, indirect{}, args{}, bounded{};
+        } groups[3];
+        u64 draws{};
+        std::chrono::steady_clock::time_point start{std::chrono::steady_clock::now()};
+    } instance_window{};
+    bool instance_seen_rendering{};
+    void ObserveInstanceDraw(const GraphicsPipeline* pipeline, const RenderState& state);
     void PublishDrawReads();
     struct VertexBinds {
         VertexInputs<vk::VertexInputAttributeDescription2EXT> attributes;
