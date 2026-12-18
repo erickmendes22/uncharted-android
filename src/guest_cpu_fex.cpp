@@ -164,8 +164,6 @@ bb_call_host:
 
 // Read the SysV guest frame once. Only arguments 9..16 need a stack copy.
 // Keep results separate: a callback can replace the entire guest context.
-// Spill the output pointer in the frame instead of saving x19. Read RSI/RDI
-// last so x1 remains the guest register base until all other arguments load.
 extern "C" void bb_call_sysv_direct(const void* fn, const void* regs, const void* xmm,
                                      uint64_t* out);
 asm(R"(
@@ -177,10 +175,12 @@ asm(R"(
 bb_call_sysv_direct:
   stp x29, x30, [sp, #-32]!
   mov x29, sp
-  str x3, [sp, #16]
+  str x19, [sp, #16]
   sub sp, sp, #64
   mov x16, x0
-  ldr x9, [x1, #32]
+  mov x17, x1
+  mov x19, x3
+  ldr x9, [x17, #32]
   ldr d0, [x2]
   ldr d1, [x2, #16]
   ldr d2, [x2, #32]
@@ -195,15 +195,15 @@ bb_call_sysv_direct:
   ldp q18, q19, [x9, #32]
   stp q16, q17, [sp]
   stp q18, q19, [sp, #32]
-  ldr x2, [x1, #16]
-  ldr x3, [x1, #80]
-  ldp x4, x5, [x1, #64]
-  ldp x1, x0, [x1, #48]
+  ldp x1, x0, [x17, #48]
+  ldr x2, [x17, #16]
+  ldr x3, [x17, #80]
+  ldp x4, x5, [x17, #64]
   blr x16
-  ldr x9, [sp, #80]
-  stp x0, x1, [x9]
-  stp d0, d1, [x9, #16]
+  stp x0, x1, [x19]
+  stp d0, d1, [x19, #16]
   add sp, sp, #64
+  ldr x19, [sp, #16]
   ldp x29, x30, [sp], #32
   ret
   .size bb_call_sysv_direct, .-bb_call_sysv_direct
@@ -220,18 +220,20 @@ asm(R"(
 bb_call_sysv_regs:
   stp x29, x30, [sp, #-32]!
   mov x29, sp
-  str x3, [sp, #16]
+  str x19, [sp, #16]
   mov x16, x0
+  mov x17, x1
+  mov x19, x3
   ldr d0, [x2]
   ldr d1, [x2, #16]
-  ldr x2, [x1, #16]
-  ldr x3, [x1, #80]
-  ldp x4, x5, [x1, #64]
-  ldp x1, x0, [x1, #48]
+  ldp x1, x0, [x17, #48]
+  ldr x2, [x17, #16]
+  ldr x3, [x17, #80]
+  ldp x4, x5, [x17, #64]
   blr x16
-  ldr x9, [sp, #16]
-  stp x0, x1, [x9]
-  stp d0, d1, [x9, #16]
+  stp x0, x1, [x19]
+  stp d0, d1, [x19, #16]
+  ldr x19, [sp, #16]
   ldp x29, x30, [sp], #32
   ret
   .size bb_call_sysv_regs, .-bb_call_sysv_regs

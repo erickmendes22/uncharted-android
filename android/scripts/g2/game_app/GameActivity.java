@@ -211,7 +211,7 @@ public class GameActivity extends SDLActivity {
             // old per-game environment files so their stale defaults cannot force English.
             Os.setenv("BB_LANGUAGE",Integer.toString(GameLanguage.id(AppLanguage.code(),android.content.res.Resources.getSystem().getConfiguration().getLocales().get(0))),true);
             if (game.equals("elden-ring")) {
-                // Preserve paired controls. Sample detailed passes once per 64 frames.
+                // Keep save selection independent of the 0.2.33 CPU paths.
                 List<String> versions = lines(new File(d, "elden-version.txt"), false);
                 if (versions.size() != 1 || !("Elden Ring Gr 1.0.0".equals(versions.get(0)) ||
                         "Elden Ring Gr 1.17.0".equals(versions.get(0)))) {
@@ -219,16 +219,16 @@ public class GameActivity extends SDLActivity {
                 }
                 boolean baseGame = "Elden Ring Gr 1.0.0".equals(versions.get(0));
                 Os.setenv("BB_ELDEN_SAVE_100", baseGame ? "1" : "0", true);
-                Os.setenv("BB_ELDEN_PIPE_PARK", "1", true);
-                Os.setenv("BB_ELDEN_LIGHT_PROFILE","1",true);
+                Os.setenv("BB_ELDEN_PIPE_PARK", "0", true);
+                Os.setenv("BB_ELDEN_LIGHT_PROFILE","0",true);
                 Os.setenv("BB_ELDEN_AB216","1",true);
                 // Ignore retired preferences and any stale per-game environment.
                 Os.setenv("BB_ELDEN_PROFILE221","0",true);
-                Os.setenv("BB_ELDEN_NATIVE_READ223","1",true);
-                Os.setenv("BB_ELDEN_INLINE_SIGNALS","1",true);
+                Os.setenv("BB_ELDEN_NATIVE_READ223","0",true);
+                Os.setenv("BB_ELDEN_INLINE_SIGNALS","0",true);
                 Os.setenv("BB_ELDEN_PENDING223","0",true);
                 Os.setenv("BB_ELDEN_GEOMETRY211","0",true);
-                LogExport.note(this, "ER224 FEX nativeReads=true pending=false inlineSignals=true detailStride=64\n");
+                LogExport.note(this, "ER238 FEX cpuBase=0.2.33 nativeReads=false pending=false inlineSignals=false pipePark=false\n");
                 Os.setenv("BB_ELDEN_VRS","0",true);
                 Os.setenv("BB_ELDEN_VRS_CUTOUT","0",true);
                 Os.setenv("BB_FRAME_GEN", "off", true);
