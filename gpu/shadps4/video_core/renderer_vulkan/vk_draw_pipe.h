@@ -87,10 +87,7 @@ public:
         head += pending_size;
         published.store(head, std::memory_order_seq_cst);
         ++packets;
-        // The first packet claims the wake. The consumer rechecks published
-        // after arming, so a burst needs at most one notify per sleep.
-        if (sleeping.load(std::memory_order_seq_cst) &&
-            sleeping.exchange(false, std::memory_order_seq_cst)) {
+        if (sleeping.load(std::memory_order_seq_cst)) {
             wake.fetch_add(1, std::memory_order_seq_cst);
             wake.notify_one();
         }
