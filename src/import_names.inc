@@ -336,6 +336,7 @@
 {"VfRSmPmj8Q8#R#S","sceNpRegisterStateCallback"},
 {"uFJpaKNBAj4#R#S","sceNpRegisterGamePresenceCallback"},
 {"eQH7nWPcAgc#R#S","sceNpGetState"},
+{"3BqoiFOjSsk#h#i","sceNpProfileDialogGetStatus"},
 {"haVZE9FgKqE#h#i","sceNpProfileDialogUpdateStatus"},
 {"8rhLl1-0W-o#h#i","sceNpProfileDialogGetResult"},
 {"Lg+NCE6pTwQ#h#i","sceNpProfileDialogInitialize"},

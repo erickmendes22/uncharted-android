@@ -778,9 +778,24 @@ static void savedata_lifecycle(void) {
 }
 #endif
 
+static void test_profile_status(void) {
+    typedef int32_t (ABI *Status)(void);
+    typedef int32_t (ABI *Open)(const void *);
+    Status status=(Status)runtime_services_resolve("3BqoiFOjSsk#h#i");
+    Status update=(Status)runtime_services_resolve("haVZE9FgKqE#h#i");
+    Status init=(Status)runtime_services_resolve("Lg+NCE6pTwQ#h#i");
+    Open open_profile=(Open)runtime_services_resolve("uj9Cz7Tk0cc#h#i");
+    Status term=(Status)runtime_services_resolve("0Sp9vJcB1-w#h#i");
+    assert(status && update && init && open_profile && term);
+    assert(status()==0 && init()==0 && status()==1 && status()==update());
+    assert(open_profile(NULL)==0 && status()==3 && status()==update());
+    assert(term()==0 && status()==0);
+}
+
 int main(int argc,char **argv) {
     runtime_start(0); assert(runtime_resolve("bzQExy189ZI#q#q",0)==0);
     runtime_start(1);
+    test_profile_status();
     assert(runtime_resolve("bzQExy189ZI#wrong#module",0)==0);
     assert(runtime_resolve("unknown",0)==0);
     assert(runtime_resolve("8zTFvBIAIN8#q#q",1)==0);
