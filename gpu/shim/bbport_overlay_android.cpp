@@ -177,7 +177,7 @@ void AndroidMenu(float base_scale, float frame_ms, bool& keep_open) {
     ImGui::GetIO().MouseDrawCursor=false;
     if(ImGui::Begin("##android_menu",nullptr,flags)) {
         const float resume_width=std::max(ImGui::CalcTextSize(BbLocale::Text("Resume")).x+24*scale,ImGui::GetContentRegionAvail().x*.34f);
-        const char* title = s.elden_ring ? "ELDEN RING DAEDALUS" :
+        const char* title = s.elden_ring ? "ELDEN RING" :
                             spider_man ? "SPIDER-MAN DAEDALUS" : "UNCHARTED DAEDALUS";
         ImGui::TextColored(spider_man ? ImVec4(.98f,.55f,.53f,1) : ImVec4(.85f,.73f,.48f,1), "%s", title);
         ImGui::SameLine(ImGui::GetWindowWidth()-ImGui::GetStyle().WindowPadding.x-resume_width);
@@ -185,11 +185,11 @@ void AndroidMenu(float base_scale, float frame_ms, bool& keep_open) {
 
         ImGui::Separator();
         static int tab=0;
-        const char* tabs[]={"Video","HUD","Controls"};
-        int selected = s.elden_ring ? std::max(0, tab - 1) : tab;
-        const bool switched=Segmented("tabs",selected,tabs + int(s.elden_ring),s.elden_ring ? 2 : 3);
+        const char* tabs[]={"Video","HUD","Controls","Diagnostics"};
+        int selected = s.elden_ring ? std::clamp(tab - 1,0,2) : std::min(tab,2);
+        const bool switched=Segmented("tabs",selected,tabs + int(s.elden_ring),3);
         tab = selected + int(s.elden_ring);
-        const float footer=(s.elden_ring ? 2.f : 1.f)*ImGui::GetFrameHeightWithSpacing()+12*scale;
+        const float footer=(1.f)*ImGui::GetFrameHeightWithSpacing()+12*scale;
         ImGui::BeginChild("settings-scroll",{0,-footer},false);
         if(switched)ImGui::SetScrollY(0);
         if(const float travel=pending_scroll.exchange(0.f);travel!=0.f)ImGui::SetScrollY(ImGui::GetScrollY()-travel*viewport->WorkSize.y);
@@ -211,6 +211,7 @@ void AndroidMenu(float base_scale, float frame_ms, bool& keep_open) {
             if(Segmented("fps-limit",limit,limits,4))Store(s.fps_limit,values[limit]);
             Note("Unlimited may affect game speed above 120 FPS.");
             Section("Frame generation");
+            ImGui::BeginDisabled(!s.show_fps);
             const char* modes[]={"Off","LSFG 2x","LSFG 3x","LSFG 4x"};
             int fg=s.frame_gen==BbSettings::FrameGenLsfg?std::clamp(s.frame_gen_multiplier.load()-1,1,3):0;
             const bool enabled[]={true,!s.lsfg_dll.empty(),!s.lsfg_dll.empty(),!s.lsfg_dll.empty()};
@@ -218,37 +219,63 @@ void AndroidMenu(float base_scale, float frame_ms, bool& keep_open) {
             Note("LSFG requires your own Lossless.dll.");
         } else if(tab==1) {
             Section("Performance HUD");Toggle("Show performance HUD",s.show_fps);
+            ImGui::BeginDisabled(!s.show_fps);
             const char* modes[]={"Minimal","Compact","Full"};int mode=s.hud_mode;
             if(Segmented("hud",mode,modes,3))Store(s.hud_mode,mode);
             Section("HUD position");
             const char* positions[]={"Top L","Top R","Bottom L","Bottom R"};int corner=s.hud_position;
             if(Segmented("position",corner,positions,4))Store(s.hud_position,corner);
             Slider("HUD size",s.hud_scale,.7f,3.f,true);
+            ImGui::EndDisabled();
         } else if(tab==2) {
             Section("On-screen gamepad");
             const char* pads[]={"Off","Auto","On"};const int pad_values[]={0,2,1};int pad=s.touch_pad==0?0:s.touch_pad==1?2:1;
             if(Segmented("pad",pad,pads,3))Store(s.touch_pad,pad_values[pad]);
             Note("Auto: show touch controls when no controller is connected.");
             ImGui::BeginDisabled(s.touch_pad==0);
+            if(s.elden_ring) {
+                Section("Control style");
+                const char* styles[]={"Custom","Classic"};
+                int style=s.er_classic ? 1 : 0;
+                if(Segmented("style",style,styles,2))Store(s.er_classic,style==1);
+            }
             Slider("Opacity",s.touch_pad_alpha,.1f,1.f,true);
             Slider("Size",s.touch_pad_scale,.6f,1.6f,true);
             if (!s.elden_ring) Toggle("Swipe camera (instead of analog)",s.touch_mobile);
             if (!s.elden_ring) Slider("Camera drag sensitivity",s.touch_pad_look,.25f,4.f);
-            Note("Left: movement. Right: camera.");
+            if(s.elden_ring) {
+                if(ImGui::Button(BbLocale::Text("Reset controls"),{-1,0})) {
+                    Store(s.touch_pad_alpha,.55f);
+                    Store(s.touch_pad_scale,1.f);
+                    Store(s.er_classic,false);
+                }
+            } else Note("Left: movement. Right: camera.");
             ImGui::EndDisabled();
-        }
-        ImGui::EndChild();ImGui::Separator();
-        if (s.elden_ring) {
-            const bool pt = std::string_view(BbLocale::Text("Export log")) != "Export log";
-            if (ImGui::Button(pt ? "Capturar frame GPU" : "Capture GPU frame", {-1, 0})) {
+        } else {
+            Section("Diagnostics");
+            if(frame_ms>0.f)ImGui::Text("%.1f FPS    %.2f ms",1000.f/frame_ms,frame_ms);
+            if (ImGui::Button(BbLocale::Text("Capture GPU frame"), {-1, 0})) {
                 if (Vulkan::FrameCapture::Request()) keep_open = false;
             }
         }
+        ImGui::EndChild();ImGui::Separator();
         const float half=(ImGui::GetContentRegionAvail().x-ImGui::GetStyle().ItemSpacing.x)*.5f;
         if(ImGui::Button(BbLocale::Text("Export log"),{half,0}))runtime_mobile_action(0);
         ImGui::SameLine();
         ImGui::PushStyleColor(ImGuiCol_Button,ImVec4(.29f,.12f,.09f,1));
-        if(ImGui::Button(BbLocale::Text("Exit game"),{half,0})){BbSettings::Save();runtime_mobile_action(1);}
+        if(ImGui::Button(BbLocale::Text("Exit game"),{half,0})) {
+            if(s.elden_ring) ImGui::OpenPopup("##exit_game");
+            else { BbSettings::Save(); runtime_mobile_action(1); }
+        }
+        ImGui::SetNextWindowPos({viewport->WorkPos.x+viewport->WorkSize.x-width*.5f,
+                                 viewport->WorkPos.y+viewport->WorkSize.y*.5f},ImGuiCond_Always,{.5f,.5f});
+        if(ImGui::BeginPopupModal("##exit_game",nullptr,ImGuiWindowFlags_NoTitleBar|ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextUnformatted(BbLocale::Text("Exit game?"));
+            if(ImGui::Button(BbLocale::Text("Exit game"))){BbSettings::Save();runtime_mobile_action(1);ImGui::CloseCurrentPopup();}
+            ImGui::SameLine();
+            if(ImGui::Button(BbLocale::Text("Cancel")))ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
         ImGui::PopStyleColor();
     }
     ImGui::End();ImGui::PopFont();ImGui::PopStyleColor(8);ImGui::PopStyleVar(8);

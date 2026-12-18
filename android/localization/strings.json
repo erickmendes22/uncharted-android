@@ -4878,5 +4878,23 @@
     "zh": "尚无游戏日志。",
     "tr": "Henüz oyun günlüğü yok.",
     "pl": "Brak logu gry."
+  },
+  "Custom": {
+    "pt": "Personalizado"
+  },
+  "Control style": {
+    "pt": "Estilo dos controles"
+  },
+  "Reset controls": {
+    "pt": "Restaurar controles"
+  },
+  "Diagnostics": {
+    "pt": "Diagnóstico"
+  },
+  "Capture GPU frame": {
+    "pt": "Capturar quadro da GPU"
+  },
+  "Exit game?": {
+    "pt": "Sair do jogo?"
   }
 }

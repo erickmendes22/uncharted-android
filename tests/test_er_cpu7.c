@@ -57,5 +57,6 @@ int main(void) {
     tick(p); assert(CPU_COUNT(masks+2)==5);
     er_decide(p,p,1,0);
     assert(CPU_COUNT(masks+2)==8);
+    assert(er_skip[3] && er_skip[4] && er_skip[6]);
     puts("PASS CPU7");
 }

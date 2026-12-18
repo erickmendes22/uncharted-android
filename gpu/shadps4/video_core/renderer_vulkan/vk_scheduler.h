@@ -1031,7 +1031,8 @@ public:
     void SignalAfterHostCopies(std::function<void()> signal);
     template<class Signal>
     void SignalAfterHostCopies(Signal signal) {
-        if (!use_record_queue || !EldenCandidate::Enabled() || !IsRecordingDeferred()) {
+        static const bool direct = EldenCandidate::Standalone("BB_ELDEN_INLINE_SIGNALS");
+        if (!use_record_queue || !(direct || EldenCandidate::Enabled()) || !IsRecordingDeferred()) {
             SignalAfterHostCopies(std::function<void()>{std::move(signal)});
             return;
         }

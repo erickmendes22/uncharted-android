@@ -102,6 +102,7 @@ static double er_budget(const double *prev,const double *cur,int active,cpu_set_
     }
     return CPU_COUNT(dest)>=3 ? spare*.65 : 0;
 }
+static unsigned er_skip[8]; /* monitor thread only */
 static void er_decide(double *prev,double *cur,double tick_percent,int valid) {
     static int cool;
     int active=0;
@@ -119,7 +120,7 @@ static void er_decide(double *prev,double *cur,double tick_percent,int valid) {
         unsigned long long ticks;
         int cpu;
         if (!er_sample(w->tid,&ticks,&cpu) || ticks<w->ticks) {
-            er_restore(w); w->ready=0; continue;
+            ++er_skip[0]; er_restore(w); w->ready=0; continue;
         }
         double use=(ticks-w->ticks)*tick_percent;
         int seen=cpu==7 || w->last_cpu==7;
@@ -129,18 +130,19 @@ static void er_decide(double *prev,double *cur,double tick_percent,int valid) {
         if (!w->ready) { w->ready=1; w->use=0; continue; }
         need=1.25*(need<4?4:need);
         cpu_set_t now;
-        if ((!w->moved && !seen) || use<2 || need>budget || count>=2 ||
-            sched_getaffinity(w->tid,sizeof now,&now)) { er_restore(w); continue; }
+        int reason = !w->moved && !seen ? 1 : use<2 ? 2 : need>budget ? 3 :
+                     count>=2 ? 4 : sched_getaffinity(w->tid,sizeof now,&now) ? 5 : -1;
+        if (reason>=0) { ++er_skip[reason]; er_restore(w); continue; }
         if (w->moved) {
             if (!CPU_EQUAL(&now,&w->applied) || !CPU_EQUAL(&now,&dest)) {
-                er_restore(w); continue;
+                ++er_skip[6]; er_restore(w); continue;
             }
         } else {
-            if (active || !CPU_ISSET(7,&now)) continue;
+            if (active || !CPU_ISSET(7,&now)) { ++er_skip[6]; continue; }
             cpu_set_t allowed;
             CPU_AND(&allowed,&dest,&now);
-            if (!CPU_EQUAL(&allowed,&dest)) continue;
-            if (sched_setaffinity(w->tid,sizeof dest,&dest)) continue;
+            if (!CPU_EQUAL(&allowed,&dest)) { ++er_skip[6]; continue; }
+            if (sched_setaffinity(w->tid,sizeof dest,&dest)) { ++er_skip[7]; continue; }
             w->original=now; w->applied=dest; w->moved=1;
             printf("CPU7: move tid=%d load7=%.1f worker=%.1f destinations=%d\n",
                    w->tid,cur[7],use,CPU_COUNT(&dest));
@@ -159,7 +161,7 @@ static void *er_monitor(void *unused) {
         puts("CPU7: no system counters, unchanged"); return NULL;
     }
     printf("CPU7: monitoring via %s\n",proc?"proc":"cpuidle");
-    int warm=0;
+    int warm=0, windows=0;
     for (;;) {
         struct timespec wait={1,0};
         while (nanosleep(&wait,&wait) && errno==EINTR) {}
@@ -172,6 +174,12 @@ static void *er_monitor(void *unused) {
         pthread_mutex_lock(&er_mu);
         er_decide(prev,cur,100./hz,ok && warm);
         pthread_mutex_unlock(&er_mu);
+        if (++windows==5) {
+            printf("CPU7 skips sample=%u unseen=%u low=%u budget=%u limit=%u get=%u mask_or_active=%u set=%u\n",
+                   er_skip[0],er_skip[1],er_skip[2],er_skip[3],er_skip[4],er_skip[5],er_skip[6],er_skip[7]);
+            memset(er_skip,0,sizeof er_skip);
+            windows=0;
+        }
         if (!ok) {
             puts("CPU7: interrupted counters, restoring");
             warm=0;

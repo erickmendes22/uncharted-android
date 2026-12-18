@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "video_core/renderer_vulkan/er223_read.h"
 #include "video_core/renderer_vulkan/er223_pending.h"
+#include "video_core/renderer_vulkan/elden_candidate.h"
 #include <cassert>
 #include <random>
 #include <vector>
@@ -17,6 +18,24 @@ int main(){
         if(m&128)b.state.pl_stage=9;
         assert(Elden223::SameNativeRead(i,1,3,2)==(m==0));
     }
+    setenv("BB_ELDEN_PROFILE221","0",1);
+    for (const char* value : {"", "0", "1", "10", "true"}) {
+        setenv("BB_ELDEN_NATIVE_READ223",value,1);
+        assert(EldenCandidate::Standalone("BB_ELDEN_NATIVE_READ223") ==
+               (value[0]=='1' && !value[1]));
+    }
+    for (unsigned mask=0; mask<65536; ++mask) {
+        for (bool mixed : {false,true}) for (bool enabled : {false,true}) {
+            Elden223::ReadPrefix p(enabled,16);
+            for(unsigned i=0;i<16;++i)
+                if(p.whole && (mask&(1u<<i))) p.Stop(i,mixed);
+            unsigned expected=0;
+            while(expected<16 && !(mask&(1u<<expected))) ++expected;
+            assert(p.whole==(enabled && !mask));
+            assert(p.end==((enabled && (mixed || !mask)) ? expected : 0u));
+        }
+    }
+    puts("PASS 262144 ordered native prefixes and isolated mode");
     using U=std::uint64_t;
     struct Write {U a,b,seq;};
     Elden223::PendingMiss cache;

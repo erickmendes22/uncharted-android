@@ -18,6 +18,11 @@ inline std::atomic<bool> gpu_trial{true};
 inline bool Enabled() {
     return Mode()!=0 && !disabled.load(std::memory_order_relaxed);
 }
+// Independent experiments must never bypass the paired profile rollback.
+inline bool Standalone(const char* key) {
+    const char* v=std::getenv(key);
+    return Mode()==0 && v && v[0]=='1' && !v[1];
+}
 inline bool Graphics() {
     return Enabled() && gpu_trial.load(std::memory_order_relaxed);
 }

@@ -5,6 +5,17 @@
 
 int main() {
     using namespace EldenDelivery;
+    unsigned before=0, after=0, controls=0;
+    for(unsigned f=0;f<65536;f++) {
+        auto a=EldenPair::Select(f,true), b=EldenPair::Profile(f,true,true);
+        assert(a.control==b.control && a.optimized==b.optimized && a.pair==b.pair);
+        assert(a.sample==EldenPair::Profile(f,true,false).sample);
+        assert(EldenPair::Select(f,false).sample==EldenPair::Profile(f,false,true).sample);
+        if (a.control) { assert(b.sample); ++controls; }
+        else { before+=a.sample; after+=b.sample; }
+    }
+    assert(controls==8192 && before==4096 && after==1024);
+    std::puts("PASS 8192 paired controls preserved, detailed 4096 -> 1024");
     for (unsigned count = 0; count <= 900; ++count) {
         for (unsigned pending = 0; pending < 5; ++pending) {
             for (unsigned flags = 0; flags < 8; ++flags) {

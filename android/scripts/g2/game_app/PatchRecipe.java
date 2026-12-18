@@ -73,9 +73,11 @@ final class PatchRecipe {
         }
     }
 
-    /** Original Bachata S4 Plus 0.2.7 EldenRing.xml, AppVer 01.00.
-     *  The XML has no Expected bytes: require the known original SELF hash instead.
-     *  Apply only to the prepared guest image, never modify the user's game files. */
+    /** Bachata S4 Plus 0.2.7 EldenRing.xml (01.00) and separately mapped 01.17.
+     *  Both require a known SELF and the original bytes in the prepared image. */
+    static final long GRASS_100 = 0x01f04054L, GRASS_117 = 0x01d11334L;
+    private static final String SELF_100 = "1c47e284f20b449ecccf46f00f2dbf8501f922d802a72aa2768a92fa036a94ae";
+    private static final String SELF_117 = "04fcbad91f1f88c06cbf40121b6a76afd4c8246fe5457f033d1cae7d866bedd5";
     static String eldenFailure = "";
     static final List<String> ELDEN_RESOLUTIONS = List.of(
         "1920x1080", "1280x720", "1152x648", "1024x576", "896x504", "768x432");
@@ -110,7 +112,7 @@ final class PatchRecipe {
             new EldenWrite(0x02d4c90d, "7717ffc9", "6690ffc9"),
             new EldenWrite(0x02d1afbc, "7711ffc9", "6690ffc9")),
         GRASS_LIMIT("elden_patch_grass_limit", "Limit grass instances to 2048",
-            new EldenWrite(0x01f04054, "e8979b1601", "b800080000"));
+            new EldenWrite(GRASS_100, "e8979b1601", "b800080000"));
 
         final String preference;
         final String label;
@@ -123,15 +125,29 @@ final class PatchRecipe {
         }
     }
 
+    private static EldenWrite update117(EldenWrite w) {
+        final long address;
+        switch ((int) w.address) {
+            case 0x01d05635: address = 0x01b0aab5; break; // DOF
+            case 0x02e84fb6: address = 0x02c90706; break; // bloom
+            case 0x01d05483: address = 0x01b0a903; break; // SSAO
+            case 0x01d05f39: address = 0x01b0b3b9; break; // decals
+            case 0x02d9038b: address = 0x02b9b87b; break;
+            case 0x02e04eb8:
+                // Inverted conditional in 1.17. Take the zero-result epilogue.
+                return new EldenWrite(0x02c1010a, "0f85d0030000", "e9d103000090");
+            case 0x02d04fe7: address = 0x02b11347; break;
+            case 0x02d4c90d: address = 0x02b5906d; break;
+            case 0x02d1afbc: address = 0x02b277ac; break;
+            case (int) GRASS_100: return new EldenWrite(GRASS_117, "e8370e1601", w.replacement);
+            default: throw new IllegalArgumentException("Unmapped 01.17 patch");
+        }
+        return new EldenWrite(address, w.original, w.replacement);
+    }
+
     static byte[] eldenRing(File executable, File boot, int width, int height, boolean fps60,
                             Set<EldenEffect> effects, List<String> included) {
         eldenFailure = "Invalid prepared guest image";
-        final boolean patchResolution = width != 1920 || height != 1080;
-        if (!ELDEN_RESOLUTIONS.contains(width + "x" + height)) {
-            eldenFailure = "Unsupported Elden Ring render size: " + width + "x" + height;
-            return null;
-        }
-        if (!patchResolution && !fps60 && effects.isEmpty()) return new byte[24];
         try {
             MessageDigest sha = MessageDigest.getInstance("SHA-256");
             try (java.io.InputStream input = new java.io.FileInputStream(executable)) {
@@ -139,26 +155,48 @@ final class PatchRecipe {
                 for (int n; (n = input.read(chunk)) != -1;) sha.update(chunk, 0, n);
             }
             String actualHash = hex(sha.digest());
-            if (!actualHash.equals("1c47e284f20b449ecccf46f00f2dbf8501f922d802a72aa2768a92fa036a94ae")) {
-                eldenFailure = "Elden Ring executable SHA-256 differs from verified 01.00: " + actualHash;
+            if (!SELF_100.equals(actualHash) && !SELF_117.equals(actualHash)) {
+                eldenFailure = "Unknown Elden Ring executable SHA-256: " + actualHash;
                 return null;
             }
+            return preparedElden(SELF_117.equals(actualHash), boot, width, height, fps60, effects, included);
+        } catch (Exception e) { eldenFailure = e.toString(); return null; }
+    }
+
+    private static byte[] preparedElden(boolean update, File boot, int width, int height, boolean fps60,
+                                        Set<EldenEffect> effects, List<String> included) {
+        final String version = update ? "Gr 1.17.0" : "Gr 1.0.0";
+        eldenFailure = "Invalid prepared image " + version;
+        final boolean patchResolution = width != 1920 || height != 1080;
+        if (!ELDEN_RESOLUTIONS.contains(width + "x" + height)) {
+            eldenFailure = "Unsupported Elden Ring render size: " + width + "x" + height;
+            return null;
+        }
+        if (!patchResolution && !fps60 && effects.isEmpty()) return new byte[24];
+        try {
             final long base = 0x400000L;
             List<long[]> places = new ArrayList<>();
             List<byte[]> contents = new ArrayList<>();
             List<EldenWrite> writes = new ArrayList<>();
             if (patchResolution) {
-                writes.add(new EldenWrite(0x04258d4c, "8007000038040000",
+                writes.add(new EldenWrite(update ? 0x03e57cbc : 0x04258d4c, "8007000038040000",
                     eldenDimension(width) + eldenDimension(height)));
-                writes.add(new EldenWrite(0x02014667, "7514", "eb14"));
+                writes.add(new EldenWrite(update ? 0x01e2d5f7 : 0x02014667, "7514", "eb14"));
             }
-            if (fps60) {
+            if (fps60 && update) {
+                // Mode 5 selects the 1/60 s entry. Keep the compare, replace
+                // the clamp with a constant and a four-byte NOP.
+                writes.add(new EldenWrite(0x01ef0163, "4183fe0cb80c000000410f42c6",
+                    "4183fe0cb8050000000f1f4000"));
+            } else if (fps60) {
                 writes.add(new EldenWrite(0x02021e32, "4183ff08b80800000048", "48b90900000009000000"));
                 writes.add(new EldenWrite(0x02021e3c, "b909000000", "b805000000"));
                 writes.add(new EldenWrite(0x02021e41, "0900", "eb06"));
             }
             for (EldenEffect effect : EldenEffect.values()) {
-                if (effects.contains(effect)) writes.addAll(effect.writes);
+                if (effects.contains(effect)) {
+                    for (EldenWrite w : effect.writes) writes.add(update ? update117(w) : w);
+                }
             }
             try (RandomAccessFile f = new RandomAccessFile(boot, "r")) {
                 byte[] head = new byte[16]; f.readFully(head);
@@ -174,7 +212,7 @@ final class PatchRecipe {
                     f.readFully(original);
                     if (!hex(original).equals(write.original)) {
                         eldenFailure = String.format(Locale.ROOT,
-                            "Unexpected bytes in the prepared 01.00 executable at 0x%x", write.address);
+                            "Unexpected bytes in the prepared %s executable at 0x%x", version, write.address);
                         return null;
                     }
                     for (long[] range : places) {
@@ -192,6 +230,7 @@ final class PatchRecipe {
             out.put("BBPATCH2".getBytes("US-ASCII")).putLong(base).putLong(places.size());
             for (int i=0; i<places.size(); i++)
                 out.putLong(places.get(i)[0]).putLong(places.get(i)[1]).put(contents.get(i));
+            included.add("Elden Ring " + version);
             if (patchResolution) included.add(width == 1280 ? "720p (Bachata Plus)" : width + "x" + height);
             if (fps60) included.add("60 FPS");
             for (EldenEffect effect : EldenEffect.values()) {

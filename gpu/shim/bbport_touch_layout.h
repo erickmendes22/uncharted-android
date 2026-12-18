@@ -29,7 +29,7 @@ inline bool Valid(const Layout& l,float w,float h,Rect hud={}) {
     }
     return true;
 }
-inline Layout Build(float width,float height,float requested,Rect hud={}) {
+inline Layout Build(float width,float height,float requested,Rect hud={},bool custom=false) {
     const float aspect=width/height;
     Rect r{hud.left/height,hud.top/height,hud.right/height,hud.bottom/height};
     Layout result;
@@ -52,6 +52,24 @@ inline Layout Build(float width,float height,float requested,Rect hud={}) {
         circle(12,inset,y-arm,.106f);circle(13,inset,y+arm,.106f);
         circle(14,inset-arm,y,.106f);circle(15,inset+arm,y,.106f);
         circle(16,stick,.84f,.164f);circle(17,aspect-stick,.84f,.164f);
+        if (custom) {
+            // Keep the centre clear. Keep the attack buttons within reach above the face cluster.
+            const float edge = .225f + .06f * s;
+            const float span = .123f * s;
+            const float left = edge, right = aspect - edge;
+            const float row = .49f;
+            circle(0,right,row-span,.135f); circle(1,right+span,row,.135f);
+            circle(2,right,row+span,.135f); circle(3,right-span,row,.135f);
+            circle(12,left,row-span,.108f); circle(13,left,row+span,.108f);
+            circle(14,left-span,row,.108f); circle(15,left+span,row,.108f);
+            for(int side=0;side<2;++side) {
+                const float x=side?right:left, sign=side?-1.f:1.f;
+                circle(4+2*side,x-sign*.094f*s,.18f,.134f);
+                circle(5+2*side,x+sign*.094f*s,.18f,.134f);
+                circle(16+side,x+sign*.034f,.814f,.164f);
+                circle(10+side,x+sign*(.034f+.165f*s),.814f,.095f);
+            }
+        }
         if(r.right>r.left && r.bottom>r.top) {
             Slot obstacle{(r.left+r.right)*.5f,(r.top+r.bottom)*.5f,r.right-r.left,r.bottom-r.top,false};
             if(r.top<.25f) {
@@ -73,6 +91,23 @@ inline Layout Build(float width,float height,float requested,Rect hud={}) {
         result=l;
         if(Valid(l,width,height,hud))return l;
     }
-    return result;
+    return custom ? Build(width,height,requested,hud,false) : result;
 }
+// Menu and pad are drawn on the same thread. No pointer to this storage
+// is published to the input thread.
+struct LayoutCache {
+    float width{}, height{}, scale{};
+    Rect reserved{};
+    bool themed{}, valid{};
+    Layout value{};
+    const Layout& Get(float w,float h,float s,Rect r,bool custom) {
+        if (!valid || width!=w || height!=h || scale!=s || themed!=custom ||
+            reserved.left!=r.left || reserved.top!=r.top ||
+            reserved.right!=r.right || reserved.bottom!=r.bottom) {
+            value=Build(w,h,s,r,custom);
+            width=w; height=h; scale=s; reserved=r; themed=custom; valid=true;
+        }
+        return value;
+    }
+};
 } // namespace BbTouchLayout

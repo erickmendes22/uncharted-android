@@ -883,8 +883,7 @@ bool Rasterizer::PendingWriteOverlaps(VAddr address, u64 size) {
         }
     }
     static const bool memo = Er210::Enabled("BB_ELDEN_PENDING223") && BbSettings::Get().elden_ring;
-    // A negative lookup remains valid until the next recorded write. No change to delivery or transitions.
-    const bool eligible = memo && pending_writes.size() >= 32;
+    const bool eligible = memo && pending_writes.size() >= 8 && EldenCandidate::Enabled();
     auto& slot = pending_miss.Slot(address, size);
     if (eligible) {
         ++pending_probes;
@@ -6108,9 +6107,12 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
         return false;
     }
     // All images are validated before mutating the bindings. Only borrow
-    // pointers in the serial native path if every transition is a no-op.
+    // pointers in the serial native prefix. After the first slow transition
+    // the remaining bindings must fetch fresh pointers and state.
     static const bool shortcut = Er210::Enabled("BB_ELDEN_NATIVE_READ223");
-    bool native = shortcut && elden && Er210::Fast() && EldenCandidate::Graphics();
+    static const bool independent = EldenCandidate::Standalone("BB_ELDEN_NATIVE_READ223");
+    Elden223::ReadPrefix prefix{shortcut && elden && Er210::Fast() &&
+                                (independent || EldenCandidate::Graphics()), count};
     std::array<VideoCore::Image*, TextureSet::MaxImages> live;
     // Every image still has the backing its view belongs to and needs no refresh.
     for (u32 i = 0; i < count; ++i) {
@@ -6137,11 +6139,13 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
             set.generation = ~0ull;
             return false;
         }
-        if (native) {
+        if (prefix.whole) {
             live[i] = &image;
-            native = !entry.proxy && Elden223::SameNativeRead(image,
-                vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eAllCommands,
-                vk::AccessFlagBits2::eShaderRead);
+            if (entry.proxy || !Elden223::SameNativeRead(image,
+                    vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eAllCommands,
+                    vk::AccessFlagBits2::eShaderRead)) {
+                prefix.Stop(i, independent);
+            }
         }
     }
     // The same checks as the old fast path have now passed. A registry change
@@ -6162,12 +6166,16 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
         stats.images += count;
     }
     slot = nullptr;
-    if (native) {
-        ++Er210::stats.native_sets;
-        Er210::stats.native_images += count;
+    if (prefix.end) {
+        if (prefix.whole) {
+            ++Er210::stats.native_sets;
+            Er210::stats.native_images += count;
+        } else {
+            Er210::stats.prefix_slots += prefix.end;
+        }
         // HelperEligible excludes Elden. GetImage above already touched the
         // LRU. No registration, allocation of images or transition in this loop.
-        for (u32 i = 0; i < count; ++i) {
+        for (u32 i = 0; i < prefix.end; ++i) {
             const auto& entry = set.entries[i];
             if (!entry.id) {
                 image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
@@ -6181,9 +6189,8 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
             ++Er210::stats.readonly;
             image_infos.emplace_back(VK_NULL_HANDLE, entry.view, vk::ImageLayout::eShaderReadOnlyOptimal);
         }
-        return true;
     }
-    for (u32 i = 0; i < count; ++i) {
+    for (u32 i = prefix.end; i < count; ++i) {
         const auto& entry = set.entries[i];
         if (!entry.id) {
             image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);

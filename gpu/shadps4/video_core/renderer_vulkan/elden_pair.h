@@ -29,6 +29,13 @@ inline Choice Select(std::uint64_t frame, bool ab) {
     if (slot > 1) return {0,slot == 2,false,true};
     return {1+frame/16,true,true,slot != ((frame/16)&1)};
 }
+// Keep every adjacent A/B pair and its order. Reduce only the unpaired
+// detailed interval, which can issue hundreds of extra timestamps.
+inline Choice Profile(std::uint64_t frame, bool ab, bool light) {
+    Choice c=Select(frame,ab);
+    if (light && ab && !c.control && frame%64!=2) c.sample=false;
+    return c;
+}
 struct Pairs {
     struct Sample {
         Choice tag;

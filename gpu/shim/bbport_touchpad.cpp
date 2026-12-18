@@ -86,6 +86,7 @@ float Width = 1920.0f, Height = 1080.0f;
 
 BbTouchLayout::Layout layout;
 BbTouchLayout::Rect hud_bounds;
+static thread_local BbTouchLayout::LayoutCache pad_geometry;
 ImVec2 Centre(const Control& c) {
     const auto& slot=layout.slots[&c-Controls];return {slot.x,slot.y};
 }
@@ -201,7 +202,67 @@ void DrawGlyph(ImDrawList* dl, Glyph glyph, ImVec2 c, float r, ImU32 colour, flo
     }
 }
 
+// Original line icons for the default Elden layout. The small PS symbol is
+// retained so dialogue prompts and remapped actions remain readable.
+static void ActionIcon(ImDrawList* d, uint32_t bit, ImVec2 c, float r, ImU32 ink, float w) {
+    const auto p=[=](float x,float y){ return ImVec2(c.x+x*r,c.y+y*r); };
+    const auto line=[&](float x,float y,float u,float v){d->AddLine(p(x,y),p(u,v),ink,w);};
+    const auto circle=[&](float x,float y,float rad){d->AddCircle(p(x,y),rad*r,ink,18,w);};
+    switch(bit) {
+    case BtnSquare: // flask
+        line(-.22f,-.69f,.22f,-.69f);
+        for(float s:{-1.f,1.f}) {
+            line(.14f*s,-.69f,.14f*s,-.26f);
+            d->AddBezierCubic(p(.14f*s,-.26f),p(.77f*s,-.02f),p(.41f*s,.6f),p(0,.6f),ink,w,8);
+        }
+        line(-.31f,.11f,.31f,.11f); break;
+    case BtnCross: // jump
+        line(0,.48f,0,-.6f);
+        for(float s:{-1.f,1.f}) {
+            line(0,-.6f,.44f*s,-.15f);
+            line(.19f*s,.22f,.42f*s,.52f);
+        }
+        break;
+    case BtnTriangle: // interaction
+        circle(0,-.08f,.22f);
+        for(float s:{-1.f,1.f}) {
+            line(.58f*s,-.3f,.29f*s,.31f);
+            line(.29f*s,.31f,0,.45f);
+            line(0,-.4f,s*.14f,-.59f);
+        }
+        break;
+    case BtnCircle: // roll
+        d->PathArcTo(c,r*.49f,-2.f,3.32f,20);d->PathStroke(ink,0,w);
+        line(-.48f,-.1f,-.61f,.21f);line(-.48f,-.1f,-.21f,.1f);
+        circle(.06f,-.05f,.15f);break;
+    case BtnL1: // shield
+        for(float s:{-1.f,1.f}) {
+            line(0,-.65f,.49f*s,-.46f);
+            d->AddBezierCubic(p(.49f*s,-.46f),p(.49f*s,.28f),p(.34f*s,.36f),p(0,.62f),ink,w,7);
+        }
+        line(0,-.59f,0,.51f);break;
+    case BtnL2: // skill
+        for(float s:{-1.f,1.f}) {
+            line(0,-.72f,.31f*s,0);line(.31f*s,0,0,.66f);
+            line(.46f*s,-.3f,.62f*s,0);line(.62f*s,0,.46f*s,.3f);
+        }
+        break;
+    case BtnR1: case BtnR2: // straight blade / heavy blade
+        line(-.48f,.51f,-.23f,.26f);line(-.52f,-.04f,.06f,.54f);
+        line(-.36f,.13f,.31f,-.54f);line(.31f,-.54f,.6f,-.58f);
+        line(.6f,-.58f,.53f,-.28f);line(.53f,-.28f,-.1f,.38f);
+        if(bit==BtnR2){line(-.57f,-.27f,-.28f,-.56f);line(.27f,.48f,.54f,.21f);}
+        break;
+    }
+}
+
+static bool CustomPad() {
+    const auto& s=BbSettings::Get();
+    return s.elden_ring && !s.er_classic.load(std::memory_order_relaxed);
+}
+
 void Draw(float alpha, float scale) {
+    const bool custom=CustomPad();
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     ImFont* font = ImGui::GetFont();
     const float H = Height;
@@ -234,6 +295,17 @@ void Draw(float alpha, float scale) {
         const bool on = held & c.bit;
         if (layout.slots[&c-Controls].circle) {
             const float r = layout.slots[&c-Controls].w*.5f;
+            if (custom && c.bit!=BtnL3 && c.bit!=BtnR3) {
+                const auto ink=IM_COL32(252,224,158,int(255*alpha));
+                dl->AddCircleFilled(centre,r,on?IM_COL32(137,91,31,int(230*alpha)):IM_COL32(16,24,22,int(180*alpha)),32);
+                dl->AddCircle(centre,r,gold(on?255:209),32,on?line*1.6f:line);
+                const ImVec2 icon(centre.x,centre.y-r*.16f);
+                ActionIcon(dl,c.bit,icon,r*.86f,ink,line*1.25f);
+                const ImVec2 key(centre.x,centre.y+r*.57f);
+                if(c.glyph==Glyph::Text)label(c.label,key,r*.45f);
+                else DrawGlyph(dl,c.glyph,key,r*.17f,col(255),line);
+                continue;
+            }
             const auto tint=[&](int a) {
                 const int opacity=int(a*(.45f+.55f*alpha));
                 switch(c.glyph){
@@ -326,6 +398,13 @@ void Draw(float alpha, float scale) {
             const float d=side*radius;
             dl->AddLine({centre.x+d*.77f,centre.y},{centre.x+d*.94f,centre.y},gold(209),line);
             dl->AddLine({centre.x,centre.y+d*.77f},{centre.x,centre.y+d*.94f},gold(209),line);
+        }
+        if(custom) {
+            for(float dir:{-1.f,1.f}) {
+                const float y=centre.y+dir*radius;
+                dl->AddQuadFilled({centre.x,y-line*2.5f},{centre.x+line*1.6f,y},
+                                  {centre.x,y+line*2.5f},{centre.x-line*1.6f,y},gold(235));
+            }
         }
         dl->AddCircleFilled(point,knob,fill(down),32);
         dl->AddCircle(point,knob,gold(down?250:195),32,line);
@@ -428,7 +507,7 @@ void TouchPadFrame(float width, float height) {
     was_active = true;
     const auto& s = BbSettings::Get();
     const float alpha = std::clamp(s.touch_pad_alpha.load(), 0.1f, 1.0f);
-    const auto next=BbTouchLayout::Build(width,height,s.touch_pad_scale.load(),hud_bounds);
+    const auto& next=pad_geometry.Get(width,height,s.touch_pad_scale.load(),hud_bounds,CustomPad());
     {
         std::scoped_lock lock{fingers_mutex};
         layout=next;
@@ -439,17 +518,13 @@ void TouchPadFrame(float width, float height) {
             f.x0=base.x/width;
             f.y0=base.y/height;
         }
-    }
-    const float scale=layout.scale;
-    {
-        std::scoped_lock lock{fingers_mutex};
         Push(false);
     }
-    Draw(alpha, scale);
+    Draw(alpha, layout.scale);
 }
 
 BbTouchLayout::Rect TouchPadMenuRect(float width,float height) {
-    return BbTouchLayout::Build(width,height,BbSettings::Get().touch_pad_scale.load(),hud_bounds).slots[18].Bounds();
+    return pad_geometry.Get(width,height,BbSettings::Get().touch_pad_scale.load(),hud_bounds,CustomPad()).slots[18].Bounds();
 }
 
 void TouchPadReserveHud(float left,float top,float right,float bottom) {

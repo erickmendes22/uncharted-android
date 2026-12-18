@@ -71,8 +71,9 @@ void GpuProfiler::BeginFrame() {
     std::scoped_lock lock{mutex};
     const bool was_active = sample_active.load(std::memory_order_relaxed);
     const auto frame = frame_index++;
+    static const bool light = EldenCandidate::Standalone("BB_ELDEN_LIGHT_PROFILE");
     const auto choice = sample_stride == 16
-        ? EldenPair::Select(frame, EldenPair::Enabled())
+        ? EldenPair::Profile(frame, EldenPair::Enabled(), light)
         : EldenPair::Choice{0,true,false,true};
     const bool next_active = choice.sample;
     const auto work = frame_work;

@@ -1,6 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 namespace Elden223 {
+// Never reuse a borrowed pointer past a potentially mutating transition.
+struct ReadPrefix {
+    unsigned end;
+    bool whole;
+    ReadPrefix(bool enabled, unsigned count) : end(enabled ? count : 0), whole(enabled) {}
+    void Stop(unsigned i, bool mixed) {
+        whole=false;
+        end=mixed ? i : 0;
+    }
+};
 // Same no-op as Runtime::Transit. Used only by serial, native Elden
 // texture sets. Proxies must still reach SceneTargets::NativeAccess.
 template<class Image, class Layout, class Stage, class Access>

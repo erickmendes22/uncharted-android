@@ -564,7 +564,7 @@ public class Launcher extends Activity {
                     dialog.dismiss();
                 }).setNegativeButton(AppLanguage.text("Cancel"),null).show());
             check(options,"60 FPS","elden_patch_60fps",true);
-            note(options,er("Game version 01.00 · Applied at next launch.","Jogo 01.00 · Aplicados ao iniciar o jogo."));
+            note(options,er("Gr 1.0.0 / 1.17.0 · Applied at next launch.","Gr 1.0.0 / 1.17.0 · Aplicados ao iniciar o jogo."));
             LinearLayout effects=card(patches,er("IMAGE EFFECTS","EFEITOS DE IMAGEM"));
             erPatch(effects,PatchRecipe.EldenEffect.DOF,"Desativar profundidade de campo");
             erPatch(effects,PatchRecipe.EldenEffect.BLOOM,"Desativar brilho difuso (bloom)");
@@ -576,8 +576,8 @@ public class Launcher extends Activity {
                     "Move até dois workers do jogo quando há folga nos núcleos 0–4. Reinicie o jogo."));
             LinearLayout detail=card(patches,er("WORLD DETAIL","DETALHES DO CENÁRIO"));
             final String title=er("Grass instances","Instâncias de grama")+"  ·  ";
-            final String[] grassLabels={er("4,096 · Default","4.096 · Padrão"),er("2,048","2.048"),
-                er("0 · No grass","0 · Sem grama"),er("16,384 · Original","16.384 · Original")};
+            final String[] grassLabels={er("Default · 4,096","Padrão · 4.096"),
+                er("Reduced · 2,048","Reduzida · 2.048")};
             Button grassButton=button(detail,title+grassLabels[EldenGrass.LEVELS.indexOf(grassLimit())],null);
             grassButton.setOnClickListener(v -> new ExpeditionDialog(this)
                 .setTitle(er("Grass instances","Instâncias de grama"))
@@ -664,30 +664,43 @@ public class Launcher extends Activity {
             text(root, "Less than 8 GB RAM detected. Android may close the game.", 14, false);
         uncapped = check(root, "Present frames immediately", "uncapped", true);
         showFps = check(root, "Show the frame rate", "show_fps", true);
-        text(root, "Frame rate limit:", 14, false);
-        fpsLimit = new RadioGroup(this);
-        fpsLimit.setOrientation(RadioGroup.HORIZONTAL);
-        // Shared with the in-game panel through bbport.ini: what the panel last chose is shown.
-        String current = iniGet("fps_limit");
-        if (current == null || current.equals("auto")) current = prefs.getString("fps_limit", defaultFpsLimit());
-        for (String l : new String[] {"30", "60", "120", "Off"}) {
-            RadioButton b = new RadioButton(this);
-            b.setText(AppLanguage.text(l));
-            b.setId(View.generateViewId());
-            b.setTag(l.equals("Off") ? "0" : l);
-            fpsLimit.addView(b);
-            if (b.getTag().equals(current)) fpsLimit.check(b.getId());
-        }
-        fpsLimit.setOnCheckedChangeListener((g, id) -> {
-            RadioButton b = g.findViewById(id);
-            if (b != null) {
-                prefs.edit().putString("fps_limit", (String) b.getTag()).apply();
-                iniPut("fps_limit", (String) b.getTag());
+        if (!ring) {
+            text(root, "Frame rate limit:", 14, false);
+            fpsLimit = new RadioGroup(this);
+            fpsLimit.setOrientation(RadioGroup.HORIZONTAL);
+            // Shared with the in-game panel through bbport.ini: what the panel last chose is shown.
+            String current = iniGet("fps_limit");
+            if (current == null || current.equals("auto")) current = prefs.getString("fps_limit", defaultFpsLimit());
+            for (String l : new String[] {"30", "60", "120", "Off"}) {
+                RadioButton b = new RadioButton(this);
+                b.setText(AppLanguage.text(l));
+                b.setId(View.generateViewId());
+                b.setTag(l.equals("Off") ? "0" : l);
+                fpsLimit.addView(b);
+                if (b.getTag().equals(current)) fpsLimit.check(b.getId());
             }
-        });
-        root.addView(fpsLimit);
-        text(root, "Unlimited may affect game speed above 120 FPS.", 14, false);
+            fpsLimit.setOnCheckedChangeListener((g, id) -> {
+                RadioButton b = g.findViewById(id);
+                if (b != null) {
+                    prefs.edit().putString("fps_limit", (String) b.getTag()).apply();
+                    iniPut("fps_limit", (String) b.getTag());
+                }
+            });
+            root.addView(fpsLimit);
+            text(root, "Unlimited may affect game speed above 120 FPS.", 14, false);
+        }
         root = card(config, "CONTROLS");
+        if (ring) {
+            final String title = er("Control style", "Estilo dos controles");
+            final String[] styles = {er("Custom", "Personalizado"), er("Classic", "Clássico")};
+            Button style = button(root, title + "  ·  " + styles["1".equals(iniGet("er_classic")) ? 1 : 0], null);
+            style.setOnClickListener(v -> new ExpeditionDialog(this).setTitle(title)
+                .setSingleChoiceItems(styles, "1".equals(iniGet("er_classic")) ? 1 : 0, (dialog,n) -> {
+                    iniPut("er_classic", Integer.toString(n));
+                    style.setText(title + "  ·  " + styles[n]);
+                    dialog.dismiss();
+                }).setNegativeButton(er("Cancel","Cancelar"),null).show());
+        }
         text(root, "On-screen gamepad:", 14, false);
         touchPad = new RadioGroup(this);
         touchPad.setOrientation(RadioGroup.HORIZONTAL);
@@ -840,7 +853,7 @@ public class Launcher extends Activity {
 
     private int grassLimit() {
         int value=prefs.getInt("er_grass234",4096);
-        return EldenGrass.LEVELS.contains(value) ? value : 4096;
+        return EldenGrass.normalize(value);
     }
 
     private void erPatch(LinearLayout group,PatchRecipe.EldenEffect patch,String pt) {
@@ -1101,6 +1114,7 @@ public class Launcher extends Activity {
                 b.append(path).append(' ').append(f.length()).append(' ').append(f.lastModified()).append('\n');
             }
         if (games == ELDEN_RING) {
+            b.append("ER-dual-035\n");
             File f = new File(dir, ELDEN_RING_WEB_API);
             b.append(ELDEN_RING_WEB_API).append(' ').append(f.length()).append(' ').append(f.lastModified()).append('\n');
         }
@@ -1159,7 +1173,13 @@ public class Launcher extends Activity {
         }
         if (homeFolderInfo != null) {
             homeAccessButton.setVisibility(access ? View.GONE : View.VISIBLE);
-            homeFolderInfo.setText(problem == null ? dir : AppLanguage.text(problem));
+            String details = dir;
+            if (problem == null && eldenRingApp() && prepared()) {
+                String version = readText(new File(files, "elden-version.txt")).trim();
+                if (!version.isEmpty()) details = version + "  ·  APP_VER " +
+                    sfoValue(dir, "APP_VER") + "\n" + dir;
+            }
+            homeFolderInfo.setText(problem == null ? details : AppLanguage.text(problem));
         }
         playButton.setEnabled(problem == null && !busy);
     }
@@ -1181,11 +1201,21 @@ public class Launcher extends Activity {
         refresh();
         new Thread(() -> {
             String error = null;
+            String verifiedVersion = null;
+            if (eldenRingApp()) {
+                File stampFile = new File(files, "prepared.txt");
+                if (stampFile.exists() && !stampFile.delete()) error = "Cannot reset preparation";
+            }
             for (String[] g : gamesIn(dir)) {
+                if (error != null) break;
                 File out = g[2].isEmpty() ? files : new File(files, g[2]);
                 out.mkdirs();
                 status("Preparing " + g[1] + " ...");
                 error = prepareGame(dir, g[1], out.getAbsolutePath(), eldenRingApp());
+                if (error == null && eldenRingApp()) {
+                    verifiedVersion = EldenGrass.verifyPrepared(new File(dir, g[1]), out);
+                    if (verifiedVersion == null) error = PatchRecipe.eldenFailure;
+                }
                 if (error != null) {
                     error = g[1] + ": " + error;
                     break;
@@ -1193,6 +1223,8 @@ public class Launcher extends Activity {
             }
             if (error == null) {
                 try {
+                    if (verifiedVersion != null)
+                        writeText(new File(files, "elden-version.txt"), verifiedVersion);
                     writeText(new File(files, "prepared.txt"), stamp(dir));
                 } catch (java.io.UncheckedIOException failure) {
                     error = failure.getMessage();
@@ -1723,7 +1755,8 @@ public class Launcher extends Activity {
         writeText(new File(files, "env.txt"), e.toString());
         for (int i = 0; i < games.length; i++) writeText(new File(files, "env-" + games[i][0] + ".txt"), env[i]);
         new File(files, "loadexec.txt").delete();
-        RadioButton limit = fpsLimit.findViewById(fpsLimit.getCheckedRadioButtonId());
+        if (elden) iniPut("fps_limit", "60");
+        RadioButton limit = fpsLimit == null ? null : fpsLimit.findViewById(fpsLimit.getCheckedRadioButtonId());
         if (limit != null) {
             String fps = (String) limit.getTag();
             // An active 60 FPS guest patch and the older 30 FPS host preset conflict.
