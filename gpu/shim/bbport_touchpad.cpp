@@ -202,60 +202,6 @@ void DrawGlyph(ImDrawList* dl, Glyph glyph, ImVec2 c, float r, ImU32 colour, flo
     }
 }
 
-// Original line icons for the default Elden layout. The small PS symbol is
-// retained so dialogue prompts and remapped actions remain readable.
-static void ActionIcon(ImDrawList* d, uint32_t bit, ImVec2 c, float r, ImU32 ink, float w) {
-    const auto p=[=](float x,float y){ return ImVec2(c.x+x*r,c.y+y*r); };
-    const auto line=[&](float x,float y,float u,float v){d->AddLine(p(x,y),p(u,v),ink,w);};
-    const auto circle=[&](float x,float y,float rad){d->AddCircle(p(x,y),rad*r,ink,18,w);};
-    switch(bit) {
-    case BtnSquare: // flask
-        line(-.22f,-.69f,.22f,-.69f);
-        for(float s:{-1.f,1.f}) {
-            line(.14f*s,-.69f,.14f*s,-.26f);
-            d->AddBezierCubic(p(.14f*s,-.26f),p(.77f*s,-.02f),p(.41f*s,.6f),p(0,.6f),ink,w,8);
-        }
-        line(-.31f,.11f,.31f,.11f); break;
-    case BtnCross: // jump
-        line(0,.48f,0,-.6f);
-        for(float s:{-1.f,1.f}) {
-            line(0,-.6f,.44f*s,-.15f);
-            line(.19f*s,.22f,.42f*s,.52f);
-        }
-        break;
-    case BtnTriangle: // interaction
-        circle(0,-.08f,.22f);
-        for(float s:{-1.f,1.f}) {
-            line(.58f*s,-.3f,.29f*s,.31f);
-            line(.29f*s,.31f,0,.45f);
-            line(0,-.4f,s*.14f,-.59f);
-        }
-        break;
-    case BtnCircle: // roll
-        d->PathArcTo(c,r*.49f,-2.f,3.32f,20);d->PathStroke(ink,0,w);
-        line(-.48f,-.1f,-.61f,.21f);line(-.48f,-.1f,-.21f,.1f);
-        circle(.06f,-.05f,.15f);break;
-    case BtnL1: // shield
-        for(float s:{-1.f,1.f}) {
-            line(0,-.65f,.49f*s,-.46f);
-            d->AddBezierCubic(p(.49f*s,-.46f),p(.49f*s,.28f),p(.34f*s,.36f),p(0,.62f),ink,w,7);
-        }
-        line(0,-.59f,0,.51f);break;
-    case BtnL2: // skill
-        for(float s:{-1.f,1.f}) {
-            line(0,-.72f,.31f*s,0);line(.31f*s,0,0,.66f);
-            line(.46f*s,-.3f,.62f*s,0);line(.62f*s,0,.46f*s,.3f);
-        }
-        break;
-    case BtnR1: case BtnR2: // straight blade / heavy blade
-        line(-.48f,.51f,-.23f,.26f);line(-.52f,-.04f,.06f,.54f);
-        line(-.36f,.13f,.31f,-.54f);line(.31f,-.54f,.6f,-.58f);
-        line(.6f,-.58f,.53f,-.28f);line(.53f,-.28f,-.1f,.38f);
-        if(bit==BtnR2){line(-.57f,-.27f,-.28f,-.56f);line(.27f,.48f,.54f,.21f);}
-        break;
-    }
-}
-
 static bool CustomPad() {
     const auto& s=BbSettings::Get();
     return s.elden_ring && !s.er_classic.load(std::memory_order_relaxed);
@@ -263,6 +209,8 @@ static bool CustomPad() {
 
 void Draw(float alpha, float scale) {
     const bool custom=CustomPad();
+    // Lift contrast at the default opacity, while preserving the slider endpoints.
+    if (custom) alpha=std::sqrt(alpha);
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     ImFont* font = ImGui::GetFont();
     const float H = Height;
@@ -295,15 +243,28 @@ void Draw(float alpha, float scale) {
         const bool on = held & c.bit;
         if (layout.slots[&c-Controls].circle) {
             const float r = layout.slots[&c-Controls].w*.5f;
-            if (custom && c.bit!=BtnL3 && c.bit!=BtnR3) {
-                const auto ink=IM_COL32(252,224,158,int(255*alpha));
-                dl->AddCircleFilled(centre,r,on?IM_COL32(137,91,31,int(230*alpha)):IM_COL32(16,24,22,int(180*alpha)),32);
-                dl->AddCircle(centre,r,gold(on?255:209),32,on?line*1.6f:line);
-                const ImVec2 icon(centre.x,centre.y-r*.16f);
-                ActionIcon(dl,c.bit,icon,r*.86f,ink,line*1.25f);
-                const ImVec2 key(centre.x,centre.y+r*.57f);
-                if(c.glyph==Glyph::Text)label(c.label,key,r*.45f);
-                else DrawGlyph(dl,c.glyph,key,r*.17f,col(255),line);
+            if (custom) {
+                const float stroke=std::max(line*1.45f,r*.052f);
+                const int opacity=int(255.f*std::min(1.f,alpha*1.24f));
+                dl->AddCircleFilled(centre,r+stroke,IM_COL32(4,7,8,int(alpha*215)),36);
+                dl->AddCircleFilled(centre,r,on?IM_COL32(139,92,28,int(alpha*245)):
+                                      IM_COL32(16,26,24,int(alpha*152)),36);
+                dl->AddCircle(centre,r,gold(on?255:235),36,stroke);
+                if(on) dl->AddCircle(centre,r*.84f,col(255),32,stroke*.8f);
+                if (c.glyph==Glyph::Text) {
+                    label(c.label,centre,r*1.02f);
+                } else {
+                    ImU32 ink=IM_COL32(255,247,218,opacity);
+                    if(!on) switch(c.glyph) {
+                    case Glyph::Triangle: ink=IM_COL32(125,245,202,opacity);break;
+                    case Glyph::Square: ink=IM_COL32(245,171,237,opacity);break;
+                    case Glyph::Circle: ink=IM_COL32(255,142,137,opacity);break;
+                    case Glyph::Cross: ink=IM_COL32(141,193,255,opacity);break;
+                    default: break;
+                    }
+                    float size=r*(c.glyph==Glyph::Circle?.51f:c.glyph==Glyph::Triangle?.52f:.425f);
+                    DrawGlyph(dl,c.glyph,centre,size,ink,r*.115f);
+                }
                 continue;
             }
             const auto tint=[&](int a) {
@@ -362,9 +323,9 @@ void Draw(float alpha, float scale) {
             const ImVec2 centre(slot.x,slot.y);
             const ImVec2 a(centre.x-r*.91f,centre.y-r*.91f);
             const ImVec2 b(centre.x+r*.91f,centre.y+r*.91f);
-            dl->AddRectFilled(a,b,fill(on),r*.50f);
+            dl->AddRectFilled(a,b,custom && !on ? IM_COL32(6,15,14,int(220*alpha)) : fill(on),r*.50f);
             dl->AddRect(a,b,gold(on?255:185),r*.50f,0,line);
-            const float size=r*.32f;
+            const float size=r*(custom?.405f:.32f);
             ImVec2 tip,b1,b2;
             if(key.bit==BtnUp){tip={centre.x,centre.y-size};b1={centre.x-size,centre.y+size};b2={centre.x+size,centre.y+size};}
             else if(key.bit==BtnDown){tip={centre.x,centre.y+size};b1={centre.x-size,centre.y-size};b2={centre.x+size,centre.y-size};}
@@ -392,8 +353,8 @@ void Draw(float alpha, float scale) {
                 point=ImVec2(centre.x+dx,centre.y+dy);
             }
         }
-        dl->AddCircleFilled(centre,radius,IM_COL32(7,21,19,int(132*alpha)),40);
-        dl->AddCircle(centre,radius,gold(down?228:145),40,line);
+        dl->AddCircleFilled(centre,radius,IM_COL32(7,21,19,int((custom?192:132)*alpha)),40);
+        dl->AddCircle(centre,radius,gold(down?228:custom?215:145),40,custom?line*1.5f:line);
         for (int side : {-1,1}) {
             const float d=side*radius;
             dl->AddLine({centre.x+d*.77f,centre.y},{centre.x+d*.94f,centre.y},gold(209),line);

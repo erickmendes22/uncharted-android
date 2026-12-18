@@ -1,4 +1,5 @@
 #include "elden211.h"
+#include "elden_effects.h"
 #include <cstdlib>
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
@@ -799,6 +800,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
     sel.fetch_shader = std::nullopt;
 
     Shader::Backend::Bindings binding{};
+    bool discard_volume = false;
     const auto bind_stage = [&](HwStage stage_in, SwStage stage_out) -> bool {
         const auto stage_in_idx = static_cast<u32>(stage_in);
         const auto stage_out_idx = static_cast<u32>(stage_out);
@@ -816,6 +818,24 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
         }
 
         const auto params = AmdGpu::GetParams(*pgm);
+        // No output or clear is required for the disabled full-screen composite.
+        // Keep the intermediate passes on the recording path for neutral clears.
+        if (stage_in == HwStage::Fragment && params.hash == 0x44d8355d &&
+            BbSettings::Get().elden_ring &&
+            GraphicsStageLayout(regs.stage_enable.raw) == AmdGpu::ShaderStageEnable::VgtStages::Vs) {
+            constexpr auto vi = static_cast<u32>(HwStage::Vertex);
+            const auto* vs = regs.ProgramForStage(vi);
+            if (regs.stage_enable.IsStageEnabled(vi) && vs && vs->Address<u32*>() &&
+                EldenEffects::Action(AmdGpu::GetParams(*vs).hash, params.hash) ==
+                    EldenEffects::DrawAction::SkipVolumeComposite) {
+                static std::atomic<bool> reported{false};
+                if (!reported.load(std::memory_order_relaxed) && !reported.exchange(true)) {
+                    std::printf("Elden Ring: suppressed volumetric composite before compilation VS 8af5628d PS 44d8355d\n");
+                }
+                discard_volume = true;
+                return false;
+            }
+        }
         std::optional<Shader::Gcn::FetchShaderData> fetch_shader_;
         std::tie(sel.infos[stage_out_idx], sel.modules[stage_out_idx], fetch_shader_,
                  key.stage_hashes[stage_out_idx]) =
@@ -828,6 +848,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
     sel.modules.fill(nullptr);
 
     bind_stage(HwStage::Fragment, SwStage::Fragment);
+    if (discard_volume) return false;
 
     const auto* fs_info = sel.infos[static_cast<u32>(SwStage::Fragment)];
     key.mrt_mask = fs_info ? fs_info->mrt_mask : 0u;

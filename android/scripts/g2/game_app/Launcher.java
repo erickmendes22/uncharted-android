@@ -767,6 +767,8 @@ public class Launcher extends Activity {
 
 
         LinearLayout savesCard = card(ring ? home : config, "SAVES");
+        if (ring) note(savesCard, er("Gr 1.0.0 uses separate saves. Gr 1.17.0 keeps existing saves. Backups include both.",
+            "Gr 1.0.0 usa saves separados. Gr 1.17.0 mantém os saves existentes. O backup inclui as duas versões."));
         note(savesCard, "Back up saves before uninstalling the app.");
         LinearLayout saves = row(savesCard);
         button(saves, "Back up saves", v -> {
@@ -1127,6 +1129,10 @@ public class Launcher extends Activity {
         for (String[] g : gamesIn(dir)) {
             File out = g[2].isEmpty() ? files : new File(files, g[2]);
             if (!new File(out, "boot-linked.bin").isFile() || !new File(out, "content.bin").isFile()) return false;
+        }
+        if (eldenRingApp()) {
+            String gr = readText(new File(files, "elden-version.txt")).trim();
+            if (!"Elden Ring Gr 1.0.0".equals(gr) && !"Elden Ring Gr 1.17.0".equals(gr)) return false;
         }
         return stamp(dir).equals(readText(new File(files, "prepared.txt")));
     }

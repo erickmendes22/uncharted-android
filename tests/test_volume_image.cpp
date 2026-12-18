@@ -103,6 +103,9 @@ int main() {
     static_assert(FindSlot(sgpr_order, params, false) == 1);
     static_assert(FindSlot(sgpr_order, dst, true) == 3);
     static_assert(FindSlot(usage_order, params, true) == InvalidSlot);
+    using Vulkan::EldenEffects::NoiseQuarter;
+    static_assert(NoiseQuarter(320, 180) && NoiseQuarter(480, 270));
+    static_assert(!NoiseQuarter(640, 360) && !NoiseQuarter(320, 181));
     using Vulkan::EldenEffects::Action;
     using Vulkan::EldenEffects::DrawAction;
     static_assert(Action(0x8af5628d, 0x44d8355d) == DrawAction::SkipVolumeComposite);

@@ -122,7 +122,7 @@ final class LogExport {
      if (!capture) out.write(previousExit(a).getBytes(java.nio.charset.StandardCharsets.UTF_8));
      byte[] buffer = new byte[65536];
      for (int n; (n = in.read(buffer)) != -1;) out.write(buffer, 0, n);
-     if (!capture && "com.daedalus.eldenring".equals(a.getPackageName())) out.write(EldenCpuMonitor.history().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
     }
     message = AppLanguage.text(capture ? "GPU capture exported." : "Log exported successfully.");
    } catch (Exception e) {
@@ -138,17 +138,14 @@ final class LogExport {
 
 /** Process time includes every app thread, but not a separate compiler process. */
 final class EldenCpuMonitor {
- private static final ArrayDeque<String> recent=new ArrayDeque<>();
+
  private static String launcher="";
  private volatile Thread worker;
  static synchronized String launcherSummary(){return launcher;}
- static synchronized String history(){return "\n"+String.join("\n",recent)+"\n";}
- private static synchronized void record(boolean home,String line){
-  if(home)launcher=line+"\n";
-  else {
-   if(recent.size()==60)recent.removeFirst();
-   recent.addLast(line);
-  }
+ private static synchronized void record(Activity activity,String phase,String line){
+  if ("Launcher".equals(phase)) launcher=line+"\n";
+  // SDL can terminate before export. Append to the same session log while live.
+  else LogExport.note(activity,line+"\n");
  }
  void stop(){
   Thread t=worker;
@@ -174,7 +171,7 @@ final class EldenCpuMonitor {
      if(worker!=self)return;
      double cores=(used-cpu)/(double)dt;
      String value=String.format(Locale.ROOT,"%s · %.2f núcleos em uso",phase,cores);
-     record(display!=null,String.format(Locale.ROOT,"App CPU %s elapsed=%dms window=%dms cores=%.3f top (100%%=1 core, last CPU): %s",phase,now,dt,cores,top)+(display==null?conditions(activity):""));
+     record(activity,phase,String.format(Locale.ROOT,"App CPU %s elapsed=%dms window=%dms cores=%.3f top (100%%=1 core, last CPU): %s",phase,now,dt,cores,top)+(display==null?conditions(activity):""));
      if(display!=null)activity.runOnUiThread(()->{if(worker==self)display.accept(value+(top.isEmpty()||top.equals("unavailable")?"":" · "+top.split(", ",2)[0]));});
      last=now;cpu=used;prev=next;
     }

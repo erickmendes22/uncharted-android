@@ -28,7 +28,7 @@ int main() {
                 ++sent;
             }
             if (burst % 3 == 0) {
-                pipe.Drain();
+                pipe.Drain(burst % 2 ? Vulkan::DrawPipe::ReasonSubmissionEnd : Vulkan::DrawPipe::ReasonRasterizer);
                 assert(done == sent);
             }
         }

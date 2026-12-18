@@ -774,6 +774,19 @@ static void savedata_lifecycle(void) {
     assert(setup(&slot2,&result)==0 && result.prior_size==64);
     assert(get(&(struct Get){.user=1,.data=&part,.slot=2})==0 && !strcmp(readback,a));
     assert(terminate()==0);
+    assert(setenv("BB_ELDEN_SAVE_100","1",1)==0);
+    assert(GET(Call,"ZkZhskCPXFw#O#P")(NULL)==0);
+    assert(check_backup(&check)==not_found);
+    assert(mount(&request,&mounted)==0 && mounted.status==1);
+    assert(umount(mounted.point)==0);
+    assert(setup(&slot2,&result)==0 && result.prior_size==0);
+    assert(terminate()==0);
+    assert(unsetenv("BB_ELDEN_SAVE_100")==0);
+    assert(GET(Call,"ZkZhskCPXFw#O#P")(NULL)==0);
+    assert(check_backup(&check)==0);
+    assert(setup(&slot2,&result)==0 && result.prior_size==64);
+    assert(get(&(struct Get){.user=1,.data=&part,.slot=2})==0 && !strcmp(readback,a));
+    assert(terminate()==0);
     assert(nftw(dir,remove_fixture_entry,16,FTW_DEPTH|FTW_PHYS)==0);
 }
 #endif

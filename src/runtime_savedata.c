@@ -130,7 +130,10 @@ static int make_dirs(const char *path) {
     return errno==EEXIST && !stat(buffer,&st) && S_ISDIR(st.st_mode) ? 0 : -1;
 }
 static void root(int32_t user, const char *title, char *out, size_t size) {
-    snprintf(out,size,"%s/savedata/%d/%s",runtime_file_user_dir(),user,title && *title ? title : title_id);
+    // Both Elden Ring releases use the same title ID. Keep the upgraded save in place.
+    const char *profile=getenv("BB_ELDEN_SAVE_100");
+    const char *folder=profile && !strcmp(profile,"1") ? "savedata-gr100" : "savedata";
+    snprintf(out,size,"%s/%s/%d/%s",runtime_file_user_dir(),folder,user,title && *title ? title : title_id);
 }
 static int valid_name(const char *name, size_t max) {
     size_t n=strnlen(name,max);

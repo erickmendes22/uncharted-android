@@ -34,6 +34,14 @@ constexpr DrawAction Action(u64 vertex, u64 pixel) {
     return DrawAction::None;
 }
 
+// Only a quarter-resolution noise target can replace the missing intermediate.
+// Half-resolution buffers are shared with transparent geometry and particles.
+constexpr bool NoiseQuarter(u32 width, u32 height) {
+    return (width == 480 && height == 270) || (width == 320 && height == 180) ||
+           (width == 288 && height == 162) || (width == 256 && height == 144) ||
+           (width == 224 && height == 126) || (width == 192 && height == 108);
+}
+
 // Slots 4 and 5 of b86a58ce are current scene color and previous accumulation, respectively.
 constexpr u32 CurrentHdrSlot = 4;
 constexpr u32 HistoryHdrSlot = 5;

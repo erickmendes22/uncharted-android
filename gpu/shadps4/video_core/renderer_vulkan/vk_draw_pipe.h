@@ -113,6 +113,14 @@ public:
             !held_work.load(std::memory_order_acquire)) {
             return;
         }
+        // When a whole batch is still queued, neither side needs to poll across
+        // the submission boundary. The sequence number cannot match a later packet.
+        static const bool park = [] {
+            const auto* env = std::getenv("BB_ELDEN_PIPE_PARK");
+            return env && env[0] == '1';
+        }();
+        const bool long_end = park && reason == ReasonSubmissionEnd && PendingPackets() >= 128;
+        if (long_end) park_at.store(head, std::memory_order_release);
         drain_requested.store(true, std::memory_order_seq_cst);
         ++drains;
         const u32 slot = reason < NumReasons ? reason : ReasonRasterizer;
@@ -131,7 +139,7 @@ public:
             if (at == head && !held_work.load(std::memory_order_seq_cst)) {
                 break;
             }
-            if ((bb_wfe_enabled() || !(spins & 255)) && spin_until.Passed()) {
+            if (long_end || ((bb_wfe_enabled() || !(spins & 255)) && spin_until.Passed())) {
                 // Seen, then the flag, then the condition again (seq_cst): stage B either sees
                 // the flag after its last store or this check sees that store.
                 const u32 seen = drain_wake.load(std::memory_order_seq_cst);
@@ -258,6 +266,7 @@ private:
                 // with wfe (bb_wait_word) the core idles until stage A writes the line
                 // (published, drain_requested).
                 const BbSpinDeadline spin_until{spin_us};
+                const bool parked_end = at != 0 && park_at.load(std::memory_order_acquire) == at;
                 for (u32 spins = 1; available == at; ++spins) {
                     if (stop.stop_requested()) {
                         return;
@@ -267,8 +276,8 @@ private:
                         drain_requested.load(std::memory_order_acquire)) {
                         idle_handler(context);
                     }
-                    bb_wait_word(&published, at);
-                    if ((bb_wfe_enabled() || !(spins & 255)) && spin_until.Passed()) {
+                    if (!parked_end) bb_wait_word(&published, at);
+                    if (parked_end || ((bb_wfe_enabled() || !(spins & 255)) && spin_until.Passed())) {
                         if (held_work.load(std::memory_order_relaxed)) {
                             idle_handler(context); // not across a sleep
                         }
@@ -340,6 +349,7 @@ private:
     // g2-arm64: a drain asleep (stage A) until consumed reaches drain_target.
     alignas(64) std::atomic<u32> drain_wake{0};
     std::atomic<bool> drain_sleeping{false};
+    std::atomic<u64> park_at{0};
     std::atomic<u64> drain_target{0};
     std::atomic<u32> stage_b_tid{0};
     std::jthread thread;

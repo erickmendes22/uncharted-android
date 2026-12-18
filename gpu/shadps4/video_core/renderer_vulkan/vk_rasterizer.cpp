@@ -2172,20 +2172,26 @@ bool Rasterizer::HandleEldenEffects(const GraphicsPipeline* pipeline) {
                         action == SkipVolumeComposite ? "volumetric composite" : "noise fog",
                         u32(vs), u32(ps->pgm_hash));
         }
-        return true;
+        if (action == SkipVolumeComposite) return true;
     }
 
+    // A skipped noise draw cannot leave the previous contents of a reused quarter
+    // surface for the next upsample. Preserve the skip on every unsupported target.
+    const bool noise = action == SkipNoiseFog;
     const auto& regs = Regs();
     if ((pipeline->GetGraphicsKey().mrt_mask & 0xff) != 1 ||
         !regs.color_buffers[0].Address() || upscaler->Enabled()) {
-        return false;
+        return noise;
     }
     VideoCore::TextureCache::ImageDesc target{regs.color_buffers[0], CbExtent(0)};
     if (target.info.num_samples != 1 || target.info.resources != VideoCore::SubresourceExtent{} ||
         target.view_info.range != VideoCore::SubresourceRange{}) {
-        return false;
+        return noise;
     }
-    const bool clear_fog = action == ClearFogIntermediate || action == ResolveNoiseFog;
+    if (noise && !EldenEffects::NoiseQuarter(target.info.size.width, target.info.size.height)) {
+        return true;
+    }
+    const bool clear_fog = noise || action == ClearFogIntermediate || action == ResolveNoiseFog;
     if (action == ResolveNoiseFog) {
         // The upsample has only two depth inputs and the 320x180 or 640x360 fog texture.
         // The next transparent draw starts from unit transmittance in the half-size target.
@@ -2209,7 +2215,7 @@ bool Rasterizer::HandleEldenEffects(const GraphicsPipeline* pipeline) {
     const auto format = clear_fog ? vk::Format::eR16G16B16A16Sfloat
                                   : vk::Format::eB10G11R11UfloatPack32;
     if (target.info.pixel_format != format) {
-        return false;
+        return noise;
     }
     const auto is_full_surface = [&](const VideoCore::Image& image) {
         return image.info.pixel_format == format && image.info.size == target.info.size &&
@@ -2271,15 +2277,15 @@ bool Rasterizer::HandleEldenEffects(const GraphicsPipeline* pipeline) {
 
     const auto target_id = texture_cache.FindImage(target, true);
     if (source_id == target_id) {
-        return false;
+        return noise;
     }
     auto& dst = texture_cache.GetImage(target_id);
     if (!is_full_surface(dst) || dst.info.guest_address != target.info.guest_address) {
-        return false;
+        return noise;
     }
     auto* src = source_id ? &texture_cache.GetImage(source_id) : nullptr;
     if (src && (!is_full_surface(*src) || !src->SafeToDownload())) {
-        return false;
+        return noise;
     }
     texture_cache.UpdateImage(target_id);
     // The original draw is a full-target write. Keep the target and ordering that the next
@@ -2302,9 +2308,10 @@ bool Rasterizer::HandleEldenEffects(const GraphicsPipeline* pipeline) {
         FrameCapture::Draw(vs, ps->pgm_hash, 3, 1);
         FrameCapture::Note(clear_fog ? "neutral noise fog intermediate" : "current HDR without history");
     }
-    static bool reported_fog_clear = false;
+    static bool reported_fog_clear = false, reported_noise_clear = false, reported_resolve = false;
     static bool reported_hdr_copy = false;
-    bool& reported = clear_fog ? reported_fog_clear : reported_hdr_copy;
+    bool& reported = noise ? reported_noise_clear : action == ResolveNoiseFog ? reported_resolve :
+                     clear_fog ? reported_fog_clear : reported_hdr_copy;
     if (!reported) {
         reported = true;
         std::printf("Elden Ring: %s PS %08x (%ux%u)\n",
