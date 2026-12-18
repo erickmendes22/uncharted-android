@@ -95,7 +95,29 @@ if [ "$BB_GUEST_BACKEND" = FEX ] && todo fex; then
         { tail -20 "$WORK/fex.log"; exit 1; }
     done_step fex
 fi
-if todo turnip; then
+if [ "$ELDEN_RING" = 1 ]; then
+    # Same ER8 driver sources as the original Android ICD build. Keep only the
+    # installable driver and Mesa license in the dependency cache.
+    ER8_REV=0bc216af9ac2846bd6b539c310a0cfee1edee306
+    ER8="$WORK/er8-$ER8_REV"
+    if [ ! -s "$ER8/driver.zip" ] || [ ! -s "$ER8/docs/license.rst" ]; then
+        echo "== Elden Ring Turnip V41 ER8"
+        (
+            trap 'tail -60 "$WORK/er8.log" >&3' ERR
+            scratch=$(mktemp -d)
+            trap 'rm -rf "$scratch"' EXIT
+            fetch_rev "$scratch/driver" https://github.com/erickmendes22/WinlatorComponents.git "$ER8_REV"
+            fetch_rev "$scratch/recipe" https://github.com/StevenMXZ/Adreno-Tools-Drivers.git bd4d551b3bc41a97efe6f54c8314678f3ed32540
+            python3 -m venv "$scratch/venv"
+            export PATH="$scratch/venv/bin:$PATH"
+            python3 -m pip install $MESA_PIP pyelftools
+            bash "$scratch/driver/turnip-v41/build.sh" "$scratch/recipe"
+            mkdir -p "$ER8/docs"
+            cp "$scratch/recipe/turnip_workdir/mesa/docs/license.rst" "$ER8/docs/"
+            cp "$scratch/driver/turnip-v41/dist/Turnip_V41_Elden_Ring_ER8.zip" "$ER8/driver.zip"
+        ) 3>&2 > "$WORK/er8.log" 2>&1
+    fi
+elif todo turnip; then
     echo "== Turnip"
     rm -rf "$WORK/mesa" "$WORK/turnip-android" "$WORK/mesa-venv"
     git -c advice.detachedHead=false clone -q --depth 1 --branch "$MESA_TAG" "$MESA_URL" "$WORK/mesa"
@@ -128,10 +150,7 @@ if [ "$ELDEN_RING" = 1 ]; then
 else
     export BB_ELDEN_SPIRV_TOOLS=OFF
 fi
-if [ "$ELDEN_RING" = 1 ] && [ "$BB_GUEST_BACKEND" = FEX ]; then
-    bash "$HERE/stage_elden_aot.sh"
-    export ER_BBR_SRC="$WORK/elden-bbr/src"
-fi
+unset ER_BBR_SRC
 echo "== the loader, the renderer, the launcher's library"
 DEPS=$WORK/deps OUT=$PORT_BUILD FEX_SOURCE_DIR=$WORK/fex FEX_BUILD_DIR=$WORK/fex-android \
     ADRENOTOOLS_SOURCE_DIR=$WORK/libadrenotools ADRENOTOOLS_BUILD_DIR=$WORK/adrenotools-android \
@@ -151,12 +170,19 @@ fi
 echo "== the APK"
 ASSETS=$WORK/assets
 rm -rf "$ASSETS"; mkdir -p "$ASSETS"
-if [ -n "${ER_BBR_SRC:-}" ]; then
-    cp -r "$WORK/elden-bbr/out/android-aot/assets/aot" "$ASSETS/"
+MESA_SOURCE=$WORK/mesa
+TURNIP_LIB=$WORK/turnip-android/libvulkan_freedreno.so
+if [ "$ELDEN_RING" = 1 ]; then
+    TURNIP_LIB=
+    MESA_SOURCE=$ER8
+    mkdir -p "$ASSETS/drivers"
+    unzip -tq "$ER8/driver.zip"
+    cp "$ER8/driver.zip" "$ASSETS/drivers/Turnip_V41_Elden_Ring_ER8.zip"
+else
+    bash "$HERE/fetch_gen8_driver.sh" "$ASSETS"
 fi
-bash "$HERE/fetch_gen8_driver.sh" "$ASSETS"
 [ "$ELDEN_RING" = 1 ] || bash "$HERE/fetch_art.sh" "$ASSETS"
-PORT=$ROOT FEX=$WORK/fex MESA=$WORK/mesa ADRENOTOOLS=$WORK/libadrenotools DEPS=$WORK/deps \
+PORT=$ROOT FEX=$WORK/fex MESA=$MESA_SOURCE ADRENOTOOLS=$WORK/libadrenotools DEPS=$WORK/deps \
     bash "$HERE/g2/game_app/licenses.sh" "$ASSETS/licenses.txt" > /dev/null
 KEYSTORE=${KEYSTORE:-$WORK/debug.keystore}
 if [ ! -f "$KEYSTORE" ]; then
@@ -168,7 +194,7 @@ HOOKS=$WORK/adrenotools-android/src/hook
 PUBLIC=1 APP_ID=$APP_ID ASSETS_DIR=$ASSETS GAME_APP_DIR=$APK_BUILD BUILD=$PORT_BUILD SDK=$SDK \
     DEPS=$WORK/deps/prefix SDLJAVA=$WORK/deps/src/sdl3/android-project/app/src/main/java \
     KEYSTORE=$KEYSTORE KEYSTORE_PASS=${KEYSTORE_PASS:-pass:android} \
-    EXTRA_LIBS="$PKG_LIB $WORK/turnip-android/libvulkan_freedreno.so $HOOKS/libmain_hook.so $HOOKS/libfile_redirect_hook.so
+    EXTRA_LIBS="$PKG_LIB $TURNIP_LIB $HOOKS/libmain_hook.so $HOOKS/libfile_redirect_hook.so
                 $HOOKS/libgsl_alloc_hook.so $HOOKS/libhook_impl.so" \
     bash "$HERE/g2/game_app/build.sh" > "$WORK/apk.log" 2>&1 || { tail -20 "$WORK/apk.log"; exit 1; }
 ls -la "$APK_BUILD/$APK"

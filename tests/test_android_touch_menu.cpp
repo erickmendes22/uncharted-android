@@ -43,6 +43,35 @@ int main(){
     e=finger(SDL_EVENT_FINGER_MOTION,.38f,.72f);BbOverlay::TouchPadEvent(e);frame();
     assert(last_sticks[0]>128 && last_sticks[2]==-1);
     BbOverlay::TouchPadReset();
+    settings.elden_ring=true;
+    settings.touch_mobile=true; // ignore a stale setting from a previous install
+    settings.touch_pad_scale=1;
+    for (auto size:{ImVec2(1920,1080), ImVec2(2400,1080), ImVec2(1920,1200)}) {
+        frame(size.x,size.y);
+        const auto fixed=BbTouchLayout::Build(size.x,size.y,1);
+        auto touch=[&](Uint32 type,int side,float delta,int id) {
+            auto c=fixed.slots[16+side];
+            auto event=finger(type,(c.x+delta*c.w)/size.x,c.y/size.y);
+            event.tfinger.fingerID=id;
+            return BbOverlay::TouchPadEvent(event);
+        };
+        assert(!BbOverlay::TouchPadEvent(finger(SDL_EVENT_FINGER_DOWN,.5f,.55f)));
+        assert(touch(SDL_EVENT_FINGER_DOWN,0,.25f,100));
+        assert(touch(SDL_EVENT_FINGER_DOWN,1,-.25f,101));
+        assert(!touch(SDL_EVENT_FINGER_DOWN,1,.25f,102));
+        frame(size.x,size.y);
+        assert(last_sticks[0]>180 && last_sticks[2]<75);
+        assert(touch(SDL_EVENT_FINGER_MOTION,1,2,101));
+        frame(size.x,size.y);
+        assert(last_sticks[2]==255);
+        assert(touch(SDL_EVENT_FINGER_UP,0,0,100));
+        frame(size.x,size.y);
+        assert(last_sticks[0]==-1 && last_sticks[2]==255);
+        assert(touch(SDL_EVENT_FINGER_CANCELED,1,0,101));
+        frame(size.x,size.y);
+        assert(last_sticks[2]==-1);
+    }
+    settings.elden_ring=false;
     // Re-layout at phone/tablet landscape sizes: hit targets follow what is drawn.
     settings.touch_pad_scale=1;
     for(const auto size:{ImVec2(1920,1080),ImVec2(2400,1080),ImVec2(1920,1200)}) {

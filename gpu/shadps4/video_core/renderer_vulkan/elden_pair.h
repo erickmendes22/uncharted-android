@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "elden_candidate.h"
+#include "elden_delivery.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -32,7 +33,7 @@ struct Pairs {
     struct Sample {
         Choice tag;
         double active{}, idle{};
-        unsigned workload{};
+        EldenDelivery::Work workload{};
     };
     Sample previous{};
     unsigned unmatched{}, rejected{};
@@ -50,9 +51,7 @@ struct Pairs {
         previous = {};
         // Reject zero-work samples, menu-to-scene transitions and unequal
         // coverage. Keep negative deltas and outliers of either sign.
-        auto lo = std::min(old.workload,now.workload);
-        auto hi = std::max(old.workload,now.workload);
-        if (lo == 0 || hi-lo > hi/20 || old.active <= 0 || now.active <= 0) {
+        if (!old.workload.Matches(now.workload) || old.active <= 0 || now.active <= 0) {
             ++rejected;
             return;
         }

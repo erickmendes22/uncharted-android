@@ -152,6 +152,10 @@ endforeach()
 add_custom_target(host_shaders DEPENDS ${SHADER_HEADERS})
 
 file(GLOB_RECURSE VIDEO_CORE CONFIGURE_DEPENDS shadps4/video_core/*.cpp)
+option(BB_ELDEN_STANDALONE "Build without frame generation providers" OFF)
+if(BB_ELDEN_STANDALONE)
+    list(FILTER VIDEO_CORE EXCLUDE REGEX "/renderer_vulkan/(lsfg/.*|vk_frame_generation[.]cpp)$")
+endif()
 file(GLOB_RECURSE RECOMPILER CONFIGURE_DEPENDS shadps4/shader_recompiler/*.cpp)
 list(FILTER VIDEO_CORE EXCLUDE REGEX "renderdoc\\.cpp$")
 set(COMMON
@@ -246,6 +250,9 @@ target_sources(bbgpu PRIVATE shim/bbport_font_loader.cpp third_party/imgui/imgui
 target_include_directories(bbgpu PRIVATE third_party/imgui third_party/imgui/backends)
 if(ANDROID)
     target_compile_definitions(bbgpu PUBLIC BB_ELDEN_PM4_SHORT=1)
+endif()
+if(BB_ELDEN_STANDALONE)
+    target_compile_definitions(bbgpu PUBLIC BB_ELDEN_STANDALONE=1)
 endif()
 target_compile_definitions(bbgpu PRIVATE IMGUI_IMPL_VULKAN_NO_PROTOTYPES
     BB_FONT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/DejaVuSans.ttf")

@@ -166,10 +166,10 @@ public class Launcher extends Activity {
         if (getIntent().hasExtra("resolution")) prefs.edit().putString("resolution", getIntent().getStringExtra("resolution")).apply();
         if (getIntent().hasExtra("fps_limit")) prefs.edit().putString("fps_limit", getIntent().getStringExtra("fps_limit")).apply();
         if (getIntent().hasExtra("touch_pad")) prefs.edit().putString("touch_pad", getIntent().getStringExtra("touch_pad")).apply();
-        if (getIntent().hasExtra("driver")) prefs.edit().putString("driver", getIntent().getStringExtra("driver")).apply();
-        if (getIntent().hasExtra("extra_env")) // "\\n" between the lines (adb passes one string)
+        if (!eldenRingApp() && getIntent().hasExtra("driver")) prefs.edit().putString("driver", getIntent().getStringExtra("driver")).apply();
+        if (!eldenRingApp() && getIntent().hasExtra("extra_env")) // "\\n" between the lines (adb passes one string)
             prefs.edit().putString("extra_env", getIntent().getStringExtra("extra_env").replace("\\n", "\n")).apply();
-        if (getIntent().hasExtra("driver_zip")) {
+        if (!eldenRingApp() && getIntent().hasExtra("driver_zip")) {
             try (InputStream in = new java.io.FileInputStream(getIntent().getStringExtra("driver_zip"))) {
                 prefs.edit().putString("driver", "pkg:" + installDriver(in, "driver")).apply();
             } catch (IOException e) {
@@ -274,9 +274,7 @@ public class Launcher extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        if(processLoad!=null)monitor.start(this,"Launcher",value->{
-            if(activeJob==null && processLoad.getVisibility()==View.VISIBLE) processLoad.setVisibility(View.GONE);
-        });
+        if (eldenRingApp()) monitor.start(this,"Launcher",null);
         refresh(); // back from permissions
         if(pendingPkg>=0 && Environment.isExternalStorageManager()){boolean update=pendingPkg==1;pendingPkg=-1;pkgInstaller.pick(update);}
     }
@@ -511,12 +509,6 @@ public class Launcher extends Activity {
         }
         games.addView(gameSelect);
         playButton = primaryButton(games, standalone ? "Play" : "CONTINUE ADVENTURE", v -> play());
-        if(eldenRingApp()){
-            processLoad=note(games, activeJob==null ? "" : er("Preparing AOT","Preparando AOT"));
-            processLoad.setVisibility(activeJob==null?View.GONE:View.VISIBLE);
-            stopAot=button(games,"Interromper AOT",v->stopCompilation());
-            stopAot.setVisibility(ownedJob==null?View.GONE:View.VISIBLE);
-        }
         button(games,"Choose game folder",v->{startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE),PICK_FOLDER);});
         if (standalone) {
             homeAccessButton = button(games, "Allow access to all files", v -> requestStorageAccess());
@@ -596,13 +588,12 @@ public class Launcher extends Activity {
                 }).setNegativeButton(AppLanguage.text("Cancel"),null).show());
             note(performance221,er("Enabled tests faster draw preparation and rendering. Automatic switches back for this session if paired GPU timings get worse. Restart the game to apply.",
                 "Ativado testa o preparo e a renderização otimizados. Automático volta ao perfil original nesta sessão se as medições pareadas da GPU piorarem. Reinicie o jogo para aplicar."));
-            check(performance221,er("Reuse native texture reads","Reutilizar leituras de texturas nativas"),"er_reads223",true);
-            check(performance221,er("Cache negative buffer checks","Reutilizar verificações de buffers sem conflito"),"er_pending223",true);
+            check(performance221,er("Cape test · restore geometry state","Teste da capa · reaplicar estado de geometria"),"er_geometry211",false);
             LinearLayout detail=card(patches,er("WORLD DETAIL","DETALHES DO CENÁRIO"));
             erPatch(detail,PatchRecipe.EldenEffect.MESH_LOD,"Usar o menor nível de detalhe das malhas");
             final String title=er("Grass instances","Instâncias de grama")+"  ·  ";
             final String[] grassLabels=new String[EldenGrass.LEVELS.size()];
-            grassLabels[0]=er("Original (off)","Original (desligado)");
+            grassLabels[0]=er("Original · 16,384","Original · 16.384");
             for (int n=1;n<grassLabels.length;n++) {
                 int limit=EldenGrass.LEVELS.get(n);
                 grassLabels[n]=String.format(java.util.Locale.getDefault(),"%,d  (−%.2f%%)",limit,100.0-limit/163.84);
@@ -663,24 +654,28 @@ public class Launcher extends Activity {
         LinearLayout languageCard=card(config,"LANGUAGE");
         button(languageCard,AppLanguage.summary(this),v->activeDialog=AppLanguage.show(this));
         note(languageCard,"Language changes apply on next game start.");
-        root = card(config, "GPU DRIVER");
-        text(root, "Vulkan driver:", 14, false);
-        driverList = new LinearLayout(this);
-        driverList.setOrientation(LinearLayout.VERTICAL);
-        root.addView(driverList);
-        buildDriverList();
-        LinearLayout driverRow = row(root);
-        button(driverRow, "Add a package (zip)", v -> {
-            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-            i.addCategory(Intent.CATEGORY_OPENABLE);
-            i.setType("*/*");
-            i.putExtra(Intent.EXTRA_MIME_TYPES, new String[] {"application/zip", "application/octet-stream"});
-            startActivityForResult(i, PICK_DRIVER);
-        });
-        button(driverRow, "Download...", v -> downloadDriver());
-        button(driverRow, "Remove", v -> removeDriver());
-        if (!spiderMan || hasBundledTurnip())
-            text(root, "Use bundled Turnip on Adreno. Custom driver ZIPs need compatibility testing.", 14, false);
+        if (!ring) {
+            root = card(config, "GPU DRIVER");
+            text(root, "Vulkan driver:", 14, false);
+            driverList = new LinearLayout(this);
+            driverList.setOrientation(LinearLayout.VERTICAL);
+            root.addView(driverList);
+            buildDriverList();
+            LinearLayout driverRow = row(root);
+            button(driverRow, "Add a package (zip)", v -> {
+                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("*/*");
+                i.putExtra(Intent.EXTRA_MIME_TYPES, new String[] {"application/zip", "application/octet-stream"});
+                startActivityForResult(i, PICK_DRIVER);
+            });
+            button(driverRow, "Download...", v -> downloadDriver());
+            button(driverRow, "Remove", v -> removeDriver());
+            if (!spiderMan || hasBundledTurnip())
+                text(root, "Use bundled Turnip on Adreno. Custom driver ZIPs need compatibility testing.", 14, false);
+        } else {
+            note(config, "Turnip V41 · Elden Ring ER8");
+        }
         root = displayCard;
         ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
         ((ActivityManager) getSystemService(ACTIVITY_SERVICE)).getMemoryInfo(memory);
@@ -736,48 +731,44 @@ public class Launcher extends Activity {
         root.addView(touchPad);
         text(root, "Auto: show touch controls when no controller is connected.", 14, false);
         note(root, "Open the menu with its button, a right-edge swipe or L3+R3.");
-        if (ring) {
-            LinearLayout experiments=card(config,er("EXPERIMENTAL","EXPERIMENTAL"));
-            check(experiments,er("ARM64 AOT without TSO · compile on device","ARM64 AOT sem TSO · compilar no aparelho"),"er_aot",false);
-            check(experiments,er("Cape test · restore geometry state","Teste da capa · reaplicar estado de geometria"),"er_geometry211",false);
-            check(experiments,er("Shader cleanup","Remover redundâncias nos shaders"),"er_gpu211",false);
-        }
-        root = card(ring ? config : home, "FRAME GENERATION");
-        text(root, "LSFG requires your own Lossless.dll.", 14, false);
-        button(root, "Import Lossless.dll", v -> {
-            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-            pick.addCategory(Intent.CATEGORY_OPENABLE);
-            pick.setType("*/*");
-            startActivityForResult(pick, PICK_LOSSLESS);
-        });
-        button(root, "LSFG · Off / 2x / 3x / 4x", v -> {
-            String[] modes = {"Off", "LSFG 2x", "LSFG 3x", "LSFG 4x"};
-            int selected = 0;
-            if ("lsfg".equals(iniGet("frame_gen"))) {
-                try { selected = Math.max(1, Math.min(3, Integer.parseInt(iniGet("frame_gen_multiplier")) - 1)); }
-                catch (Exception ignored) { selected = 1; }
-            }
-            new ExpeditionDialog(this).setTitle(AppLanguage.text("Frame generation"))
-                .setSingleChoiceItems(modes, selected, (dialog, which) -> {
-                    if (which > 0 && !new File(files, "Lossless.dll").isFile()) {
-                        status("Import your own Lossless.dll first.");
+        if (!ring) {
+            root = card(ring ? config : home, "FRAME GENERATION");
+            text(root, "LSFG requires your own Lossless.dll.", 14, false);
+            button(root, "Import Lossless.dll", v -> {
+                Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                pick.addCategory(Intent.CATEGORY_OPENABLE);
+                pick.setType("*/*");
+                startActivityForResult(pick, PICK_LOSSLESS);
+            });
+            button(root, "LSFG · Off / 2x / 3x / 4x", v -> {
+                String[] modes = {"Off", "LSFG 2x", "LSFG 3x", "LSFG 4x"};
+                int selected = 0;
+                if ("lsfg".equals(iniGet("frame_gen"))) {
+                    try { selected = Math.max(1, Math.min(3, Integer.parseInt(iniGet("frame_gen_multiplier")) - 1)); }
+                    catch (Exception ignored) { selected = 1; }
+                }
+                new ExpeditionDialog(this).setTitle(AppLanguage.text("Frame generation"))
+                    .setSingleChoiceItems(modes, selected, (dialog, which) -> {
+                        if (which > 0 && !new File(files, "Lossless.dll").isFile()) {
+                            status("Import your own Lossless.dll first.");
+                            dialog.dismiss();
+                            return;
+                        }
+                        iniPut("frame_gen", which == 0 ? "off" : "lsfg");
+                        if (which > 0) iniPut("frame_gen_multiplier", Integer.toString(which + 1));
+                        status(AppLanguage.text("Frame generation")+" · "+AppLanguage.text(modes[which]));
                         dialog.dismiss();
-                        return;
-                    }
-                    iniPut("frame_gen", which == 0 ? "off" : "lsfg");
-                    if (which > 0) iniPut("frame_gen_multiplier", Integer.toString(which + 1));
-                    status(AppLanguage.text("Frame generation")+" · "+AppLanguage.text(modes[which]));
-                    dialog.dismiss();
-                }).setNegativeButton("Cancel", null).show();
-        });
-        text(root, "Lossless.dll is not included. Frame generation increases GPU and memory usage.", 14, false);
-        root = card(config, "ADVANCED");
-        text(root, "Additional environment variables (optional):", 14, false);
-        extraEnv = new EditText(this);
-        extraEnv.setText(prefs.getString("extra_env", ""));
-        extraEnv.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        extraEnv.setMinLines(2);
-        root.addView(extraEnv);
+                    }).setNegativeButton("Cancel", null).show();
+            });
+            text(root, "Lossless.dll is not included. Frame generation increases GPU and memory usage.", 14, false);
+            root = card(config, "ADVANCED");
+            text(root, "Additional environment variables (optional):", 14, false);
+            extraEnv = new EditText(this);
+            extraEnv.setText(prefs.getString("extra_env", ""));
+            extraEnv.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+            extraEnv.setMinLines(2);
+            root.addView(extraEnv);
+        }
         root = page;
 
 
@@ -794,9 +785,8 @@ public class Launcher extends Activity {
         note(helpCard, "Export the game log to a folder of your choice.");
         button(helpCard, "Export log", v -> LogExport.pick(this));
         if (eldenRingApp()) {
-            button(helpCard, "Export GPU capture", v -> LogExport.pickCapture(this));
-            check(helpCard, "Full GPU timings (slower diagnostics)", "elden_gpu_timings_full_v34", false);
             check(helpCard, "CPU and submission timings (diagnostics)", "elden_submit_timings", false);
+            button(helpCard, "Export GPU capture", v -> LogExport.pickCapture(this));
         }
         if (ring) addEldenArt(about,false);
         LinearLayout aboutCard=card(about,appTitle());
@@ -842,7 +832,7 @@ public class Launcher extends Activity {
             }
             item.setOnClickListener(v -> {
                 selectedPage=index;
-                prefs.edit().putString("extra_env", extraEnv.getText().toString()).apply();
+                if (extraEnv != null) prefs.edit().putString("extra_env", extraEnv.getText().toString()).apply();
                 for (int j = 0; j < pages.length; j++) {
                     pages[j].setVisibility(j == index ? View.VISIBLE : View.GONE);
                     if (ring) navButtons[j].setBackgroundColor(j==index?0x28E6C37D:Color.TRANSPARENT);
@@ -1191,7 +1181,7 @@ public class Launcher extends Activity {
             homeAccessButton.setVisibility(access ? View.GONE : View.VISIBLE);
             homeFolderInfo.setText(problem == null ? dir : AppLanguage.text(problem));
         }
-        playButton.setEnabled(problem == null && !busy && ownedJob==null);
+        playButton.setEnabled(problem == null && !busy);
     }
 
     private void status(String s) {
@@ -1537,29 +1527,12 @@ public class Launcher extends Activity {
         }
     }
 
-    // Ownership changes only on the main thread, including across activity recreation.
-    private static EldenAot.Job activeJob;
-    private EldenAot.Job ownedJob;
-    private Button stopAot;
-    private TextView processLoad;
     private final EldenCpuMonitor monitor=new EldenCpuMonitor();
-    private void stopCompilation(){
-        if(ownedJob==null)return;
-        ownedJob.cancel();
-        stopAot.setEnabled(false);
-        status("Interrompendo AOT…");
-    }
     @Override protected void onPause(){
         monitor.stop();
         super.onPause();
     }
-    @Override protected void onStop(){
-        stopCompilation();
-        super.onStop();
-    }
     private void launchGame() {
-        if (activeJob!=null) {status("Aguarde o encerramento do AOT.");return;}
-        File aotPatches=null;
         if(!Environment.isExternalStorageManager()){requestStorageAccess();return;}
         if (standaloneApp()) {
             String problem = problems(folder());
@@ -1572,7 +1545,7 @@ public class Launcher extends Activity {
             prepare(true);
             return;
         }
-        prefs.edit().putString("extra_env", extraEnv.getText().toString()).apply();
+        if (extraEnv != null) prefs.edit().putString("extra_env", extraEnv.getText().toString()).apply();
         String dir = folder(), d = files.getAbsolutePath();
         String[][] games = gamesIn(dir);
         boolean spiderman = games == SPIDER_MAN;
@@ -1650,7 +1623,7 @@ public class Launcher extends Activity {
                     }
                 }
             }
-            if (elden && preset!=null) aotPatches=new File(preset);
+
             StringBuilder args = new StringBuilder();
             args.append(out).append("/boot-linked.bin\n--content-profile\n").append(out).append("/content.bin\n")
                 .append("--app0\n").append(dir).append("\n--user\n").append(d).append("/user\n")
@@ -1673,8 +1646,7 @@ public class Launcher extends Activity {
             if (elden) {
                 env[i] += preset != null && width == 1280 && height == 720
                         ? "BB_ELDEN_PRESENT_720=1\n" : "-BB_ELDEN_PRESENT_720\n";
-                env[i] += prefs.getBoolean("elden_gpu_timings_full_v34", false)
-                        ? "BB_GPU_PROFILE=1\n" : "BB_GPU_PROFILE=sample\n";
+                env[i] += "BB_GPU_PROFILE=sample\n";
                 env[i] += "BB_IDLE_STATS=1\n";
                 env[i] += "BB_FRAME_STATS=1\nBB_SYNC_STATS=1\n";
                 env[i] += prefs.getBoolean("elden_submit_timings", false)
@@ -1706,15 +1678,33 @@ public class Launcher extends Activity {
         String cpus = fastCpus();
         if (cpus != null) e.append("BB_RENDER_CPUS=").append(cpus).append('\n');
         File lossless = new File(files, "Lossless.dll");
-        if (lossless.isFile()) e.append("BB_LSFG_DLL=").append(lossless.getAbsolutePath()).append('\n');
-        String driver = driver();
-        if (driver.equals("auto")) driver = automaticDriver();
-        if (driver.equals("turnip")) e.append("BB_VK_DRIVER=libvulkan_freedreno.so\n");
-        else if (driver.startsWith("pkg:")) {
-            File pkg = new File(driversDir(), driver.substring(4));
-            String lib = packageLibrary(pkg);
-            if (lib != null) e.append("BB_VK_DRIVER=").append(lib).append("\nBB_VK_DRIVER_DIR=").append(pkg.getAbsolutePath()).append('\n');
-            else report.append("The chosen driver package is missing or broken: the system driver is used. ");
+        if (!elden && lossless.isFile()) e.append("BB_LSFG_DLL=").append(lossless.getAbsolutePath()).append('\n');
+        if (elden) {
+            iniPut("frame_gen", "off");
+            iniPut("lsfg_dll", "");
+            final String er8 = "Turnip_V41_Elden_Ring_ER8";
+            File pkg = new File(driversDir(), er8);
+            JSONObject meta = packageMeta(pkg);
+            if (meta == null || !"ER8".equals(meta.optString("packageVersion")) ||
+                !"libvulkan_freedreno.so".equals(packageLibrary(pkg))) {
+                try (InputStream in = getAssets().open("drivers/" + er8 + ".zip")) {
+                    if (!er8.equals(installDriver(in, er8))) throw new IOException(er8);
+                } catch (IOException failure) {
+                    status("Turnip ER8 · " + failure.getMessage());
+                    return;
+                }
+            }
+            e.append("BB_VK_DRIVER=libvulkan_freedreno.so\nBB_VK_DRIVER_DIR=").append(pkg.getAbsolutePath()).append('\n');
+        } else {
+            String driver = driver();
+            if (driver.equals("auto")) driver = automaticDriver();
+            if (driver.equals("turnip")) e.append("BB_VK_DRIVER=libvulkan_freedreno.so\n");
+            else if (driver.startsWith("pkg:")) {
+                File pkg = new File(driversDir(), driver.substring(4));
+                String lib = packageLibrary(pkg);
+                if (lib != null) e.append("BB_VK_DRIVER=").append(lib).append("\nBB_VK_DRIVER_DIR=").append(pkg.getAbsolutePath()).append('\n');
+                else report.append("The chosen driver package is missing or broken: the system driver is used. ");
+            }
         }
         if (uncapped.isChecked()) e.append("BB_VBLANK_HZ=0\n");
         if (spiderMan60Hz && spiderman) e.append("BB_SPIDERMAN_FRAME_PACING=1\n");
@@ -1725,14 +1715,14 @@ public class Launcher extends Activity {
             e.append("BB_ELDEN_FAST_SETS=1\nBB_ELDEN_RESIDENT210=1\nBB_ELDEN_MATERIAL_POOL=1\n");
             e.append("BB_ELDEN_SECOND_CLOSED_FEED=0\nBB_ELDEN_FEED_STORED=0\nBB_ELDEN_HUD210=1\n");
             e.append("BB_ELDEN_GEOMETRY211=").append(prefs.getBoolean("er_geometry211",false)?1:0).append('\n');
-            e.append("BB_ELDEN_GPU211=").append(prefs.getBoolean("er_gpu211",false)?1:0).append('\n');
+            e.append("BB_ELDEN_GPU211=0\n");
             e.append("BB_ELDEN_VRS=0\nBB_ELDEN_VRS_CUTOUT=0\n");
             e.append("BB_ELDEN_GRAPHICS_BIND_AB=1\nBB_ELDEN_DEPTH_TEST_DRAW_AB=0\n");
             e.append("BB_ELDEN_DRAW_WORK_PROFILE=0\n");
             e.append("BB_ELDEN_DRAW_CLUSTER=1\n");
         }
         e.append("BB_SHOW_FPS=").append(showFps.isChecked()?1:0).append('\n');
-        e.append(extraEnv.getText().toString().trim()).append('\n');
+        if (!elden && extraEnv != null) e.append(extraEnv.getText().toString().trim()).append('\n');
         writeText(new File(files, "env.txt"), e.toString());
         for (int i = 0; i < games.length; i++) writeText(new File(files, "env-" + games[i][0] + ".txt"), env[i]);
         new File(files, "loadexec.txt").delete();
@@ -1745,46 +1735,7 @@ public class Launcher extends Activity {
         RadioButton pad = touchPad.findViewById(touchPad.getCheckedRadioButtonId());
         if (pad != null) iniPut("touch_pad", (String) pad.getTag());
         if (report.length() > 0) status(report.toString());
-        if(elden && prefs.getBoolean("er_aot",false)){
-            File selectedPatch=aotPatches;
-            EldenAot.Job job=new EldenAot.Job();
-            activeJob=ownedJob=job;
-            stopAot.setVisibility(View.VISIBLE);
-            stopAot.setEnabled(true);
-            playButton.setEnabled(false);
-            processLoad.setVisibility(View.VISIBLE);
-            processLoad.setText("AOT em andamento · sair do launcher interrompe a preparação");
-            status("Preparando ARM64 sem TSO. Mantenha o aplicativo aberto.");
-            getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-            new Thread(()->{
-                File result=null;
-                String error=null;
-                try {
-                    result=EldenAot.prepare(this,new File(dir),new File(files,"elden-ring/boot-linked.bin"),selectedPatch,
-                        message->runOnUiThread(()->{if(ownedJob==job&&!job.cancelled)status(message);}),job);
-                }catch(Exception failure){error=failure.getMessage();}
-                final File ready=result;
-                final String reason=error;
-                runOnUiThread(()->{
-                    if(activeJob!=job)return;
-                    activeJob=ownedJob=null;
-                    if(isDestroyed()||isFinishing())return;
-                    getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                    stopAot.setVisibility(View.GONE);
-                    processLoad.setVisibility(View.GONE);
-                    refresh();
-                    if(job.cancelled)status("AOT interrompido. Desmarque ARM64 AOT para jogar com FEX.");
-                    else if(ready!=null)openRuntime(ready);
-                    else status("AOT · "+reason+" · Desmarque ARM64 AOT para usar FEX.");
-                });
-            },"EldenAot").start();
-            return;
-        }
-        openRuntime(null);
-    }
-    private void openRuntime(File aot) {
         Intent i = new Intent(this, GameActivity.class);
-        if(aot!=null)i.putExtra("er_aot_dir",aot.getAbsolutePath());
         if (!eldenRingApp()) i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         startActivity(i);
         finish();
@@ -1811,9 +1762,8 @@ public class Launcher extends Activity {
         if (standaloneApp() && !hasBundledTurnip()) return "system";
         if ((gpuChip >>> 24) == 0x44) {
             try {
-                boolean elden = eldenRingApp();
-                String asset = elden ? "Turnip_Gen8_V39_Patched" : "Turnip_Gen8_V37";
-                File marker = new File(driversDir(), elden ? ".gen8-v39-patched" : ".gen8-v37");
+                String asset = "Turnip_Gen8_V37";
+                File marker = new File(driversDir(), ".gen8-v37");
                 String installed = marker.isFile() ? readText(marker).trim() : "";
                 if (!installed.isEmpty() && packageLibrary(new File(driversDir(), installed)) != null) return "pkg:" + installed;
                 try (InputStream in = getAssets().open("drivers/" + asset + ".zip")) {
@@ -1857,7 +1807,7 @@ public class Launcher extends Activity {
         List<String[]> options = new ArrayList<>();
         String automatic = AppLanguage.text("System Vulkan driver");
         if (turnip && (gpuChip >>> 24) == 0x44)
-            automatic = eldenRingApp() ? "Turnip Gen8 V39 Patched (Adreno 8xx)" : "Turnip Gen8 V37 (Adreno 8xx)";
+            automatic = "Turnip Gen8 V37 (Adreno 8xx)";
         else if (turnip && kgsl) automatic = AppLanguage.text("Bundled Turnip") + " (Adreno)";
         options.add(new String[] {"auto", AppLanguage.text("Automatic") + ": " + automatic});
         if (turnip) options.add(new String[] {"turnip", AppLanguage.text("Bundled Turnip")+" · Mesa 26.2.5 · Adreno"+(kgsl?"":" · "+AppLanguage.text("Adreno GPU not detected"))});

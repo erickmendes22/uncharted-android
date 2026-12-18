@@ -901,6 +901,20 @@ bool DeferredSubmitWanted() {
 }
 } // namespace
 
+void Scheduler::TraceProducer() {
+    if (producer_start == DeliveryClock::time_point{}) producer_start = DeliveryClock::now();
+}
+
+void Scheduler::ReportDelivery(unsigned advanced, double seconds) {
+    const auto n = producer_count.exchange(0);
+    const auto r = recorder_count.exchange(0);
+    const auto pns = producer_ns.exchange(0);
+    const auto rns = recorder_ns.exchange(0);
+    std::printf("ER224 delivery seconds=%.3f early=%u producer=%llu producer_ms=%.3f "
+                "recorder=%llu recorder_ms=%.3f\n", seconds, advanced,
+                (unsigned long long)n, double(pns)/1e6, (unsigned long long)r, double(rns)/1e6);
+}
+
 void Scheduler::SubmitExecution(SubmitInfo& info) {
     scene_copies.Flush();
     // g2-arm64: a deferred submission takes submit_mutex on the recording thread: none may be
@@ -979,6 +993,13 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         profiler->Mark(GpuProfiler::IdleKey,
                        [] { return std::string{"(between submissions: GPU idle)"}; });
     }
+    const auto start = std::exchange(producer_start, DeliveryClock::time_point{});
+    const auto published = start == DeliveryClock::time_point{} ? start : DeliveryClock::now();
+    if (start != DeliveryClock::time_point{}) {
+        producer_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(published-start).count(),
+                              std::memory_order_relaxed);
+        producer_count.fetch_add(1, std::memory_order_relaxed);
+    }
     if (defer && IsRecordingDeferred()) {
         ++deferred_submits_issued;
         static const bool scoped_copies = [] {
@@ -987,11 +1008,20 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         }();
         const bool scoped = scoped_copies && on_submit && BbSettings::Get().elden_ring;
         auto fence = scoped ? BbCopy::CaptureFence() : BbCopy::Fence{};
-        Record([this, info, signal_value, scoped, fence = std::move(fence)](vk::CommandBuffer cmdbuf) mutable {
+        Record([this, info, signal_value, scoped, published, fence = std::move(fence)](vk::CommandBuffer cmdbuf) mutable {
+            if (published != DeliveryClock::time_point{}) {
+                recorder_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    DeliveryClock::now()-published).count(),std::memory_order_relaxed);
+                recorder_count.fetch_add(1,std::memory_order_relaxed);
+            }
             SubmitRecorded(cmdbuf, info, signal_value, scoped, fence);
         });
         // Commands recorded from here on go to the next command buffer: its dynamic state
         // starts unset.
+        // Pass-local reuse must not survive a change of Vulkan command buffer.
+        guest_graphics_bind.Invalidate();
+        guest_vertex_layout.Invalidate();
+        guest_descriptor_memo.Invalidate();
         dynamic_state.Invalidate();
         KickRecording(true);
         PopPendingOperations();

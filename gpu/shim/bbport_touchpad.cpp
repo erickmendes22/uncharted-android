@@ -3,7 +3,7 @@
 // (1080 at 1080p), anchored to the screen's edges so phones of any aspect ratio get the same
 // controls: the face buttons bottom right, L1/L2 and R1/R2 in the top corners, the D-pad on the
 // left, L3/R3 at the bottom centre, the touch pad button and Options at the top. A finger that
-// lands on no control drives the left stick on the left half (the stick appears under it) or
+// In Elden Ring only the fixed stick circles accept analog touches. Elsewhere a free touch drives the left stick on the left half (the stick appears under it) or
 // turns the camera on the right half (its movement becomes right stick deflection for that
 // frame, as mobile shooters do). Fingers are followed by id, so several work at once.
 #include <algorithm>
@@ -158,7 +158,7 @@ void Push(bool neutral) {
                 f.look_vy = 0.5f * f.look_vy + 0.5f * (f.look_dy * Height / dt / full);
                 float dx = std::clamp(f.look_vx, -1.0f, 1.0f);
                 float dy = std::clamp(f.look_vy, -1.0f, 1.0f);
-                if(!BbSettings::Get().touch_mobile) {
+                if(BbSettings::Get().elden_ring || !BbSettings::Get().touch_mobile) {
                     const float radius=StickRadius*Height*scale/sensitivity;
                     dx=(f.x-f.x0)*Width/radius;dy=(f.y-f.y0)*Height/radius;
                     const float length=std::sqrt(dx*dx+dy*dy);
@@ -312,7 +312,8 @@ void Draw(float alpha, float scale) {
             std::scoped_lock lock{fingers_mutex};
             for(const auto& f:fingers) {
                 if(!f.down || f.kind!=(side?Kind::Look:Kind::Stick))continue;
-                down=true;centre=ImVec2(f.x0*Width,f.y0*H);
+                down=true;
+                if(!BbSettings::Get().elden_ring) centre=ImVec2(f.x0*Width,f.y0*H);
                 float dx=f.x*Width-centre.x,dy=f.y*H-centre.y;
                 const float length=std::sqrt(dx*dx+dy*dy);
                 if(length>radius){dx*=radius/length;dy*=radius/length;}
@@ -367,6 +368,23 @@ bool TouchPadEvent(const SDL_Event& event) {
             f->control = control;
         } else if (DpadBits(px, py, scale)) {
             f->kind = Kind::Dpad;
+        } else if (BbSettings::Get().elden_ring) {
+            // Use the exact same centres and radii as the two visible bases.
+            f->down = false;
+            for (int side=0; side<2; ++side) {
+                const auto& base=layout.slots[16+side];
+                const float dx=px-base.x, dy=py-base.y, radius=StickRadius*Height*scale;
+                if (radius<=0 || dx*dx+dy*dy>radius*radius) continue;
+                const Kind kind=side ? Kind::Look : Kind::Stick;
+                for (const auto& other:fingers)
+                    if (other.down && other.kind==kind) return false;
+                f->kind=kind;
+                f->x0=base.x/Width;
+                f->y0=base.y/Height;
+                f->down=true;
+                return true;
+            }
+            return false;
         } else {
             f->kind = event.tfinger.x < 0.5f ? Kind::Stick : Kind::Look;
         }
@@ -401,8 +419,6 @@ bool TouchPadEvent(const SDL_Event& event) {
 }
 
 void TouchPadFrame(float width, float height) {
-    Width = width;
-    Height = height;
     const bool active = TouchPadActive();
     if (!active) {
         if (was_active) TouchPadReset();
@@ -412,7 +428,18 @@ void TouchPadFrame(float width, float height) {
     was_active = true;
     const auto& s = BbSettings::Get();
     const float alpha = std::clamp(s.touch_pad_alpha.load(), 0.1f, 1.0f);
-    layout=BbTouchLayout::Build(width,height,s.touch_pad_scale.load(),hud_bounds);
+    const auto next=BbTouchLayout::Build(width,height,s.touch_pad_scale.load(),hud_bounds);
+    {
+        std::scoped_lock lock{fingers_mutex};
+        layout=next;
+        Width=width; Height=height;
+        if(s.elden_ring) for(auto& f:fingers) {
+            if(!f.down || (f.kind!=Kind::Stick && f.kind!=Kind::Look)) continue;
+            const auto& base=layout.slots[f.kind==Kind::Stick ? 16 : 17];
+            f.x0=base.x/width;
+            f.y0=base.y/height;
+        }
+    }
     const float scale=layout.scale;
     {
         std::scoped_lock lock{fingers_mutex};

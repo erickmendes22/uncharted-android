@@ -26,7 +26,6 @@ import org.libsdl.app.SDLActivity;
 public class GameActivity extends SDLActivity {
     @Override protected void attachBaseContext(android.content.Context base) {super.attachBaseContext(AppLanguage.attach(base));}
     private boolean gameReady;
-    private boolean erAot;
     private final EldenCpuMonitor monitor=new EldenCpuMonitor();
     private boolean nativeLibrariesLoaded;
     private void gameState(boolean loading,int mode) {
@@ -48,7 +47,7 @@ public class GameActivity extends SDLActivity {
     @Override protected void onResume() {
         super.onResume();
         if("com.daedalus.eldenring".equals(getPackageName()))
-            monitor.start(this,erAot?"Game ARM64":"Game FEX",null);
+            monitor.start(this,"Game FEX",null);
         gameState(!gameReady,android.app.GameState.MODE_GAMEPLAY_INTERRUPTIBLE);
         setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         getWindow().getDecorView().setSystemUiVisibility(
@@ -216,32 +215,26 @@ public class GameActivity extends SDLActivity {
                 Os.setenv("BB_ELDEN_AB216","1",true);
                 int savedProfile = getSharedPreferences("launcher", MODE_PRIVATE).getInt("er_profile221", 0);
                 int profile = savedProfile == 1 || savedProfile == 2 ? savedProfile : 0;
-                boolean reads223 = getSharedPreferences("launcher", MODE_PRIVATE).getBoolean("er_reads223", true);
-                boolean pending223 = getSharedPreferences("launcher", MODE_PRIVATE).getBoolean("er_pending223", true);
+                boolean reads223 = profile != 0;
+                boolean pending223 = profile != 0;
                 Os.setenv("BB_ELDEN_NATIVE_READ223", reads223 ? "1" : "0", true);
                 Os.setenv("BB_ELDEN_PENDING223", pending223 ? "1" : "0", true);
-                LogExport.note(this, "ER223 base=274 nativeReads=" + reads223 + " pending=" + pending223 + "\n");
+                LogExport.note(this, "ER224 FEX nativeReads=" + reads223 + " pending=" + pending223 + "\n");
                 Os.setenv("BB_ELDEN_PROFILE221", Integer.toString(profile), true);
                 Os.setenv("BB_ELDEN_VRS","0",true);
                 Os.setenv("BB_ELDEN_VRS_CUTOUT","0",true);
-                String dir=getIntent().getStringExtra("er_aot_dir");
-                if (dir!=null) {
-                    File work=new File(dir).getCanonicalFile();
-                    if(!work.getPath().startsWith(new File(d,"er-aot-v1").getCanonicalPath()+"/") ||
-                       !new File(work,"ready").isFile())throw new IllegalStateException("Cache ARM64 inválido");
-                    Os.setenv("BB_AOT",new File(work,"libeldenaot.so").getPath(),true);
-                    Os.setenv("BB_AOT_MISS_LOG",new File(work,"misses.txt").getPath(),true);
-                    bootArgs.set(0,new File(work,"boot-linked.bin").getPath());
-                    for(String flag:new String[]{"--patches","--patch-labels"}){
-                        int ix=bootArgs.indexOf(flag);
-                        if(ix>=0){bootArgs.remove(ix);bootArgs.remove(ix);}
-                    }
-                    erAot=true;
-                }
+                Os.setenv("BB_FRAME_GEN", "off", true);
+                Os.setenv("BB_UPSCALER", "off", true);
+                Os.setenv("BB_OBJECT_MOTION", "0", true);
+                for (String key : new String[]{"BB_LSFG_DLL", "BB_SKIN_BATCH", "BB_SKIN_BATCH_MV",
+                                               "BB_TINY_READBACK", "BB_CS_SPLIT", "BB_VELOCITY_PS",
+                                               "BB_UPSCALE_BEFORE_CS", "BB_HUDLESS_PS"}) Os.unsetenv(key);
+                Os.unsetenv("BB_AOT");
+                Os.unsetenv("BB_AOT_MISS_LOG");
                 int p = bootArgs.indexOf("--patches"), label = bootArgs.indexOf("--patch-labels");
                 String profileName = profile == 1 ? "enabled" : profile == 2 ? "automatic" : "0.2.16";
-                LogExport.note(this, "ER221 profile=" + profileName + " entry=" +
-                    (erAot ? "libmain_aot.so" : "libmain.so") +
+                LogExport.note(this, "ER224 profile=" + profileName + " entry=" +
+                    "libmain.so" +
                     " renderer=libbbgpu.so experimental=" + (profile == 0 ? 0 : 1) + " mode=" + profile + "\n");
                 LogExport.note(this, EldenCpuMonitor.launcherSummary());
                 LogExport.note(this, "Launcher patch arguments: " +
@@ -265,7 +258,7 @@ public class GameActivity extends SDLActivity {
         // libbbgpu.so is not loaded on its own: its runtime_* imports live in libmain.so, which
         // loads it as a dependency (the bionic linker looks them up in that load group's root).
         return new String[] {"c++_shared", "SDL3", "avutil", "swresample", "swscale", "avcodec", "avformat",
-                             erAot ? "main_aot" : "main"};
+                             "main"};
     }
 
     @Override

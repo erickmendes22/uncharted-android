@@ -3,6 +3,10 @@
 
 #include "video_core/texture_cache/elden_coherence.h"
 #include <cstdlib>
+#include <chrono>
+#include <boost/container/small_vector.hpp>
+#include "video_core/renderer_vulkan/elden_delivery.h"
+#include "video_core/renderer_vulkan/elden_candidate.h"
 #include "video_core/renderer_vulkan/elden210.h"
 #include <boost/container/static_vector.hpp>
 #include <xxhash.h>
@@ -144,31 +148,36 @@ void TextureCache::DownloadExposureSamples() {
     const u32 frame = g_guest_frames.load(std::memory_order_relaxed);
     const bool needs_sample = !completed_exposure ||
                               frame - completed_exposure->frame > max_exposure_age;
+    std::erase_if(exposure_downloads, [&](ImageId id) { return !slot_images[id].SafeToDownload(); });
+    if (exposure_downloads.empty()) return;
+    const auto first = EldenDelivery::FirstCopy(exposure_downloads.size(), needs_sample,
+                                                 EldenCandidate::Enabled());
     const auto staging = runtime.GetStagingPool().Request(
-        exposure_downloads.size() * stride, MemoryType::HostCached, stride, !needs_sample);
-    std::vector<VAddr> addresses;
+        (exposure_downloads.size() - first) * stride, MemoryType::HostCached, stride, !needs_sample);
+    boost::container::small_vector<VAddr, 4> addresses;
     addresses.reserve(exposure_downloads.size());
     for (const auto id : exposure_downloads) {
         auto& image = slot_images[id];
-        if (!image.SafeToDownload()) {
-            continue;
-        }
+        addresses.push_back(image.info.guest_address);
+        if (addresses.size() <= first) continue;
         const vk::BufferImageCopy copy{
-            .bufferOffset = staging.offset + addresses.size() * stride,
+            .bufferOffset = staging.offset + (addresses.size() - 1 - first) * stride,
             .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
             .imageExtent = {1, 1, 1},
         };
         runtime.DownloadImage(&image, staging.buffer, std::span{&copy, 1});
-        addresses.push_back(image.info.guest_address);
     }
     exposure_downloads.clear();
-    if (addresses.empty()) {
-        if (!needs_sample) {
-            runtime.GetStagingPool().FreeDeferred(staging);
-        }
-        return;
-    }
-
+    using Clock = std::chrono::steady_clock;
+    struct Stats {
+        Clock::time_point start = Clock::now();
+        unsigned batches{}, copies{}, skipped{}, waits{}, failures{};
+        double wait_ms{};
+    };
+    static thread_local Stats stats;
+    ++stats.batches;
+    stats.copies += static_cast<unsigned>(addresses.size() - first);
+    stats.skipped += static_cast<unsigned>(first);
     const u64 sequence = ++exposure_sequence;
     const auto read_sample = [staging, frame, sequence](size_t i) {
         ExposureSample sample{.value = {}, .frame = frame, .sequence = sequence};
@@ -176,14 +185,17 @@ void TextureCache::DownloadExposureSamples() {
         return sample;
     };
     if (needs_sample) {
+        const auto begin = Clock::now();
         scheduler.Finish();
+        ++stats.waits;
+        stats.wait_ms += std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
         staging.Invalidate();
         completed_exposure = read_sample(addresses.size() - 1);
     } else {
         // Retire the sample on the draw scheduler after a normal submission. Publish the last
         // completed exposure before the guest fence and keep new readbacks away from freed guest
         // buffers. Only startup or a stale stream needs to wait for the current texel.
-        scheduler.DeferOperation([this, staging, read_sample, last = addresses.size() - 1] {
+        scheduler.DeferOperation([this, staging, read_sample, last = addresses.size() - first - 1] {
             staging.Invalidate();
             const auto sample = read_sample(last);
             if (!completed_exposure || sample.sequence > completed_exposure->sequence) {
@@ -200,12 +212,20 @@ void TextureCache::DownloadExposureSamples() {
         const auto& value = sample.value;
         const bool published = memory->TryWriteBacking(
             std::bit_cast<void*>(addresses[i]), value.data(), sizeof(value));
+        if (!published) ++stats.failures;
         if (reported < 8) {
             ++reported;
             std::printf("Elden exposure readback: addr=%#llx, RG32F=(%g, %g), published=%d, frame age=%u, waited=%d\n",
                         static_cast<unsigned long long>(addresses[i]), value[0], value[1],
                         published, frame - sample.frame, needs_sample);
         }
+    }
+    const auto now = Clock::now();
+    if (now - stats.start >= std::chrono::seconds(5)) {
+        std::printf("ER224 exposure seconds=%.3f batches=%u copies=%u skipped=%u waits=%u wait-ms=%.3f failures=%u\n",
+                    std::chrono::duration<double>(now - stats.start).count(), stats.batches,
+                    stats.copies, stats.skipped, stats.waits, stats.wait_ms, stats.failures);
+        stats = {};
     }
 }
 

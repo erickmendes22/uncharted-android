@@ -565,6 +565,8 @@ private:
     // g2-arm64: stage B only, read after DrawPipe::OnStageB() (were thread_local: the dynamic
     // TLS resolver on every Regs() call, libbbgpu is loaded with dlopen).
     // Written by stage B, reset only after DrainDrawPipe.
+    u32 delivery_probe = 48;
+    std::atomic<unsigned> delivery_advanced{};
     u32 elden_geometry = 0, elden_next_probe = 384;
     u32 elden_closed_probe = 192;
     bool elden_submitted = false, elden_advance = false;

@@ -90,7 +90,7 @@ fi
 LINK_EXTRA+=(-A "$W/assets")
 cd "$W"
 javac -nowarn -source 11 -target 11 -classpath "$JAR" -d classes \
-    $(find "$SDLJAVA" -name '*.java') "$HERE"/*.java
+    $(find "$SDLJAVA" -name '*.java') $(find "$HERE" -maxdepth 1 -name '*.java' ! -name EldenAot.java)
 "$BT/d8" --release --min-api 33 --lib "$JAR" --output . $(find classes -name '*.class')
 "$BT/aapt2" link -o base.apk -I "$JAR" --manifest "$MANIFEST" \
     --min-sdk-version 33 --target-sdk-version 35 "${LINK_EXTRA[@]}" "$W/resources.zip"
@@ -111,18 +111,12 @@ done
 for extra in ${EXTRA_LIBS:-}; do
     "$STRIP" -o "lib/arm64-v8a/$(basename "$extra")" "$extra"
 done
-if [ -n "${ER_BBR_SRC:-}" ]; then
-    for soname in libmain_aot.so libbbcpu.so; do
-        "$STRIP" -o "lib/arm64-v8a/$soname" "$BUILD/$soname"
-    done
-    cp "$WORK/elden-bbr/out/android-aot/jniLibs/arm64-v8a/libbbrecomp.so" lib/arm64-v8a/
-fi
 fi
 if [ "$ELDEN_RING" = 1 ]; then
     # A reused native build directory must never reintroduce a second renderer.
     for so in lib/arm64-v8a/*.so; do
         case "$(basename "$so")" in
-            liber[0-9]*.so) echo "Unexpected renderer variant: $so" >&2; exit 1 ;;
+            libmain_aot.so|libbbcpu.so|libbbrecomp.so|liber[0-9]*.so) echo "Unexpected renderer variant: $so" >&2; exit 1 ;;
         esac
     done
 fi

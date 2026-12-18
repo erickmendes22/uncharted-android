@@ -36,6 +36,11 @@ public:
         return instance_ptr && instance_ptr->sample_active.load(std::memory_order_relaxed)
             ? instance_ptr : nullptr;
     }
+    void CountDraw(bool geometry) {
+        ++frame_work.draws;
+        frame_work.geometry += geometry;
+    }
+    void CountDispatch() { ++frame_work.dispatches; }
     static GpuProfiler* GetForFrameBoundary() noexcept { return instance_ptr; }
     static void Init(const Instance& instance, Scheduler& scheduler);
 
@@ -72,7 +77,7 @@ private:
     void WriteTimestamp(u64 key);
     /// g2-arm64: on the thread recording the command buffer, in stream order.
     void Stamp(vk::CommandBuffer cmdbuf, u64 key);
-    void NextSlice(vk::CommandBuffer cmdbuf, u64 label, EldenPair::Choice choice, unsigned work);
+    void NextSlice(vk::CommandBuffer cmdbuf, u64 label, EldenPair::Choice choice, EldenDelivery::Work work);
     bool Collect(u32 slice);
     void Print();
 
@@ -92,8 +97,8 @@ private:
     // first mark, boundaries of idle gaps and the end of the interval.
     std::array<bool, NumSlices> is_control{};
     std::array<EldenPair::Choice, NumSlices> tags{};
-    std::array<unsigned, NumSlices> loads{};
-    unsigned marks{};
+    std::array<EldenDelivery::Work, NumSlices> loads{};
+    EldenDelivery::Work frame_work{};
     EldenPair::Pairs pairs;
     u64 controls{}, control_marks{}, detail_marks{};
     double control_ms{}, control_gap{}, detail_gap{};

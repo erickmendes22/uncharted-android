@@ -379,12 +379,12 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     if (DrawPipeWanted()) {
         constant_ring = std::make_unique<ConstantRing>(instance, scheduler);
         draw_pipe = std::make_unique<DrawPipe>(&RunDrawPacket, this);
-        InitSkinBatch();
+        if (!BbSettings::Get().elden_ring) InitSkinBatch();
     }
     // bbport: this thread joins the texture binding helper before it changes image state.
     runtime.SetImageAccessHook(&JoinBindHelper, this);
     scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
-        FlushSkinBatchForSubmit(); // g2-arm64
+        if (skin_batch) FlushSkinBatchForSubmit(); // g2-arm64
         runtime.FlushBarriers();
         buffer_cache.SubmitPendingArenaBinds(info);
     });
@@ -883,7 +883,7 @@ bool Rasterizer::PendingWriteOverlaps(VAddr address, u64 size) {
         }
     }
     static const bool memo = Er210::Enabled("BB_ELDEN_PENDING223") && BbSettings::Get().elden_ring;
-    const bool eligible = memo && pending_writes.size() >= 8;
+    const bool eligible = memo && pending_writes.size() >= 8 && EldenCandidate::Enabled();
     auto& slot = pending_miss.Slot(address, size);
     if (eligible) {
         ++pending_probes;
@@ -1555,7 +1555,7 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         SlowPacketsOn() ? bb_rdtsc() : 0};
     if (*reinterpret_cast<const PacketKind*>(data) == PacketKind::Task) {
         const auto& task = *reinterpret_cast<const TaskPacket*>(data);
-        if (!task.passes_skin_batch) {
+        if (self.skin_batch && !task.passes_skin_batch) {
             self.FlushSkinBatch(0, reinterpret_cast<u64>(task.task)); // g2-arm64: batch first
         }
         task.task(self, data + sizeof(TaskPacket));
@@ -1660,7 +1660,7 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         }
     }
     ASSERT(static_cast<u32>(in - data) == size);
-    if (!cs || indirect) {
+    if (self.skin_batch && (!cs || indirect)) {
         // g2-arm64: direct dispatches decide in DispatchRecord.
         self.FlushSkinBatch(0, packet.kind == PacketKind::Special ? 1 : 2);
     }
@@ -1739,6 +1739,9 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         // Extra probes at closed scopes never postpone a regular probe.
         const bool regular = EldenPerf::ProbeQueue(self.elden_geometry, self.elden_next_probe,
                                                     old_window);
+        const bool delivery = self.elden_advance && !open && EldenCandidate::Graphics();
+        const bool probe_early = delivery && self.elden_geometry >= self.delivery_probe &&
+                                 self.elden_geometry < 384;
         const bool advance = self.elden_advance && !open &&
             self.elden_geometry >= self.elden_closed_probe && self.elden_geometry <= 608;
         static const bool tail_enabled = [] {
@@ -1749,7 +1752,8 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
             self.elden_geometry >= 704 && Er211::TailProbe(self.elden_geometry,
                 self.elden_closed_probe, open, self.attachment_feedback_loop,
                 self.draw_pipe->ProducerDraining());
-        if ((regular || advance || tail) && !FrameCapture::Active()) {
+        if ((regular || advance || tail || probe_early) && !FrameCapture::Active()) {
+            if (probe_early) self.delivery_probe = self.elden_geometry + 32;
             if (tail) self.elden_closed_probe = self.elden_geometry + 64;
             if (open && (!feed_stored || old_window ||
                 !EldenDraw::CanFeed(self.elden_geometry, 0, self.scheduler.StoredGeometry(),
@@ -1774,7 +1778,11 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
             if (open && pending != 0) return;
             const bool early = advance && EldenShadow::EarlyFeed(self.elden_geometry, pending, open, drain);
             const bool late = tail && !drain && Er211::TailFeed(self.elden_geometry, pending);
-            if (!early && !late && !(paced && !legacy && !old_window
+            const bool earlier = delivery && EldenDelivery::Advance(
+                self.elden_geometry,pending,open,drain,self.elden_submitted);
+            if (earlier) self.delivery_advanced.fetch_add(1,std::memory_order_relaxed);
+            if (!earlier && !(regular || advance || tail)) return;
+            if (!earlier && !early && !late && !(paced && !legacy && !old_window
                     ? (self.elden_advance && !open ? EldenDraw::FeedClosed(self.elden_geometry, pending, drain)
                                : EldenPerf::FeedGeometry(self.elden_geometry, pending))
                     : EldenPerf::FeedEmptyQueue(pending, legacy))) return;
@@ -1836,6 +1844,7 @@ void Rasterizer::PrintPipeStats() {
                 100.0 * (draw_pipe->drain_cycles - last_drain_cycles) / cycles,
                 100.0 * (busy - last_busy) / cycles);
     if (BbSettings::Get().elden_ring) {
+        scheduler.ReportDelivery(delivery_advanced.exchange(0), seconds);
         std::printf("ER223 pending probes=%llu hits=%llu seconds=%.3f\n",
                     (unsigned long long)pending_probes, (unsigned long long)pending_hits, seconds);
         pending_probes = pending_hits = 0;
@@ -2485,6 +2494,7 @@ bool Rasterizer::ShouldBindEldenGraphics(vk::Pipeline handle) {
 
 void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                             bool is_indexed, u32 index_offset) {
+    if (auto* profiler = GpuProfiler::Get()) profiler->CountDraw(pipeline->IsEldenGbuffer());
     SCOPE_EXIT { if (instance_trace.output) instance_trace = {}; };
     if (DrawPipe::OnStageB()) {
         FrameCapture::Poll();
@@ -3329,10 +3339,11 @@ void Rasterizer::DispatchDirect() {
 }
 
 void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+    if (auto* profiler = GpuProfiler::Get()) profiler->CountDispatch();
     instance_trace = {};
     // g2-arm64: the skinning batch: other dispatches record it first, its own join it.
-    const bool skin_job = IsSkinBatchShader(pipeline->GetStage(Shader::SwStage::Compute).pgm_hash);
-    if (!skin_job) {
+    const bool skin_job = skin_batch && IsSkinBatchShader(pipeline->GetStage(Shader::SwStage::Compute).pgm_hash);
+    if (skin_batch && !skin_job) {
         FlushSkinBatch(0, pipeline->GetStage(Shader::SwStage::Compute).pgm_hash);
     }
     FrameCapture::Poll();
@@ -3349,6 +3360,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     const bool d322 = cs.pgm_hash == 0xd32275e0ULL && BbSettings::Get().elden_ring;
     const bool shape45 = d322 && cs_program.dim_x == 45 && cs_program.dim_y == 1 &&
                          cs_program.dim_z == 1;
+    if (d322 && !shape45 && BbStats::Enabled()) scheduler.TraceProducer();
     // After the resource binding: its transfers (image uploads, downloads) mark themselves.
     const auto mark = [&] {
         if (auto* profiler = GpuProfiler::Get()) {
@@ -3871,6 +3883,7 @@ void Rasterizer::Finish() {
 void Rasterizer::OnSubmit() {
     DrainDrawPipe();
     elden_geometry = 0;
+    delivery_probe = 48;
     static const bool old_window = [] {
         const char* env = std::getenv("BB_ELDEN_QUEUE_WINDOW");
         return env && *env == '0';
@@ -6078,7 +6091,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
     // All images are validated before mutating the bindings. Only borrow
     // pointers in the serial native path if every transition is a no-op.
     static const bool shortcut = Er210::Enabled("BB_ELDEN_NATIVE_READ223");
-    bool native = shortcut && elden && Er210::Fast();
+    bool native = shortcut && elden && Er210::Fast() && EldenCandidate::Graphics();
     std::array<VideoCore::Image*, TextureSet::MaxImages> live;
     // Every image still has the backing its view belongs to and needs no refresh.
     for (u32 i = 0; i < count; ++i) {

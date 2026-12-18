@@ -186,8 +186,10 @@ void AndroidMenu(float base_scale, float frame_ms, bool& keep_open) {
         ImGui::Separator();
         static int tab=0;
         const char* tabs[]={"Video","HUD","Controls"};
-        const bool switched=Segmented("tabs",tab,tabs,3);
-        const float footer=ImGui::GetFrameHeightWithSpacing()+12*scale;
+        int selected = s.elden_ring ? std::max(0, tab - 1) : tab;
+        const bool switched=Segmented("tabs",selected,tabs + int(s.elden_ring),s.elden_ring ? 2 : 3);
+        tab = selected + int(s.elden_ring);
+        const float footer=(s.elden_ring ? 2.f : 1.f)*ImGui::GetFrameHeightWithSpacing()+12*scale;
         ImGui::BeginChild("settings-scroll",{0,-footer},false);
         if(switched)ImGui::SetScrollY(0);
         if(const float travel=pending_scroll.exchange(0.f);travel!=0.f)ImGui::SetScrollY(ImGui::GetScrollY()-travel*viewport->WorkSize.y);
@@ -230,8 +232,8 @@ void AndroidMenu(float base_scale, float frame_ms, bool& keep_open) {
             ImGui::BeginDisabled(s.touch_pad==0);
             Slider("Opacity",s.touch_pad_alpha,.1f,1.f,true);
             Slider("Size",s.touch_pad_scale,.6f,1.6f,true);
-            Toggle("Swipe camera (instead of analog)",s.touch_mobile);
-            Slider("Camera drag sensitivity",s.touch_pad_look,.25f,4.f);
+            if (!s.elden_ring) Toggle("Swipe camera (instead of analog)",s.touch_mobile);
+            if (!s.elden_ring) Slider("Camera drag sensitivity",s.touch_pad_look,.25f,4.f);
             Note("Left: movement. Right: camera.");
             ImGui::EndDisabled();
         }

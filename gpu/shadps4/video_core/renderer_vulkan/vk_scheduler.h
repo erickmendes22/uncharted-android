@@ -728,6 +728,13 @@ public:
     /// Sends the current execution context to the GPU
     /// and increments the scheduler timeline semaphore.
     void Flush(SubmitInfo& info);
+    void TraceProducer();
+    void ReportDelivery(unsigned advanced, double seconds);
+private:
+    using DeliveryClock = std::chrono::steady_clock;
+    DeliveryClock::time_point producer_start{};
+    std::atomic<u64> producer_ns{}, recorder_ns{}, producer_count{}, recorder_count{};
+public:
 
     /// Sends the current execution context to the GPU
     /// and increments the scheduler timeline semaphore.

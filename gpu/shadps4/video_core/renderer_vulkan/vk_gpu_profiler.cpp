@@ -38,7 +38,6 @@ GpuProfiler::GpuProfiler(const Instance& instance, Scheduler& scheduler_, u32 st
 
 void GpuProfiler::WriteTimestamp(u64 key) {
     std::scoped_lock lock{mutex};
-    if (key != IdleKey) ++marks;
     const auto previous = current;
     current = key;
     if (control_recording && started && key != IdleKey && previous != IdleKey) return;
@@ -76,8 +75,8 @@ void GpuProfiler::BeginFrame() {
         ? EldenPair::Select(frame, EldenPair::Enabled())
         : EldenPair::Choice{0,true,false,true};
     const bool next_active = choice.sample;
-    const unsigned work = marks;
-    marks = 0;
+    const auto work = frame_work;
+    frame_work = {};
     if (was_active) {
         scheduler.EndRendering(BbStats::RenderBreak::Profile);
         scheduler.Record([this, label = sample_stride == 1 ? current : 0,
@@ -102,7 +101,7 @@ void GpuProfiler::BeginFrame() {
     sample_active.store(next_active, std::memory_order_relaxed);
 }
 
-void GpuProfiler::NextSlice(vk::CommandBuffer cmdbuf, u64 label, EldenPair::Choice choice, unsigned work) {
+void GpuProfiler::NextSlice(vk::CommandBuffer cmdbuf, u64 label, EldenPair::Choice choice, EldenDelivery::Work work) {
 
     std::scoped_lock lock{mutex};
     // Close the frame: one more timestamp without a label.

@@ -45,6 +45,18 @@ public:
         vk::ImageView view;
     };
 
+#ifdef BB_ELDEN_STANDALONE
+    // No interpolation providers, resources or input captures in this build.
+    FrameGenerator(const Instance&, Scheduler&) {}
+    [[nodiscard]] constexpr bool Wanted() const { return false; }
+    vk::ImageView BeginCapture(vk::CommandBuffer, vk::ImageView, u32, u32) { return {}; }
+    void EndCapture(vk::CommandBuffer, std::array<float, 2>, bool) {}
+    void CaptureHudless(vk::CommandBuffer, vk::Image, vk::Format, u32, u32) {}
+    vk::ImageView Hudless(vk::Format, vk::Extent2D&) { return {}; }
+    u32 Generate(vk::CommandBuffer, vk::Image, vk::ImageView, vk::ImageUsageFlags,
+                 vk::Image, vk::ImageView, u32, u32, std::span<const Output>) { return 0; }
+    void DumpIfRequested(vk::CommandBuffer, vk::Image, u32, u32, const char*) {}
+#else
     FrameGenerator(const Instance& instance, Scheduler& scheduler);
     ~FrameGenerator();
 
@@ -143,6 +155,7 @@ private:
 
     // LSFG: made when first chosen, kept until the generator goes.
     std::unique_ptr<Lsfg::Runner> lsfg;
+#endif
 };
 
 } // namespace Vulkan

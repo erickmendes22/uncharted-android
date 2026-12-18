@@ -1062,7 +1062,7 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool orig
                 } else {
                     if (stamps[1] > stamps[0]) {
                         display_pairs.Add({old.choice, (stamps[1]-stamps[0])*display_period/1e6,
-                                           0., old.workload});
+                                           0., {old.workload, 0, 0}});
                     }
                     gpu.resetQueryPool(*display_queries, first, 2);
                 }
