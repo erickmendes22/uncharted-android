@@ -6,6 +6,7 @@
 #include "core/emulator_settings.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cfloat>
 #include <chrono>
@@ -67,6 +68,7 @@ extern "C" void runtime_mobile_action(int action);
 extern "C" void runtime_restart(void); // bb-probe (probe.c)
 extern "C" size_t runtime_memory_protect_count(void); // g2-arm64: runtime_memory.c
 
+namespace Vulkan { extern std::atomic<u32> g_bb_compiles; }
 namespace BbOverlay {
 
 namespace {
@@ -977,11 +979,41 @@ void NotePresent() {
         static auto window_start = now;
         static int frames = 0;
         static float worst = 0.0f;
+        // Reuse the present clock and cumulative counters. No per-draw probes,
+        // timer queries or allocations. The detailed profiler owns its counters.
+        static const bool compact = BbSettings::Get().elden_ring &&
+            !EmulatorSettingsImpl::Flag("BB_FRAME_STATS", false);
+        static std::array<float,512> samples{};
+        static unsigned count = 0;
+        static u64 flushes = BbStats::midframe_flushes.load(std::memory_order_relaxed);
+        static u64 draws = BbStats::draws.load(std::memory_order_relaxed);
+        static u64 dispatches = BbStats::dispatches.load(std::memory_order_relaxed);
+        static u32 compiles = Vulkan::g_bb_compiles.load(std::memory_order_relaxed);
+        if (compact && !frames && now == window_start) return; // no previous interval at startup
+        if (compact && ms > 0.f && count < samples.size())
+            samples[count++] = ms;
         ++frames;
         worst = std::max(worst, ms < 1000.0f ? ms : 0.0f);
         const float elapsed = std::chrono::duration<float>(now - window_start).count();
         if (elapsed >= 5.0f) {
             std::printf("Frame rate: %.1f FPS, slowest frame %.1f ms\n", frames / elapsed, worst);
+            if (compact) {
+                const auto d = BbStats::draws.load(std::memory_order_relaxed);
+                const auto c = BbStats::dispatches.load(std::memory_order_relaxed);
+                const auto f = BbStats::midframe_flushes.load(std::memory_order_relaxed);
+                const auto n = Vulkan::g_bb_compiles.load(std::memory_order_relaxed);
+                if (count) {
+                    std::sort(samples.begin(), samples.begin()+count);
+                    const auto p = [](unsigned q) { return samples[(count*q+99)/100-1]; };
+                    std::printf("ER241 presents=%d samples=%u seconds=%.3f draws=%llu dispatches=%llu "
+                                "flushes=%llu compiles=%u p90=%.2f p95=%.2f p99=%.2f max=%.2f ms\n",
+                                frames,count,elapsed,static_cast<unsigned long long>(d-draws),
+                                static_cast<unsigned long long>(c-dispatches),
+                                static_cast<unsigned long long>(f-flushes),n-compiles,
+                                p(90),p(95),p(99),samples[count-1]);
+                }
+                draws=d; dispatches=c; flushes=f; compiles=n; count=0;
+            }
             window_start = now;
             frames = 0;
             worst = 0.0f;

@@ -228,7 +228,9 @@ public class GameActivity extends SDLActivity {
                 boolean diagnostics = getSharedPreferences("launcher",0).getBoolean("er_pair_timings",false);
                 Os.setenv("BB_ELDEN_LIGHT_PROFILE",diagnostics?"0":"1",true);
                 Os.setenv("BB_ELDEN_AB216",diagnostics?"1":"0",true);
-                Os.setenv("BB_ELDEN_EMPTY239","1",true);
+                // Restore 0.2.38 submission boundaries on Gr 1.00. A speculative
+                // first flush can consume the only feed before the main G-buffer.
+                Os.setenv("BB_ELDEN_EMPTY239",baseGame?"0":"1",true);
                 Os.setenv("BB_ELDEN_FAULT239",baseGame?"0":"1",true);
                 boolean instances239 = baseGame && !diagnostics &&
                     getSharedPreferences("launcher",0).getBoolean("er_instances239",false);
@@ -239,7 +241,7 @@ public class GameActivity extends SDLActivity {
                 Os.setenv("BB_ELDEN_INLINE_SIGNALS","0",true);
                 Os.setenv("BB_ELDEN_PENDING223","0",true);
                 Os.setenv("BB_ELDEN_GEOMETRY211","0",true);
-                LogExport.note(this, "ER239 FEX cpuBase=0.2.33 nativeReads=false pending=false inlineSignals=false pipePark=false\n");
+                LogExport.note(this, "ER241 empty239=" + !baseGame + " FEX cpuBase=0.2.33 nativeReads=false pending=false inlineSignals=false pipePark=false\n");
                 Os.setenv("BB_ELDEN_VRS","0",true);
                 Os.setenv("BB_ELDEN_VRS_CUTOUT","0",true);
                 Os.setenv("BB_FRAME_GEN", "off", true);
