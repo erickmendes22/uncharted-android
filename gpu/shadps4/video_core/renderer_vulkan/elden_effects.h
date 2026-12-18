@@ -19,13 +19,14 @@ constexpr DrawAction Action(u64 vertex, u64 pixel) {
     if (vertex == 0x8af5628d && pixel == 0x44d8355d) {
         return DrawAction::SkipVolumeComposite;
     }
-    if (vertex == 0x94ccd458 && (pixel == 0x36431c64 || pixel == 0x00b5045b)) {
+    if ((vertex == 0x94ccd458 && (pixel == 0x36431c64 || pixel == 0x00b5045b)) ||
+        (vertex == 0x680d67cb && pixel == 0x00b5045b)) {
         return DrawAction::SkipNoiseFog;
     }
-    if (vertex == 0xbb6763bc && pixel == 0x44236b15) {
+    if (vertex == 0xbb6763bc && (pixel == 0x44236b15 || pixel == 0x389e7cbf)) {
         return DrawAction::ClearFogIntermediate;
     }
-    if (vertex == 0xbb6763bc && pixel == 0xc0d21719) {
+    if (vertex == 0xbb6763bc && (pixel == 0xc0d21719 || pixel == 0x256a4cc7)) {
         return DrawAction::ResolveNoiseFog;
     }
     if (vertex == 0x37e9fb2c && pixel == 0xb86a58ce) {

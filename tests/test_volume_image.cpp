@@ -108,6 +108,11 @@ int main() {
     static_assert(!NoiseQuarter(640, 360) && !NoiseQuarter(320, 181));
     using Vulkan::EldenEffects::Action;
     using Vulkan::EldenEffects::DrawAction;
+    static_assert(Action(0x680d67cb, 0x00b5045b) == DrawAction::SkipNoiseFog);
+    static_assert(Action(0x680d67cb, 0x36431c64) == DrawAction::None);
+    static_assert(Action(0xbb6763bc, 0x389e7cbf) == DrawAction::ClearFogIntermediate);
+    static_assert(Action(0xbb6763bc, 0x256a4cc7) == DrawAction::ResolveNoiseFog);
+    static_assert(Action(0xbb6763bc, 0x9b8bdc02) == DrawAction::None);
     static_assert(Action(0x8af5628d, 0x44d8355d) == DrawAction::SkipVolumeComposite);
     static_assert(Action(0x94ccd458, 0x36431c64) == DrawAction::SkipNoiseFog);
     static_assert(Action(0x94ccd458, 0x00b5045b) == DrawAction::SkipNoiseFog);
