@@ -794,7 +794,7 @@ public:
     struct VersionStream {
         std::array<InputVersion, 32> entries{};
         unsigned count{};
-        u64 tested{}, queued{}, reads{}, boundaries{}, repeated{}, misses{};
+        u64 tested{}, queued{}, reads{}, boundaries{}, repeated{}, misses{}, elided{};
         bool Hits(vk::Buffer buffer, u64 offset, u64 bytes) const {
             if (!count) return false;
             const auto& dst = entries[count-1].destination;

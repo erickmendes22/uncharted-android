@@ -1123,8 +1123,10 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
                 entry->position >= constant_ring->EpochStart() &&
                 (exact ? std::memcmp(constant_ring->Data(entry->offset), src, size) == 0
                        : entry->hash == hash)) {
-                ++g_stage_a_copies.reused;
-                g_stage_a_copies.reused_bytes += size;
+                if (BbStats::Enabled()) {
+                    ++g_stage_a_copies.reused;
+                    g_stage_a_copies.reused_bytes += size;
+                }
                 // BB_STREAM_DEDUPE_CHECK=1: the copy bound again still holds those bytes.
                 static const bool check = std::getenv("BB_STREAM_DEDUPE_CHECK") != nullptr;
                 if (check) {
@@ -1156,7 +1158,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
         u8* dst = constant_ring->Data(*offset);
         if (source) {
             std::memcpy(dst, source, size);
-            g_stage_a_copies.ring_flat += size;
+            if (BbStats::Enabled()) g_stage_a_copies.ring_flat += size;
         } else {
             if (entry) {
                 std::memcpy(dst, reinterpret_cast<const void*>(address), size); // mapped
@@ -1164,7 +1166,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             } else {
                 memory->CopySparseMemory(address, dst, size);
             }
-            g_stage_a_copies.ring_stream += size;
+            if (BbStats::Enabled()) g_stage_a_copies.ring_stream += size;
             static const bool stream_stats = std::getenv("BB_STREAM_STATS") != nullptr;
             if (stream_stats) {
                 NoteStreamCopy(address, dst, size);
@@ -1304,10 +1306,12 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
             const u32 bytes = u32(stage->user_data.size() +
                                   (flat_index ? 0 : stage->flattened_ud_buf.size())) * sizeof(u32);
             inline_bytes += bytes;
-            g_stage_a_copies.flat_stages += !stage->flattened_ud_buf.empty();
-            if (flat_index) {
-                ++g_stage_a_copies.shared_stages;
-                g_stage_a_copies.shared_bytes += stage->flattened_ud_buf.size() * sizeof(u32);
+            if (BbStats::Enabled()) {
+                g_stage_a_copies.flat_stages += !stage->flattened_ud_buf.empty();
+                if (flat_index) {
+                    ++g_stage_a_copies.shared_stages;
+                    g_stage_a_copies.shared_bytes += stage->flattened_ud_buf.size() * sizeof(u32);
+                }
             }
             size += sizeof(PacketStage) + AlignPacket(bytes) +
                     u32(ring.size() * sizeof(RingBinding));
@@ -1408,10 +1412,13 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     }
     dirty.Clear();
     draw_pipe->Commit(static_cast<u32>(out - start));
-    g_stage_a_copies.packets += static_cast<u64>(out - start);
-    g_stage_a_copies.regs += num_blocks * AmdGpu::RegDirty::BlockWords * sizeof(u32);
-    g_stage_a_copies.user_data += inline_bytes;
-    PrintPipeStats();
+    if (BbStats::Enabled()) {
+        g_stage_a_copies.packets += static_cast<u64>(out - start);
+        g_stage_a_copies.regs += num_blocks * AmdGpu::RegDirty::BlockWords * sizeof(u32);
+        g_stage_a_copies.user_data += inline_bytes;
+        PrintPipeStats();
+    }
+
 }
 
 void Rasterizer::RetireSubmission() {
@@ -1438,8 +1445,10 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
     *reinterpret_cast<TaskPacket*>(out) = {PacketKind::Task, size, task, passes_skin_batch};
     std::memcpy(out + sizeof(TaskPacket), data, size);
     draw_pipe->Commit(total);
-    ++g_stage_a_copies.tasks;
-    g_stage_a_copies.task_bytes += total;
+    if (BbStats::Enabled()) {
+        ++g_stage_a_copies.tasks;
+        g_stage_a_copies.task_bytes += total;
+    }
     return true;
 }
 
@@ -2631,7 +2640,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
 
     // One opportunity per draw. A state change may still close the pass.
-    if (BbSettings::Get().elden_ring) {
+    if (BbStats::Enabled() && BbSettings::Get().elden_ring) {
         Er210::stats.ProbeDraw(scheduler.IsRendering(),
             needs_barrier || needs_image_barrier || runtime.HasImageBarriers(),
             runtime.ShaderAdjacentQueries() != adjacent_before, pipeline->IsEldenGbuffer());
@@ -3235,7 +3244,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     }
 
     // One opportunity per draw. A state change may still close the pass.
-    if (BbSettings::Get().elden_ring) {
+    if (BbStats::Enabled() && BbSettings::Get().elden_ring) {
         Er210::stats.ProbeDraw(scheduler.IsRendering(),
             needs_barrier || needs_image_barrier || runtime.HasImageBarriers(),
             runtime.ShaderAdjacentQueries() != adjacent_before, pipeline->IsEldenGbuffer());
@@ -3615,7 +3624,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     };
     static thread_local CopyShapeStats shape_stats;
     const bool profile_shape = d322 && BbStats::Enabled();
-    const bool try_version = shape45 && EldenCandidate::Graphics();
+    const bool try_version = shape45 && (EldenCandidate::Graphics() ||
+        (EldenCandidate::Instance239() && !Er210::GeometryReplay()));
     bool version_shape = false;
     const bool trace_open = profile_shape && scheduler.IsRendering();
     bool compatible_pair = false;
@@ -4460,9 +4470,10 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
     const bool force_this_draw =
         force_vb_upload || (ForceUploadVs(false) && ForceUploadVs(false) == current_vs_hash);
     const bool elden = BbSettings::Get().elden_ring;
+    const bool count_ranges = elden && BbStats::Enabled();
     const auto resolve = [&](BufferRange& range) {
         const u64 size = memory->ClampRangeSize(range.base_address, range.GetSize());
-        if (elden) ++Er210::stats.vbMerged;
+        if (count_ranges) ++Er210::stats.vbMerged;
         range.mapped = size;
         if (!size) return;
         if (force_this_draw) {
@@ -4486,7 +4497,7 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
                                range.buffer->SizeBytes(), 0, Trail::inputs.count, 0, false});
         }
         if (elden && Er210::Fast() && range.buffer==&buffer_cache.GetStreamBuffer()) {
-            ++Er210::stats.vbStream;
+            if (count_ranges) ++Er210::stats.vbStream;
             return;
         }
         auto& versions=scheduler.versions;
@@ -4527,7 +4538,7 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
         }
         needs_barrier |= runtime.IsBufferAccessed(range.buffer, range.offset, size);
         if (TrackEldenInputs() && size) {
-            if (elden) ++Er210::stats.vbTracked;
+            if (count_ranges) ++Er210::stats.vbTracked;
             draw_reads.push_back({range.buffer, range.offset, size});
         }
     };
@@ -5270,7 +5281,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 // retired by the stream fence. They never alias writable guest arenas.
                 const bool private_stream = !desc.is_written && BbSettings::Get().elden_ring &&
                     buffer == &buffer_cache.GetStreamBuffer();
-                if (BbSettings::Get().elden_ring) {
+                if (BbStats::Enabled() && BbSettings::Get().elden_ring) {
                     auto& sample = Er210::stats;
                     ++sample.shaderClamps;
                     if (private_stream) ++sample.shaderPrivate;
@@ -5485,7 +5496,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         stage.sw_stage==Shader::SwStage::Fragment && !stage.images.empty() &&
         stage.images.size()<=4 && !Regs().depth_control.depth_enable && !FrameCapture::Active() &&
         ((VideoCore::g_guest_frames.load(std::memory_order_relaxed) & 15u) == (stage.pgm_hash & 15u));
-    if (BbSettings::Get().elden_ring && !on_helper) Er210::stats.Tick(VideoCore::g_guest_frames.load(std::memory_order_relaxed));
+    if (BbStats::Enabled() && BbSettings::Get().elden_ring && !on_helper) Er210::stats.Tick(VideoCore::g_guest_frames.load(std::memory_order_relaxed));
     if (er_ui) {
         ++Er210::stats.hud;
         prepared=nullptr;
@@ -7361,14 +7372,17 @@ void Rasterizer::ObserveInstanceDraw(const GraphicsPipeline* pipeline, const Ren
                 (unsigned long long)v.tested,(unsigned long long)v.queued,(unsigned long long)v.reads,
                 (unsigned long long)v.boundaries,(unsigned long long)v.repeated,(unsigned long long)v.misses,
                 EldenCandidate::Mode(),int(EldenCandidate::Enabled()));
-    v.tested=v.queued=v.reads=v.boundaries=v.repeated=v.misses=0;
+    if (EldenCandidate::Instance239())
+        std::printf("ER239 instance restores elided=%llu\n",(unsigned long long)v.elided);
+    v.tested=v.queued=v.reads=v.boundaries=v.repeated=v.misses=v.elided=0;
     window = {};
 }
 
 void Rasterizer::BeginGuestRendering(const GraphicsPipeline* pipeline, RenderState& state) {
     PrepareEldenRendering(pipeline, state);
     MarkPass(pipeline, state);
-    if (EldenCandidate::Mode() && BbSettings::Get().elden_ring && BbStats::Enabled()) ObserveInstanceDraw(pipeline,state);
+    if (BbStats::Enabled() && (EldenCandidate::Mode() || EldenCandidate::Instance239()) &&
+        BbSettings::Get().elden_ring) ObserveInstanceDraw(pipeline,state);
     else instance_trace = {};
     static const bool enabled = [] {
         const auto* env = std::getenv("BB_ELDEN_D16_ORDER");

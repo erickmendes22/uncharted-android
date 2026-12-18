@@ -8,7 +8,10 @@ import java.util.zip.*;
 /** All work happens in a fresh directory on the same volume as the destination. */
 final class EldenFiles {
     static final String[] PROFILES={"savedata","savedata-gr100"};
+    // Only supported regional IDs, shared by folder, PKG and save checks.
+    // Recognition never replaces SELF or original patch byte verification.
     static final String TITLE="CUSA(?:18581|18723|28527|28863)";
+    static boolean supportedTitle(String id){return id!=null && id.matches(TITLE);}
     static void check(boolean ok,String why)throws IOException { if(!ok)throw new IOException(why); }
     static File[] children(File dir)throws IOException {
         File[] files=dir.listFiles();

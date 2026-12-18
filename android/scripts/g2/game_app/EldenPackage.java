@@ -54,6 +54,12 @@ final class EldenPackage {
             marker.length()==signature().length()&&Arrays.equals(java.nio.file.Files.readAllBytes(marker.toPath()),
                 signature().getBytes(StandardCharsets.US_ASCII));
     }
+    boolean matchesInstalled(File target,String installed)throws IOException{
+        // A resume marker can recover an interrupted SFO write. Never let
+        // it override a readable TITLE_ID belonging to another region.
+        if(installed!=null&&!installed.isEmpty())return id.equals(installed);
+        return update&&!dlc&&resume(target);
+    }
     interface Extractor {void extract(File folder,boolean force)throws Exception;}
     File install(File dest,Extractor extractor)throws Exception {
         File target=dest;

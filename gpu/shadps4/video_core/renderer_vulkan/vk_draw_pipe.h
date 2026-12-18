@@ -38,7 +38,8 @@ public:
     /// Runs a packet on stage B.
     using Handler = void (*)(void* context, const u8* packet, u32 size);
 
-    DrawPipe(Handler handler_, void* context_) : handler{handler_}, context{context_} {
+    DrawPipe(Handler handler_, void* context_, bool measure = std::getenv("BB_FRAME_STATS") != nullptr)
+        : handler{handler_}, context{context_}, measure_cycles{measure} {
         ring = std::make_unique<u8[]>(Capacity);
         thread = std::jthread([this](std::stop_token stop) { Run(stop); });
     }
@@ -299,11 +300,13 @@ private:
                 WakeDrain();
                 continue;
             }
-            const u64 start = bb_rdtsc();
+            const u64 start = measure_cycles ? bb_rdtsc() : 0;
             handler(context, reinterpret_cast<const u8*>(header + 1), header->payload);
-            // Sole writer. Both counters remain observable after every packet.
-            elapsed += bb_rdtsc() - start;
-            busy_cycles.store(elapsed, std::memory_order_relaxed);
+            // Completion stays per packet. Only PrintPipeStats consumes cycles.
+            if (measure_cycles) {
+                elapsed += bb_rdtsc() - start;
+                busy_cycles.store(elapsed, std::memory_order_relaxed);
+            }
             at += header->size;
             packets_run.store(++completed, std::memory_order_release);
             consumed.store(at, std::memory_order_seq_cst);
@@ -332,6 +335,7 @@ private:
     // stage B reads for every packet.
     alignas(64) Handler handler; ///< read-only while packets flow
     void* context;
+    const bool measure_cycles;
     std::unique_ptr<u8[]> ring;
     IdleHandler idle_handler = nullptr;
     alignas(64) u64 head = 0; ///< stage A's write position

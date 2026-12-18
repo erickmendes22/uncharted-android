@@ -47,4 +47,21 @@ struct FaultPairs {
         return !gpu.AnyInRange(base,base+64) && !writable.AnyInRange(base,base+64);
     }
 };
+
+// Only for the deferred, fingerprinted 45x64 copy jobs. At scope end
+// no draw can observe an intermediate restore. Every draw already uses
+// its own immutable ring slice. Keep the final pre/post dependencies.
+template<class Entries>
+constexpr unsigned FirstRestore(const Entries& jobs, unsigned n, bool enabled) {
+    if (!enabled || n < 2 || n > jobs.size()) return 0;
+    const auto& last=jobs[n-1];
+    for (unsigned i=0;i<n;++i) {
+        const auto& j=jobs[i];
+        if (j.tick!=last.tick || j.pipeline!=last.pipeline || j.layout!=last.layout ||
+            j.destination!=last.destination || j.source.buffer==last.destination.buffer ||
+            j.source.range!=11520 || j.destination.range!=11520 ||
+            (j.source.offset|j.destination.offset)&3) return 0;
+    }
+    return n-1;
+}
 }

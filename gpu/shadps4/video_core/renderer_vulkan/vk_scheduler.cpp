@@ -409,9 +409,9 @@ void Scheduler::EndRendering(BbStats::RenderBreak reason) {
         const auto n = std::exchange(stream.count, 0u);
         ++stream.boundaries;
         stream.repeated += n - 1;
-        // Restore every original dispatch in order, including overwritten
-        // versions. A single fence out of the scope covers all later readers.
-        for (unsigned i=0; i<n; ++i) {
+        const unsigned first=Er239::FirstRestore(stream.entries,n,EldenCandidate::Instance239());
+        stream.elided+=first;
+        for (unsigned i=first; i<n; ++i) {
             const auto& job=stream.entries[i];
             Record([job, last=i+1==n](vk::CommandBuffer cmd) {
                 using S=vk::PipelineStageFlagBits2;

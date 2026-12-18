@@ -17,7 +17,11 @@ static void *reader(void *arg){
     if(space[i].kind==KIND_RESERVED||space[i].start>addr+n||space[i].end<=addr)break;
     n=space[i].end-addr;
   }
+  const int expected=n>=size;
+  // Exercise both cold boolean lookups and lookups after a clamp.
+  if(k&1)assert(runtime_memory_is_mapped(addr,size)==expected);
   assert(runtime_memory_clamp(addr,size)==(n<size?n:size));
+  assert(runtime_memory_is_mapped(addr,size)==expected);
   read_unlock();
  }
  return NULL;
@@ -26,6 +30,17 @@ int main(int argc,char **argv){
  vmas=space;vma_count=9200;
  for(unsigned i=0;i<vma_count;i++)space[i]=(Vma){.start=base+i*16384,.end=base+(i+1)*16384,.kind=KIND_DIRECT};
  if(argc==1){
+  assert(runtime_memory_is_mapped(UINTPTR_MAX,0));
+  assert(!runtime_memory_is_mapped(UINTPTR_MAX-7,8));
+  assert(!runtime_memory_is_mapped(base-1,2));
+  assert(runtime_memory_is_mapped(base,81920));
+  write_lock();
+  space[2].kind=KIND_RESERVED;
+  assert(!runtime_memory_is_mapped(base,81920));
+  write_unlock();
+  assert(!runtime_memory_is_mapped(base,81920));
+  write_lock();space[2].kind=KIND_DIRECT;write_unlock();
+  assert(runtime_memory_is_mapped(base,81920));
   pthread_t threads[4];
   for(unsigned i=0;i<4;i++)pthread_create(threads+i,NULL,reader,(void*)(uintptr_t)i);
   for(unsigned i=0;i<9000;i++){
@@ -34,7 +49,7 @@ int main(int argc,char **argv){
    write_unlock();
   }
   for(unsigned i=0;i<4;i++)pthread_join(threads[i],NULL);
-  puts("PASS 800000 clamp comparisons with writes, reservations and gaps");return 0;
+  puts("PASS 800000 clamp and 1200000 is_mapped comparisons with writes, reservations and gaps");return 0;
  }
  unsigned mode=atoi(argv[1]);unsigned seed=42;
  uintptr_t addresses[8192];unsigned sizes[8192];

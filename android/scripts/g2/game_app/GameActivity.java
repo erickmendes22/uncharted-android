@@ -225,6 +225,9 @@ public class GameActivity extends SDLActivity {
                 Os.setenv("BB_ELDEN_AB216",diagnostics?"1":"0",true);
                 Os.setenv("BB_ELDEN_EMPTY239","1",true);
                 Os.setenv("BB_ELDEN_FAULT239",baseGame?"0":"1",true);
+                boolean instances239 = baseGame && !diagnostics &&
+                    getSharedPreferences("launcher",0).getBoolean("er_instances239",false);
+                Os.setenv("BB_ELDEN_INSTANCE239",instances239?"1":"0",true);
                 // Ignore retired preferences and any stale per-game environment.
                 Os.setenv("BB_ELDEN_PROFILE221","0",true);
                 Os.setenv("BB_ELDEN_NATIVE_READ223","0",true);
@@ -243,7 +246,7 @@ public class GameActivity extends SDLActivity {
                 Os.unsetenv("BB_AOT");
                 Os.unsetenv("BB_AOT_MISS_LOG");
                 int p = bootArgs.indexOf("--patches"), label = bootArgs.indexOf("--patch-labels");
-                LogExport.note(this, "ER224 profile=0.2.16 entry=libmain.so renderer=libbbgpu.so experimental=0 mode=0\n");
+                LogExport.note(this, "ER224 profile=0.2.16 entry=libmain.so renderer=libbbgpu.so experimental=0 mode=0 instances239=" + instances239 + "\n");
                 LogExport.note(this, EldenCpuMonitor.launcherSummary());
                 LogExport.note(this, "Launcher patch arguments: " +
                     (p >= 0 && p+1 < bootArgs.size()

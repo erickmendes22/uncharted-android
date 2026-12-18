@@ -6,14 +6,17 @@ import java.util.zip.*;
 import java.nio.charset.StandardCharsets;
 public class TestEr239 {
  static void pkg(File file,String category,String version)throws Exception {
-  String id="EP0000-CUSA18723_00-DLC0000000000001";
+  pkg(file,category,version,"CUSA18723","CUSA18723");
+ }
+ static void pkg(File file,String category,String version,String title,String sfoTitle)throws Exception {
+  String id="EP0000-"+title+"_00-DLC0000000000001";
   byte[] data=new byte[1024];
   ByteBuffer b=ByteBuffer.wrap(data);
   b.putInt(0,0x7f434e54).putInt(16,1).putInt(24,128).putInt(128,4096).putInt(144,256).putInt(148,768);
   b.position(64);b.put(id.getBytes(StandardCharsets.US_ASCII));
   b.order(ByteOrder.LITTLE_ENDIAN);
   b.putInt(256,0x46535000).putInt(264,96).putInt(268,192).putInt(272,4);
-  String[] keys={"CATEGORY","TITLE_ID","CONTENT_ID","APP_VER"},vals={category,"CUSA18723",id,version};
+  String[] keys={"CATEGORY","TITLE_ID","CONTENT_ID","APP_VER"},vals={category,sfoTitle,id,version};
   for(int i=0;i<4;i++){
    int p=276+16*i;
    b.putShort(p,(short)(i*20)).putShort(p+2,(short)0x204).putInt(p+4,vals[i].length()+1).putInt(p+12,i*64);
@@ -28,6 +31,30 @@ public class TestEr239 {
   File tmp=Files.createTempDirectory("er239").toFile();
   try{
    File f=new File(tmp,"test.pkg");
+   for (String suffix:new String[]{"18581","18723","28527","28863"}){
+    String title="CUSA"+suffix;
+    assert EldenFiles.supportedTitle(title);
+    for(String profile:EldenFiles.PROFILES){
+     assert EldenFiles.profile(profile+"/1/"+title+"/slot").equals(profile);
+     assert EldenFiles.profile(profile+"/1/"+title+".memory/file").equals(profile);
+    }
+    pkg(f,"gd","01.00",title,title);
+    assert new EldenPackage(f,false,false).id.equals(title);
+    pkg(f,"gp","01.17",title,title);
+    EldenPackage regional=new EldenPackage(f,true,false);
+    assert regional.id.equals(title) && regional.matchesInstalled(tmp,title);
+    assert !regional.matchesInstalled(tmp,title.equals("CUSA28863")?"CUSA18723":"CUSA28863");
+    assert !regional.matchesInstalled(tmp,null);
+    pkg(f,"ac","01.00",title,title);
+    assert new EldenPackage(f,true,true).id.equals(title);
+    pkg(f,"gp","01.17",title,title.equals("CUSA18723")?"CUSA18581":"CUSA18723");
+    reject(()->new EldenPackage(f,true,false));
+   }
+   for(String bad:new String[]{null,"CUSA00000","CUSA18723x","cusa18723","CUSA31066/../x"})
+    assert !EldenFiles.supportedTitle(bad);
+   pkg(f,"gd","01.00","CUSA00000","CUSA00000");
+   reject(()->new EldenPackage(f,false,false));
+   System.out.println("PASS 4 regional IDs, base/update/add-on, both save profiles, mismatched IDs rejected");
    pkg(f,"gd","01.00");assert new EldenPackage(f,false,false).id.equals("CUSA18723");
    File game=new File(tmp,"CUSA18723");
    EldenPackage base=new EldenPackage(f,false,false);
@@ -52,6 +79,9 @@ public class TestEr239 {
    Files.delete(link);
    reject(()->patch.install(game,(out,force)->{throw new IOException("interrupted");}));
    assert patch.resume(game)&&!base.resume(game);
+   assert patch.matchesInstalled(game,null) && patch.matchesInstalled(game,"CUSA18723");
+   assert !patch.matchesInstalled(game,"CUSA28863");
+   System.out.println("PASS CUSA18723 update rejected for CUSA28863 even with resume marker");
    patch.install(game,(out,force)->{
       assert force&&out.equals(game);
       Files.write(new File(out,"eboot.bin").toPath(),new byte[]{4});

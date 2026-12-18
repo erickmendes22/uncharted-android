@@ -790,7 +790,8 @@ public class Launcher extends Activity {
         note(helpCard, "Export the game log to a folder of your choice.");
         button(helpCard, "Export log", v -> LogExport.pick(this));
         if (eldenRingApp()) {
-            check(helpCard, "CPU and submission timings (diagnostics)", "elden_submit_timings", false);
+            check(helpCard, er("1.00 instance copies (experimental)", "Cópias de instâncias da 1.00 (experimental)"), "er_instances239", false);
+            check(helpCard, "CPU and submission timings (diagnostics)", "er_timing239", false);
             check(helpCard, er("Detailed GPU A/B comparison", "Comparação A/B detalhada da GPU"), "er_pair_timings", false);
             button(helpCard, "Export GPU capture", v -> LogExport.pickCapture(this));
         }
@@ -1118,8 +1119,7 @@ public class Launcher extends Activity {
         if (games == ELDEN_RING) {
             if(new File(dir,".er-incomplete").exists())return er("Incomplete installation. Reapply the update or choose a complete game.","Instalação incompleta. Reaplique a atualização ou escolha um jogo completo.");
             String titleId = sfoValue(dir, "TITLE_ID");
-            if (!"CUSA18581".equals(titleId) && !"CUSA18723".equals(titleId) &&
-                !"CUSA28527".equals(titleId) && !"CUSA28863".equals(titleId))
+            if (!EldenFiles.supportedTitle(titleId))
                 return "Choose a folder with an Elden Ring PS4 copy.";
         }
         return null;
@@ -1692,12 +1692,12 @@ public class Launcher extends Activity {
             if (elden) {
                 env[i] += preset != null && width == 1280 && height == 720
                         ? "BB_ELDEN_PRESENT_720=1\n" : "-BB_ELDEN_PRESENT_720\n";
-                boolean profile = prefs.getBoolean("elden_submit_timings",false) ||
+                boolean profile = prefs.getBoolean("er_timing239",false) ||
                         prefs.getBoolean("er_pair_timings",false);
                 env[i] += profile
                         ? "BB_GPU_PROFILE=sample\nBB_IDLE_STATS=1\nBB_FRAME_STATS=1\nBB_SYNC_STATS=1\n"
                         : "-BB_GPU_PROFILE\n-BB_IDLE_STATS\n-BB_FRAME_STATS\n-BB_SYNC_STATS\n";
-                env[i] += prefs.getBoolean("elden_submit_timings", false)
+                env[i] += prefs.getBoolean("er_timing239", false)
                         ? "BB_BUFFER_STATS=1\nBB_TRACKER_LOCK_STATS=1\nBB_ELDEN_TASK_TIMING=1\n"
                         : "-BB_BUFFER_STATS\n-BB_TRACKER_LOCK_STATS\n-BB_ELDEN_TASK_TIMING\n";
                 // Revert the aggressive mid-frame submissions from 0.1.33.

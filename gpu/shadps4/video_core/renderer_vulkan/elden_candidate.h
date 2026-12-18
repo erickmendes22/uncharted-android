@@ -23,6 +23,10 @@ inline bool Standalone(const char* key) {
     const char* v=std::getenv(key);
     return Mode()==0 && v && v[0]=='1' && !v[1];
 }
+inline bool Instance239() {
+    static const bool on=Standalone("BB_ELDEN_INSTANCE239");
+    return on;
+}
 inline bool Graphics() {
     return Enabled() && gpu_trial.load(std::memory_order_relaxed);
 }

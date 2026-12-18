@@ -122,7 +122,7 @@ void Runtime::TickFrame() {
     if (BbSettings::Get().elden_ring && ++input_frames == 300) {
         std::printf("ER77 previously untracked input conflicts over 300 frames: %llu\n",
                     static_cast<unsigned long long>(input_conflicts));
-        if (exact_reads) {
+        if (exact_reads && BbStats::Enabled()) {
             std::printf("ER211 over 300 frames pureWAR=%u narrow=%u disjointQueries=%u\n",
                         pure_war_count, narrow_count, candidate_pages);
             for (unsigned i = 0; i < 2; ++i) {
@@ -816,15 +816,16 @@ bool Runtime::IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 
         return true;
     bool has_access = !barrier_tracker.Empty() && barrier_tracker.FindRange(range, Access::Write);
     auto& probe = probes[shader_write ? 1 : 0];
-    if (exact_reads && check_read_access && size) {
+    const bool measure=exact_reads && check_read_access && size && BbStats::Enabled();
+    if (measure) {
         ++probe.tested;
         probe.prior_write += has_access;
     }
     if (check_read_access && !has_access) {
         has_access = exact_reads ? exact_buffers.Overlaps(range) : barrier_tracker.FindRange(range, Access::Read);
-        if (exact_reads && size) probe.shader += has_access;
+        if (measure) probe.shader += has_access;
         if (!has_access && size && (exact_reads ? exact_inputs.Overlaps(range) : input_reads.Overlaps(range))) {
-            if (exact_reads) ++probe.input;
+            if (measure) ++probe.input;
             ++input_conflicts;
             if (Trail::Active(scheduler)) {
                 Trail::input_tick.store(scheduler.CurrentTick(), std::memory_order_relaxed);
@@ -835,7 +836,7 @@ bool Runtime::IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 
         }
     }
     // A counterfactual lookup, not a count of barriers actually removed.
-    if (exact_reads && check_read_access && !has_access && size) {
+    if (measure && !has_access) {
         const AddressRange page{range.resource, offset & ~u64{4095}, range.range_end | 4095};
         const bool adjacent = exact_buffers.Overlaps(page);
         probe.adjacent += adjacent;

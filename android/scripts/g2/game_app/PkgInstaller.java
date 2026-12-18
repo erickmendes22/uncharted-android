@@ -115,7 +115,7 @@ final class PkgInstaller {
   File helper=new File(activity.getApplicationInfo().nativeLibraryDir,"liborbis_pkg.so");
   EldenPackage meta=new EldenPackage(pkg,update,dlc);
   String id=meta.id;
-  if(update)EldenFiles.check(dest.equals(game().getCanonicalFile())&&((!dlc&&meta.resume(dest))||id.equals(Launcher.sfoValue(dest.getPath(),"TITLE_ID")))
+  if(update)EldenFiles.check(dest.equals(game().getCanonicalFile())&&meta.matchesInstalled(dest,Launcher.sfoValue(dest.getPath(),"TITLE_ID"))
      && !pkg.toPath().startsWith(dest.toPath()),text("Check title and keep the PKG outside the game folder","Confira o título e deixe o PKG fora da pasta do jogo"));
   EldenFiles.check(helper.isFile(),"liborbis_pkg.so");
   File target=meta.install(dest,(folder,force)->{

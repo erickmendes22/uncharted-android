@@ -901,10 +901,52 @@ static unsigned hint_index(uintptr_t address) {
 /* GPU queries often straddle adjacent VMAs. Cache the verified mapped
  * prefix separately. A prefix never describes protection, physical backing
  * or the exact end of a VMA. It must not feed runtime_memory_region. */
-typedef struct { uint64_t generation; uintptr_t start,end; } MappedPrefix;
+/* Cache only fully proven 4 KiB pages. Guest addresses above 16 TiB or
+ * non-page tails go through the normal VMA lookup. No pointers escape the lock. */
+typedef struct { uint64_t generation; uint32_t first, last; } MappedPrefix;
 static __thread MappedPrefix prefixes[1024];
+// Switch to fine indexing after repeated fragmented misses. Indexing
+// is only a hint, every hit still checks the generation and exact bounds.
+static __thread unsigned fragmented;
 static inline MappedPrefix *prefix_for(uintptr_t address) {
-    return &prefixes[((uint64_t)(address >> 14)*UINT64_C(11400714819323198485)) >> 54];
+    if (fragmented>=8)
+        return &prefixes[((uint64_t)(address >> 14)*UINT64_C(11400714819323198485)) >> 54];
+    uint64_t bucket=(uint64_t)address>>18;
+    return &prefixes[(bucket ^ (bucket>>10)) & 1023];
+}
+static inline void remember_mapped(MappedPrefix *prefix, uintptr_t address,
+                                   size_t first, size_t past, uint64_t gen) {
+    // Opportunistically cover a 256 KiB bucket and a short cross-boundary
+    // request. Bound traversal even for pathological fragmentation.
+    uintptr_t lo=vmas[first].start, hi=vmas[past-1].end;
+    const uintptr_t bucket=address & ~(uintptr_t)262143;
+    // Frequent remaps can evict an entire generation before any reuse.
+    // Track only slow-path fills. For short epochs learn only the VMAs
+    // already walked by clamp. Never infer a hit from this heuristic.
+    static __thread uint64_t epoch;
+    static __thread unsigned fills, recent_short;
+    if (epoch!=gen) {
+        recent_short = fills>2 && fills<=96;
+        epoch=gen;
+        fills=0;
+    }
+    if (fills<97) ++fills;
+    if (fragmented<8 && (!recent_short || fills>96)) {
+        for (unsigned n=0; n<16 && first && lo>bucket; ++n) {
+            const Vma *v=&vmas[--first];
+            if (v->end!=lo || v->kind==KIND_RESERVED) break;
+            lo=v->start;
+        }
+        for (unsigned n=0; n<20 && past<vma_count && hi-bucket<327680; ++n) {
+            const Vma *v=&vmas[past++];
+            if (v->start!=hi || v->kind==KIND_RESERVED) break;
+            hi=v->end;
+        }
+        if (hi-lo<65536) ++fragmented;
+        else if (fragmented) --fragmented;
+    }
+    if ((hi>>12)<=UINT32_MAX && (lo>>12)+!!(lo&4095)<(hi>>12))
+        *prefix=(MappedPrefix){gen,(uint32_t)((lo>>12)+!!(lo&4095)),(uint32_t)(hi>>12)};
 }
 static const CachedRegion *cached_region(uintptr_t address) {
     uint64_t generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
@@ -932,19 +974,19 @@ uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
     if (!(runtime_disabled_optimizations & 1)) {
         const uint64_t gen=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
         if (!(gen&1)) {
+            const uint64_t lo=(uint64_t)prefix->first<<12, hi=(uint64_t)prefix->last<<12;
+            if (prefix->generation==gen && address-lo<hi-lo && size<=hi-address)
+                return size;
             const CachedRegion *hint=&region_hint[hint_index(address)];
             if (hint->generation==gen && hint->kind!=KIND_RESERVED &&
                 hint->start<=address && address<hint->end && size<=hint->end-address)
-                return size;
-            if (prefix->generation==gen && address>=prefix->start &&
-                address<prefix->end && size<=prefix->end-address)
                 return size;
         }
     }
     read_lock();
     size_t i=vma_index(address);
     if (i<vma_count && vmas[i].start<=address) cache_region(i,address);
-    const uintptr_t begin=i<vma_count?vmas[i].start:address;
+    const size_t first=i;
     uint64_t length=0;
     for (; i<vma_count && length<size; ++i) {
         if (vmas[i].start>address+length || vmas[i].kind==KIND_RESERVED) break;
@@ -952,7 +994,7 @@ uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
     }
     if (length) {
         const uint64_t gen=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
-        if (!(gen&1)) *prefix=(MappedPrefix){gen,begin,address+length};
+        if (!(gen&1)) remember_mapped(prefix,address,first,i,gen);
     }
     read_unlock();
     return length<size ? length : size;
@@ -989,19 +1031,11 @@ void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int 
 }
 /* Host view of a guest range, for the GPU backend: the range must be mapped. */
 int runtime_memory_is_mapped(uintptr_t address, uint64_t size) {
-    const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
-    if (c && c->kind!=KIND_RESERVED && size<=c->end-address) return 1;
-    read_lock();
-    size_t i=vma_index(address);
-    int result;
-    if (i<vma_count && vmas[i].start<=address && size<=vmas[i].end-address) {
-        cache_region(i,address);
-        result=!size || vmas[i].kind!=KIND_RESERVED;
-    } else {
-        result=covered(address,address+size,0);
-    }
-    read_unlock();
-    return result;
+    // covered(...,0) and clamp both stop at a hole or reservation.
+    // The prefix only certifies mapping, never permissions or backing.
+    if (!size) return 1;
+    if (size>UINTPTR_MAX-address) return 0;
+    return runtime_memory_clamp(address,size)==size;
 }
 /* g2-arm64: how many host_protect calls so far (the Memory line prints the rate). */
 size_t runtime_memory_protect_count(void) { return protects; }

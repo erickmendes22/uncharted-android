@@ -212,8 +212,17 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
                     stats.writes += set_writes.size();
                     stats.bytes += set_writes.size() * DescriptorRecording::TemplateStride;
                 }
-                auto record = [layout, stage_flags, push_data, update = *push_template, data, push](vk::CommandBuffer cmdbuf) {
-                    if (push) cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
+                // The constants memo already matches this layout. Keep the
+                // descriptor payload owned by the chunk, but do not capture
+                // 128 unused bytes or branch on push on the recording thread.
+                if (delta && !push) {
+                    scheduler.RecordGuest([layout, update = *push_template, data](vk::CommandBuffer cmdbuf) {
+                        cmdbuf.pushDescriptorSetWithTemplateKHR(update, layout, 0, data);
+                    });
+                    return;
+                }
+                auto record = [layout, stage_flags, push_data, update = *push_template, data](vk::CommandBuffer cmdbuf) {
+                    cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
                     cmdbuf.pushDescriptorSetWithTemplateKHR(update, layout, 0, data);
                 };
                 if (delta) scheduler.RecordGuest(std::move(record));

@@ -77,6 +77,8 @@ final class PatchRecipe {
      *  Both require a known SELF and the original bytes in the prepared image. */
     static final long GRASS_100 = 0x01f04054L, GRASS_117 = 0x01d11334L;
     private static final String SELF_100 = "1c47e284f20b449ecccf46f00f2dbf8501f922d802a72aa2768a92fa036a94ae";
+    // Additional CUSA28863 Gr v1.0.0#68 SELF. Retain all original-byte checks.
+    private static final String SELF_100_ALT = "1df09e98d929cfda3099289812d0c34e5316eef67b1520c5d9cf63af0c1757e8";
     private static final String SELF_117 = "04fcbad91f1f88c06cbf40121b6a76afd4c8246fe5457f033d1cae7d866bedd5";
     static String eldenFailure = "";
     static final List<String> ELDEN_RESOLUTIONS = List.of(
@@ -155,7 +157,7 @@ final class PatchRecipe {
                 for (int n; (n = input.read(chunk)) != -1;) sha.update(chunk, 0, n);
             }
             String actualHash = hex(sha.digest());
-            if (!SELF_100.equals(actualHash) && !SELF_117.equals(actualHash)) {
+            if (!SELF_100.equals(actualHash) && !SELF_100_ALT.equals(actualHash) && !SELF_117.equals(actualHash)) {
                 eldenFailure = "Unknown Elden Ring executable SHA-256: " + actualHash;
                 return null;
             }
