@@ -218,6 +218,11 @@ public class GameActivity extends SDLActivity {
                     throw new IllegalStateException("Prepare Elden Ring again before starting");
                 }
                 boolean baseGame = "Elden Ring Gr 1.0.0".equals(versions.get(0));
+                // VideoOut already accepts immediate flips with a frame limit. A stale
+                // uncapped preference instead multiplies guest vblank events by eight.
+                Os.setenv("BB_VBLANK_HZ","60",true);
+                Os.setenv("BB_FPS_LIMIT","60",true);
+                Os.unsetenv("BB_ELDEN_ADAPTIVE_AFFINITY");
                 Os.setenv("BB_ELDEN_SAVE_100", baseGame ? "1" : "0", true);
                 Os.setenv("BB_ELDEN_PIPE_PARK", "0", true);
                 boolean diagnostics = getSharedPreferences("launcher",0).getBoolean("er_pair_timings",false);

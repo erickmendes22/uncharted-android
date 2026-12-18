@@ -3,6 +3,7 @@
 
 #include "video_core/renderer_vulkan/elden_gpu_trail.h"
 #include <cstdlib>
+#include <cstdio>
 #include "bbport_settings.h"
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
@@ -217,6 +218,11 @@ Instance::Instance(const Frontend::WindowSystemInfo& window_info, s32 physical_d
     available_extensions = GetSupportedExtensions(physical_device);
     format_properties = GetFormatProperties(physical_device);
     properties = physical_device.getProperties();
+#ifdef __ANDROID__
+    std::printf("Vulkan GPU: %s vendor=%04x device=%08x driver=%08x\n",
+                properties.deviceName.data(), properties.vendorID, properties.deviceID,
+                properties.driverVersion);
+#endif
     memory_properties = physical_device.getMemoryProperties();
     CollectDeviceParameters();
     ASSERT_MSG(properties.apiVersion >= TargetVulkanApiVersion,

@@ -160,6 +160,8 @@ public class Launcher extends Activity {
                 .remove(PatchRecipe.EldenEffect.DYNAMIC_SHADOWS.preference)
                 .remove("elden_vrs").remove("elden_vrs_cutout").apply();
         }
+        if (eldenRingApp() && prefs.contains("er_cpu7_g8"))
+            prefs.edit().remove("er_cpu7_g8").apply();
         // Scripted tests (adb shell am start ... --es resolution 960x540 --es fps_limit 30): the
         // same settings a finger sets, stored before the views read them.
         if (getIntent().hasExtra("resolution")) prefs.edit().putString("resolution", getIntent().getStringExtra("resolution")).apply();
@@ -575,13 +577,11 @@ public class Launcher extends Activity {
             erPatch(effects,PatchRecipe.EldenEffect.BLOOM,"Desativar brilho difuso (bloom)");
             erPatch(effects,PatchRecipe.EldenEffect.SSAO,"Desativar oclusão de ambiente (SSAO)");
             erPatch(effects,PatchRecipe.EldenEffect.DECALS,"Desativar marcas nas superfícies");
-            LinearLayout performance221=card(patches,er("PERFORMANCE","DESEMPENHO"));
-            check(performance221,er("Adaptive affinity · CPU 7 (experimental)","Afinidade adaptativa · CPU 7 (experimental)"),"er_cpu7_g8",false);
-            note(performance221,er("Moves up to two game workers when CPUs 0–4 have spare capacity. Restart the game.",
-                    "Move até dois workers do jogo quando há folga nos núcleos 0–4. Reinicie o jogo."));
+            erPatch(effects,PatchRecipe.EldenEffect.ONE_SHADOW_CASCADE,"Reduzir sombras direcionais para uma cascata");
+            erPatch(effects,PatchRecipe.EldenEffect.DYNAMIC_SHADOWS,"Desativar sombras dinâmicas de objetos");
             LinearLayout detail=card(patches,er("WORLD DETAIL","DETALHES DO CENÁRIO"));
             final String title=er("Grass instances","Instâncias de grama")+"  ·  ";
-            final String[] grassLabels={er("Default · 4,096","Padrão · 4.096"),
+            final String[] grassLabels={er("Default","Padrão"),
                 er("Reduced · 2,048","Reduzida · 2.048")};
             Button grassButton=button(detail,title+grassLabels[EldenGrass.LEVELS.indexOf(grassLimit())],null);
             grassButton.setOnClickListener(v -> new ExpeditionDialog(this)
@@ -656,8 +656,8 @@ public class Launcher extends Activity {
             });
             button(driverRow, ring ? er("Download","Baixar") : "Download...", v -> downloadDriver());
             button(driverRow, ring ? er("Remove","Remover") : "Remove", v -> removeDriver());
-            if (ring) note(root,er("Install only trusted ARM64 drivers. Choose ER16 to restore the default.",
-                "Use apenas drivers ARM64 confiáveis. Se houver falhas, volte à ER16."));
+            if (ring) note(root,er("Install only trusted ARM64 drivers. Choose TURNIP ELDEN RING to restore the default.",
+                "Use apenas drivers ARM64 confiáveis. Se houver falhas, volte para TURNIP ELDEN RING."));
             else if (!spiderMan || hasBundledTurnip())
                 text(root, "Use bundled Turnip on Adreno. Custom driver ZIPs need compatibility testing.", 14, false);
         }
@@ -667,7 +667,7 @@ public class Launcher extends Activity {
         // An 8 GB device shows ~7.1-7.5 GiB to apps (the G2: 7.15), a 6 GB one ~5.5.
         if (memory.totalMem < (6656L << 20))
             text(root, "Less than 8 GB RAM detected. Android may close the game.", 14, false);
-        uncapped = check(root, "Present frames immediately", "uncapped", true);
+        if (!ring) uncapped = check(root, "Present frames immediately", "uncapped", true);
         showFps = check(root, "Show the frame rate", "show_fps", true);
         if (!ring) {
             text(root, "Frame rate limit:", 14, false);
@@ -1637,6 +1637,7 @@ public class Launcher extends Activity {
                 for (PatchRecipe.EldenEffect effect : PatchRecipe.EldenEffect.values()) {
                     switch (effect) {
                         case DOF: case BLOOM: case SSAO: case DECALS:
+                        case ONE_SHADOW_CASCADE: case DYNAMIC_SHADOWS:
                             if (prefs.getBoolean(effect.preference,false)) effects.add(effect);
                             break;
                         default: break;
@@ -1736,9 +1737,8 @@ public class Launcher extends Activity {
                 if (selection.startsWith("pkg:custom_") && selection.substring(4).matches("[A-Za-z0-9_.-]+")) {
                     pkg = new File(driversDir(),selection.substring(4));
                 } else {
-                    boolean legacy = selection.equals("er8");
-                    String bundled = legacy ? ER8 : ER16;
-                    String version = legacy ? "ER8" : "ER16-profile";
+                    String bundled = ER16;
+                    String version = "ER16-profile";
                     pkg = new File(driversDir(),bundled);
                     JSONObject meta = packageMeta(pkg);
                     if (meta == null || !version.equals(meta.optString("packageVersion")) ||
@@ -1751,7 +1751,7 @@ public class Launcher extends Activity {
                 String lib = checkedTurnip(pkg);
                 e.append("BB_VK_DRIVER=").append(lib).append("\nBB_VK_DRIVER_DIR=").append(pkg.getAbsolutePath()).append('\n');
             } catch (IOException ex) {
-                status(er("Select ER16 or reinstall the driver. ","Selecione a ER16 ou reinstale o driver. ")+ex.getMessage());
+                status(er("Select TURNIP ELDEN RING or reinstall the driver. ","Selecione TURNIP ELDEN RING ou reinstale o driver. ")+ex.getMessage());
                 return;
             }
         } else {
@@ -1765,7 +1765,7 @@ public class Launcher extends Activity {
                 else report.append("The chosen driver package is missing or broken: the system driver is used. ");
             }
         }
-        if (uncapped.isChecked()) e.append("BB_VBLANK_HZ=0\n");
+        if (!elden && uncapped.isChecked()) e.append("BB_VBLANK_HZ=0\n");
         if (spiderMan60Hz && spiderman) e.append("BB_SPIDERMAN_FRAME_PACING=1\n");
         if (elden) {
             e.append(prefs.getBoolean("er_pair_timings",false)?"BB_ELDEN_AB216=1\n":"BB_ELDEN_AB216=0\n");
@@ -1774,7 +1774,6 @@ public class Launcher extends Activity {
             e.append("BB_ELDEN_FAST_SETS=1\nBB_ELDEN_RESIDENT210=1\nBB_ELDEN_MATERIAL_POOL=1\n");
             e.append("BB_ELDEN_SECOND_CLOSED_FEED=0\nBB_ELDEN_FEED_STORED=0\nBB_ELDEN_HUD210=1\n");
             e.append("BB_ELDEN_GEOMETRY211=0\n");
-            e.append("BB_ELDEN_ADAPTIVE_AFFINITY=").append(prefs.getBoolean("er_cpu7_g8",false)?1:0).append('\n');
             e.append("BB_ELDEN_GPU211=0\n");
             e.append("BB_ELDEN_VRS=0\nBB_ELDEN_VRS_CUTOUT=0\n");
             e.append("BB_ELDEN_GRAPHICS_BIND_AB=1\nBB_ELDEN_DEPTH_TEST_DRAW_AB=0\n");
@@ -1871,8 +1870,7 @@ public class Launcher extends Activity {
             automatic = "Turnip Gen8 V37 (Adreno 8xx)";
         else if (turnip && kgsl) automatic = AppLanguage.text("Bundled Turnip") + " (Adreno)";
         if (eldenRingApp()) {
-            options.add(new String[]{"er16",er("ER16 Profile G8 · Default","ER16 Profile G8 · Padrão")});
-            options.add(new String[]{"er8","ER8"});
+            options.add(new String[]{"er16","TURNIP ELDEN RING"});
         } else {
         options.add(new String[] {"auto", AppLanguage.text("Automatic") + ": " + automatic});
         if (turnip) options.add(new String[] {"turnip", AppLanguage.text("Bundled Turnip")+" · Mesa 26.2.5 · Adreno"+(kgsl?"":" · "+AppLanguage.text("Adreno GPU not detected"))});
@@ -1919,7 +1917,6 @@ public class Launcher extends Activity {
     }
 
     private static final String ER16="Turnip_V41_Elden_Ring_ER16_Profile_G8";
-    private static final String ER8="Turnip_V41_Elden_Ring_ER8";
     private static String checkedTurnip(File dir) throws IOException {
         JSONObject meta=packageMeta(dir);
         if (meta==null || meta.optInt("minApi",0)>android.os.Build.VERSION.SDK_INT)

@@ -90,6 +90,24 @@ int main(){
     }
     bool menuOpen=true;ImGui::NewFrame();BbOverlay::AndroidMenu(1,16.6f,menuOpen);ImGui::Render();
     }
+    for (auto size : {ImVec2(1280,720),ImVec2(2400,1080),ImVec2(3200,1440)}) {
+        io.DisplaySize=size;
+        const float scale=size.y/1080.f;
+        ImGui::GetStyle().FontScaleMain=scale;
+        bool open=true;
+        ImGui::NewFrame();BbOverlay::AndroidMenu(scale,19.f,open);ImGui::Render();
+        assert(open);
+        using A=BbOverlay::TouchAction;
+        assert(BbOverlay::AndroidTouch(finger(SDL_EVENT_FINGER_DOWN,.8f,.4f),true)==A::None);
+        auto other=finger(SDL_EVENT_FINGER_DOWN,.1f,.4f);other.tfinger.fingerID=43;
+        assert(BbOverlay::AndroidTouch(other,true)==A::None);
+        other.type=SDL_EVENT_FINGER_UP;
+        assert(BbOverlay::AndroidTouch(other,true)==A::None);
+        assert(BbOverlay::AndroidTouch(finger(SDL_EVENT_FINGER_UP,.8f,.4f),true)==A::None);
+        BbOverlay::AndroidTouch(finger(SDL_EVENT_FINGER_DOWN,.1f,.4f),true);
+        assert(BbOverlay::AndroidTouch(finger(SDL_EVENT_FINGER_UP,.1f,.4f),true)==A::Close);
+    }
+    ImGui::GetStyle().FontScaleMain=1.f;
     settings.elden_ring=false;
     // Re-layout at phone/tablet landscape sizes: hit targets follow what is drawn.
     settings.touch_pad_scale=1;

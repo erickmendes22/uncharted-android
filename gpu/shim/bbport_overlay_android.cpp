@@ -63,7 +63,8 @@ bool Segmented(const char* id, int& value, const char* const* labels, int count,
     const float width =
         (ImGui::GetContentRegionAvail().x - style.ItemSpacing.x * float(count - 1)) / float(count);
     ImGui::PushID(id);
-    ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.85f);
+    const float factor = BbSettings::Get().elden_ring ? style.FontScaleMain : 1.f;
+    ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.85f / factor);
     for (int i = 0; i < count; ++i) {
         if (i) {
             ImGui::SameLine();
@@ -152,7 +153,10 @@ void AndroidMenu(float base_scale, float frame_ms, bool& keep_open) {
     const bool spider_man=s.spider_man;
     const auto* viewport=ImGui::GetMainViewport();
     const float scale=base_scale*TouchScale;
-    const float width=std::floor(viewport->WorkSize.x*PanelShare);
+    const float screen=viewport->WorkSize.x;
+    const float width=std::floor(s.elden_ring
+        ? std::min(screen, std::clamp(screen*PanelShare, 600.f*scale, 750.f*scale))
+        : screen*PanelShare);
     panel_left_norm.store((viewport->WorkSize.x-width)/viewport->WorkSize.x);
     ImGui::SetNextWindowPos({viewport->WorkPos.x+viewport->WorkSize.x-width,viewport->WorkPos.y});
     ImGui::SetNextWindowSize({width,viewport->WorkSize.y});
@@ -172,7 +176,8 @@ void AndroidMenu(float base_scale, float frame_ms, bool& keep_open) {
     ImGui::PushStyleColor(ImGuiCol_SliderGrab,ImVec4(.78f,.66f,.42f,1));
     ImGui::PushStyleColor(ImGuiCol_SliderGrabActive,ImVec4(.95f,.81f,.53f,1));
     ImGui::PushStyleColor(ImGuiCol_Text,ImVec4(.94f,.92f,.86f,1));
-    ImGui::PushFont(nullptr,18*scale);
+    // ImGui applies FontScaleMain to PushFont sizes. Avoid scaling twice on high-DPI screens.
+    ImGui::PushFont(nullptr,s.elden_ring ? 18*TouchScale : 18*scale);
     const auto flags=ImGuiWindowFlags_NoTitleBar|ImGuiWindowFlags_NoResize|ImGuiWindowFlags_NoMove|ImGuiWindowFlags_NoCollapse|ImGuiWindowFlags_NoSavedSettings;
     ImGui::GetIO().MouseDrawCursor=false;
     if(ImGui::Begin("##android_menu",nullptr,flags)) {
@@ -183,6 +188,14 @@ void AndroidMenu(float base_scale, float frame_ms, bool& keep_open) {
         ImGui::SameLine(ImGui::GetWindowWidth()-ImGui::GetStyle().WindowPadding.x-resume_width);
         if(ImGui::Button(BbLocale::Text("Resume"),{resume_width,0}))keep_open=false;
 
+        if (s.elden_ring && frame_ms > 0.f && std::isfinite(frame_ms)) {
+            ImGui::Text("%.1f FPS    %.2f ms",1000.f/frame_ms,frame_ms);
+            const float fraction=std::min(1.f,(1000.f/60.f)/frame_ms);
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, fraction>=.99f ?
+                ImVec4(.51f,.79f,.60f,1) : ImVec4(.88f,.72f,.43f,1));
+            ImGui::ProgressBar(fraction,{-1,4*scale},"");
+            ImGui::PopStyleColor();
+        }
         ImGui::Separator();
         static int tab=0;
         const char* tabs[]={"Video","HUD","Controls","Diagnostics"};
@@ -253,7 +266,7 @@ void AndroidMenu(float base_scale, float frame_ms, bool& keep_open) {
             ImGui::EndDisabled();
         } else {
             Section("Diagnostics");
-            if(frame_ms>0.f)ImGui::Text("%.1f FPS    %.2f ms",1000.f/frame_ms,frame_ms);
+            if(!s.elden_ring && frame_ms>0.f)ImGui::Text("%.1f FPS    %.2f ms",1000.f/frame_ms,frame_ms);
             if (ImGui::Button(BbLocale::Text("Capture GPU frame"), {-1, 0})) {
                 if (Vulkan::FrameCapture::Request()) keep_open = false;
             }
@@ -288,10 +301,15 @@ TouchAction AndroidTouch(const SDL_Event& event, bool open) {
     static float edge_start_x = 0.0f;
     static float down_x = 0.0f, down_y = 0.0f;
     static float last_y = 0.0f;
+    static SDL_FingerID panel_finger = 0;
     static bool down_outside = false, down_inside = false;
     constexpr float EdgeZone = 0.03f;   // of the screen width
     constexpr float SwipeLength = 0.08f;
     constexpr float TapSlop = 0.02f;
+    if (!open) {
+        down_inside = down_outside = false;
+        pending_scroll.store(0.f);
+    }
     switch (event.type) {
     case SDL_EVENT_FINGER_DOWN:
         if(!open && event.tfinger.x>=menu_x0 && event.tfinger.x<=menu_x1 && event.tfinger.y>=menu_y0 && event.tfinger.y<=menu_y1)
@@ -301,6 +319,9 @@ TouchAction AndroidTouch(const SDL_Event& event, bool open) {
             edge_tracking = true;
             edge_start_x = event.tfinger.x;
         }
+        if (open && (down_inside || down_outside) && event.tfinger.fingerID != panel_finger)
+            return TouchAction::None;
+        panel_finger = event.tfinger.fingerID;
         down_x = event.tfinger.x;
         down_y = last_y = event.tfinger.y;
         down_outside = open && event.tfinger.x < panel_left_norm.load();
@@ -312,7 +333,7 @@ TouchAction AndroidTouch(const SDL_Event& event, bool open) {
             edge_tracking = false;
             return TouchAction::Open;
         }
-        if (down_inside) {
+        if (open && down_inside && event.tfinger.fingerID == panel_finger) {
             // Scroll by the finger's travel once it is clearly a drag, not a tap.
             if (std::abs(event.tfinger.y - down_y) >= TapSlop) {
                 pending_scroll.fetch_add(event.tfinger.y - last_y);
@@ -321,18 +342,22 @@ TouchAction AndroidTouch(const SDL_Event& event, bool open) {
         }
         return TouchAction::None;
     case SDL_EVENT_FINGER_UP:
-    case SDL_EVENT_FINGER_CANCELED:
+    case SDL_EVENT_FINGER_CANCELED: {
         if (edge_tracking && event.tfinger.fingerID == edge_finger) {
             edge_tracking = false;
         }
+        if (event.tfinger.fingerID != panel_finger) return TouchAction::None;
         down_inside = false;
-        if (open && down_outside && event.type == SDL_EVENT_FINGER_UP &&
+        const bool outside = down_outside;
+        down_outside = false;
+        if (open && outside && event.type == SDL_EVENT_FINGER_UP &&
             std::abs(event.tfinger.x - down_x) < TapSlop &&
             std::abs(event.tfinger.y - down_y) < TapSlop) {
             down_outside = false;
             return TouchAction::Close;
         }
         return TouchAction::None;
+    }
     default:
         return TouchAction::None;
     }

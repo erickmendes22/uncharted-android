@@ -96,27 +96,6 @@ if [ "$BB_GUEST_BACKEND" = FEX ] && todo fex; then
     done_step fex
 fi
 if [ "$ELDEN_RING" = 1 ]; then
-    # Same ER8 driver sources as the original Android ICD build. Keep only the
-    # installable driver and Mesa license in the dependency cache.
-    ER8_REV=0bc216af9ac2846bd6b539c310a0cfee1edee306
-    ER8="$WORK/er8-$ER8_REV"
-    if [ ! -s "$ER8/driver.zip" ] || [ ! -s "$ER8/docs/license.rst" ]; then
-        echo "== Elden Ring Turnip V41 ER8"
-        (
-            trap 'tail -60 "$WORK/er8.log" >&3' ERR
-            scratch=$(mktemp -d)
-            trap 'rm -rf "$scratch"' EXIT
-            fetch_rev "$scratch/driver" https://github.com/erickmendes22/WinlatorComponents.git "$ER8_REV"
-            fetch_rev "$scratch/recipe" https://github.com/StevenMXZ/Adreno-Tools-Drivers.git bd4d551b3bc41a97efe6f54c8314678f3ed32540
-            python3 -m venv "$scratch/venv"
-            export PATH="$scratch/venv/bin:$PATH"
-            python3 -m pip install $MESA_PIP pyelftools
-            bash "$scratch/driver/turnip-v41/build.sh" "$scratch/recipe"
-            mkdir -p "$ER8/docs"
-            cp "$scratch/recipe/turnip_workdir/mesa/docs/license.rst" "$ER8/docs/"
-            cp "$scratch/driver/turnip-v41/dist/Turnip_V41_Elden_Ring_ER8.zip" "$ER8/driver.zip"
-        ) 3>&2 > "$WORK/er8.log" 2>&1
-    fi
     ER16_REV=b544627958412612254794fe2589a7f235ca178e
     ER16="$WORK/er16-$ER16_REV"
     if [ ! -s "$ER16/driver.zip" ] || [ ! -s "$ER16/docs/license.rst" ]; then
@@ -192,10 +171,8 @@ MESA_SOURCE=$WORK/mesa
 TURNIP_LIB=$WORK/turnip-android/libvulkan_freedreno.so
 if [ "$ELDEN_RING" = 1 ]; then
     TURNIP_LIB=
-    MESA_SOURCE=$ER8
+    MESA_SOURCE=$ER16
     mkdir -p "$ASSETS/drivers"
-    unzip -tq "$ER8/driver.zip"
-    cp "$ER8/driver.zip" "$ASSETS/drivers/Turnip_V41_Elden_Ring_ER8.zip"
     unzip -tq "$ER16/driver.zip"
     cp "$ER16/driver.zip" "$ASSETS/drivers/Turnip_V41_Elden_Ring_ER16_Profile_G8.zip"
 else
