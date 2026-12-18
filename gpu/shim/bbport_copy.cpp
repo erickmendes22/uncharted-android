@@ -64,17 +64,12 @@ public:
         done_cv.notify_one(); // a waiter can help newly queued work
     }
 
-    void AfterCopies(std::function<void()> callback) {
-        {
-            std::unique_lock lk{mutex};
-            if (epochs.size() > 1 || epochs.back().pending != 0 || draining) {
-                // Runs once every copy issued so far is done, in order with earlier ones.
-                epochs.back().callbacks.push_back(std::move(callback));
-                epochs.emplace_back();
-                return;
-            }
-        }
-        callback();
+    bool DeferIfBusy(void* context, std::function<void()> (*make)(void*)) {
+        std::scoped_lock lk{mutex};
+        if (epochs.size() == 1 && !epochs.back().pending && !draining) return false;
+        epochs.back().callbacks.push_back(make(context));
+        epochs.emplace_back();
+        return true;
     }
 
     Fence Capture() {
@@ -194,8 +189,13 @@ private:
         while (true) {
             std::vector<std::function<void()>> ready;
             while (epochs.size() > 1 && epochs.front().pending == 0) {
-                for (auto& callback : epochs.front().callbacks) {
-                    ready.push_back(std::move(callback));
+                // Reuse the first epoch's storage instead of allocating another
+                // vector under the pool mutex for every deferred signal.
+                auto& callbacks = epochs.front().callbacks;
+                if (ready.empty()) {
+                    ready.swap(callbacks);
+                } else {
+                    for (auto& callback : callbacks) ready.push_back(std::move(callback));
                 }
                 epochs.pop_front();
                 ++epoch_base;
@@ -322,10 +322,14 @@ void QueueCopy(const Item& item) {
     }
 }
 
-void AfterCopies(std::function<void()> callback) {
+bool Detail::DeferIfBusy(void* context, std::function<void()> (*make)(void*)) {
     ++activity_serial;
     FlushBatch();
-    GetPool().AfterCopies(std::move(callback));
+    return GetPool().DeferIfBusy(context, make);
+}
+
+void AfterCopies(std::function<void()> callback) {
+    AfterCopiesInline(std::move(callback));
 }
 
 void WaitAsync() {

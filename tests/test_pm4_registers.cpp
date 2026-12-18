@@ -27,6 +27,11 @@ std::vector<u32> Packet(PM4ItOpcode opcode, std::initializer_list<u32> payload) 
 
 struct Replay {
     Regs tracked{}, untracked{}, initial{};
+#ifdef BB_ELDEN_PM4_SHORT
+    Regs scanner{}, worker{};
+    RegDirty scanner_dirty{};
+    u64 scanner_hash = 0x123456789abcdef0ull;
+#endif
     RegDirty tracked_dirty{}, untracked_dirty{};
     u64 checksum = 0x123456789abcdef0ull;
     u64 sentinel = 0xfedcba9876543210ull;
@@ -40,6 +45,9 @@ struct Replay {
     Replay() {
         initial.SetDefaults();
         tracked = untracked = initial;
+#ifdef BB_ELDEN_PM4_SHORT
+        scanner = worker = initial;
+#endif
 #ifdef PM4_REFERENCE_HEADER
         reference = initial;
 #endif
@@ -51,6 +59,21 @@ struct Replay {
         const bool b = ApplyGraphicsRegisterPacket<false>(untracked, packet, sentinel,
                                                          &untracked_dirty);
         assert(a == expected && b == a);
+#ifdef BB_ELDEN_PM4_SHORT
+        RegisterStep step{};
+        assert(ScanRegisterStep(scanner, packet, scanner_hash, &scanner_dirty, &step) == a);
+        assert(scanner_hash == checksum && scanner.reg_array == tracked.reg_array);
+        assert(scanner_dirty.reset == tracked_dirty.reset);
+        assert(scanner_dirty.blocks.words == tracked_dirty.blocks.words);
+        if (step.Prefix()) {
+            assert(step.Words() == packet.size());
+            step.Store(worker, packet.data());
+        } else if (step.bits) {
+            assert(step.Words() == packet.size());
+            assert(ApplyGeneralRegisterPacket<false>(worker, packet, sentinel) == a);
+        }
+        assert(worker.reg_array == tracked.reg_array);
+#endif
         assert(tracked.reg_array == untracked.reg_array);
         assert(tracked_dirty.reset == untracked_dirty.reset);
         assert(tracked_dirty.blocks.words == untracked_dirty.blocks.words);

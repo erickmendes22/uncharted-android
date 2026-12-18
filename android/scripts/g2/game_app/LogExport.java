@@ -207,6 +207,7 @@ final class EldenCpuMonitor {
   File[] tasks=new File("/proc/self/task").listFiles();
   if(tasks==null||hz<=0)return "unavailable";
   TreeMap<Long,List<String>> hot=new TreeMap<>(Collections.reverseOrder());
+  long prep=0,scan=0,recorder=0,guestJobs=0,unlisted=0;
   for(File task:tasks){
    if(Thread.currentThread().isInterrupted())break;
    try(BufferedReader r=new BufferedReader(new FileReader(new File(task,"stat")),1024)){
@@ -219,14 +220,26 @@ final class EldenCpuMonitor {
     next.put(key,ticks);
     Long old=prev.get(key);
     if(old==null||ticks<=old||ms<=0)continue;
-    hot.computeIfAbsent(ticks-old,k->new ArrayList<>()).add(s.substring(s.indexOf('(')+1,end)+"#"+task.getName()+"@"+f[36]);
+    String name=s.substring(s.indexOf('(')+1,end);
+    long delta=ticks-old;
+    if(name.startsWith("bb:DrawPrep"))prep+=delta;
+    if(name.equals("bb:DrawScan"))scan+=delta;
+    if(name.equals("bb:VkRecorder"))recorder+=delta;
+    if(name.startsWith("FD4JobWorker")||name.startsWith("HavokWorker")||name.startsWith("EzWorkPool"))guestJobs+=delta;
+    unlisted+=delta;
+    hot.computeIfAbsent(delta,k->new ArrayList<>()).add(name+"#"+task.getName()+"@"+f[36]);
    }catch(IOException|RuntimeException gone){ /* A thread may exit between list and read. */ }
   }
   ArrayList<String> out=new ArrayList<>();
   outer:for(Map.Entry<Long,List<String>> entry:hot.entrySet())for(String name:entry.getValue()){
    out.add(String.format(Locale.ROOT,"%s %.1f%%",name,entry.getKey()*100000.0/hz/ms));
-   if(out.size()==4)break outer;
+   unlisted-=entry.getKey();
+   if(out.size()==8)break outer;
   }
-  return next.isEmpty()?"unavailable":String.join(", ",out);
+  if(next.isEmpty()||ms<=0)return "unavailable";
+  double scale=100000.0/hz/ms;
+  return String.join(", ",out)+String.format(Locale.ROOT,
+    " otherThreads=%.1f%% groups(included) prep=%.1f%% scan=%.1f%% recorder=%.1f%% guestJobs=%.1f%%",
+    scale*unlisted,scale*prep,scale*scan,scale*recorder,scale*guestJobs);
  }
 }

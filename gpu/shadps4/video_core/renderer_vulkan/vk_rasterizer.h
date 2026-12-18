@@ -141,7 +141,8 @@ public:
         scheduler.WaitDeferredSignals();
     }
     /// Runs `signal` after the guest memory copies issued so far, without waiting here.
-    void SignalAfterHostCopies(std::function<void()> signal) {
+    template<class Signal>
+    void SignalAfterHostCopies(Signal signal) {
         scheduler.SignalAfterHostCopies(std::move(signal));
     }
     /// The GPU command thread or the draw recording thread (fault handling runs inline there).

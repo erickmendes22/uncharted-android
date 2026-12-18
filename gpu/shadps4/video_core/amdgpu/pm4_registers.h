@@ -29,7 +29,7 @@ bool ApplyGeneralRegisterPacket(Regs& regs, std::span<const u32> packet, u64& ch
 #else
 bool ApplyGraphicsRegisterPacket(Regs& regs, std::span<const u32> packet, u64& checksum,
 #endif
-                                 RegDirty* dirty = nullptr) {
+                                 RegDirty* dirty = nullptr, u32* replay_words = nullptr) {
     const auto* header = reinterpret_cast<const PM4Header*>(packet.data());
     const auto mark = [&](u32 word, u32 words) {
         if (dirty) {
@@ -95,6 +95,7 @@ bool ApplyGraphicsRegisterPacket(Regs& regs, std::span<const u32> packet, u64& c
         constexpr u32 cs_end = 0x200 + sizeof(ComputeProgram) / sizeof(u32);
         const u32 offset = set_data->reg_offset;
         if (offset >= 0x200 && offset < cs_end) {
+            if (replay_words) *replay_words = 0; // hashed here, no graphics replay
             if (count - 1 > cs_end - offset) {
                 return false;
             }
@@ -163,6 +164,7 @@ bool ApplyGraphicsRegisterPacket(Regs& regs, std::span<const u32> packet, u64& c
     case PM4ItOpcode::EventWrite: {
         const auto* event = reinterpret_cast<const PM4CmdEventWrite*>(header);
         if (event->event_type.Value() != EventType::SoVgtStreamoutFlush) {
+            if (replay_words) *replay_words = 0;
             return true;
         }
         // TODO: handle proper synchronization, for now signal that update is done immediately
@@ -171,6 +173,7 @@ bool ApplyGraphicsRegisterPacket(Regs& regs, std::span<const u32> packet, u64& c
         break;
     }
     default:
+        if (replay_words) *replay_words = 0; // no graphics register effects
         return true;
     }
     if constexpr (TrackChecksum) {
@@ -181,7 +184,7 @@ bool ApplyGraphicsRegisterPacket(Regs& regs, std::span<const u32> packet, u64& c
 
 #if defined(BB_ELDEN_PM4_SHORT)
 
-// A plan only describes a short, validated store in an immutable submission.
+// Plans describe validated stores in immutable submissions. Zero skips replay.
 // General packets retain their length and are decoded normally by the worker.
 struct RegisterStep {
     u32 bits;
@@ -240,7 +243,8 @@ template <bool TrackChecksum = true>
     const auto step = RegisterStep::Decode(packet);
     if (plan) *plan = step;
     if (!step.Prefix())
-        return ApplyGeneralRegisterPacket<TrackChecksum>(regs, packet, checksum, dirty);
+        return ApplyGeneralRegisterPacket<TrackChecksum>(regs, packet, checksum, dirty,
+                                                        plan ? &plan->bits : nullptr);
     step.Store(regs, packet.data(), dirty);
     if constexpr (TrackChecksum) {
         checksum = HashGraphicsRegisterPacket(checksum, packet.data(), packet.size());

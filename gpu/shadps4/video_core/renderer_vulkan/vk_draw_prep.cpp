@@ -255,7 +255,10 @@ void DrawPreparation::Enqueue(u64 seq, std::shared_ptr<Submission> submission) {
     {
         std::scoped_lock lk{mutex};
         submissions.push_back(std::move(submission));
+        // The producer owns one notification per sleep. The scanner
+        // checks the queue with this same mutex before rearming.
         wake_scanner = scan_waiting;
+        if (targeted_wakes) scan_waiting = false;
     }
     // Workers cannot use a buffer until the scanner has published its delta.
     if (!targeted_wakes) cv.notify_all();
@@ -399,8 +402,11 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
                        (!submissions.empty() && submissions.back()->seq >= next_seq);
             };
             if (!targeted_wakes || !available()) {
-                scan_waiting = true;
-                ready.wait(lk, stop, available);
+                ready.wait(lk, stop, [&] {
+                    if (available()) return true;
+                    scan_waiting = true; // rearm even after a rebase or spurious wake
+                    return false;
+                });
                 scan_waiting = false;
             }
             if (stop.stop_requested()) {
@@ -429,6 +435,7 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
             if (plan) {
                 AmdGpu::RegisterStep step{};
                 AmdGpu::ScanRegisterStep(*regs, packet, checksum, &dirty, &step);
+                if (!step.bits) return; // scanner already consumed the non-graphics packet
                 const auto pos = static_cast<u32>(packet.data() - submission->commands.data());
                 submission->steps.push_back({pos, step});
                 if (step.Prefix()) return; // A short register store cannot be a draw.

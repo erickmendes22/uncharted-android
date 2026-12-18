@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <utility>
 
 namespace BbCopy {
 
@@ -54,5 +55,17 @@ std::uint64_t ActivitySerial(); ///< activity of the calling producer only
 /// far has finished (at once when none is pending), on whichever thread finishes last.
 /// Callbacks run in the order they were registered.
 void AfterCopies(std::function<void()> callback);
+
+// Only materialize a deferred callback when a copy or older callback is pending.
+// The factory is invoked synchronously under the epoch lock, never the signal.
+namespace Detail {
+bool DeferIfBusy(void* context, std::function<void()> (*make)(void*));
+}
+template<class Signal>
+void AfterCopiesInline(Signal signal) {
+    if (!Detail::DeferIfBusy(&signal, [](void* p) -> std::function<void()> {
+            return std::move(*static_cast<Signal*>(p));
+        })) signal();
+}
 
 } // namespace BbCopy

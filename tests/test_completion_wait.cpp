@@ -156,7 +156,7 @@ static void PoolCorrectness() {
                            reinterpret_cast<u64>(&destination[i]), sizeof(u64), 0});
         if ((i + 1) % 128 == 0) {
             const unsigned end = i + 1;
-            BbCopy::AfterCopies([&, end] {
+            BbCopy::AfterCopiesInline([&, end] {
                 for (unsigned k = 0; k < end; ++k) assert(source[k] == destination[k]);
                 callbacks.push_back(end);
             });
@@ -198,11 +198,19 @@ static void PoolCorrectness() {
     unsigned callback_stage = 0;
     BbCopy::Async([&] { task_started.count_down(); allow_task.wait(); });
     task_started.wait();
+    unsigned sequence = 0;
+    for (unsigned i = 0; i < 1024; ++i) {
+        BbCopy::AfterCopiesInline([&, i] {
+            assert(sequence == i);
+            ++sequence;
+        });
+    }
     BbCopy::AfterCopies([&] {
+        assert(sequence == 1024);
         std::this_thread::sleep_for(1ms);
         callback_stage = 1;
         BbCopy::Async([&] { destination[0] = 42; });
-        BbCopy::AfterCopies([&] {
+        BbCopy::AfterCopiesInline([&] {
             assert(destination[0] == 42);
             callback_stage = 2;
         });
@@ -324,6 +332,10 @@ int main(int argc, char** argv) {
            std::atoi(std::getenv("BB_COPY_THREADS")) == 2);
     CounterCorrectness();
     OwnerHandoff();
+    const auto serial = BbCopy::ActivitySerial();
+    unsigned once = 0;
+    BbCopy::AfterCopiesInline([&] { ++once; });
+    assert(once == 1 && BbCopy::ActivitySerial() == serial + 1);
     PoolCorrectness();
     ScopedCopyFenceCorrectness();
     std::puts("completion counter, owner handoff and production copy pool: PASS");

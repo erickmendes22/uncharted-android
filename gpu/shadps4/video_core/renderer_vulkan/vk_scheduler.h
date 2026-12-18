@@ -38,6 +38,7 @@
 #include "video_core/renderer_vulkan/elden_packed_push.h"
 #include "video_core/renderer_vulkan/vk_descriptor_recording.h"
 #include "bbport_copy.h"
+#include "video_core/renderer_vulkan/elden_candidate.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 #include "video_core/renderer_vulkan/elden_depth_reuse.h"
@@ -1028,6 +1029,25 @@ public:
     /// waiting here: the recording thread reaches it after the copies queued before it and hands
     /// it to the copy threads' completion (BbCopy::AfterCopies).
     void SignalAfterHostCopies(std::function<void()> signal);
+    template<class Signal>
+    void SignalAfterHostCopies(Signal signal) {
+        if (!use_record_queue || !EldenCandidate::Enabled() || !IsRecordingDeferred()) {
+            SignalAfterHostCopies(std::function<void()>{std::move(signal)});
+            return;
+        }
+        // Hold the concrete PM4 packet directly in RecordChunk. Publication
+        // stays immediate even when this fence is the last command in a burst.
+        scene_copies.Flush();
+        BbCopy::FlushBatch();
+        deferred_signals_issued.fetch_add(1, std::memory_order_relaxed);
+        Record([signal = std::move(signal), done = deferred_signals_done](vk::CommandBuffer) mutable {
+            BbCopy::AfterCopiesInline([signal = std::move(signal), done = std::move(done)]() mutable {
+                signal();
+                done->CompleteOne();
+            });
+        });
+        KickRecording(true);
+    }
 
     /// bbport: before a guest-visible write that is not deferred (WriteData, end-of-shader
     /// fences, flip): waits until every signal handed to SignalAfterHostCopies ran, so that
