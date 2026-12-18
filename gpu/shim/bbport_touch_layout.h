@@ -53,24 +53,39 @@ inline Layout Build(float width,float height,float requested,Rect hud={},bool cu
         circle(14,inset-arm,y,.106f);circle(15,inset+arm,y,.106f);
         circle(16,stick,.84f,.164f);circle(17,aspect-stick,.84f,.164f);
         if (custom) {
-            // Keep the centre clear. Keep the attack buttons within reach above the face cluster.
-            const float edge = .225f + .06f * s;
-            const float span = .123f * s;
-            const float left = edge, right = aspect - edge;
-            const float row = .49f;
-            circle(0,right,row-span,.135f); circle(1,right+span,row,.135f);
-            circle(2,right,row+span,.135f); circle(3,right-span,row,.135f);
-            circle(12,left,row-span,.108f); circle(13,left,row+span,.108f);
-            circle(14,left-span,row,.108f); circle(15,left+span,row,.108f);
-            for(int side=0;side<2;++side) {
-                const float x=side?right:left, sign=side?-1.f:1.f;
-                circle(4+2*side,x-sign*.094f*s,.18f,.134f);
-                circle(5+2*side,x+sign*.094f*s,.18f,.134f);
-                circle(16+side,x+sign*.034f,.814f,.164f);
-                circle(10+side,x+sign*(.034f+.165f*s),.814f,.095f);
+            // A1, in 2048 x 926 design coordinates. Anchor each hand to its edge.
+            const float unit=1.f/926;
+            auto key=[&](int i,float x,float y,float radius){
+                circle(i,x>1024 ? aspect-(2048-x)*unit : x*unit,y*unit,2*radius*unit);
+            };
+            key(0,1557,316,65); key(1,1683,441,71); key(2,1557,566,65); key(3,1431,441,65);
+            key(4,1687,215,72); key(5,1880,218,78); key(6,1640,788,72); key(7,1832,751,83);
+            key(10,444,690,55); key(11,1700,607,62);
+            key(12,464,284,54); key(13,464,506,54); key(14,353,395,54); key(15,575,395,54);
+            key(16,267,703,99); key(17,1448,766,99);
+            for (int i=0;i<3;++i)
+                a[i==2?18:8+i]={(565+140*i)*unit,62*unit,118*s*unit,70*s*unit,false};
+            if (r.right>r.left && r.bottom>r.top) {
+                const bool onLeft=(r.left+r.right)<aspect;
+                if (r.top<.25f && onLeft) {
+                    const float dx=std::max(0.f,r.right+.012f-a[8].Bounds().left);
+                    for(int i:{8,9,18})a[i].x+=dx;
+                }
+                // Compress the affected hand into the free vertical space, keeping
+                // all hit targets in sync with their artwork.
+                for(int i:{0,1,2,3,4,5,6,7,10,11,12,13,14,15,16,17}){
+                    const bool left=i==10 || (i>=12 && i<=16);
+                    if(left!=onLeft)continue;
+                    if(r.top<.25f && r.bottom>.14f) {
+                        const float top=r.bottom+.012f;
+                        a[i].y=top+(a[i].y-.14f)*(.95f-top)/.81f;
+                    } else if(r.bottom>.75f && r.top<.95f) {
+                        a[i].y=.14f+(a[i].y-.14f)*(r.top-.155f)/.81f;
+                    }
+                }
             }
         }
-        if(r.right>r.left && r.bottom>r.top) {
+        if(!custom && r.right>r.left && r.bottom>r.top) {
             Slot obstacle{(r.left+r.right)*.5f,(r.top+r.bottom)*.5f,r.right-r.left,r.bottom-r.top,false};
             if(r.top<.25f) {
                 // Keep the central actions in their own row, moving the whole row

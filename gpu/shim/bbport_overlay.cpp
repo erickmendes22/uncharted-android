@@ -539,6 +539,7 @@ void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) 
         ImGui::DestroyContext();
         return;
     }
+    if (BbSettings::Get().elden_ring) InitEldenTouchArt();
     initialized = true;
     std::printf("Overlay: menu ready (Insert or L3+R3)\n");
 }

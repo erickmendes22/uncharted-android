@@ -15,6 +15,7 @@ namespace BbOverlay {
 /// Whether the touch gamepad is drawn and samples fingers now (the setting and, in Auto, no
 /// physical gamepad). The menu being open suspends it (TouchPadReset).
 bool TouchPadActive();
+bool InitEldenTouchArt();
 /// A finger event while the menu is closed. Fingers that start in the menu's edge zone (the
 /// last 3% of the width) are not taken. Returns true when the touch pad took the finger.
 bool TouchPadEvent(const SDL_Event& event);

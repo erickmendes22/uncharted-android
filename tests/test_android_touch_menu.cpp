@@ -25,6 +25,7 @@ static SDL_Event finger(Uint32 type,float x,float y){
 }
 int main(){
     ImGui::CreateContext();auto& io=ImGui::GetIO();io.IniFilename=nullptr;io.DisplaySize=ImVec2(1920,1080);io.DeltaTime=1.f/60;
+    io.Fonts->AddFontDefault();assert(BbOverlay::InitEldenTouchArt());
     unsigned char* pixels;int w,h;io.Fonts->GetTexDataAsRGBA32(&pixels,&w,&h);
     auto& settings=BbSettings::Get();settings.touch_pad=0;frame();
     // The dedicated menu must remain usable when gamepad controls are hidden.

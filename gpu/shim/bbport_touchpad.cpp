@@ -17,6 +17,7 @@
 #include "imgui.h"
 
 #include "bbport_settings.h"
+#include "elden_a1.h"
 #include "bbport_touchpad.h"
 #include "bbport_touch_layout.h"
 
@@ -50,7 +51,7 @@ constexpr int ControlCount=int(sizeof(Controls)/sizeof(Controls[0]));
 
 // The D-pad: a plus on the left, above the stick's usual place.
 // The shared geometry solver expands spacing with button size and reserves the HUD.
-constexpr float StickRadius = 0.082f, KnobRadius = 0.041f;
+
 // The camera drag: full right stick deflection at this finger speed (display heights per second)
 // times the sensitivity setting; slower drags turn proportionally slower. Independent of the
 // frame rate (the deflection is the finger's speed over the time since the last frame).
@@ -143,7 +144,7 @@ void Push(bool neutral) {
                 buttons |= DpadBits(f.x * Width, f.y * Height, scale);
                 break;
             case Kind::Stick: {
-                const float r = StickRadius * Height * scale;
+                const float r = layout.slots[16].w*.5f;
                 float dx = (f.x - f.x0) * Width / r, dy = (f.y - f.y0) * Height / r;
                 const float len = std::sqrt(dx * dx + dy * dy);
                 if (len > 1.0f) { dx /= len; dy /= len; }
@@ -160,7 +161,7 @@ void Push(bool neutral) {
                 float dx = std::clamp(f.look_vx, -1.0f, 1.0f);
                 float dy = std::clamp(f.look_vy, -1.0f, 1.0f);
                 if(BbSettings::Get().elden_ring || !BbSettings::Get().touch_mobile) {
-                    const float radius=StickRadius*Height*scale/sensitivity;
+                    const float radius=layout.slots[17].w*.5f/sensitivity;
                     dx=(f.x-f.x0)*Width/radius;dy=(f.y-f.y0)*Height/radius;
                     const float length=std::sqrt(dx*dx+dy*dy);
                     if(length>1){dx/=length;dy/=length;}
@@ -207,6 +208,24 @@ static bool CustomPad() {
     return s.elden_ring && !s.er_classic.load(std::memory_order_relaxed);
 }
 
+ImFontAtlasRectId art=ImFontAtlasRectId_Invalid;
+
+bool Sprite(int i, ImDrawList* dl, float alpha, bool pressed) {
+    ImFontAtlasRect rect;
+    auto* atlas=ImGui::GetIO().Fonts;
+    if(art==ImFontAtlasRectId_Invalid || !atlas->GetCustomRect(art,&rect))return false;
+    const auto& k=layout.slots[i];
+    const float radius=k.w*.5f;
+    const float half=radius*64.f/((i==8||i==9)?59.f:i>=12?54.f:55.f);
+    const float u=rect.x+(i%4)*128, v=rect.y+(i/4)*128;
+    const auto uv=atlas->TexUvScale;
+    const int opacity=int(255*std::min(1.f,alpha*1.28f));
+    dl->AddImage(atlas->TexRef,{k.x-half,k.y-half},{k.x+half,k.y+half},
+                 {u*uv.x,v*uv.y},{(u+128)*uv.x,(v+128)*uv.y},IM_COL32(255,255,255,opacity));
+    if(pressed)dl->AddCircleFilled({k.x,k.y},std::min(k.w,k.h)*.46f,IM_COL32(255,194,65,105),24);
+    return true;
+}
+
 void Draw(float alpha, float scale) {
     const bool custom=CustomPad();
     // Lift contrast at the default opacity, while preserving the slider endpoints.
@@ -241,32 +260,9 @@ void Draw(float alpha, float scale) {
     for (const auto& c : Controls) {
         const ImVec2 centre = Centre(c);
         const bool on = held & c.bit;
+        if(custom && Sprite(int(&c-Controls),dl,alpha,on))continue;
         if (layout.slots[&c-Controls].circle) {
             const float r = layout.slots[&c-Controls].w*.5f;
-            if (custom) {
-                const float stroke=std::max(line*1.45f,r*.052f);
-                const int opacity=int(255.f*std::min(1.f,alpha*1.24f));
-                dl->AddCircleFilled(centre,r+stroke,IM_COL32(4,7,8,int(alpha*215)),36);
-                dl->AddCircleFilled(centre,r,on?IM_COL32(139,92,28,int(alpha*245)):
-                                      IM_COL32(16,26,24,int(alpha*152)),36);
-                dl->AddCircle(centre,r,gold(on?255:235),36,stroke);
-                if(on) dl->AddCircle(centre,r*.84f,col(255),32,stroke*.8f);
-                if (c.glyph==Glyph::Text) {
-                    label(c.label,centre,r*1.02f);
-                } else {
-                    ImU32 ink=IM_COL32(255,247,218,opacity);
-                    if(!on) switch(c.glyph) {
-                    case Glyph::Triangle: ink=IM_COL32(125,245,202,opacity);break;
-                    case Glyph::Square: ink=IM_COL32(245,171,237,opacity);break;
-                    case Glyph::Circle: ink=IM_COL32(255,142,137,opacity);break;
-                    case Glyph::Cross: ink=IM_COL32(141,193,255,opacity);break;
-                    default: break;
-                    }
-                    float size=r*(c.glyph==Glyph::Circle?.51f:c.glyph==Glyph::Triangle?.52f:.425f);
-                    DrawGlyph(dl,c.glyph,centre,size,ink,r*.115f);
-                }
-                continue;
-            }
             const auto tint=[&](int a) {
                 const int opacity=int(a*(.45f+.55f*alpha));
                 switch(c.glyph){
@@ -320,6 +316,7 @@ void Draw(float alpha, float scale) {
         for(const auto& key:keys) {
             const bool on=held&key.bit;
             const auto& slot=layout.slots[key_index++];
+            if(custom && Sprite(key_index-1,dl,alpha,on))continue;
             const ImVec2 centre(slot.x,slot.y);
             const ImVec2 a(centre.x-r*.91f,centre.y-r*.91f);
             const ImVec2 b(centre.x+r*.91f,centre.y+r*.91f);
@@ -338,7 +335,7 @@ void Draw(float alpha, float scale) {
     // Twin analogs like the original console layout. No game-specific action names:
     // all three games and their menu prompts keep their real PlayStation mappings.
     for(int side=0;side<2;++side) {
-        const float radius=StickRadius*H*scale, knob=KnobRadius*H*scale;
+        const float radius=layout.slots[16+side].w*.5f, knob=radius*.5f;
         ImVec2 centre(layout.slots[16+side].x,layout.slots[16+side].y), point=centre;
         bool down=false;
         {
@@ -352,6 +349,21 @@ void Draw(float alpha, float scale) {
                 if(length>radius){dx*=radius/length;dy*=radius/length;}
                 point=ImVec2(centre.x+dx,centre.y+dy);
             }
+        }
+        if(custom){
+            dl->AddCircleFilled(centre,radius,IM_COL32(19,31,28,int(166*alpha)),48);
+            dl->AddCircle(centre,radius,gold(255),48,line*1.3f);
+            dl->AddCircle(centre,radius*.88f,gold(215),48,line*.7f);
+            for(int i=0;i<8;++i){
+                const float x=centre.x+radius*std::cos(i*.78539816f),y=centre.y+radius*std::sin(i*.78539816f);
+                const float d=radius*(i%2?.036f:.08f);
+                dl->AddQuadFilled({x-d,y},{x,y-d},{x+d,y},{x,y+d},gold(255));
+            }
+            dl->AddCircleFilled(point,knob,IM_COL32(13,20,16,220),32);
+            dl->AddCircle(point,knob,gold(255),32,line*1.6f);
+            dl->AddCircle(point,knob*.90f,gold(200),32,line*.7f);
+            label(side?"R":"L",point,knob*.82f);
+            continue;
         }
         dl->AddCircleFilled(centre,radius,IM_COL32(7,21,19,int((custom?192:132)*alpha)),40);
         dl->AddCircle(centre,radius,gold(down?228:custom?215:145),40,custom?line*1.5f:line);
@@ -374,6 +386,32 @@ void Draw(float alpha, float scale) {
 }
 
 } // namespace
+
+// Upload the approved controls once. Fetch fresh UVs on each draw because
+// ImGui can resize the atlas as new font glyphs are encountered.
+bool InitEldenTouchArt() {
+    auto* atlas=ImGui::GetIO().Fonts;
+    ImFontAtlasRect rect;
+    art=atlas->AddCustomRect(512,512,&rect);
+    if(art==ImFontAtlasRectId_Invalid || atlas->TexData->BytesPerPixel!=4){
+        art=ImFontAtlasRectId_Invalid;
+        return false;
+    }
+    const auto index=[](char c){return c>='a'?c-'a'+36:c>='A'?c-'A'+10:c>='0'?c-'0':c=='+'?62:63;};
+    int at=0;
+    for(auto* p=EldenA1::pixels;*p;){
+        int count=1;
+        if(*p=='~'){++p;count=index(*p++)+1;}
+        int color=index(*p++);
+        const auto& c=EldenA1::palette[color];
+        while(count-->0){
+            auto* pixel=static_cast<ImU32*>(atlas->TexData->GetPixelsAt(rect.x+at%512,rect.y+at/512));
+            *pixel=IM_COL32(c[0],c[1],c[2],c[3]);
+            ++at;
+        }
+    }
+    return at==512*512;
+}
 
 bool TouchPadActive() {
     const int mode = BbSettings::Get().touch_pad.load();
@@ -413,7 +451,7 @@ bool TouchPadEvent(const SDL_Event& event) {
             f->down = false;
             for (int side=0; side<2; ++side) {
                 const auto& base=layout.slots[16+side];
-                const float dx=px-base.x, dy=py-base.y, radius=StickRadius*Height*scale;
+                const float dx=px-base.x, dy=py-base.y, radius=base.w*.5f;
                 if (radius<=0 || dx*dx+dy*dy>radius*radius) continue;
                 const Kind kind=side ? Kind::Look : Kind::Stick;
                 for (const auto& other:fingers)
