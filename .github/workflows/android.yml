@@ -250,6 +250,16 @@ jobs:
         shell: bash
         run: |
           NDK="$ANDROID_HOME/ndk/30.0.16248370" DEPS="$WORK/deps" bash android/scripts/port-arm64/android_deps.sh
+      - name: Validate fixed Elden profile, grass patches and ARM64 driver metadata
+        shell: bash
+        run: |
+          d=android/scripts/g2/game_app
+          jar=$(find "$ANDROID_HOME/platforms" -name android.jar | sort -V | tail -1)
+          test -f "$jar"
+          javac -classpath "$jar" -d "$RUNNER_TEMP/er234" "$d"/{EldenGrass,EldenDriver,PatchRecipe}.java tests/TestElden234.java
+          java -cp "$RUNNER_TEMP/er234:$jar" dev.unchartedg2.game.TestElden234
+          g++ -std=c++20 -O3 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_er234_pending.cpp -o "$RUNNER_TEMP/er234-pending"
+          "$RUNNER_TEMP/er234-pending"
       - name: Validate CPU7 worker affinity
         run: |
           gcc -std=gnu11 -O2 -Wall -Wextra -Wno-unused-function -Werror -pthread tests/test_er_cpu7.c -o "$RUNNER_TEMP/cpu7"

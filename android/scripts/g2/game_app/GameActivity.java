@@ -213,14 +213,12 @@ public class GameActivity extends SDLActivity {
             if (game.equals("elden-ring")) {
                 // Keep the original 0.2.16 sampling policy after reading env.txt.
                 Os.setenv("BB_ELDEN_AB216","1",true);
-                int savedProfile = getSharedPreferences("launcher", MODE_PRIVATE).getInt("er_profile221", 0);
-                int profile = savedProfile == 1 || savedProfile == 2 ? savedProfile : 0;
-                boolean reads223 = profile != 0;
-                boolean pending223 = profile != 0;
-                Os.setenv("BB_ELDEN_NATIVE_READ223", reads223 ? "1" : "0", true);
-                Os.setenv("BB_ELDEN_PENDING223", pending223 ? "1" : "0", true);
-                LogExport.note(this, "ER224 FEX nativeReads=" + reads223 + " pending=" + pending223 + "\n");
-                Os.setenv("BB_ELDEN_PROFILE221", Integer.toString(profile), true);
+                // Ignore retired preferences and any stale per-game environment.
+                Os.setenv("BB_ELDEN_PROFILE221","0",true);
+                Os.setenv("BB_ELDEN_NATIVE_READ223","0",true);
+                Os.setenv("BB_ELDEN_PENDING223","1",true);
+                Os.setenv("BB_ELDEN_GEOMETRY211","0",true);
+                LogExport.note(this, "ER224 FEX nativeReads=false pending=true\n");
                 Os.setenv("BB_ELDEN_VRS","0",true);
                 Os.setenv("BB_ELDEN_VRS_CUTOUT","0",true);
                 Os.setenv("BB_FRAME_GEN", "off", true);
@@ -232,10 +230,7 @@ public class GameActivity extends SDLActivity {
                 Os.unsetenv("BB_AOT");
                 Os.unsetenv("BB_AOT_MISS_LOG");
                 int p = bootArgs.indexOf("--patches"), label = bootArgs.indexOf("--patch-labels");
-                String profileName = profile == 1 ? "enabled" : profile == 2 ? "automatic" : "0.2.16";
-                LogExport.note(this, "ER224 profile=" + profileName + " entry=" +
-                    "libmain.so" +
-                    " renderer=libbbgpu.so experimental=" + (profile == 0 ? 0 : 1) + " mode=" + profile + "\n");
+                LogExport.note(this, "ER224 profile=0.2.16 entry=libmain.so renderer=libbbgpu.so experimental=0 mode=0\n");
                 LogExport.note(this, EldenCpuMonitor.launcherSummary());
                 LogExport.note(this, "Launcher patch arguments: " +
                     (p >= 0 && p+1 < bootArgs.size()

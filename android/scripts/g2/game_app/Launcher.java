@@ -150,13 +150,12 @@ public class Launcher extends Activity {
             return;
         }
         prefs = getSharedPreferences("launcher", MODE_PRIVATE);
-        // Discard the retired switch on upgrade without resetting game or driver settings.
-        if (eldenRingApp() && prefs.contains("er_profile220")) {
-            prefs.edit().remove("er_profile220").apply();
-        }
-        if (eldenRingApp() && !prefs.getBoolean("er_shadows214", false)) {
-            // Old hidden options may still exist after an in-place upgrade.
-            prefs.edit().putBoolean("er_shadows214", true)
+        if (eldenRingApp() && !prefs.getBoolean("er_defaults234",false)) {
+            // Legacy 0 meant original grass. Never reinterpret it as a request for no grass.
+            prefs.edit().putBoolean("er_defaults234",true).putString("driver","er16")
+                .putInt("er_grass234",4096).remove("er_grass217")
+                .remove("er_profile220").remove("er_profile221").remove("er16_g8")
+                .remove("er_geometry211").remove(PatchRecipe.EldenEffect.MESH_LOD.preference)
                 .remove(PatchRecipe.EldenEffect.ONE_SHADOW_CASCADE.preference)
                 .remove(PatchRecipe.EldenEffect.DYNAMIC_SHADOWS.preference)
                 .remove("elden_vrs").remove("elden_vrs_cutout").apply();
@@ -566,46 +565,24 @@ public class Launcher extends Activity {
                 }).setNegativeButton(AppLanguage.text("Cancel"),null).show());
             check(options,"60 FPS","elden_patch_60fps",true);
             note(options,er("Game version 01.00 · Applied at next launch.","Jogo 01.00 · Aplicados ao iniciar o jogo."));
-            LinearLayout shadows=card(patches,er("SHADOWS","SOMBRAS"));
-            erPatch(shadows,PatchRecipe.EldenEffect.DYNAMIC_SHADOWS,"Desativar sombras dinâmicas das malhas");
-            erPatch(shadows,PatchRecipe.EldenEffect.ONE_SHADOW_CASCADE,"Reduzir sombras direcionais para uma cascata");
-            note(shadows,er("Leave both off for original shadows.","Deixe as duas opções desmarcadas para manter as sombras originais."));
             LinearLayout effects=card(patches,er("IMAGE EFFECTS","EFEITOS DE IMAGEM"));
             erPatch(effects,PatchRecipe.EldenEffect.DOF,"Desativar profundidade de campo");
             erPatch(effects,PatchRecipe.EldenEffect.BLOOM,"Desativar brilho difuso (bloom)");
             erPatch(effects,PatchRecipe.EldenEffect.SSAO,"Desativar oclusão de ambiente (SSAO)");
             erPatch(effects,PatchRecipe.EldenEffect.DECALS,"Desativar marcas nas superfícies");
             LinearLayout performance221=card(patches,er("PERFORMANCE","DESEMPENHO"));
-            final String[] profiles221={"0.2.16",er("Enabled","Ativado"),er("Automatic","Automático")};
-            final String profileTitle=er("Rendering profile","Perfil de renderização")+"  ·  ";
-            int savedProfile=prefs.getInt("er_profile221",0);
-            Button profileButton=button(performance221,profileTitle+profiles221[savedProfile==1 || savedProfile==2 ? savedProfile : 0],null);
-            profileButton.setOnClickListener(v -> new ExpeditionDialog(this)
-                .setSingleChoiceItems(profiles221,prefs.getInt("er_profile221",0),(dialog,n)->{
-                    prefs.edit().putInt("er_profile221",n).apply();
-                    profileButton.setText(profileTitle+profiles221[n]);
-                    dialog.dismiss();
-                }).setNegativeButton(AppLanguage.text("Cancel"),null).show());
-            note(performance221,er("Enabled tests faster draw preparation and rendering. Automatic switches back for this session if paired GPU timings get worse. Restart the game to apply.",
-                "Ativado testa o preparo e a renderização otimizados. Automático volta ao perfil original nesta sessão se as medições pareadas da GPU piorarem. Reinicie o jogo para aplicar."));
-            check(performance221,er("Cape test · restore geometry state","Teste da capa · reaplicar estado de geometria"),"er_geometry211",false);
             check(performance221,er("Adaptive affinity · CPU 7 (experimental)","Afinidade adaptativa · CPU 7 (experimental)"),"er_cpu7_g8",false);
             note(performance221,er("Moves up to two game workers when CPUs 0–4 have spare capacity. Restart the game.",
                     "Move até dois workers do jogo quando há folga nos núcleos 0–4. Reinicie o jogo."));
             LinearLayout detail=card(patches,er("WORLD DETAIL","DETALHES DO CENÁRIO"));
-            erPatch(detail,PatchRecipe.EldenEffect.MESH_LOD,"Usar o menor nível de detalhe das malhas");
             final String title=er("Grass instances","Instâncias de grama")+"  ·  ";
-            final String[] grassLabels=new String[EldenGrass.LEVELS.size()];
-            grassLabels[0]=er("Original · 16,384","Original · 16.384");
-            for (int n=1;n<grassLabels.length;n++) {
-                int limit=EldenGrass.LEVELS.get(n);
-                grassLabels[n]=String.format(java.util.Locale.getDefault(),"%,d  (−%.2f%%)",limit,100.0-limit/163.84);
-            }
+            final String[] grassLabels={er("4,096 · Default","4.096 · Padrão"),er("2,048","2.048"),
+                er("0 · No grass","0 · Sem grama"),er("16,384 · Original","16.384 · Original")};
             Button grassButton=button(detail,title+grassLabels[EldenGrass.LEVELS.indexOf(grassLimit())],null);
             grassButton.setOnClickListener(v -> new ExpeditionDialog(this)
                 .setTitle(er("Grass instances","Instâncias de grama"))
                 .setSingleChoiceItems(grassLabels,EldenGrass.LEVELS.indexOf(grassLimit()),(dialog,n)->{
-                    prefs.edit().putInt("er_grass217",EldenGrass.LEVELS.get(n)).apply();
+                    prefs.edit().putInt("er_grass234",EldenGrass.LEVELS.get(n)).apply();
                     grassButton.setText(title+grassLabels[n]);
                     dialog.dismiss();
                 }).setNegativeButton(AppLanguage.text("Cancel"),null).show());
@@ -657,27 +634,27 @@ public class Launcher extends Activity {
         LinearLayout languageCard=card(config,"LANGUAGE");
         button(languageCard,AppLanguage.summary(this),v->activeDialog=AppLanguage.show(this));
         note(languageCard,"Language changes apply on next game start.");
-        if (!ring) {
-            root = card(config, "GPU DRIVER");
-            text(root, "Vulkan driver:", 14, false);
+        {
+            root = card(config, ring ? er("TURNIP DRIVER","DRIVER TURNIP") : "GPU DRIVER");
+            if (!ring) text(root, "Vulkan driver:", 14, false);
             driverList = new LinearLayout(this);
             driverList.setOrientation(LinearLayout.VERTICAL);
             root.addView(driverList);
             buildDriverList();
             LinearLayout driverRow = row(root);
-            button(driverRow, "Add a package (zip)", v -> {
+            button(driverRow, ring ? er("Import ZIP","Importar ZIP") : "Add a package (zip)", v -> {
                 Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                 i.addCategory(Intent.CATEGORY_OPENABLE);
                 i.setType("*/*");
                 i.putExtra(Intent.EXTRA_MIME_TYPES, new String[] {"application/zip", "application/octet-stream"});
                 startActivityForResult(i, PICK_DRIVER);
             });
-            button(driverRow, "Download...", v -> downloadDriver());
-            button(driverRow, "Remove", v -> removeDriver());
-            if (!spiderMan || hasBundledTurnip())
+            button(driverRow, ring ? er("Download","Baixar") : "Download...", v -> downloadDriver());
+            button(driverRow, ring ? er("Remove","Remover") : "Remove", v -> removeDriver());
+            if (ring) note(root,er("Install only trusted ARM64 drivers. Choose ER16 to restore the default.",
+                "Use apenas drivers ARM64 confiáveis. Se houver falhas, volte à ER16."));
+            else if (!spiderMan || hasBundledTurnip())
                 text(root, "Use bundled Turnip on Adreno. Custom driver ZIPs need compatibility testing.", 14, false);
-        } else {
-            check(config,er("Turnip ER16 Profile G8 (off = ER8)","Turnip ER16 Profile G8 (desligado = ER8)"),"er16_g8",true);
         }
         root = displayCard;
         ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
@@ -862,8 +839,8 @@ public class Launcher extends Activity {
     }
 
     private int grassLimit() {
-        int value=prefs.getInt("er_grass217",0);
-        return EldenGrass.LEVELS.contains(value) ? value : 0;
+        int value=prefs.getInt("er_grass234",4096);
+        return EldenGrass.LEVELS.contains(value) ? value : 4096;
     }
 
     private void erPatch(LinearLayout group,PatchRecipe.EldenEffect patch,String pt) {
@@ -1597,7 +1574,12 @@ public class Launcher extends Activity {
                 java.util.EnumSet<PatchRecipe.EldenEffect> effects =
                     java.util.EnumSet.noneOf(PatchRecipe.EldenEffect.class);
                 for (PatchRecipe.EldenEffect effect : PatchRecipe.EldenEffect.values()) {
-                    if (effect != PatchRecipe.EldenEffect.GRASS_LIMIT && prefs.getBoolean(effect.preference, false)) effects.add(effect);
+                    switch (effect) {
+                        case DOF: case BLOOM: case SSAO: case DECALS:
+                            if (prefs.getBoolean(effect.preference,false)) effects.add(effect);
+                            break;
+                        default: break;
+                    }
                 }
                 made = EldenGrass.recipe(new File(dir, g[1]), boot, width, height,
                     elden60, effects, grassLimit(), includedPatches);
@@ -1685,21 +1667,30 @@ public class Launcher extends Activity {
         if (elden) {
             iniPut("frame_gen", "off");
             iniPut("lsfg_dll", "");
-            final boolean useG8 = prefs.getBoolean("er16_g8",true);
-            final String driverVersion = useG8 ? "ER16-profile" : "ER8";
-            final String bundled = useG8 ? "Turnip_V41_Elden_Ring_ER16_Profile_G8" : "Turnip_V41_Elden_Ring_ER8";
-            File pkg = new File(driversDir(), bundled);
-            JSONObject meta = packageMeta(pkg);
-            if (meta == null || !driverVersion.equals(meta.optString("packageVersion")) ||
-                !"libvulkan_freedreno.so".equals(packageLibrary(pkg))) {
-                try (InputStream in = getAssets().open("drivers/" + bundled + ".zip")) {
-                    if (!bundled.equals(installDriver(in, bundled))) throw new IOException(bundled);
-                } catch (IOException failure) {
-                    status("Turnip " + driverVersion + " · " + failure.getMessage());
-                    return;
+            try {
+                String selection = driver();
+                File pkg;
+                if (selection.startsWith("pkg:custom_") && selection.substring(4).matches("[A-Za-z0-9_.-]+")) {
+                    pkg = new File(driversDir(),selection.substring(4));
+                } else {
+                    boolean legacy = selection.equals("er8");
+                    String bundled = legacy ? ER8 : ER16;
+                    String version = legacy ? "ER8" : "ER16-profile";
+                    pkg = new File(driversDir(),bundled);
+                    JSONObject meta = packageMeta(pkg);
+                    if (meta == null || !version.equals(meta.optString("packageVersion")) ||
+                            !"libvulkan_freedreno.so".equals(packageLibrary(pkg))) {
+                        try (InputStream in = getAssets().open("drivers/" + bundled + ".zip")) {
+                            if (!bundled.equals(unpackDriver(in,bundled,true))) throw new IOException(bundled);
+                        }
+                    }
                 }
+                String lib = checkedTurnip(pkg);
+                e.append("BB_VK_DRIVER=").append(lib).append("\nBB_VK_DRIVER_DIR=").append(pkg.getAbsolutePath()).append('\n');
+            } catch (IOException ex) {
+                status(er("Select ER16 or reinstall the driver. ","Selecione a ER16 ou reinstale o driver. ")+ex.getMessage());
+                return;
             }
-            e.append("BB_VK_DRIVER=libvulkan_freedreno.so\nBB_VK_DRIVER_DIR=").append(pkg.getAbsolutePath()).append('\n');
         } else {
             String driver = driver();
             if (driver.equals("auto")) driver = automaticDriver();
@@ -1719,7 +1710,7 @@ public class Launcher extends Activity {
             // Fixed settings ignore stale preferences from 0.2.10.
             e.append("BB_ELDEN_FAST_SETS=1\nBB_ELDEN_RESIDENT210=1\nBB_ELDEN_MATERIAL_POOL=1\n");
             e.append("BB_ELDEN_SECOND_CLOSED_FEED=0\nBB_ELDEN_FEED_STORED=0\nBB_ELDEN_HUD210=1\n");
-            e.append("BB_ELDEN_GEOMETRY211=").append(prefs.getBoolean("er_geometry211",false)?1:0).append('\n');
+            e.append("BB_ELDEN_GEOMETRY211=0\n");
             e.append("BB_ELDEN_ADAPTIVE_AFFINITY=").append(prefs.getBoolean("er_cpu7_g8",false)?1:0).append('\n');
             e.append("BB_ELDEN_GPU211=0\n");
             e.append("BB_ELDEN_VRS=0\nBB_ELDEN_VRS_CUTOUT=0\n");
@@ -1815,13 +1806,19 @@ public class Launcher extends Activity {
         if (turnip && (gpuChip >>> 24) == 0x44)
             automatic = "Turnip Gen8 V37 (Adreno 8xx)";
         else if (turnip && kgsl) automatic = AppLanguage.text("Bundled Turnip") + " (Adreno)";
+        if (eldenRingApp()) {
+            options.add(new String[]{"er16",er("ER16 Profile G8 · Default","ER16 Profile G8 · Padrão")});
+            options.add(new String[]{"er8","ER8"});
+        } else {
         options.add(new String[] {"auto", AppLanguage.text("Automatic") + ": " + automatic});
         if (turnip) options.add(new String[] {"turnip", AppLanguage.text("Bundled Turnip")+" · Mesa 26.2.5 · Adreno"+(kgsl?"":" · "+AppLanguage.text("Adreno GPU not detected"))});
         options.add(new String[] {"system", AppLanguage.text("System Vulkan driver")+(kgsl?" · "+AppLanguage.text("Untested with these games"):"")});
+        }
         File[] installed = driversDir().listFiles(File::isDirectory);
         if (installed != null) {
             java.util.Arrays.sort(installed);
             for (File d : installed) {
+                if (eldenRingApp() && !d.getName().startsWith("custom_")) continue;
                 JSONObject meta = packageMeta(d);
                 String label = meta != null ? meta.optString("name", d.getName()) : d.getName();
                 String version = meta != null ? meta.optString("driverVersion", "") : "";
@@ -1836,7 +1833,7 @@ public class Launcher extends Activity {
             RadioButton b = g.findViewById(id);
             if (b != null) prefs.edit().putString("driver", (String) b.getTag()).apply();
         });
-        String current = prefs.getString("driver", "auto");
+        String current = prefs.getString("driver", eldenRingApp() ? "er16" : "auto");
         for (String[] o : options) {
             RadioButton b = new RadioButton(this);
             b.setText(AppLanguage.text(o[1]));
@@ -1854,7 +1851,22 @@ public class Launcher extends Activity {
     /** Unpacks a driver package (a zip with meta.json and the driver library) into
      *  driversDir()/<name>; the folder's name. */
     private String installDriver(InputStream in, String fallbackName) throws IOException {
-        File tmp = new File(driversDir(), ".new-" + System.currentTimeMillis());
+        return unpackDriver(in,fallbackName,false);
+    }
+
+    private static final String ER16="Turnip_V41_Elden_Ring_ER16_Profile_G8";
+    private static final String ER8="Turnip_V41_Elden_Ring_ER8";
+    private static String checkedTurnip(File dir) throws IOException {
+        JSONObject meta=packageMeta(dir);
+        if (meta==null || meta.optInt("minApi",0)>android.os.Build.VERSION.SDK_INT)
+            throw new IOException("Incompatible driver metadata");
+        String lib=meta.optString("libraryName","");
+        EldenDriver.validate(dir,lib);
+        return lib;
+    }
+
+    private synchronized String unpackDriver(InputStream in,String fallbackName,boolean bundled) throws IOException {
+        File tmp = new File(driversDir(), ".new-" + System.nanoTime());
         if (!tmp.mkdirs()) throw new IOException("cannot create " + tmp);
         try {
             long total = 0;
@@ -1863,6 +1875,7 @@ public class Launcher extends Activity {
                     if (e.isDirectory()) continue;
                     String name = new File(e.getName()).getName(); // a package is one flat folder
                     if (name.isEmpty() || name.startsWith(".")) continue;
+                    if (eldenRingApp() && new File(tmp,name).exists()) throw new IOException("Duplicate driver entry");
                     try (OutputStream out = new FileOutputStream(new File(tmp, name))) {
                         byte[] buf = new byte[1 << 16];
                         for (int n; (n = zip.read(buf)) > 0;) {
@@ -1874,10 +1887,19 @@ public class Launcher extends Activity {
             }
             JSONObject meta = packageMeta(tmp);
             if (meta == null) throw new IOException("no meta.json in the package (not a driver package?)");
+            if (eldenRingApp()) checkedTurnip(tmp);
             if (packageLibrary(tmp) == null) throw new IOException("the library named in meta.json is not in the package");
             String name = meta.optString("name", fallbackName).replaceAll("[^A-Za-z0-9._-]+", "_");
             if (name.isEmpty() || name.startsWith(".")) name = "driver";
             if (name.length() > 60) name = name.substring(0, 60);
+            if (eldenRingApp()) {
+                if (bundled && !name.equals(fallbackName)) throw new IOException("Unexpected bundled driver");
+                if (!bundled) {
+                    String base="custom_"+name;
+                    name=base;
+                    for(int n=2;new File(driversDir(),name).exists();n++) name=base+"_"+n;
+                }
+            }
             File dir = new File(driversDir(), name);
             if (dir.exists()) deleteTree(dir);
             if (!tmp.renameTo(dir)) throw new IOException("cannot rename to " + dir);
@@ -1954,7 +1976,7 @@ public class Launcher extends Activity {
             .setMessage(AppLanguage.text("Remove " + dir.getName() + "?"))
             .setPositiveButton("Remove", (dl, w) -> {
                 deleteTree(dir);
-                prefs.edit().putString("driver", standaloneApp() ? "auto" :
+                prefs.edit().putString("driver", eldenRingApp() ? "er16" : standaloneApp() ? "auto" :
                     new File("/dev/kgsl-3d0").exists() ? "turnip" : "system").apply();
                 buildDriverList();
                 status("Removed " + dir.getName());

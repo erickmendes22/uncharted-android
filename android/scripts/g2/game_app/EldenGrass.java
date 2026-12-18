@@ -11,7 +11,7 @@ import java.util.Set;
 
 /** Parameterize the verified grass recipe. Never edit the executable or the boot file. */
 final class EldenGrass {
-    static final List<Integer> LEVELS = List.of(0,15360,14336,12288,10240,8192,6144,4096);
+    static final List<Integer> LEVELS = List.of(4096,2048,0,16384);
 
     static byte[] recipe(File executable, File boot, int width, int height, boolean fps60,
                          Set<PatchRecipe.EldenEffect> effects, int limit, List<String> included) {
@@ -22,7 +22,7 @@ final class EldenGrass {
         EnumSet<PatchRecipe.EldenEffect> selected = EnumSet.noneOf(PatchRecipe.EldenEffect.class);
         selected.addAll(effects);
         selected.remove(PatchRecipe.EldenEffect.GRASS_LIMIT);
-        if (limit == 0)
+        if (limit == 16384)
             return PatchRecipe.eldenRing(executable, boot, width, height, fps60, selected, included);
         selected.add(PatchRecipe.EldenEffect.GRASS_LIMIT);
         List<String> verified = new ArrayList<>();
@@ -39,8 +39,9 @@ final class EldenGrass {
     }
 
     static boolean setLimit(byte[] patch, int limit) {
-        if (limit == 0 || !LEVELS.contains(limit) || patch.length < 45) return false;
+        if (limit == 16384 || !LEVELS.contains(limit) || patch.length < 45) return false;
         ByteBuffer b = ByteBuffer.wrap(patch).order(ByteOrder.LITTLE_ENDIAN);
+        if (b.getLong(0) != 0x3248435441504242L) return false; // BBPATCH2
         long base = b.getLong(8), count = b.getLong(16);
         if (base != 0x400000 || count < 1 || count > (patch.length - 24) / 17) return false;
         int operand = -1;

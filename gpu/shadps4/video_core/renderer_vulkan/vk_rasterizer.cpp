@@ -883,7 +883,8 @@ bool Rasterizer::PendingWriteOverlaps(VAddr address, u64 size) {
         }
     }
     static const bool memo = Er210::Enabled("BB_ELDEN_PENDING223") && BbSettings::Get().elden_ring;
-    const bool eligible = memo && pending_writes.size() >= 8 && EldenCandidate::Enabled();
+    // A negative lookup remains valid until the next recorded write. No change to delivery or transitions.
+    const bool eligible = memo && pending_writes.size() >= 32;
     auto& slot = pending_miss.Slot(address, size);
     if (eligible) {
         ++pending_probes;
