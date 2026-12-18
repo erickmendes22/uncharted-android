@@ -263,6 +263,7 @@ public class Launcher extends Activity {
         refresh();
         if (busy) return;
         if (intent.getBooleanExtra("backup_saves", false)) {
+            if(busy)return;
             String done = backupSaves();
             status(done != null ? "Saves copied to " + done : "Backing up failed.");
         }
@@ -275,7 +276,7 @@ public class Launcher extends Activity {
         super.onResume();
         if (eldenRingApp()) monitor.start(this,"Launcher",null);
         refresh(); // back from permissions
-        if(pendingPkg>=0 && Environment.isExternalStorageManager()){boolean update=pendingPkg==1;pendingPkg=-1;pkgInstaller.pick(update);}
+        if(pendingPkg>=0 && Environment.isExternalStorageManager()){int mode=pendingPkg;pendingPkg=-1;pkgInstaller.pick(mode);}
     }
 
     // ---- views ----
@@ -517,7 +518,11 @@ public class Launcher extends Activity {
                 homeFolderInfo.setEllipsize(android.text.TextUtils.TruncateAt.END);
             }
         }
-        if (!standalone) {
+        if (ring) {
+            button(games,er("Install game PKG","Instalar jogo por PKG"),v->installPkg(0));
+            button(games,er("Install update PKG","Instalar atualização por PKG"),v->installPkg(1));
+            button(games,er("Install DLC PKG","Instalar DLC por PKG"),v->installPkg(2));
+        } else if (!standalone) {
             button(games,"Install game PKG",v->installPkg(false));
             button(games,"Install update PKG",v->installPkg(true));
         }
@@ -770,8 +775,13 @@ public class Launcher extends Activity {
         if (ring) note(savesCard, er("Gr 1.0.0 uses separate saves. Gr 1.17.0 keeps existing saves. Backups include both.",
             "Gr 1.0.0 usa saves separados. Gr 1.17.0 mantém os saves existentes. O backup inclui as duas versões."));
         note(savesCard, "Back up saves before uninstalling the app.");
+        if (ring) {
+            button(savesCard,er("Export saves (.zip)","Exportar saves (.zip)"),v->savePicker(true));
+            button(savesCard,er("Import saves (.zip)","Importar saves (.zip)"),v->savePicker(false));
+        }
         LinearLayout saves = row(savesCard);
         button(saves, "Back up saves", v -> {
+            if(busy)return;
             String done = backupSaves();
             status(done != null ? "Saves copied to " + done : "Backing up failed (no saves yet, or no access).");
         });
@@ -781,6 +791,7 @@ public class Launcher extends Activity {
         button(helpCard, "Export log", v -> LogExport.pick(this));
         if (eldenRingApp()) {
             check(helpCard, "CPU and submission timings (diagnostics)", "elden_submit_timings", false);
+            check(helpCard, er("Detailed GPU A/B comparison", "Comparação A/B detalhada da GPU"), "er_pair_timings", false);
             button(helpCard, "Export GPU capture", v -> LogExport.pickCapture(this));
         }
         if (ring) addEldenArt(about,false);
@@ -967,14 +978,15 @@ public class Launcher extends Activity {
         }
     }
 
-    private void installPkg(boolean update) {
+    private void installPkg(boolean update) { installPkg(update?1:0); }
+    private void installPkg(int mode) {
         if(busy||pkgInstaller.busy())return;
         if(!Environment.isExternalStorageManager()){
-            pendingPkg=update?1:0;
+            pendingPkg=mode;
             startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,Uri.parse("package:"+getPackageName())));
             return;
         }
-        pkgInstaller.pick(update);
+        pkgInstaller.pick(mode);
     }
 
     // ---- the game folder ----
@@ -1008,6 +1020,16 @@ public class Launcher extends Activity {
         if(LogExport.result(this,request,result,data))return;
         if(pkgInstaller!=null&&pkgInstaller.result(request,result,data))return;
         if (result != RESULT_OK || data == null || data.getData() == null) return;
+        if(request==81||request==82){
+            Uri uri=data.getData();
+            if(request==81)transferSaves(uri,true);
+            else new android.app.AlertDialog.Builder(this).setTitle(er("Import saves","Importar saves"))
+                .setMessage(er("Replace the save profiles in the ZIP? Current profiles will be backed up first.",
+                    "Substituir os perfis presentes no ZIP? Os perfis atuais serão guardados antes da troca."))
+                .setNegativeButton(android.R.string.cancel,null)
+                .setPositiveButton(android.R.string.ok,(dialog,which)->transferSaves(uri,false)).show();
+            return;
+        }
         if (request == PICK_LOSSLESS) {
             status("Importing Lossless.dll ...");
             new Thread(() -> {
@@ -1094,6 +1116,7 @@ public class Launcher extends Activity {
         }
         if (!missing.isEmpty()) return "Missing in the folder: " + String.join(", ", missing);
         if (games == ELDEN_RING) {
+            if(new File(dir,".er-incomplete").exists())return er("Incomplete installation. Reapply the update or choose a complete game.","Instalação incompleta. Reaplique a atualização ou escolha um jogo completo.");
             String titleId = sfoValue(dir, "TITLE_ID");
             if (!"CUSA18581".equals(titleId) && !"CUSA18723".equals(titleId) &&
                 !"CUSA28527".equals(titleId) && !"CUSA28863".equals(titleId))
@@ -1669,9 +1692,11 @@ public class Launcher extends Activity {
             if (elden) {
                 env[i] += preset != null && width == 1280 && height == 720
                         ? "BB_ELDEN_PRESENT_720=1\n" : "-BB_ELDEN_PRESENT_720\n";
-                env[i] += "BB_GPU_PROFILE=sample\n";
-                env[i] += "BB_IDLE_STATS=1\n";
-                env[i] += "BB_FRAME_STATS=1\nBB_SYNC_STATS=1\n";
+                boolean profile = prefs.getBoolean("elden_submit_timings",false) ||
+                        prefs.getBoolean("er_pair_timings",false);
+                env[i] += profile
+                        ? "BB_GPU_PROFILE=sample\nBB_IDLE_STATS=1\nBB_FRAME_STATS=1\nBB_SYNC_STATS=1\n"
+                        : "-BB_GPU_PROFILE\n-BB_IDLE_STATS\n-BB_FRAME_STATS\n-BB_SYNC_STATS\n";
                 env[i] += prefs.getBoolean("elden_submit_timings", false)
                         ? "BB_BUFFER_STATS=1\nBB_TRACKER_LOCK_STATS=1\nBB_ELDEN_TASK_TIMING=1\n"
                         : "-BB_BUFFER_STATS\n-BB_TRACKER_LOCK_STATS\n-BB_ELDEN_TASK_TIMING\n";
@@ -1743,7 +1768,7 @@ public class Launcher extends Activity {
         if (uncapped.isChecked()) e.append("BB_VBLANK_HZ=0\n");
         if (spiderMan60Hz && spiderman) e.append("BB_SPIDERMAN_FRAME_PACING=1\n");
         if (elden) {
-            e.append("BB_ELDEN_AB216=1\n");
+            e.append(prefs.getBoolean("er_pair_timings",false)?"BB_ELDEN_AB216=1\n":"BB_ELDEN_AB216=0\n");
             e.append("BB_ELDEN_PREP214=1\nBB_ELDEN_SDR214=1\nBB_ELDEN_COMMAND_CLUSTER=1\n");
             // Fixed settings ignore stale preferences from 0.2.10.
             e.append("BB_ELDEN_FAST_SETS=1\nBB_ELDEN_RESIDENT210=1\nBB_ELDEN_MATERIAL_POOL=1\n");
@@ -2040,6 +2065,42 @@ public class Launcher extends Activity {
         }
     }
 
+    private void savePicker(boolean export){
+        if(busy)return;
+        Intent intent=new Intent(export?Intent.ACTION_CREATE_DOCUMENT:Intent.ACTION_OPEN_DOCUMENT)
+                .setType(export?"application/zip":"*/*").addCategory(Intent.CATEGORY_OPENABLE);
+        if(export)intent.putExtra(Intent.EXTRA_TITLE,"Elden-Ring-"+System.currentTimeMillis()+".zip");
+        startActivityForResult(intent,export?81:82);
+    }
+
+    private void transferSaves(Uri uri,boolean export){
+        if(busy)return;
+        busy=true;refresh();status(er("Processing saves…","Processando saves…"));
+        new Thread(()->{
+            File user=new File(files,"user");
+            String result;
+            try{
+                if(export){
+                    try(java.io.OutputStream out=getContentResolver().openOutputStream(uri,"wt")){
+                        if(out==null)throw new IOException("ZIP");
+                        EldenFiles.export(user,out);
+                    }
+                    result=er("Saves exported","Saves exportados");
+                }else{
+                    File backup=new File(files,"before-import-"+System.currentTimeMillis());
+                    java.nio.file.Files.createDirectories(backup.getParentFile().toPath());
+                    try(java.io.InputStream in=getContentResolver().openInputStream(uri)){
+                        if(in==null)throw new IOException("ZIP");
+                        EldenFiles.restore(user,in,backup);
+                    }
+                    result=er("Saves imported. Backup in ","Saves importados. Backup em ")+backup;
+                }
+            }catch(Exception e){result=er("Save transfer failed. ","Falha ao transferir saves. ")+e.getMessage();}
+            final String message=result;
+            runOnUiThread(()->{busy=false;refresh();status(message);});
+        },"elden-saves").start();
+    }
+
     // ---- saves ----
 
     /** Where save backups go: shared storage survives the app (all files access). */
@@ -2066,6 +2127,7 @@ public class Launcher extends Activity {
 
     /** The newest backup back into files/user, after backing up the current saves. */
     private void restoreSaves() {
+        if(busy)return;
         File[] list = backups().listFiles(f -> f.isDirectory() && f.getName().startsWith("saves-"));
         if (list == null || list.length == 0) {
             status("No backups in " + backups());

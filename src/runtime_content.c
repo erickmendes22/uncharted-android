@@ -1,5 +1,9 @@
-/* Offline AppContent provider for the configured base-game profile.
- * No package/DLC mounting, downloads, entitlement or license emulation. */
+/* Offline AppContent provider. Only local, extracted add-ons are listed. */
+#ifndef _WIN32
+#include <dirent.h>
+#include <sys/stat.h>
+#include <errno.h>
+#endif
 #include "runtime.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,6 +52,39 @@ static void require_loaded(void) {
     require_provider();
     if (!refs) { fputs("STOP: AppContent called before module load\n",stderr); exit(21); }
 }
+typedef struct { char label[20]; uint32_t status; } Addon;
+_Static_assert(sizeof(Addon)==24,"AppContent ABI");
+static Addon addons[16];
+static unsigned count;
+static char root[512];
+static void scan_addons(void) {
+#ifndef _WIN32
+    count=0;
+    if (!getenv("BB_ELDEN_SAVE_100") ||
+        runtime_file_translate("/app0/addcont",root,sizeof root)) return;
+    struct stat st;
+    if (lstat(root,&st) || !S_ISDIR(st.st_mode)) return;
+    DIR *dir=opendir(root);
+    if (!dir) return;
+    struct dirent *item;
+    while(count<16 && (item=readdir(dir))) {
+        const char *label=item->d_name;
+        if(strlen(label)!=16 || strspn(label,"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")!=16)continue;
+        char path[600];
+        snprintf(path,sizeof path,"%s/%.16s",root,label);
+        if(lstat(path,&st)||!S_ISDIR(st.st_mode))continue;
+        snprintf(path,sizeof path,"%s/%.16s/.er-incomplete",root,label);
+        if(!lstat(path,&st)||errno!=ENOENT)continue;
+        snprintf(path,sizeof path,"%s/%.16s/sce_sys/param.sfo",root,label);
+        if(lstat(path,&st)||!S_ISREG(st.st_mode)||!st.st_size)continue;
+        unsigned n=count++;
+        while(n && strcmp(addons[n-1].label,label)>0){addons[n]=addons[n-1];--n;}
+        addons[n]=(Addon){.status=4};
+        memcpy(addons[n].label,label,16);
+    }
+    closedir(dir);
+#endif
+}
 static ABI int32_t content_init(const unsigned char *init,unsigned char *boot) {
     require_loaded();
     if (!init || !boot) return PARAMETER;
@@ -55,7 +92,8 @@ static ABI int32_t content_init(const unsigned char *init,unsigned char *boot) {
     /* Only the reserved-zero init profile is implemented. */
     for (unsigned i=0;i<32;++i) if (init[i]) return PARAMETER;
     memset(boot,0,40); initialized=1;
-    puts("Runtime: AppContent initialized; offline base-game profile, no mounted add-ons");
+    scan_addons();
+    printf("Runtime: AppContent initialized, local add-ons=%u\n",count);
     return 0;
 }
 static void require_initialized(void) {
@@ -71,11 +109,46 @@ static ABI int32_t param_int(uint32_t id,int32_t *out) {
 }
 static ABI int32_t addon_list(uint32_t service,void *list,uint32_t capacity,uint32_t *hits) {
     require_initialized();
-    if (service) { fputs("STOP: nonzero AppContent service label unsupported\n",stderr); exit(21); }
-    if ((!capacity || !list) && !hits) return PARAMETER;
-    /* No add-ons are mounted by this provider. Never touch unused list slots. */
-    if (hits) *hits=0;
-    ++lists; return 0;
+    if(service || ((!capacity || !list) && !hits))return PARAMETER;
+    unsigned n=list && capacity && capacity<count ? capacity : count;
+    if(list && capacity && n)memcpy(list,addons,sizeof(Addon)*n);
+    if(hits)*hits=n;
+    ++lists;
+    return 0;
+}
+static int lookup_addon(const char *label) {
+    for(unsigned i=0;i<count;i++)if(!strncmp(label,addons[i].label,17))return (int)i;
+    return -1;
+}
+static ABI int32_t addon_info(uint32_t service,const char *label,Addon *out) {
+    require_initialized();
+    if(service||!label||!out)return PARAMETER;
+    int index=lookup_addon(label);
+    if(index<0)return (int32_t)0x80d90007;
+    memcpy(out,addons+index,sizeof *out);
+    return 0;
+}
+static ABI int32_t addon_mount(uint32_t service,const char *label,char *out) {
+    require_initialized();
+    if(service||!label||!out)return PARAMETER;
+    int index=lookup_addon(label);
+    if(index<0)return (int32_t)0x80d90007;
+    char host[550],guest[16]={0};
+    snprintf(host,sizeof host,"%s/%.16s",root,addons[index].label);
+    snprintf(guest,sizeof guest,"/addcont%02u",(unsigned)index%100);
+    if(runtime_file_mount_mode(guest,host,1))return BUSY;
+    memcpy(out,guest,sizeof guest);
+    return 0;
+}
+static ABI int32_t addon_unmount(const char *path) {
+    require_initialized();
+    if(!path)return PARAMETER;
+    for(unsigned i=0;i<count;i++){
+        char guest[16];
+        snprintf(guest,sizeof guest,"/addcont%02u",i%100);
+        if(!strncmp(path,guest,sizeof guest)){runtime_file_unmount(guest);return 0;}
+    }
+    return PARAMETER;
 }
 uintptr_t runtime_content_resolve(const char *name) {
     if (!strcmp(name,"g8cM39EUZ6o#M#N")) return (uintptr_t)module_load;
@@ -83,6 +156,9 @@ uintptr_t runtime_content_resolve(const char *name) {
     if (!strcmp(name,"eR2bZFAAU0Q#M#N")) return (uintptr_t)module_unload;
     if (!strcmp(name,"R9lA82OraNs#c#d")) return (uintptr_t)content_init;
     if (!strcmp(name,"99b82IKXpH4#c#d")) return (uintptr_t)param_int;
+    if (!strcmp(name,"VANhIWcqYak#c#d")) return (uintptr_t)addon_mount;
+    if (!strcmp(name,"3rHWaV-1KC4#c#d")) return (uintptr_t)addon_unmount;
+    if (!strcmp(name,"m47juOmH0VE#c#d")) return (uintptr_t)addon_info;
     if (!strcmp(name,"xnd8BJzAxmk#c#d")) return (uintptr_t)addon_list;
     return 0;
 }

@@ -32,6 +32,11 @@ inline Choice Select(std::uint64_t frame, bool ab) {
 // Keep every adjacent A/B pair and its order. Reduce only the unpaired
 // detailed interval, which can issue hundreds of extra timestamps.
 inline Choice Profile(std::uint64_t frame, bool ab, bool light) {
+    if (!ab && light) {
+        // Keep a control every 16 frames and one detail in 64, alternating order.
+        const auto c=Select(frame,false);
+        return {0,c.control || (c.sample && (frame/16)%4==0),c.control,true};
+    }
     Choice c=Select(frame,ab);
     if (light && ab && !c.control && frame%64!=2) c.sample=false;
     return c;

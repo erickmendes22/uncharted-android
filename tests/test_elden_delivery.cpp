@@ -10,7 +10,9 @@ int main() {
         auto a=EldenPair::Select(f,true), b=EldenPair::Profile(f,true,true);
         assert(a.control==b.control && a.optimized==b.optimized && a.pair==b.pair);
         assert(a.sample==EldenPair::Profile(f,true,false).sample);
-        assert(EldenPair::Select(f,false).sample==EldenPair::Profile(f,false,true).sample);
+        const auto live=EldenPair::Profile(f,false,true);
+        assert(!live.pair && live.optimized && live.control==EldenPair::Select(f,false).control);
+        assert(live.sample==(live.control || f%64==0));
         if (a.control) { assert(b.sample); ++controls; }
         else { before+=a.sample; after+=b.sample; }
     }

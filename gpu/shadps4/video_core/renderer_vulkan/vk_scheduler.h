@@ -3,6 +3,7 @@
 
 #pragma once
 #include "elden_versioned_input.h"
+#include "er239.h"
 
 #include <atomic>
 #include <chrono>
@@ -730,10 +731,22 @@ public:
     /// and increments the scheduler timeline semaphore.
     void Flush(SubmitInfo& info);
     void TraceProducer();
+    bool ProbeDelivery() {
+        if (producer_start == DeliveryClock::time_point{}) return false;
+        if (delivery_epoch != producer_start) {
+            delivery_epoch = producer_start;
+            delivery_window = {};
+        }
+        const auto age=std::chrono::duration_cast<std::chrono::microseconds>(
+            DeliveryClock::now()-producer_start).count();
+        return age>=0 && age<=12000 && delivery_window.Probe(static_cast<unsigned>(age));
+    }
     void ReportDelivery(unsigned advanced, double seconds);
 private:
     using DeliveryClock = std::chrono::steady_clock;
     DeliveryClock::time_point producer_start{};
+    Er239::Delivery delivery_window;
+    DeliveryClock::time_point delivery_epoch{};
     std::atomic<u64> producer_ns{}, recorder_ns{}, producer_count{}, recorder_count{};
 public:
 

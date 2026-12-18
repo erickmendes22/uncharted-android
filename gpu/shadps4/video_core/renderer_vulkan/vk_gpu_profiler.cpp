@@ -33,7 +33,7 @@ GpuProfiler::GpuProfiler(const Instance& instance, Scheduler& scheduler_, u32 st
         k.reserve(SliceQueries);
     }
     std::printf("GPU profile: on (timestamp period %.2f ns, 1/%u display intervals)\n",
-                period_ns, sample_stride);
+                period_ns, sample_stride==16 && EldenCandidate::Standalone("BB_ELDEN_LIGHT_PROFILE") ? 64u : sample_stride);
 }
 
 void GpuProfiler::WriteTimestamp(u64 key) {
@@ -236,7 +236,7 @@ void GpuProfiler::Print() {
                 static_cast<unsigned long long>(skipped),
                 static_cast<unsigned long long>(out_of_order));
     std::printf("GPU profile quality: stride 1/%u, window %.2f s, valid %llu, discarded %llu, dropped marks %llu (incomplete samples excluded)\n",
-                sample_stride, secs, static_cast<unsigned long long>(frames),
+                sample_stride==16 && EldenCandidate::Standalone("BB_ELDEN_LIGHT_PROFILE") ? 64u : sample_stride, secs, static_cast<unsigned long long>(frames),
                 static_cast<unsigned long long>(discarded_samples), static_cast<unsigned long long>(dropped_marks));
     skipped = out_of_order = discarded_samples = dropped_marks = 0;
     std::array<Total, static_cast<unsigned>(EldenWorkload::GpuLoad::Count)> workload{};

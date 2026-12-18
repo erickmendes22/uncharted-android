@@ -898,6 +898,14 @@ static __thread CachedRegion region_hint[1024];
 static unsigned hint_index(uintptr_t address) {
     return (unsigned)(((uint64_t)(address >> 23) * UINT64_C(11400714819323198485)) >> 54);
 }
+/* GPU queries often straddle adjacent VMAs. Cache the verified mapped
+ * prefix separately. A prefix never describes protection, physical backing
+ * or the exact end of a VMA. It must not feed runtime_memory_region. */
+typedef struct { uint64_t generation; uintptr_t start,end; } MappedPrefix;
+static __thread MappedPrefix prefixes[1024];
+static inline MappedPrefix *prefix_for(uintptr_t address) {
+    return &prefixes[((uint64_t)(address >> 14)*UINT64_C(11400714819323198485)) >> 54];
+}
 static const CachedRegion *cached_region(uintptr_t address) {
     uint64_t generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
     if (generation & 1) return NULL;
@@ -920,15 +928,31 @@ static void cache_region(size_t i, uintptr_t address) {
 }
 /* Mapped length from address, up to size, across adjacent mappings. */
 uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
-    const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
-    if (c && c->kind!=KIND_RESERVED && size<=c->end-address) return size;
+    MappedPrefix *prefix=prefix_for(address);
+    if (!(runtime_disabled_optimizations & 1)) {
+        const uint64_t gen=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
+        if (!(gen&1)) {
+            const CachedRegion *hint=&region_hint[hint_index(address)];
+            if (hint->generation==gen && hint->kind!=KIND_RESERVED &&
+                hint->start<=address && address<hint->end && size<=hint->end-address)
+                return size;
+            if (prefix->generation==gen && address>=prefix->start &&
+                address<prefix->end && size<=prefix->end-address)
+                return size;
+        }
+    }
     read_lock();
     size_t i=vma_index(address);
     if (i<vma_count && vmas[i].start<=address) cache_region(i,address);
+    const uintptr_t begin=i<vma_count?vmas[i].start:address;
     uint64_t length=0;
     for (; i<vma_count && length<size; ++i) {
         if (vmas[i].start>address+length || vmas[i].kind==KIND_RESERVED) break;
         length=vmas[i].end-address;
+    }
+    if (length) {
+        const uint64_t gen=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
+        if (!(gen&1)) *prefix=(MappedPrefix){gen,begin,address+length};
     }
     read_unlock();
     return length<size ? length : size;

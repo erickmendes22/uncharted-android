@@ -24,6 +24,7 @@
 #include "video_core/buffer_cache/region_lock.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/elden_workload.h"
+#include "video_core/renderer_vulkan/er239.h"
 
 namespace VideoCore {
 
@@ -130,7 +131,18 @@ public:
                                          / TRACKER_BYTES_PER_PAGE;
                     const size_t end = std::min<size_t>(NUM_PAGES_PER_REGION,
                         begin + fault_window / TRACKER_BYTES_PER_PAGE);
-                    EldenWorkload::ExpandCpuFault(cpu, gpu, writeable, begin, end);
+                    static const bool pairs=[] {
+                        const auto* opt=std::getenv("BB_ELDEN_FAULT239");
+                        return opt && *opt=='1';
+                    }();
+                    static_assert(NUM_PAGES_PER_REGION==256);
+                    if (pairs && fault_window==256*1024 &&
+                        fault_pairs.Expand(g_guest_frames.load(std::memory_order_relaxed),begin,gpu,writeable)) {
+                        const size_t half=begin & ~size_t{127};
+                        EldenWorkload::ExpandCpuFault(cpu,gpu,writeable,half,half+128);
+                    } else {
+                        EldenWorkload::ExpandCpuFault(cpu, gpu, writeable, begin, end);
+                    }
                     BbStats::fault_windows_combined.fetch_add(1, std::memory_order_relaxed);
                 }
             }
@@ -402,6 +414,7 @@ private:
 
     std::array<u8, NUM_PAGES_PER_REGION> write_faults{};
     RegionBits hot{};
+    Er239::FaultPairs fault_pairs{};
     u32 num_hot = 0;
     std::chrono::steady_clock::time_point hot_since{};
 

@@ -111,7 +111,13 @@ public:
                 event.store(1, std::memory_order_seq_cst);
                 head = ready.Take();
                 if (!head) {
-                    if (closing.load(std::memory_order_seq_cst)) return;
+                    // Close may follow a final Publish between Take and this load.
+                    // Once closed, the front cannot append more work.
+                    if (closing.load(std::memory_order_seq_cst)) {
+                        if (!Queued()) return;
+                        event.store(0, std::memory_order_release);
+                        continue;
+                    }
                     if constexpr (!std::is_same_v<Handoff, std::nullptr_t>) handoff(event);
                     std::uint32_t armed = 1;
                     if (event.compare_exchange_strong(armed, 2, std::memory_order_acq_rel))

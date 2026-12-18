@@ -220,15 +220,18 @@ public class GameActivity extends SDLActivity {
                 boolean baseGame = "Elden Ring Gr 1.0.0".equals(versions.get(0));
                 Os.setenv("BB_ELDEN_SAVE_100", baseGame ? "1" : "0", true);
                 Os.setenv("BB_ELDEN_PIPE_PARK", "0", true);
-                Os.setenv("BB_ELDEN_LIGHT_PROFILE","0",true);
-                Os.setenv("BB_ELDEN_AB216","1",true);
+                boolean diagnostics = getSharedPreferences("launcher",0).getBoolean("er_pair_timings",false);
+                Os.setenv("BB_ELDEN_LIGHT_PROFILE",diagnostics?"0":"1",true);
+                Os.setenv("BB_ELDEN_AB216",diagnostics?"1":"0",true);
+                Os.setenv("BB_ELDEN_EMPTY239","1",true);
+                Os.setenv("BB_ELDEN_FAULT239",baseGame?"0":"1",true);
                 // Ignore retired preferences and any stale per-game environment.
                 Os.setenv("BB_ELDEN_PROFILE221","0",true);
                 Os.setenv("BB_ELDEN_NATIVE_READ223","0",true);
                 Os.setenv("BB_ELDEN_INLINE_SIGNALS","0",true);
                 Os.setenv("BB_ELDEN_PENDING223","0",true);
                 Os.setenv("BB_ELDEN_GEOMETRY211","0",true);
-                LogExport.note(this, "ER238 FEX cpuBase=0.2.33 nativeReads=false pending=false inlineSignals=false pipePark=false\n");
+                LogExport.note(this, "ER239 FEX cpuBase=0.2.33 nativeReads=false pending=false inlineSignals=false pipePark=false\n");
                 Os.setenv("BB_ELDEN_VRS","0",true);
                 Os.setenv("BB_ELDEN_VRS_CUTOUT","0",true);
                 Os.setenv("BB_FRAME_GEN", "off", true);

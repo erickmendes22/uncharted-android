@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "elden_pair.h"
+#include "er239.h"
 #include "er223_read.h"
 #include "video_core/renderer_vulkan/elden_gpu_trail.h"
 #include <map>
@@ -1742,9 +1743,16 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         // Extra probes at closed scopes never postpone a regular probe.
         const bool regular = EldenPerf::ProbeQueue(self.elden_geometry, self.elden_next_probe,
                                                     old_window);
-        const bool delivery = self.elden_advance && !open && EldenCandidate::Graphics();
-        const bool probe_early = delivery && self.elden_geometry >= self.delivery_probe &&
-                                 self.elden_geometry < 384;
+        static const bool empty_feed=EldenCandidate::Standalone("BB_ELDEN_EMPTY239");
+        const bool safe_early = empty_feed && self.elden_advance && !open &&
+            self.elden_geometry<96 && !self.skin_batch && !self.attachment_feedback_loop &&
+            !self.fault_process_pending && !self.scheduler.versions.count &&
+            !self.runtime.HasImageBarriers() && !self.draw_pipe->ProducerDraining();
+        const bool delayed = safe_early && packet.kind==PacketKind::Dispatch &&
+            self.scheduler.ProbeDelivery();
+        const bool delivery = safe_early || (self.elden_advance && !open && EldenCandidate::Graphics());
+        const bool probe_early = delayed || (delivery && self.elden_geometry >= self.delivery_probe &&
+                                 self.elden_geometry < 384);
         const bool advance = self.elden_advance && !open &&
             self.elden_geometry >= self.elden_closed_probe && self.elden_geometry <= 608;
         static const bool tail_enabled = [] {
@@ -1781,8 +1789,9 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
             if (open && pending != 0) return;
             const bool early = advance && EldenShadow::EarlyFeed(self.elden_geometry, pending, open, drain);
             const bool late = tail && !drain && Er211::TailFeed(self.elden_geometry, pending);
-            const bool earlier = delivery && EldenDelivery::Advance(
-                self.elden_geometry,pending,open,drain,self.elden_submitted);
+            const bool earlier = delivery && (empty_feed
+                ? Er239::Feed(self.elden_geometry,pending,open,drain,self.elden_submitted,delayed)
+                : EldenDelivery::Advance(self.elden_geometry,pending,open,drain,self.elden_submitted));
             if (earlier) self.delivery_advanced.fetch_add(1,std::memory_order_relaxed);
             if (!earlier && !(regular || advance || tail)) return;
             if (!earlier && !early && !late && !(paced && !legacy && !old_window
@@ -3370,7 +3379,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     const bool d322 = cs.pgm_hash == 0xd32275e0ULL && BbSettings::Get().elden_ring;
     const bool shape45 = d322 && cs_program.dim_x == 45 && cs_program.dim_y == 1 &&
                          cs_program.dim_z == 1;
-    if (d322 && !shape45 && BbStats::Enabled()) scheduler.TraceProducer();
+    static const bool trace_delivery=EldenCandidate::Standalone("BB_ELDEN_EMPTY239");
+    if (d322 && !shape45 && (BbStats::Enabled() || trace_delivery)) scheduler.TraceProducer();
     // After the resource binding: its transfers (image uploads, downloads) mark themselves.
     const auto mark = [&] {
         if (auto* profiler = GpuProfiler::Get()) {

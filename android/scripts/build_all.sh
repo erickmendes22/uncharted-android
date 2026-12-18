@@ -181,11 +181,10 @@ APK=uncharted-android.apk
 PKG_LIB=
 if [ "$ELDEN_RING" = 1 ]; then
     APK=elden-ring-android.apk
-else
-    echo "== PKG installer"
-    bash "$HERE/build_pkg.sh" > "$WORK/pkg.log" 2>&1 || { tail -40 "$WORK/pkg.log"; exit 1; }
-    PKG_LIB=$WORK/pkg/liborbis_pkg.so
 fi
+echo "== PKG installer"
+bash "$HERE/build_pkg.sh" > "$WORK/pkg.log" 2>&1 || { tail -40 "$WORK/pkg.log"; exit 1; }
+PKG_LIB=$WORK/pkg/liborbis_pkg.so
 echo "== the APK"
 ASSETS=$WORK/assets
 rm -rf "$ASSETS"; mkdir -p "$ASSETS"

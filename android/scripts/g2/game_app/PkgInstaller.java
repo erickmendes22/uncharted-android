@@ -11,31 +11,35 @@ import java.util.regex.*;
 /** Adapted from iss_android experimental-bionic BionicPkgInstaller.
  * orbis-pkg-util, installed directly into the selected local directory. */
 final class PkgInstaller {
- static final int BASE=20, UPDATE=21, DESTINATION=22;
+ static final int BASE=20, UPDATE=21, DESTINATION=22, DLC=23;
  interface State {void set(boolean busy,String message);}
  private final Activity activity;private final State state;
- private Uri selected;private boolean update;private volatile boolean running;
+ private Uri selected;private boolean update,dlc;private volatile boolean running;
  PkgInstaller(Activity a,State s){activity=a;state=s;}
  boolean busy(){return running||selected!=null;}
- void pick(boolean replacing){
+ void pick(boolean replacing){pick(replacing?1:0);}
+ void pick(int mode){
+  boolean replacing=mode!=0;
   if(busy())return;
-  if(replacing&&!new File(game(),"eboot.bin").isFile()){state.set(false,text("Select the base game before installing an update.", "Selecione o jogo base antes da atualização."));return;}
+  dlc=mode==2;
+  if(replacing&&!new File(game(),"eboot.bin").isFile()&&!(ring()&&!dlc&&new File(game(),".er-incomplete").isFile())){state.set(false,text("Select the base game before installing an update.", "Selecione o jogo base antes da atualização."));return;}
   update=replacing;
-  activity.startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),replacing?UPDATE:BASE);
+  activity.startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),dlc?DLC:replacing?UPDATE:BASE);
  }
- private static String text(String en,String pt){return AppLanguage.text(en);}
+ private static String text(String en,String pt){return "pt".equals(AppLanguage.code())?pt:AppLanguage.text(en);}
  private File game(){return new File(activity.getSharedPreferences("launcher",0).getString("game_dir",""));}
  boolean result(int request,int result,Intent data){
-  if(request!=BASE&&request!=UPDATE&&request!=DESTINATION)return false;
+  if(request!=DLC&&request!=BASE&&request!=UPDATE&&request!=DESTINATION)return false;
   if(result!=Activity.RESULT_OK||data==null||data.getData()==null){selected=null;state.set(false,text("Installation canceled.", "Instalação cancelada."));return true;}
   try{
-   if(request==BASE||request==UPDATE){selected=data.getData();update=request==UPDATE;
-    if(update){new AlertDialog.Builder(activity).setTitle(text("Install update?", "Instalar atualização?")).setMessage(text("Matching files will be replaced directly in the game folder. TITLE_ID will be validated before extraction.", "Os arquivos correspondentes serão substituídos diretamente na pasta do jogo. TITLE_ID será validado antes da extração.")).setNegativeButton(text("Cancel", "Cancelar"),(d,w)->{selected=null;state.set(false,text("Installation canceled.", "Instalação cancelada."));}).setPositiveButton(text("Install", "Instalar"),(d,w)->install(Uri.fromFile(game()))).setOnCancelListener(d->{selected=null;state.set(false,text("Installation canceled.", "Instalação cancelada."));}).show();}
+   if(request==DLC||request==BASE||request==UPDATE){selected=data.getData();dlc=request==DLC;update=dlc||request==UPDATE;
+    if(dlc){install(Uri.fromFile(game()));}
+    else if(update){new AlertDialog.Builder(activity).setTitle(text("Install update?", "Instalar atualização?")).setMessage(text("Matching files will be replaced directly in the game folder. TITLE_ID will be validated before extraction.", "Os arquivos correspondentes serão substituídos diretamente na pasta do jogo. TITLE_ID será validado antes da extração.")).setNegativeButton(text("Cancel", "Cancelar"),(d,w)->{selected=null;state.set(false,text("Installation canceled.", "Instalação cancelada."));}).setPositiveButton(text("Install", "Instalar"),(d,w)->install(Uri.fromFile(game()))).setOnCancelListener(d->{selected=null;state.set(false,text("Installation canceled.", "Instalação cancelada."));}).show();}
     else {
      Intent choose=new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
      activity.startActivityForResult(choose,DESTINATION);
-     state.set(false,text("Choose a parent folder for Uncharted The Nathan Drake Collection.", "Escolha uma pasta onde Uncharted The Nathan Drake Collection será criada."));
+     state.set(false,ring()?text("Choose the parent folder for Elden Ring.","Escolha a pasta onde instalar Elden Ring."):text("Choose a parent folder for Uncharted The Nathan Drake Collection.", "Escolha uma pasta onde Uncharted The Nathan Drake Collection será criada."));
     }
    }else{
     Uri dest=data.getData();try{activity.getContentResolver().takePersistableUriPermission(dest,data.getFlags()&(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION));}catch(SecurityException ignored){}
@@ -50,6 +54,9 @@ final class PkgInstaller {
    try{
 
     File pkg=local(source,false),dest=local(destination,true);
+    if(ring()) {
+     message=installRing(pkg,dest);
+    } else {
     if(!update){
      File parent=dest;
      if(!parent.isDirectory())throw new IOException(text("The selected destination is not a folder.", "O destino selecionado não é uma pasta."));
@@ -97,9 +104,30 @@ final class PkgInstaller {
     if(!new File(dest,"eboot.bin").isFile()||!new File(dest,"u1data").isDirectory()||!id.equals(Launcher.sfoValue(dest.getPath(),"TITLE_ID")))throw new IOException(text("Extraction does not contain a complete Uncharted Collection dump. Check eboot.bin, u1data/ and sce_sys/param.sfo.", "Extração não contém um dump completo de Uncharted Collection. Confira eboot.bin, u1data/ e sce_sys/param.sfo."));
     if(!activity.getSharedPreferences("launcher",0).edit().putString("game_dir",dest.getPath()).commit())throw new IOException(text("Content extracted, but the folder could not be selected.", "Conteúdo extraído, mas não foi possível selecionar a pasta."));
     message=(update?text("Update", "Atualização"):text("Game", "Jogo"))+" "+id+text(" installed at ", " instalado em ")+dest.getPath();
+    }
    }catch(Exception e){message=text("Installation failed: ", "Falha na instalação: ")+e.getMessage();}
    running=false;stateOnUi(false,message);
   },"uncharted-pkg-install").start();
+ }
+ private boolean ring(){return "com.daedalus.eldenring".equals(activity.getPackageName());}
+ private String installRing(File pkg,File dest)throws Exception{
+  if(!pkg.isFile()||!pkg.canRead()||!dest.isDirectory()||!dest.canWrite())throw new IOException("PKG / "+dest);
+  File helper=new File(activity.getApplicationInfo().nativeLibraryDir,"liborbis_pkg.so");
+  EldenPackage meta=new EldenPackage(pkg,update,dlc);
+  String id=meta.id;
+  if(update)EldenFiles.check(dest.equals(game().getCanonicalFile())&&((!dlc&&meta.resume(dest))||id.equals(Launcher.sfoValue(dest.getPath(),"TITLE_ID")))
+     && !pkg.toPath().startsWith(dest.toPath()),text("Check title and keep the PKG outside the game folder","Confira o título e deixe o PKG fora da pasta do jogo"));
+  EldenFiles.check(helper.isFile(),"liborbis_pkg.so");
+  File target=meta.install(dest,(folder,force)->{
+   stateOnUi(true,text("Extracting directly to ","Extraindo diretamente em ")+folder);
+   if(force)execute(helper,folder,"extract",pkg.getPath(),"--output",folder.getPath(),"--force");
+   else execute(helper,folder,"extract",pkg.getPath(),"--output",folder.getPath());
+   if(!dlc)EldenFiles.check(id.equals(Launcher.sfoValue(folder.getPath(),"TITLE_ID")),"TITLE_ID");
+  });
+  if(!dlc){
+   EldenFiles.check(activity.getSharedPreferences("launcher",0).edit().putString("game_dir",target.getPath()).commit(),target.getPath());
+  }
+  return text("Installed in ","Instalado em ")+target;
  }
  private void stateOnUi(boolean busy,String message){activity.runOnUiThread(()->{if(!activity.isFinishing()&&!activity.isDestroyed())state.set(busy,message);});}
  private String execute(File helper,File dest,String... args)throws Exception{
