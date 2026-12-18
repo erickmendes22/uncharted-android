@@ -18,6 +18,7 @@ struct Function {
     const void* fn{};
     const char* name{};
     GuestAbi abi{};
+    bool register_args{};
     uintptr_t veneer{};
 };
 
@@ -58,7 +59,7 @@ public:
     // Returning zero fails without publishing/consuming the ID. It must not recursively
     // register. Names and functions retain their original caller-owned lifetimes.
     template<class Allocate>
-    const Function* Register(const void* fn, const char* name, GuestAbi abi, Allocate&& allocate) {
+    const Function* Register(const void* fn, const char* name, GuestAbi abi, Allocate&& allocate, bool register_args = false) {
         if (!fn) return nullptr;
         std::scoped_lock lock{registration_mutex_};
         const uint32_t count = count_.load(std::memory_order_relaxed);
@@ -78,7 +79,7 @@ public:
         const uintptr_t veneer = allocate(count);
         if (!veneer) return nullptr;
         auto* entry = &chunk->entries[count % ChunkSize];
-        *entry = {fn, name, abi, veneer};
+        *entry = {fn, name, abi, abi == GUEST_ABI_SYSV && register_args, veneer};
         count_.store(count + 1, std::memory_order_release);
         return entry;
     }

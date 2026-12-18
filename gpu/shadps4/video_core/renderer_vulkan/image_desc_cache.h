@@ -23,14 +23,7 @@ inline void Record(bool elden, bool hit, const AmdGpu::Image& sharp,
     if (!elden) {
         return;
     }
-    // Preserve the existing totals. The extra counters are opt-in diagnostics,
-    // shared with the CPU test so their actual branches/atomics are measured.
-    (hit ? BbStats::desc_decode_hits : BbStats::desc_decode_misses)
-        .fetch_add(1, std::memory_order_relaxed);
-    if (BbStats::Enabled() && !PreviouslyPlain(sharp, res)) {
-        (hit ? BbStats::desc_decode_extended_hits : BbStats::desc_decode_extended_misses)
-            .fetch_add(1, std::memory_order_relaxed);
-    }
+    BbStats::DecodeSample(hit, BbStats::Enabled() && !PreviouslyPlain(sharp,res));
 }
 
 // Decode-only cache: ImageInfo/ImageViewInfo depend on all 32 T# bytes and the

@@ -1241,6 +1241,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     if (!pipe_synced) {
         // Stage B has not run yet: its register copy starts as this one.
         pipe_regs = liverpool->regs;
+        draw_state_memo.dirty = true;
         dirty.Clear();
         pipe_synced = true;
     }
@@ -1566,10 +1567,12 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
     const auto* blocks = reinterpret_cast<const u16*>(in);
     in += AlignPacket(packet.num_blocks * sizeof(u16));
     auto& regs = self.pipe_regs;
+    self.draw_state_memo.dirty |= packet.regs_reset;
     if (packet.regs_reset) {
         regs.SetDefaults();
     }
     for (u32 i = 0; i < packet.num_blocks; ++i) {
+        self.draw_state_memo.dirty |= DrawStateMemo::inputs[blocks[i]];
         std::memcpy(regs.reg_array.data() + blocks[i] * AmdGpu::RegDirty::BlockWords, in,
                     AmdGpu::RegDirty::BlockWords * sizeof(u32));
         in += AmdGpu::RegDirty::BlockWords * sizeof(u32);
@@ -4217,22 +4220,28 @@ void Rasterizer::EmitVertexBuffers() {
     const bool dynamic_input = instance.IsVertexInputDynamicState();
     const u32 num_buffers = v.num_buffers;
     const bool elden = BbSettings::Get().elden_ring;
+    const auto* ready = v.borrowed;
+    v.borrowed = nullptr;
+    const std::span<const vk::VertexInputBindingDescription2EXT> binds{
+        ready ? ready->bindings : v.bindings.data(), ready ? ready->count : v.bindings.size()};
+    const std::span<const vk::VertexInputAttributeDescription2EXT> attrs{
+        ready ? ready->attributes : v.attributes.data(), ready ? ready->count : v.attributes.size()};
     const bool set_layout = dynamic_input && scheduler.GuestVertexLayout().ShouldSet(
-        {v.bindings.data(), v.bindings.size()}, {v.attributes.data(), v.attributes.size()},
+        {binds.data(), binds.size()}, {attrs.data(), attrs.size()},
         elden && !Er210::GeometryReplay() && scheduler.IsRendering() && !FrameCapture::Active());
     if (elden && dynamic_input && BbStats::Enabled()) {
         auto& stats = BbStats::LocalBinds();
         stats.vertices += num_buffers;
         stats.layouts += !set_layout;
     }
-    const auto layout_bytes = set_layout ? v.bindings.size() * sizeof(v.bindings[0]) +
-        v.attributes.size() * sizeof(v.attributes[0]) : 0;
+    const auto layout_bytes = set_layout ? binds.size() * sizeof(binds[0]) +
+        attrs.size() * sizeof(attrs[0]) : 0;
     scheduler.ReserveRecordData(layout_bytes +
         num_buffers * (sizeof(vk::Buffer) + 3 * sizeof(vk::DeviceSize)) + 128);
     if (set_layout) {
-        scheduler.RecordGuest([bindings = scheduler.RecordData(std::span<const vk::VertexInputBindingDescription2EXT>{v.bindings.data(), v.bindings.size()}),
+        scheduler.RecordGuest([bindings = scheduler.RecordData(std::span<const vk::VertexInputBindingDescription2EXT>{binds.data(), binds.size()}),
                           attributes = scheduler.RecordData(std::span<const vk::VertexInputAttributeDescription2EXT>{
-                              v.attributes.data(), v.attributes.size()})](
+                              attrs.data(), attrs.size()})](
                              vk::CommandBuffer cmdbuf) {
             cmdbuf.setVertexInputEXT(bindings, attributes);
         });
@@ -4313,12 +4322,15 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
     v.host_offsets.clear();
     v.host_sizes.clear();
     v.host_strides.clear();
-    auto& attributes = v.attributes;
-    auto& bindings = v.bindings;
-    attributes.clear();
-    bindings.clear();
+    v.attributes.clear();
+    v.bindings.clear();
     VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT> divisors;
-    VertexInputs<AmdGpu::Buffer> guest_buffers;
+    VertexInputs<AmdGpu::Buffer> local_buffers;
+    static const bool compact = [] {
+        const char* opt = std::getenv("BB_ELDEN_STREAMS216");
+        return opt && *opt == '1';
+    }();
+    static const bool borrow = Er210::Enabled("BB_ELDEN_BORROW_VERTEX");
     // Inputs a draw-preparation worker read from the same registers and (verified) user data.
     const auto& fetch = pipeline->GetFetchShader();
     const PreparedVertexInputs* ready =
@@ -4327,14 +4339,24 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
                 !BbToggle::Disabled(BbToggle::PreparedResources)
             ? &prepared->vertex
             : nullptr;
-    if (ready) {
-        attributes.assign(ready->attributes, ready->attributes + ready->count);
-        bindings.assign(ready->bindings, ready->bindings + ready->count);
-        guest_buffers.assign(ready->buffers, ready->buffers + ready->count);
-    } else {
-        pipeline->GetVertexInputs(attributes, bindings, divisors, guest_buffers,
+    // CompactStreams rewrites both vectors. Keep owned vectors for that path.
+    v.borrowed = ready && borrow && !compact && BbSettings::Get().elden_ring &&
+                 !Er210::GeometryReplay() ? ready : nullptr;
+    if (!ready) {
+        pipeline->GetVertexInputs(v.attributes, v.bindings, divisors, local_buffers,
                                   regs.vgt_instance_step_rate_0, regs.vgt_instance_step_rate_1);
+    } else if (!v.borrowed) {
+        v.attributes.assign(ready->attributes, ready->attributes + ready->count);
+        v.bindings.assign(ready->bindings, ready->bindings + ready->count);
     }
+    const std::span<const AmdGpu::Buffer> guest_buffers{
+        ready ? ready->buffers : local_buffers.data(), ready ? ready->count : local_buffers.size()};
+    const std::span<const vk::VertexInputAttributeDescription2EXT> attributes{
+        v.borrowed ? ready->attributes : v.attributes.data(),
+        v.borrowed ? ready->count : v.attributes.size()};
+    const std::span<const vk::VertexInputBindingDescription2EXT> bindings{
+        v.borrowed ? ready->bindings : v.bindings.data(),
+        v.borrowed ? ready->count : v.bindings.size()};
 
     if (bindings.empty()) {
         // If there are no bindings, there is nothing further to do.
@@ -4528,14 +4550,14 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
                 host_offsets.push_back(range->offset + delta);
                 host_sizes.push_back(range->snapshot ? std::min<u64>(bytes,range->remaining-delta) :
                                      elden ? bytes : buffer.GetSize());
-                host_strides.push_back(buffer.GetStride());
+                if (!v.borrowed) host_strides.push_back(buffer.GetStride());
                 continue;
             }
         }
         host_buffers.emplace_back(VK_NULL_HANDLE);
         host_offsets.push_back(0);
         host_sizes.push_back(0);
-        host_strides.push_back(buffer.GetStride());
+        if (!v.borrowed) host_strides.push_back(buffer.GetStride());
     }
     // g2-arm64 diagnosis: BB_TRACE_VB=<vertex shader hash>: the vertex buffers of its draws
     // (first 60), numbered as the checkpoint the draw is about to get.
@@ -4581,10 +4603,6 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
         }
     }
     // Opt-in until the target driver shows a repeatable win.
-    static const bool compact = [] {
-        const char* opt = std::getenv("BB_ELDEN_STREAMS216");
-        return opt && *opt == '1';
-    }();
     if (elden && compact && instance.IsVertexInputDynamicState() && !FrameCapture::Active() &&
         !Er210::GeometryReplay() && !motion_draw) {
         const u32 removed = EldenCpu::CompactStreams(v, [](vk::Format f) {
@@ -6900,10 +6918,12 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
 }
 
 void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed) const {
-    UpdateViewportScissorState();
-    UpdateDepthStencilState();
-    UpdatePrimitiveState(is_indexed);
-    UpdateRasterizationState();
+    if (draw_state_memo.Refresh(&Regs() == &pipe_regs, target_scale, draw_jitter, is_indexed)) {
+        UpdateViewportScissorState();
+        UpdateDepthStencilState();
+        UpdatePrimitiveState(is_indexed);
+        UpdateRasterizationState();
+    }
     UpdateColorBlendingState(pipeline);
 
     auto& dynamic_state = scheduler.GetDynamicState();

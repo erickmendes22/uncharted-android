@@ -182,7 +182,7 @@ static ThreadAttr *find_attr(ThreadAttr **slot) {
     return found;
 }
 
-static ABI void *thread_self(void) { return runtime_thread_current(); }
+ABI void *runtime_guest_thread_self(void) { return runtime_thread_current(); }
 /* scePthreadGetthreadid: a small unique number per thread (Uncharted 3 tags its job workers). */
 static ABI int32_t thread_get_id(void) {
     return (int32_t)runtime_thread_current()->guest_id;
@@ -333,6 +333,9 @@ void runtime_set_guest_fpu(void) {
     /* TODO(g2-arm64): MXCSR 0x9fc0 / FCW 0x037f in the guest context (guest_cpu). */
 #endif
 }
+#ifdef __linux__
+#include "er_cpu7.h"
+#endif
 static void *host_start(void *p) {
     GuestThread *t=p;
 #if !defined(__x86_64__)
@@ -347,12 +350,28 @@ static void *host_start(void *p) {
     pthread_mutex_lock(&lock); t->tid=(int)syscall(SYS_gettid); pthread_mutex_unlock(&lock);
     apply_priority(t);
     apply_name_nice(t);
+    pthread_mutex_lock(&lock);
+    er_register(t,t->tid,t->name);
+    pthread_mutex_unlock(&lock);
+    const char *audit = getenv("BB_CPU_THREAD_MAP");
+    if (audit && audit[0]=='1' && audit[1]==0) {
+        char label[sizeof(t->name)];
+        pthread_mutex_lock(&lock);
+        memcpy(label, t->name, sizeof(label));
+        pthread_mutex_unlock(&lock);
+        label[sizeof(label)-1]=0;
+        printf("GuestMap start tid=%ld cpu=%d name=%.31s\n",
+               (long)syscall(SYS_gettid), sched_getcpu(), label);
+    }
 #endif
     if (!exit_setjmp(t)) t->result=(void *)(uintptr_t)GUEST_CALL(t->entry,(uint64_t)(uintptr_t)t->argument);
     t->exiting=1;
     const uintptr_t dtors=__atomic_load_n(&guest_thread_dtors,__ATOMIC_ACQUIRE);
     if (dtors) GUEST_CALL0(dtors);
     runtime_thread_keys_cleanup();
+#ifdef __linux__
+    er_remove(t,1);
+#endif
     pthread_mutex_lock(&lock); t->finished=1; ++exited; pthread_mutex_unlock(&lock);
     return t->result;
 }
@@ -660,6 +679,9 @@ static void apply_affinity(GuestThread *t,int current_thread) {
 }
 static ABI int32_t thread_set_affinity(GuestThread *t,uint64_t mask) {
     if (!find_thread(t)) return ERR(3);
+#ifdef __linux__
+    er_remove(t,0);
+#endif
     t->attr.affinity=mask;
     apply_affinity(t,t==current);
     return 0;
@@ -675,6 +697,9 @@ static ABI int32_t thread_rename(GuestThread *t,const char *name) {
     char local[sizeof(t->name)];
     snprintf(local,sizeof(local),"%s",name);
     pthread_mutex_lock(&lock);
+#ifdef __linux__
+    if (strcmp(t->name,local)) er_remove(t,0);
+#endif
     memcpy(t->name,local,strlen(local)+1);
     pthread_mutex_unlock(&lock);
     if (t==current) set_host_name(local);
@@ -721,7 +746,7 @@ int32_t runtime_thread_join_spawned(void *thread,void **result) {
 
 uintptr_t runtime_thread_resolve(const char *name) {
     static const struct { const char *nid; void *fn; } table[]={
-        {"aI+OeCz8xrQ#p#J",thread_self}, {"EotR8a3ASf4#I#J",thread_self},
+        {"aI+OeCz8xrQ#p#J",runtime_guest_thread_self}, {"EotR8a3ASf4#I#J",runtime_guest_thread_self},
         {"EI-5-jlq2dE#p#J",thread_get_id},
         {"rNhWz+lvOMU#p#J",thread_set_dtors},
         {"pB-yGZ2nQ9o#p#J",thread_set_atexit_count},

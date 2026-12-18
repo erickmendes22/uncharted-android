@@ -24,11 +24,14 @@ typedef struct Sema {
     struct Sema *next;
 } Sema;
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
-static Sema *registry;
+/* Keep the same lock and wait queues. Bucket collisions still compare the
+ * complete ID. IDs are sequential and deletion unlinks before waking waiters. */
+enum { HandleBuckets = 256 };
+static Sema *registry[HandleBuckets];
 static uint32_t next_id=1;
 static size_t created, deleted, acquired, signaled, timed_out;
 static Sema *find(uint32_t id) {
-    for (Sema *s=registry;s;s=s->next) if (s->id==id) return s;
+    for (Sema *s=registry[id % HandleBuckets];s;s=s->next) if (s->id==id) return s;
     return NULL;
 }
 static void host_check(int e) {
@@ -55,7 +58,7 @@ static ABI int32_t sem_create(uint32_t *out,const char *name,uint32_t attr,
     pthread_mutex_lock(&lock);
     if (next_id==UINT32_MAX) { pthread_mutex_unlock(&lock); free(s); return ERR(28); }
     s->id=next_id++; s->attr=attr; s->count=s->initial=initial; s->maximum=maximum;
-    s->next=registry; registry=s; *out=s->id; ++created;
+    s->next=registry[s->id % HandleBuckets]; registry[s->id % HandleBuckets]=s; *out=s->id; ++created;
     if (strcmp(name,"POSIX") || getenv("BB_TRACE_SEMA"))
         printf("Runtime: semaphore id=%u, attr=%u, initial=%d, max=%d\n",s->id,attr,initial,maximum);
     pthread_mutex_unlock(&lock);
@@ -154,7 +157,7 @@ static ABI int32_t sem_cancel(uint32_t id,int32_t count,int32_t *waiters) {
 }
 static ABI int32_t sem_delete(uint32_t id) {
     pthread_mutex_lock(&lock);
-    Sema **p=&registry;
+    Sema **p=&registry[id % HandleBuckets];
     while (*p && (*p)->id!=id) p=&(*p)->next;
     if (!*p) { pthread_mutex_unlock(&lock); return ERR(3); }
     Sema *s=*p; *p=s->next; s->deleted=1; ++deleted;
@@ -219,11 +222,11 @@ typedef struct EventFlag {
     FlagWaiter *waiters;
     struct EventFlag *next;
 } EventFlag;
-static EventFlag *flags;
+static EventFlag *flags[HandleBuckets];
 static uint64_t next_flag=1;
 
 static EventFlag *find_flag(uint64_t id) {
-    for (EventFlag *f=flags;f;f=f->next) if (f->id==id) return f;
+    for (EventFlag *f=flags[id % HandleBuckets];f;f=f->next) if (f->id==id) return f;
     return NULL;
 }
 static void free_flag(EventFlag *f) {
@@ -245,7 +248,7 @@ static ABI int32_t flag_create(uint64_t *out,const char *name,uint32_t attribute
     f->bits=bits; f->attributes=attributes;
     pthread_mutex_lock(&lock);
     f->id=next_flag++;
-    f->next=flags; flags=f; *out=f->id;
+    f->next=flags[f->id % HandleBuckets]; flags[f->id % HandleBuckets]=f; *out=f->id;
     pthread_mutex_unlock(&lock);
     return 0;
 }
@@ -360,7 +363,7 @@ static ABI int32_t flag_cancel(uint64_t id,uint64_t bits,int32_t *waiters) {
 }
 static ABI int32_t flag_delete(uint64_t id) {
     pthread_mutex_lock(&lock);
-    EventFlag **item=&flags;
+    EventFlag **item=&flags[id % HandleBuckets];
     while (*item && (*item)->id!=id) item=&(*item)->next;
     EventFlag *f=*item;
     const int32_t result=f ? 0 : ERR(3);
@@ -409,3 +412,19 @@ void runtime_sema_report(void) {
     pthread_mutex_unlock(&lock);
 }
 
+
+/* Audited SysV calls with at most six integer/pointer arguments and no FP inputs. */
+int runtime_sema_register_args(const void *fn) {
+    return fn == (const void *)sem_wait ||
+           fn == (const void *)sem_poll ||
+           fn == (const void *)sem_signal ||
+           fn == (const void *)sem_cancel ||
+           fn == (const void *)posix_sem_wait ||
+           fn == (const void *)posix_sem_timedwait ||
+           fn == (const void *)posix_sem_post ||
+           fn == (const void *)flag_wait ||
+           fn == (const void *)flag_poll ||
+           fn == (const void *)flag_set ||
+           fn == (const void *)flag_clear ||
+           fn == (const void *)flag_cancel;
+}

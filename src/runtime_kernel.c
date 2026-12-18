@@ -350,6 +350,14 @@ static ABI int32_t cpu_mode(void) {
     return (psf_attributes & six_cpu) ? 2 : 5;
 }
 
+/* Exact function identity only. No clock, configuration or TLS state here. */
+int runtime_kernel_constant(const void *fn, uint32_t *out) {
+    if (fn==(const void *)process_time_frequency) *out=(uint32_t)process_time_frequency();
+    else if (fn==(const void *)is_neo_mode) *out=is_neo_mode();
+    else if (fn==(const void *)get_pagesize) *out=get_pagesize();
+    else return 0;
+    return 1;
+}
 static const RuntimeExport exports[]={
     {"sceKernelGetSanitizerMallocReplaceExternal",sanitizer_external_allocator},
     {"sceKernelGetSanitizerNewReplaceExternal",sanitizer_external_allocator},
@@ -384,3 +392,17 @@ static const RuntimeExport exports[]={
     {"pthread_setspecific",posix_key_set}, {"pthread_getspecific",key_get},
 };
 uintptr_t runtime_kernel_resolve(const char *name) { return RUNTIME_LOOKUP(exports,name); }
+
+/* Fixed signatures, at most two integer/pointer inputs. Keep the original clocks and yield. */
+int runtime_clock_register_args(const void *fn) {
+    return fn == (const void *)kernel_clock_gettime ||
+           fn == (const void *)posix_clock_gettime ||
+           fn == (const void *)posix_clock_getres ||
+           fn == (const void *)process_time ||
+           fn == (const void *)process_time_counter ||
+           fn == (const void *)read_tsc ||
+           fn == (const void *)tsc_frequency ||
+           fn == (const void *)posix_gettimeofday ||
+           fn == (const void *)kernel_gettimeofday ||
+           fn == (const void *)yield;
+}

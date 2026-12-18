@@ -233,6 +233,25 @@ inline BindBatch& LocalBinds() {
     static thread_local BindBatchOwner owner;
     return owner.batch;
 }
+// Bound publication delay independently of the binding timer, including worker teardown.
+struct DecodeBatch {
+    unsigned total{}, miss{}, extended{}, extended_miss{};
+    void Publish(){
+        BindBatch::Add(desc_decode_hits,total-miss);
+        BindBatch::Add(desc_decode_misses,miss);
+        BindBatch::Add(desc_decode_extended_hits,extended-extended_miss);
+        BindBatch::Add(desc_decode_extended_misses,extended_miss);
+        total=miss=extended=extended_miss=0;
+    }
+    ~DecodeBatch(){ if(total) Publish(); }
+};
+inline void DecodeSample(bool hit,bool extended){
+    static thread_local DecodeBatch batch;
+    batch.miss+=!hit;
+    batch.extended+=extended;
+    batch.extended_miss+=extended && !hit;
+    if(++batch.total==64) batch.Publish();
+}
 struct WorkloadTimer {
     CpuLoad kind;
     bool enabled, classify;

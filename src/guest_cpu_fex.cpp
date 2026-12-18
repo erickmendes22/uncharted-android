@@ -14,6 +14,11 @@
 #include "guest_callret_stack.h"
 extern "C" {
 void runtime_report(void);
+int runtime_mutex_register_args(const void*);
+int runtime_sema_register_args(const void*);
+int runtime_clock_register_args(const void*);
+int runtime_kernel_constant(const void*, uint32_t*);
+void* runtime_guest_thread_self(void);
 int runtime_fiber_describe(char* out, size_t size, uint64_t rsp);
 }
 
@@ -86,7 +91,7 @@ size_t g_chunk_used = kChunk;
 uint8_t* g_veneer_space = nullptr;
 size_t g_veneer_space_used = 0;
 
-uintptr_t AllocateVeneer(uint32_t id) {
+uintptr_t AllocateVeneer(uint32_t id, const void* fn, GuestAbi abi) {
   if (g_chunk_used + kVeneerSize > kChunk) {
     if (g_veneer_space_used + kChunk > kVeneerSpace) Fatal("out of veneer space");
     g_chunk = g_veneer_space + g_veneer_space_used;
@@ -103,6 +108,12 @@ uintptr_t AllocateVeneer(uint32_t id) {
                                       0xc3,                                      // ret
                                       0xcc, 0xcc, 0xcc, 0xcc, 0xcc};
   std::memcpy(code, bytes, sizeof(bytes));
+  uint32_t value;
+  if (abi == GUEST_ABI_SYSV && runtime_kernel_constant(fn, &value)) {
+    // Preserve mov r10,rcx and ret at byte 10. No flags, stack or vector changes.
+    std::memcpy(code + 4, &value, sizeof(value));
+    code[8] = code[9] = 0x90;
+  }
   __builtin___clear_cache(reinterpret_cast<char*>(code), reinterpret_cast<char*>(code + kVeneerSize));
   return reinterpret_cast<uintptr_t>(code);
 }
@@ -151,6 +162,83 @@ bb_call_host:
   .size bb_call_host, .-bb_call_host
 )");
 
+// Read the SysV guest frame once. Only arguments 9..16 need a stack copy.
+// Keep results separate: a callback can replace the entire guest context.
+extern "C" void bb_call_sysv_direct(const void* fn, const void* regs, const void* xmm,
+                                     uint64_t* out);
+asm(R"(
+  .text
+  .p2align 4
+  .globl bb_call_sysv_direct
+  .hidden bb_call_sysv_direct
+  .type bb_call_sysv_direct, %function
+bb_call_sysv_direct:
+  stp x29, x30, [sp, #-32]!
+  mov x29, sp
+  str x19, [sp, #16]
+  sub sp, sp, #64
+  mov x16, x0
+  mov x17, x1
+  mov x19, x3
+  ldr x9, [x17, #32]
+  ldr d0, [x2]
+  ldr d1, [x2, #16]
+  ldr d2, [x2, #32]
+  ldr d3, [x2, #48]
+  ldr d4, [x2, #64]
+  ldr d5, [x2, #80]
+  ldr d6, [x2, #96]
+  ldr d7, [x2, #112]
+  ldp x6, x7, [x9, #8]
+  add x9, x9, #24
+  ldp q16, q17, [x9]
+  ldp q18, q19, [x9, #32]
+  stp q16, q17, [sp]
+  stp q18, q19, [sp, #32]
+  ldp x1, x0, [x17, #48]
+  ldr x2, [x17, #16]
+  ldr x3, [x17, #80]
+  ldp x4, x5, [x17, #64]
+  blr x16
+  stp x0, x1, [x19]
+  stp d0, d1, [x19, #16]
+  add sp, sp, #64
+  ldr x19, [sp, #16]
+  ldp x29, x30, [sp], #32
+  ret
+  .size bb_call_sysv_direct, .-bb_call_sysv_direct
+)");
+
+// Preserve x1/d0/d1 return handling even for integer-only HLE functions.
+extern "C" void bb_call_sysv_regs(const void*, const void*, const void*, uint64_t*);
+asm(R"(
+  .text
+  .p2align 4
+  .globl bb_call_sysv_regs
+  .hidden bb_call_sysv_regs
+  .type bb_call_sysv_regs, %function
+bb_call_sysv_regs:
+  stp x29, x30, [sp, #-32]!
+  mov x29, sp
+  str x19, [sp, #16]
+  mov x16, x0
+  mov x17, x1
+  mov x19, x3
+  ldr d0, [x2]
+  ldr d1, [x2, #16]
+  ldp x1, x0, [x17, #48]
+  ldr x2, [x17, #16]
+  ldr x3, [x17, #80]
+  ldp x4, x5, [x17, #64]
+  blr x16
+  stp x0, x1, [x19]
+  stp d0, d1, [x19, #16]
+  ldr x19, [sp, #16]
+  ldp x29, x30, [sp], #32
+  ret
+  .size bb_call_sysv_regs, .-bb_call_sysv_regs
+)");
+
 // ---- guest threads ---------------------------------------------------------------------------
 class GuestSegments {
 public:
@@ -196,27 +284,44 @@ public:
     const uint64_t id = st.gregs[REG_RAX];
     const auto* f = g_functions.Find(id);
     if (!f) Fatal("syscall outside a veneer (guest executed a raw syscall)");
-    uint64_t x[8], d[8], out[4], stack[8];
-    const uint64_t rsp = st.gregs[REG_RSP]; // [rsp] = return address of the veneer call
-    // Integer arguments 9..16 are read too (the guest caller's frame is above rsp).
-    if (f->abi == GUEST_ABI_MS) {
-      x[0] = st.gregs[REG_R10]; x[1] = st.gregs[REG_RDX]; x[2] = st.gregs[REG_R8]; x[3] = st.gregs[REG_R9];
-      std::memcpy(&x[4], reinterpret_cast<const void*>(rsp + 8 + 32), 4 * sizeof(uint64_t));
-      std::memcpy(stack, reinterpret_cast<const void*>(rsp + 8 + 32 + 32), sizeof(stack));
-    } else {
-      x[0] = st.gregs[REG_RDI]; x[1] = st.gregs[REG_RSI]; x[2] = st.gregs[REG_RDX]; x[3] = st.gregs[REG_R10];
-      x[4] = st.gregs[REG_R8]; x[5] = st.gregs[REG_R9];
-      std::memcpy(&x[6], reinterpret_cast<const void*>(rsp + 8), 2 * sizeof(uint64_t));
-      std::memcpy(stack, reinterpret_cast<const void*>(rsp + 8 + 16), sizeof(stack));
+    // No guest callback or context change in this zero-argument leaf.
+    // Keep the original first-call attachment for host-created threads.
+    if (f->fn == reinterpret_cast<const void*>(&runtime_guest_thread_self) &&
+        f->abi == GUEST_ABI_SYSV && t_host.gs_base != 0) {
+      st.gregs[REG_RAX] = reinterpret_cast<uintptr_t>(runtime_guest_thread_self());
+      return st.gregs[REG_RAX];
     }
-    for (int i = 0; i < 8; ++i) d[i] = st.xmm.sse.data[i][0];
-
+    uint64_t out[4];
+    constexpr bool direct_layout = sizeof(st.gregs[0]) == 8 &&
+        sizeof(st.xmm.sse.data[0]) == 16 && REG_RSP == 4 && REG_RDI == 7 &&
+        REG_RSI == 6 && REG_RDX == 2 && REG_R10 == 10 && REG_R8 == 8 && REG_R9 == 9;
     HostThread& t = t_host;
     auto* const saved_frame = t.hle_frame;
     const uint32_t saved_id = t.hle_id;
     const bool saved_replaced = t.hle_replaced;
     t.hle_frame = frame; t.hle_id = static_cast<uint32_t>(id); t.hle_replaced = false;
-    bb_call_host(f->fn, x, d, out, stack);
+    if (direct_layout && f->abi != GUEST_ABI_MS) {
+      if (f->register_args)
+        bb_call_sysv_regs(f->fn, &st.gregs[0], &st.xmm.sse.data[0], out);
+      else
+        bb_call_sysv_direct(f->fn, &st.gregs[0], &st.xmm.sse.data[0], out);
+    } else {
+      uint64_t x[8], d[8], stack[8];
+      const uint64_t rsp = st.gregs[REG_RSP]; // [rsp] = return address of the veneer call
+      // Integer arguments 9..16 are read too (the guest caller's frame is above rsp).
+      if (f->abi == GUEST_ABI_MS) {
+        x[0] = st.gregs[REG_R10]; x[1] = st.gregs[REG_RDX]; x[2] = st.gregs[REG_R8]; x[3] = st.gregs[REG_R9];
+        std::memcpy(&x[4], reinterpret_cast<const void*>(rsp + 8 + 32), 4 * sizeof(uint64_t));
+        std::memcpy(stack, reinterpret_cast<const void*>(rsp + 8 + 32 + 32), sizeof(stack));
+      } else {
+        x[0] = st.gregs[REG_RDI]; x[1] = st.gregs[REG_RSI]; x[2] = st.gregs[REG_RDX]; x[3] = st.gregs[REG_R10];
+        x[4] = st.gregs[REG_R8]; x[5] = st.gregs[REG_R9];
+        std::memcpy(&x[6], reinterpret_cast<const void*>(rsp + 8), 2 * sizeof(uint64_t));
+        std::memcpy(stack, reinterpret_cast<const void*>(rsp + 8 + 16), sizeof(stack));
+      }
+      for (int i = 0; i < 8; ++i) d[i] = st.xmm.sse.data[i][0];
+      bb_call_host(f->fn, x, d, out, stack);
+    }
     const bool replaced = t.hle_replaced;
     t.hle_frame = saved_frame; t.hle_id = saved_id; t.hle_replaced = saved_replaced;
     if (replaced) return st.gregs[REG_RAX]; // guest_context_set wrote the whole state
@@ -489,7 +594,9 @@ int guest_cpu_init(void) {
 
 uintptr_t guest_host_function(const void* fn, const char* name, GuestAbi abi) {
   if (!fn) return 0;
-  const auto* f = g_functions.Register(fn, name, abi, AllocateVeneer);
+  const auto* f = g_functions.Register(fn, name, abi, [fn,abi](uint32_t id) { return AllocateVeneer(id,fn,abi); },
+      abi == GUEST_ABI_SYSV && (runtime_mutex_register_args(fn) || runtime_sema_register_args(fn) ||
+                                 runtime_clock_register_args(fn)));
   if (!f) Fatal("host function registry full or allocation failed");
   return f->veneer;
 }

@@ -516,6 +516,9 @@ private:
     void ObserveInstanceDraw(const GraphicsPipeline* pipeline, const RenderState& state);
     void PublishDrawReads();
     struct VertexBinds {
+        // Valid only during the same draw, until EmitVertexBuffers copies
+        // the active layout into the scheduler's recording chunk.
+        const PreparedVertexInputs* borrowed{};
         VertexInputs<vk::VertexInputAttributeDescription2EXT> attributes;
         VertexInputs<vk::VertexInputBindingDescription2EXT> bindings;
         VertexInputs<vk::Buffer> host_buffers;
@@ -578,6 +581,60 @@ private:
     const AmdGpu::Regs* stage_regs = nullptr;
     const AmdGpu::ComputeProgram* stage_cs = nullptr;
     AmdGpu::Regs pipe_regs{};
+
+    struct DrawStateMemo {
+        static constexpr auto inputs = [] {
+            std::array<bool, AmdGpu::RegDirty::NumBlocks> watched{};
+            constexpr size_t bytes = AmdGpu::RegDirty::BlockWords * sizeof(u32);
+            using R = AmdGpu::Regs;
+            auto watch = [&](size_t off, size_t size) {
+                for (size_t i = off / bytes; i <= (off + size - 1) / bytes; ++i)
+                    watched[i] = true;
+            };
+            watch(offsetof(R, clipper_control), sizeof(R::clipper_control));
+            watch(offsetof(R, generic_scissor), sizeof(R::generic_scissor));
+            watch(offsetof(R, mode_control), sizeof(R::mode_control));
+            watch(offsetof(R, polygon_control), sizeof(R::polygon_control));
+            watch(offsetof(R, primitive_type), sizeof(R::primitive_type));
+            watch(offsetof(R, screen_scissor), sizeof(R::screen_scissor));
+            watch(offsetof(R, viewport_control), sizeof(R::viewport_control));
+            watch(offsetof(R, viewport_depths), sizeof(R::viewport_depths));
+            watch(offsetof(R, viewport_scissors), sizeof(R::viewport_scissors));
+            watch(offsetof(R, viewports), sizeof(R::viewports));
+            watch(offsetof(R, window_offset), sizeof(R::window_offset));
+            watch(offsetof(R, window_scissor), sizeof(R::window_scissor));
+
+            watch(offsetof(R, depth_bounds_max), sizeof(R::depth_bounds_max));
+            watch(offsetof(R, depth_bounds_min), sizeof(R::depth_bounds_min));
+            watch(offsetof(R, depth_buffer), sizeof(R::depth_buffer));
+            watch(offsetof(R, depth_control), sizeof(R::depth_control));
+            watch(offsetof(R, depth_render_control), sizeof(R::depth_render_control));
+            watch(offsetof(R, enable_primitive_restart), sizeof(R::enable_primitive_restart));
+            watch(offsetof(R, line_control), sizeof(R::line_control));
+            watch(offsetof(R, poly_offset), sizeof(R::poly_offset));
+            watch(offsetof(R, primitive_restart_index), sizeof(R::primitive_restart_index));
+            watch(offsetof(R, stencil_control), sizeof(R::stencil_control));
+            watch(offsetof(R, stencil_ref_back), sizeof(R::stencil_ref_back));
+            watch(offsetof(R, stencil_ref_front), sizeof(R::stencil_ref_front));
+            return watched;
+        }();
+        bool dirty = true, indexed = false;
+        std::array<float, 2> scale{}, jitter{};
+        bool Refresh(bool packet, std::array<float, 2> s, std::array<float, 2> j, bool is_indexed) {
+            if (!packet) {
+                dirty = true;
+                return true;
+            }
+            if (!dirty && indexed == is_indexed && scale == s && jitter == j)
+                return false;
+            indexed = is_indexed;
+            dirty = false;
+            scale = s;
+            jitter = j;
+            return true;
+        }
+    };
+    mutable DrawStateMemo draw_state_memo;
     bool pipe_synced = false;
     std::array<AmdGpu::CbDbExtent, AmdGpu::NUM_COLOR_BUFFERS> pipe_cb_extent{};
     AmdGpu::CbDbExtent pipe_db_extent{};

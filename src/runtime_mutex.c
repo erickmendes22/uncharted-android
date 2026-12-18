@@ -9,9 +9,12 @@
 #include <time.h>
 typedef struct { int type; } GuestAttr;
 typedef struct { pthread_mutex_t native; } GuestMutex;
-static size_t created, locks, unlocks;
-static int32_t orbis_error(int e) {
-    if (!e) return 0;
+static size_t created;
+static int32_t translate_mutex_error(int e);
+static inline int32_t orbis_error(int e) {
+    return __builtin_expect(e == 0, 1) ? 0 : translate_mutex_error(e);
+}
+static __attribute__((cold,noinline)) int32_t translate_mutex_error(int e) {
     unsigned code;
     switch (e) {
     case EPERM: code=1; break;
@@ -58,15 +61,11 @@ static ABI int32_t mutex_init(GuestMutex **out, GuestAttr **attr, const char *na
     if (!e) e = pthread_mutex_init(&mutex->native, &native_attr);
     pthread_mutexattr_destroy(&native_attr);
     if (e) { free(mutex); return orbis_error(e); }
-    *out = mutex; ++created; return 0;
+    *out = mutex; __atomic_fetch_add(&created, 1, __ATOMIC_RELAXED); return 0;
 }
 static pthread_mutex_t static_init = PTHREAD_MUTEX_INITIALIZER;
 /* Statically initialized handles (0/1) are created once, even under contention. */
-static int32_t ensure_mutex(GuestMutex **mutex) {
-    if (!mutex) return orbis_error(EINVAL);
-    uintptr_t value = __atomic_load_n((uintptr_t *)mutex, __ATOMIC_ACQUIRE);
-    if (value == 2) return orbis_error(EINVAL);
-    if (value >= 2) return 0;
+static __attribute__((cold,noinline)) int32_t create_static_mutex(GuestMutex **mutex, GuestMutex **ready) {
     pthread_mutex_lock(&static_init);
     int32_t e = 0;
     if ((uintptr_t)*mutex < 2) {
@@ -74,29 +73,38 @@ static int32_t ensure_mutex(GuestMutex **mutex) {
         e = mutex_init(&created_mutex, NULL, NULL);
         if (!e) __atomic_store_n(mutex, created_mutex, __ATOMIC_RELEASE);
     }
+    if (!e && (uintptr_t)*mutex == 2) e=orbis_error(EINVAL);
+    if (!e) *ready=*mutex;
     pthread_mutex_unlock(&static_init);
     return e;
 }
+static inline int32_t ensure_mutex(GuestMutex **mutex, GuestMutex **ready) {
+    if (!mutex) return orbis_error(EINVAL);
+    uintptr_t value = __atomic_load_n((uintptr_t *)mutex, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(value > 2, 1)) { *ready=(GuestMutex *)value; return 0; }
+    if (value == 2) return orbis_error(EINVAL);
+    return create_static_mutex(mutex,ready);
+}
 static ABI int32_t mutex_lock(GuestMutex **mutex) {
-    int32_t e = ensure_mutex(mutex);
+    GuestMutex *ready;
+    int32_t e = ensure_mutex(mutex,&ready);
     if (e) return e;
-    e = orbis_error(pthread_mutex_lock(&(*mutex)->native));
-    if (!e) ++locks;
+    e = orbis_error(pthread_mutex_lock(&ready->native));
     return e;
 }
 static ABI int32_t mutex_trylock(GuestMutex **mutex) {
-    int32_t e = ensure_mutex(mutex);
+    GuestMutex *ready;
+    int32_t e = ensure_mutex(mutex,&ready);
     if (e) return e;
-    e = orbis_error(pthread_mutex_trylock(&(*mutex)->native));
-    if (!e) ++locks;
+    e = orbis_error(pthread_mutex_trylock(&ready->native));
     return e;
 }
 static ABI int32_t mutex_unlock(GuestMutex **mutex) {
-    if (!mutex || (uintptr_t)*mutex == 2) return orbis_error(EINVAL);
-    if ((uintptr_t)*mutex < 2) return orbis_error(EPERM);
-    int32_t e = orbis_error(pthread_mutex_unlock(&(*mutex)->native));
-    if (!e) ++unlocks;
-    return e;
+    if (!mutex) return orbis_error(EINVAL);
+    GuestMutex *ready = __atomic_load_n(mutex, __ATOMIC_ACQUIRE);
+    if (__builtin_expect((uintptr_t)ready > 2, 1))
+        return orbis_error(pthread_mutex_unlock(&ready->native));
+    return orbis_error((uintptr_t)ready == 2 ? EINVAL : EPERM);
 }
 static ABI int32_t mutex_destroy(GuestMutex **mutex) {
     if (!mutex || (uintptr_t)*mutex == 2) return orbis_error(EINVAL);
@@ -114,18 +122,18 @@ static int deadline_after(struct timespec *end, uint64_t usec) {
 }
 static int32_t timed_error(int e) { return e == ETIMEDOUT ? (int32_t)UINT32_C(0x8002003c) : orbis_error(e); }
 static ABI int32_t mutex_timedlock(GuestMutex **mutex, uint32_t usec) {
-    int32_t e = ensure_mutex(mutex);
+    GuestMutex *ready;
+    int32_t e = ensure_mutex(mutex,&ready);
     if (e) return e;
     struct timespec end;
     if (deadline_after(&end, usec)) return orbis_error(EINVAL);
-    e = timed_error(pthread_mutex_timedlock(&(*mutex)->native, &end));
-    if (!e) ++locks;
+    e = timed_error(pthread_mutex_timedlock(&ready->native, &end));
     return e;
 }
 /* Condition variables: opaque handles over host pthread_cond (CLOCK_REALTIME,
  * like FreeBSD's default), sharing the host mutex behind GuestMutex. */
 typedef struct { pthread_cond_t native; } GuestCond;
-static size_t conds, waits, wakeups;
+static size_t conds;
 static ABI int32_t cond_init(GuestCond **out, void **attr, const char *name) {
     (void)attr; (void)name;
     if (!out) return orbis_error(EINVAL);
@@ -133,7 +141,7 @@ static ABI int32_t cond_init(GuestCond **out, void **attr, const char *name) {
     if (!c) return orbis_error(ENOMEM);
     int e = pthread_cond_init(&c->native, NULL);
     if (e) { free(c); return orbis_error(e); }
-    *out = c; ++conds; return 0;
+    *out = c; __atomic_fetch_add(&conds, 1, __ATOMIC_RELAXED); return 0;
 }
 static int32_t ensure_cond(GuestCond **cond) {
     if (!cond) return orbis_error(EINVAL);
@@ -159,14 +167,12 @@ static ABI int32_t cond_wait(GuestCond **cond, GuestMutex **mutex) {
     int32_t e = ensure_cond(cond);
     if (e) return e;
     if (!mutex || (uintptr_t)*mutex < 3) return orbis_error(EINVAL);
-    ++waits;
     return orbis_error(pthread_cond_wait(&(*cond)->native, &(*mutex)->native));
 }
 static int32_t cond_wait_until(GuestCond **cond, GuestMutex **mutex, const struct timespec *end) {
     int32_t e = ensure_cond(cond);
     if (e) return e;
     if (!mutex || (uintptr_t)*mutex < 3 || !end) return orbis_error(EINVAL);
-    ++waits;
     return timed_error(pthread_cond_timedwait(&(*cond)->native, &(*mutex)->native, end));
 }
 static ABI int32_t cond_timedwait(GuestCond **cond, GuestMutex **mutex, uint32_t usec) {
@@ -177,12 +183,12 @@ static ABI int32_t cond_timedwait(GuestCond **cond, GuestMutex **mutex, uint32_t
 static ABI int32_t cond_signal(GuestCond **cond) {
     int32_t e = ensure_cond(cond);
     if (e) return e;
-    ++wakeups; return orbis_error(pthread_cond_signal(&(*cond)->native));
+    return orbis_error(pthread_cond_signal(&(*cond)->native));
 }
 static ABI int32_t cond_broadcast(GuestCond **cond) {
     int32_t e = ensure_cond(cond);
     if (e) return e;
-    ++wakeups; return orbis_error(pthread_cond_broadcast(&(*cond)->native));
+    return orbis_error(pthread_cond_broadcast(&(*cond)->native));
 }
 /* PS4 struct timespec is {int64 sec, int64 nsec}, identical to Linux x86-64. */
 typedef struct { int64_t sec, nsec; } GuestTimespec;
@@ -257,7 +263,27 @@ uintptr_t runtime_mutex_resolve(const char *name) {
     return 0;
 }
 void runtime_mutex_report(void) {
-    printf("Runtime: mutexes created=%zu, locks=%zu, unlocks=%zu\n", created, locks, unlocks);
-    printf("Runtime: condition variables created=%zu, waits=%zu, wakeups=%zu\n", conds, waits, wakeups);
+    /* Creation totals are useful at shutdown. Guest locks and signals
+     * must not write a shared diagnostic counter on each operation. */
+    printf("Runtime: mutexes created=%zu\n", __atomic_load_n(&created, __ATOMIC_RELAXED));
+    printf("Runtime: condition variables created=%zu\n", __atomic_load_n(&conds, __ATOMIC_RELAXED));
 }
 
+/* Audited SysV calls with at most six integer/pointer arguments and no FP inputs. */
+int runtime_mutex_register_args(const void *fn) {
+    return fn == (const void *)mutex_lock ||
+           fn == (const void *)mutex_unlock ||
+           fn == (const void *)mutex_trylock ||
+           fn == (const void *)mutex_timedlock ||
+           fn == (const void *)cond_wait ||
+           fn == (const void *)cond_timedwait ||
+           fn == (const void *)cond_signal ||
+           fn == (const void *)cond_broadcast ||
+           fn == (const void *)posix_mutex_lock ||
+           fn == (const void *)posix_mutex_trylock ||
+           fn == (const void *)posix_mutex_unlock ||
+           fn == (const void *)posix_cond_wait ||
+           fn == (const void *)posix_cond_timedwait ||
+           fn == (const void *)posix_cond_signal ||
+           fn == (const void *)posix_cond_broadcast;
+}

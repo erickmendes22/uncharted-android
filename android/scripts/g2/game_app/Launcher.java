@@ -589,6 +589,9 @@ public class Launcher extends Activity {
             note(performance221,er("Enabled tests faster draw preparation and rendering. Automatic switches back for this session if paired GPU timings get worse. Restart the game to apply.",
                 "Ativado testa o preparo e a renderização otimizados. Automático volta ao perfil original nesta sessão se as medições pareadas da GPU piorarem. Reinicie o jogo para aplicar."));
             check(performance221,er("Cape test · restore geometry state","Teste da capa · reaplicar estado de geometria"),"er_geometry211",false);
+            check(performance221,er("Adaptive affinity · CPU 7 (experimental)","Afinidade adaptativa · CPU 7 (experimental)"),"er_cpu7_g8",false);
+            note(performance221,er("Moves up to two game workers when CPUs 0–4 have spare capacity. Restart the game.",
+                    "Move até dois workers do jogo quando há folga nos núcleos 0–4. Reinicie o jogo."));
             LinearLayout detail=card(patches,er("WORLD DETAIL","DETALHES DO CENÁRIO"));
             erPatch(detail,PatchRecipe.EldenEffect.MESH_LOD,"Usar o menor nível de detalhe das malhas");
             final String title=er("Grass instances","Instâncias de grama")+"  ·  ";
@@ -674,7 +677,7 @@ public class Launcher extends Activity {
             if (!spiderMan || hasBundledTurnip())
                 text(root, "Use bundled Turnip on Adreno. Custom driver ZIPs need compatibility testing.", 14, false);
         } else {
-            note(config, "Turnip V41 · Elden Ring ER8");
+            check(config,er("Turnip ER16 Profile G8 (off = ER8)","Turnip ER16 Profile G8 (desligado = ER8)"),"er16_g8",true);
         }
         root = displayCard;
         ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
@@ -1682,15 +1685,17 @@ public class Launcher extends Activity {
         if (elden) {
             iniPut("frame_gen", "off");
             iniPut("lsfg_dll", "");
-            final String er8 = "Turnip_V41_Elden_Ring_ER8";
-            File pkg = new File(driversDir(), er8);
+            final boolean useG8 = prefs.getBoolean("er16_g8",true);
+            final String driverVersion = useG8 ? "ER16-profile" : "ER8";
+            final String bundled = useG8 ? "Turnip_V41_Elden_Ring_ER16_Profile_G8" : "Turnip_V41_Elden_Ring_ER8";
+            File pkg = new File(driversDir(), bundled);
             JSONObject meta = packageMeta(pkg);
-            if (meta == null || !"ER8".equals(meta.optString("packageVersion")) ||
+            if (meta == null || !driverVersion.equals(meta.optString("packageVersion")) ||
                 !"libvulkan_freedreno.so".equals(packageLibrary(pkg))) {
-                try (InputStream in = getAssets().open("drivers/" + er8 + ".zip")) {
-                    if (!er8.equals(installDriver(in, er8))) throw new IOException(er8);
+                try (InputStream in = getAssets().open("drivers/" + bundled + ".zip")) {
+                    if (!bundled.equals(installDriver(in, bundled))) throw new IOException(bundled);
                 } catch (IOException failure) {
-                    status("Turnip ER8 · " + failure.getMessage());
+                    status("Turnip " + driverVersion + " · " + failure.getMessage());
                     return;
                 }
             }
@@ -1715,6 +1720,7 @@ public class Launcher extends Activity {
             e.append("BB_ELDEN_FAST_SETS=1\nBB_ELDEN_RESIDENT210=1\nBB_ELDEN_MATERIAL_POOL=1\n");
             e.append("BB_ELDEN_SECOND_CLOSED_FEED=0\nBB_ELDEN_FEED_STORED=0\nBB_ELDEN_HUD210=1\n");
             e.append("BB_ELDEN_GEOMETRY211=").append(prefs.getBoolean("er_geometry211",false)?1:0).append('\n');
+            e.append("BB_ELDEN_ADAPTIVE_AFFINITY=").append(prefs.getBoolean("er_cpu7_g8",false)?1:0).append('\n');
             e.append("BB_ELDEN_GPU211=0\n");
             e.append("BB_ELDEN_VRS=0\nBB_ELDEN_VRS_CUTOUT=0\n");
             e.append("BB_ELDEN_GRAPHICS_BIND_AB=1\nBB_ELDEN_DEPTH_TEST_DRAW_AB=0\n");
