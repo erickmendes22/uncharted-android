@@ -1,0 +1,82 @@
+name: One-time signing history cleanup
+on:
+  push:
+    branches: [main]
+    paths: ['SIGNING.md']
+permissions:
+  contents: write
+jobs:
+  cleanup:
+    if: github.repository == 'erickmendes22/uncharted-android' && github.actor == 'erickmendes22' && github.event.head_commit.message == 'Verify Android signing and clean tracked keystore history'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Verify Android signing certificate
+        env:
+          SIGNING_P12: ${{ secrets.ELDEN_KEYSTORE_BASE64 }}
+          SIGNING_PASSWORD: ${{ secrets.ELDEN_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          f=$(mktemp)
+          trap 'rm -f "$f"' EXIT
+          printf '%s' "$SIGNING_P12" | base64 --decode > "$f"
+          keytool -exportcert -keystore "$f" -storepass:env SIGNING_PASSWORD -alias androiddebugkey | sha256sum | grep '^dee7320b7a2dcb0cba5048736456efbd9076f2f369a4d7bce91c3f94eaf318b1 '
+      - name: Remove only the signing file and verify every ref before atomic update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh auth setup-git
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          git clone --bare "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" cleaned.git
+          cd cleaned.git
+          test "$(git rev-parse refs/heads/main)" = "$GITHUB_SHA"
+          test "$(git rev-parse "$GITHUB_SHA~2")" = "e207ca425272b9e699e9c58695539a808148798b"
+          key=.github/android/development-key.base64
+          git for-each-ref --format='%(objectname) %(refname)' refs/heads refs/tags > ../before
+          git rev-list --objects --branches --tags > ../objects
+          echo "branches=$(grep -c ' refs/heads/' ../before) tags=$(grep -c ' refs/tags/' ../before || true)"
+          git log --all --format=%H --diff-filter=A -- "$key" | sort -u > ../intro
+          echo "introductions=$(wc -l < ../intro)"
+          while read -r old ref; do
+            if [[ "$ref" == refs/heads/* ]]; then
+              if git cat-file -e "$old:$key" 2>/dev/null; then echo "Unmigrated branch $ref"; exit 1; fi
+              git show "$old:.github/workflows/android.yml" | grep -F 'secrets.ELDEN_KEYSTORE_BASE64' >/dev/null
+            fi
+            git rev-parse "$old^{tree}" >/dev/null
+          done < ../before
+          export FILTER_BRANCH_SQUELCH_WARNING=1
+          git filter-branch --index-filter 'git rm -q --cached --ignore-unmatch -- .github/android/development-key.base64' --tag-name-filter cat -- --branches --tags > ../rewrite.log
+          git rev-list --objects --branches --tags > ../after
+          if grep -Eq '(^b5c56d35db884fe4e171a4e4e7ec26ab21872989( |$)| development-key.base64$|/development-key.base64$)' ../after; then echo "Residual signing file";exit 1;fi
+          test -z "$(git log -1 --format=%H --branches --tags -- "$key")"
+          opts=()
+          specs=()
+          while read -r old ref; do
+            new=$(git rev-parse "$ref")
+            if [[ "$old" == "$new" ]]; then continue; fi
+            if [[ "$ref" == refs/heads/* ]]; then
+              test "$(git rev-parse "$old^{tree}")" = "$(git rev-parse "$new^{tree}")"
+            else
+              git diff --exit-code --quiet "$old" "$new" -- . ":(exclude)$key"
+            fi
+            test "$(git rev-list --count "$old")" = "$(git rev-list --count "$new")"
+            opts+=("--force-with-lease=$ref:$old")
+            specs+=("$ref:$ref")
+          done < ../before
+          echo "checked refs=${#specs[@]}"
+          if (( ${#specs[@]} )); then
+            git push --quiet --atomic "${opts[@]}" origin "${specs[@]}"
+          fi
+          git ls-remote --refs --heads --tags origin | awk '{print $1, $2}' | sort > ../remote
+          git for-each-ref --format='%(objectname) %(refname)' refs/heads refs/tags | sort > ../expected
+          cmp ../remote ../expected
+          cd "$RUNNER_TEMP"
+          git clone --bare "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" verification.git
+          cd verification.git
+          git rev-list --objects --branches --tags > ../verification
+          if grep -Eq '(^b5c56d35db884fe4e171a4e4e7ec26ab21872989( |$)|/development-key.base64$)' ../verification; then exit 1; fi
+          test -z "$(git log -1 --format=%H --branches --tags -- "$key")"
+          echo 'History check passed'
