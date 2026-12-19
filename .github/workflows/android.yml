@@ -21,7 +21,6 @@ jobs:
       WORK: ${{ github.workspace }}/.android-work
       APP_ID: com.daedalus.uncharted
       CMAKE_BUILD_PARALLEL_LEVEL: '2'
-      KEYSTORE_PASS: pass:android
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -93,7 +92,7 @@ jobs:
           sdkmanager 'ndk;30.0.16248370' 'build-tools;35.0.1' 'platforms;android-35'
           echo "NDK=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
           echo "SDK=$ANDROID_HOME" >> "$GITHUB_ENV"
-          echo "KEYSTORE=$RUNNER_TEMP/uncharted-development.p12" >> "$GITHUB_ENV"
+          echo "KEYSTORE=$RUNNER_TEMP/android-release.p12" >> "$GITHUB_ENV"
       - name: Restore pinned dependency builds
         id: native-cache
         uses: actions/cache@v4
@@ -102,9 +101,19 @@ jobs:
           key: android-native-v1-${{ runner.os }}-${{ hashFiles('android/scripts/build_all.sh', 'android/scripts/port-arm64/**', '.gitmodules') }}
           restore-keys: |
             android-native-v1-${{ runner.os }}-
-      - name: Prepare development signing key
+      - name: Prepare private Android signing key
         shell: bash
-        run: base64 --decode .github/android/development-key.base64 > "$KEYSTORE"
+        env:
+          SIGNING_P12: ${{ secrets.ELDEN_KEYSTORE_BASE64 }}
+          SIGNING_PASSWORD: ${{ secrets.ELDEN_KEYSTORE_PASSWORD }}
+        run: |
+          set -eu
+          umask 077
+          test -n "$SIGNING_P12" && test -n "$SIGNING_PASSWORD" || exit 1
+          printf '%s' "$SIGNING_P12" | base64 --decode > "$KEYSTORE"
+          printf '%s' "$SIGNING_PASSWORD" > "$RUNNER_TEMP/elden-signing-password"
+          echo "KEYSTORE_PASS=file:$RUNNER_TEMP/elden-signing-password" >> "$GITHUB_ENV"
+          keytool -exportcert -keystore "$KEYSTORE" -storepass:env SIGNING_PASSWORD -alias androiddebugkey | sha256sum | grep -q '^dee7320b7a2dcb0cba5048736456efbd9076f2f369a4d7bce91c3f94eaf318b1 '
       - name: Build Uncharted Android
         shell: bash
         run: |
