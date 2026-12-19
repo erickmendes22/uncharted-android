@@ -26,6 +26,33 @@ import org.libsdl.app.SDLActivity;
 public class GameActivity extends SDLActivity {
     @Override protected void attachBaseContext(android.content.Context base) {super.attachBaseContext(AppLanguage.attach(base));}
     private boolean gameReady;
+    private volatile File aotPending;
+
+    // This activity runs in the game process. An interrupted boot must never
+    // prevent a clean FEX launch. Keep the marker until the first game frame.
+    private void configureAot(boolean baseGame) throws android.system.ErrnoException {
+        Os.unsetenv("BB_ER_AOT_PROFILE");
+        android.content.SharedPreferences settings=getSharedPreferences("launcher",0);
+        boolean enabled=settings.getBoolean("er_aot242",false);
+        try {
+            File cache=getCodeCacheDir();
+            if(cache==null) return;
+            String key=baseGame?"er242-100":"er242-117";
+            File marker=new File(cache,key+".pending");
+            File profile=new File(cache,key+".map");
+            if(marker.exists()) {
+                if(profile.exists() && !profile.delete()) return;
+                marker.delete();
+                LogExport.note(this,"ER242 AOT interrupted startup. Using FEX for this launch.\n");
+                return;
+            }
+            if(!enabled || !marker.createNewFile()) return;
+            aotPending=marker;
+            Os.setenv("BB_ER_AOT_PROFILE",profile.getAbsolutePath(),true);
+        } catch(IOException | SecurityException e) {
+            LogExport.note(this,"ER242 AOT cache unavailable. Using FEX.\n");
+        }
+    }
     private final EldenCpuMonitor monitor=new EldenCpuMonitor();
     private boolean nativeLibrariesLoaded;
     private void gameState(boolean loading,int mode) {
@@ -34,7 +61,10 @@ public class GameActivity extends SDLActivity {
             if(manager!=null)manager.setGameState(new android.app.GameState(loading,mode));
         }catch(RuntimeException ignored){}
     }
-    public void gameStarted(){runOnUiThread(()->{gameReady=true;gameState(false,android.app.GameState.MODE_GAMEPLAY_INTERRUPTIBLE);});}
+    public void gameStarted(){
+        File marker=aotPending;
+        if(marker!=null){marker.delete();aotPending=null;}
+        runOnUiThread(()->{gameReady=true;gameState(false,android.app.GameState.MODE_GAMEPLAY_INTERRUPTIBLE);});}
     @Override protected void onPause(){monitor.stop();gameState(false,android.app.GameState.MODE_NONE);super.onPause();}
     private final List<String> bootArgs = new ArrayList<>();
 
@@ -252,6 +282,7 @@ public class GameActivity extends SDLActivity {
                                                "BB_UPSCALE_BEFORE_CS", "BB_HUDLESS_PS"}) Os.unsetenv(key);
                 Os.unsetenv("BB_AOT");
                 Os.unsetenv("BB_AOT_MISS_LOG");
+                configureAot(baseGame);
                 int p = bootArgs.indexOf("--patches"), label = bootArgs.indexOf("--patch-labels");
                 LogExport.note(this, "ER224 profile=0.2.16 entry=libmain.so renderer=libbbgpu.so experimental=0 mode=0 instances239=" + instances239 + "\n");
                 LogExport.note(this, EldenCpuMonitor.launcherSummary());

@@ -106,7 +106,7 @@ static inline int bb_prepared_aot_plan(BbPreparedAotPlan *out, uint64_t size, ui
                                       const BbPreparedLinkedModule *linked, size_t nm) {
     static const char *const names[BB_PREPARED_AOT_MODULES]={"eboot","libc.prx","libSceFios2.prx","libSceNpCppWebApi.prx"};
     if (!out || !size || !segments || !ns || nm>=BB_PREPARED_AOT_MODULES || (nm && !linked)) return -1;
-    BbPreparedAotPlan p={0};
+    BbPreparedAotPlan p; memset(&p,0,sizeof p);
     p.count=nm+1;
     p.modules[0]=(BbPreparedAotModule){names[0],0,nm ? linked[0].base : size,entry};
     uint64_t previous=0;

@@ -572,6 +572,10 @@ public class Launcher extends Activity {
                 }).setNegativeButton(AppLanguage.text("Cancel"),null).show());
             check(options,"60 FPS","elden_patch_60fps",true);
             note(options,er("Gr 1.0.0 / 1.17.0 · Applied at next launch.","Gr 1.0.0 / 1.17.0 · Aplicados ao iniciar o jogo."));
+            LinearLayout cpu=card(patches,"CPU");
+            check(cpu,er("Hybrid AOT · ARM64 (experimental)","AOT híbrido · ARM64 (experimental)"),"er_aot242",false);
+            note(cpu,er("Learns blocks on first launch. Precompiles them before play on later launches. FEX handles the rest.",
+                        "Aprende blocos na primeira execução. Nas próximas, pré-compila antes de jogar. O FEX executa os demais."));
             LinearLayout effects=card(patches,er("IMAGE EFFECTS","EFEITOS DE IMAGEM"));
             erPatch(effects,PatchRecipe.EldenEffect.DOF,"Desativar profundidade de campo");
             erPatch(effects,PatchRecipe.EldenEffect.BLOOM,"Desativar brilho difuso (bloom)");

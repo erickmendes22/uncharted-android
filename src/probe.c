@@ -1764,6 +1764,14 @@ int main(int argc, char **argv) {
         runtime_thread_attach_main();
         runtime_set_procparam(image+procparam);
         runtime_set_guest_fpu();
+#if defined(__ANDROID__) && defined(BB_SDL_MAIN) && !defined(BB_GUEST_AOT)
+        // Final executable bytes after relocation, game patches, hooks and protection.
+        if (game_profile == BB_PROFILE_ELDEN_RING && multi && getenv("BB_ER_AOT_PROFILE")) {
+            extern void er_fex_precompile(uintptr_t,uint64_t,uint64_t,const Segment*,size_t,
+                                           const LinkedModule*,size_t);
+            er_fex_precompile((uintptr_t)image,size,entry,segments,ns,modules,module_count);
+        }
+#endif
         /* Dependencies start in link order (libc first), as the PS4 dynamic linker does. */
         for (uint64_t m=0;m<module_count;++m) {
             printf("Starting linked module %" PRIu64 " at image offset 0x%" PRIx64 "; native bindings=%" PRIu64 "\n",m,modules[m].init,nb);

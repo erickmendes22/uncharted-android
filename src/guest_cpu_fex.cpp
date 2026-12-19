@@ -10,6 +10,7 @@
 // Host -> guest: ExecuteThread up to a hlt (outermost call on a host thread) or HandleCallback
 // (a nested call from inside a host function).
 #include "guest_cpu.h"
+#include "elden_aot_profile.h"
 #include "guest_host_registry.h"
 #include "guest_callret_stack.h"
 extern "C" {
@@ -275,6 +276,16 @@ FEXCore::HostFeatures g_features {};
 uintptr_t g_exit_hlt = 0;        // hlt: the outermost guest_call returns here
 uintptr_t g_callback_return = 0; // FEX CALLBACKRET: nested calls return here
 
+// FEX calls LookupExecutableFileSection after translating each new block
+// when a map writer is registered. Keep the general-purpose map disabled:
+// our private bounded profile contains no library names or host addresses.
+struct LocalMap final : FEXCore::CodeMapOpener {
+  int OpenCodeMapFile() override { return -1; }
+};
+LocalMap map_sink;
+ErAot::Profile er_profile;
+thread_local bool er_decoding = false;
+
 class Syscalls final : public FEXCore::HLE::SyscallHandler {
 public:
   Syscalls() { OSABI = FEXCore::HLE::SyscallOSABI::OS_GENERIC; }
@@ -333,12 +344,18 @@ public:
     return out[0];
   }
 
-  FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t) override {
+  FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t pc) override {
+    if (er_decoding) {
+      const auto* r=er_profile.Range(pc);
+      if (!r) return {pc,0,true};
+      return {er_profile.base+r->address,r->size,true};
+    }
     // The whole address space: the image, veneers, hooks. Self-modifying code is not expected.
     return {0, std::numeric_limits<uint64_t>::max(), true};
   }
   std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*,
-                                                                                uint64_t) override {
+                                                                                uint64_t pc) override {
+    er_profile.Record(pc);
     return std::nullopt;
   }
 };
@@ -533,6 +550,47 @@ void ProfStart() {
 } // namespace
 
 extern "C" {
+
+void er_fex_precompile(uintptr_t base,uint64_t size,uint64_t entry,
+                       const BbPreparedSegment* seg,size_t ns,
+                       const BbPreparedLinkedModule* mods,size_t nm) {
+  const char* path=std::getenv("BB_ER_AOT_PROFILE");
+  BbPreparedAotPlan plan{};
+  if (!path || !g_context || er_profile.base || t_host.depth ||
+      bb_prepared_aot_plan(&plan,size,entry,seg,ns,mods,nm) ||
+      !er_profile.Init(path,base,size,seg,ns)) {
+    std::printf("ER242 AOT skipped: unsupported image or context; FEX active\n");
+    return;
+  }
+  EnsureThread();
+  const bool warm=er_profile.Load();
+  using Clock=std::chrono::steady_clock;
+  const auto begin=Clock::now();
+  unsigned requested=0;
+  er_decoding=true;
+  // Same context, CPU features, guest ABI and code lookup as ExecuteThread.
+  // No guest instructions or module initializers execute during translation.
+  for(size_t i=0;i<plan.count;i++) {
+    const auto pc=base+plan.modules[i].entry;
+    if(er_profile.Valid(pc)) {
+      g_context->CompileRIP(t_host.fex,pc);
+      ++requested;
+    }
+  }
+  unsigned replay=0;
+  for(;replay<er_profile.count;replay++) {
+    if (!(replay%16) && Clock::now()-begin>=std::chrono::milliseconds(1800)) break;
+    g_context->CompileRIP(t_host.fex,base+er_profile.pcs[replay]);
+  }
+  er_decoding=false;
+  if (!warm) {
+    er_profile.training.store(true,std::memory_order_relaxed);
+    g_context->SetCodeMapWriter(fextl::make_unique<FEXCore::CodeMapWriter>(map_sink));
+  }
+  std::printf("ER242 AOT mode=%s roots=%u replay=%u/%u translation_ms=%.2f fallback=FEX\n",
+              warm?"replay":"training",requested,replay,er_profile.count,
+              std::chrono::duration<double,std::milli>(Clock::now()-begin).count());
+}
 
 int guest_cpu_init(void) {
   if (g_context) return 0;
