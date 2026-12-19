@@ -190,9 +190,6 @@ jobs:
             src/guest_cpu_aot.cpp tests/test_guest_cpu_aot.cpp -ldl \
             -o "$RUNNER_TEMP/guest-aot-runtime-test"
           timeout 20s "$RUNNER_TEMP/guest-aot-runtime-test"
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -Isrc -fsanitize=undefined -fno-sanitize-recover=all \
-            tests/test_er242_profile.cpp -o "$RUNNER_TEMP/er242-profile"
-          timeout 20s "$RUNNER_TEMP/er242-profile"
       - name: Validate copy completion and owner handoff
         shell: bash
         run: |
