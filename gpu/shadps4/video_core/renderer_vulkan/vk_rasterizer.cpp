@@ -5270,6 +5270,7 @@ bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks) {
 
 bool Rasterizer::OnWriteFault(VAddr addr, bool assume_locks) {
     DrainDrawPipe();
+    texture_cache.ResolveSpiderReadbacks(addr, 8, true, assume_locks);
     if (!InvalidateMemory(addr, 8, assume_locks)) {
         return false;
     }
@@ -5283,6 +5284,7 @@ bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {
         // Not GPU mapped memory, can skip invalidation logic entirely.
         return false;
     }
+    texture_cache.ResolveSpiderReadbacks(addr, size, false, assume_locks);
     buffer_cache.ReadMemory(addr, size, false, assume_locks);
     return true;
 }

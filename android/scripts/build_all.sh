@@ -4,7 +4,7 @@
 # (port-arm64/patches), builds them, this repository's loader and renderer, then the APK.
 # Linux x86-64 (we use WSL2 with Ubuntu 24.04).
 #
-#   WORK=<dir> [NDK=<NDK r30>] [SDK=<Android SDK>] bash android/scripts/build_all.sh
+#   WORK=<dir> [NDK=<NDK r30>] [SDK=<Android SDK>] [SPIDER_MAN=1] bash android/scripts/build_all.sh
 #
 # Needs the Android NDK r30, the SDK's build-tools 35.0.1 and platforms;android-35, a JDK (javac,
 # keytool) and git, cmake, ninja, python3 with venv, bison, flex, pkg-config, curl, zip, strings
@@ -14,7 +14,7 @@
 # the port and the APK are rebuilt on every run.
 # The resolution recipes (scripts/g2/recipes, no bytes of the game) go into the APK as assets.
 # KEYSTORE, KEYSTORE_PASS: the signing key; by default a debug key made in WORK.
-# Result: WORK/apk/uncharted-android.apk.
+# Result: WORK/apk/uncharted-android.apk, or WORK/apk/spider-man-android.apk with SPIDER_MAN=1.
 set -euo pipefail
 HERE=$(cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(cd -- "$HERE/../.." && pwd)
@@ -22,6 +22,10 @@ export WORK=${WORK:?WORK=<directory for the sources and the builds>}
 export NDK=${NDK:-$HOME/android/android-ndk-r30}
 SDK=${SDK:-$HOME/android/sdk}
 APP_ID=${APP_ID:-dev.unchartedandroid}
+SPIDER_MAN=${SPIDER_MAN:-0}
+if [ "$SPIDER_MAN" = 1 ]; then
+    APP_ID=com.daedalus.spiderman
+fi
 PATCHES=$HERE/port-arm64/patches
 
 # The pinned sources (android_deps.sh pins the renderer's dependencies).
@@ -128,13 +132,15 @@ if [ ! -f "$KEYSTORE" ]; then
     KEYSTORE_PASS=pass:android
 fi
 HOOKS=$WORK/adrenotools-android/src/hook
-PUBLIC=1 APP_ID=$APP_ID ASSETS_DIR=$ASSETS GAME_APP_DIR=$WORK/apk BUILD=$WORK/build SDK=$SDK \
+PUBLIC=1 SPIDER_MAN=$SPIDER_MAN APP_ID=$APP_ID ASSETS_DIR=$ASSETS GAME_APP_DIR=$WORK/apk BUILD=$WORK/build SDK=$SDK \
     DEPS=$WORK/deps/prefix SDLJAVA=$WORK/deps/src/sdl3/android-project/app/src/main/java \
     KEYSTORE=$KEYSTORE KEYSTORE_PASS=${KEYSTORE_PASS:-pass:android} \
     EXTRA_LIBS="$WORK/pkg/liborbis_pkg.so $WORK/turnip-android/libvulkan_freedreno.so $HOOKS/libmain_hook.so $HOOKS/libfile_redirect_hook.so
                 $HOOKS/libgsl_alloc_hook.so $HOOKS/libhook_impl.so" \
     bash "$HERE/g2/game_app/build.sh" > "$WORK/apk.log" 2>&1 || { tail -20 "$WORK/apk.log"; exit 1; }
-ls -la "$WORK/apk/uncharted-android.apk"
+APK=uncharted-android.apk
+[ "$SPIDER_MAN" = 1 ] && APK=spider-man-android.apk
+ls -la "$WORK/apk/$APK"
 # What the binaries still say about this machine (should be nothing)
 for lib in "$WORK"/apk/lib/arm64-v8a/*.so; do
     n=$(strings "$lib" | grep -c -e "$HOME" -e "$WORK" -e "$ROOT" || true)

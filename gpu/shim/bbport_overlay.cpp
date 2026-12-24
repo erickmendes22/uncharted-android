@@ -868,6 +868,9 @@ void NotePresentedFrame(bool original, bool generated) {
             u64 alias_pages_skipped = 0;
             u64 shadow_page_probes_skipped = 0;
             u64 fenced_readbacks = 0;
+            u64 demand_readback_queued = 0, demand_readback_read_hits = 0,
+                demand_readback_write_hits = 0, demand_readback_bytes = 0,
+                demand_readback_page_alias_hits = 0, demand_readback_wait_ns = 0;
             u64 guest_fence_wait_ns = 0;
             std::array<u64, BbStats::GuestFenceWaitCount> guest_fence_site_ns{};
             u64 prepared_frames = 0, prepare_ns = 0;
@@ -954,6 +957,18 @@ void NotePresentedFrame(bool original, bool generated) {
                 BbStats::spider_shadow_page_probes_skipped.load(std::memory_order_relaxed);
             current.fenced_readbacks =
                 BbStats::spider_fenced_linear_readbacks.load(std::memory_order_relaxed);
+            current.demand_readback_queued =
+                BbStats::spider_demand_readback_queued.load(std::memory_order_relaxed);
+            current.demand_readback_read_hits =
+                BbStats::spider_demand_readback_read_hits.load(std::memory_order_relaxed);
+            current.demand_readback_write_hits =
+                BbStats::spider_demand_readback_write_hits.load(std::memory_order_relaxed);
+            current.demand_readback_bytes =
+                BbStats::spider_demand_readback_bytes.load(std::memory_order_relaxed);
+            current.demand_readback_page_alias_hits =
+                BbStats::spider_demand_readback_page_alias_hits.load(std::memory_order_relaxed);
+            current.demand_readback_wait_ns =
+                BbStats::spider_demand_readback_wait_ns.load(std::memory_order_relaxed);
             current.guest_fence_wait_ns =
                 BbStats::spider_guest_fence_wait_ns.load(std::memory_order_relaxed);
             for (size_t i = 0; i < current.guest_fence_site_ns.size(); ++i) {
@@ -1126,6 +1141,29 @@ void NotePresentedFrame(bool original, bool generated) {
                                                                 previous.readback_staged),
                                 static_cast<unsigned long long>(current.readback_stage_used -
                                                                 previous.readback_stage_used));
+                }
+                if (current.demand_readback_queued != previous.demand_readback_queued ||
+                    current.demand_readback_read_hits != previous.demand_readback_read_hits ||
+                    current.demand_readback_write_hits != previous.demand_readback_write_hits ||
+                    current.demand_readback_page_alias_hits !=
+                        previous.demand_readback_page_alias_hits ||
+                    current.demand_readback_wait_ns != previous.demand_readback_wait_ns) {
+                    std::printf("Spider-Man demand readback: %.2f surfaces deferred/frame, "
+                                "%.2f CPU read faults/frame, %.2f CPU write faults/frame, "
+                                "%.2f page-only aliases/frame, %.2f MiB copied/frame, "
+                                "%.3f ms/frame in demand resolve\n",
+                                double(current.demand_readback_queued -
+                                       previous.demand_readback_queued) / frames,
+                                double(current.demand_readback_read_hits -
+                                       previous.demand_readback_read_hits) / frames,
+                                double(current.demand_readback_write_hits -
+                                       previous.demand_readback_write_hits) / frames,
+                                double(current.demand_readback_page_alias_hits -
+                                       previous.demand_readback_page_alias_hits) / frames,
+                                double(current.demand_readback_bytes -
+                                       previous.demand_readback_bytes) / (1024. * 1024. * frames),
+                                (current.demand_readback_wait_ns - previous.demand_readback_wait_ns) *
+                                    ns_to_ms_per_frame);
                 }
                 if (current.guest_fence_site_ns != previous.guest_fence_site_ns ||
                     current.prepared_frames != previous.prepared_frames) {

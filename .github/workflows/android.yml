@@ -2,7 +2,7 @@ name: Android APK
 
 on:
   push:
-    branches: [main, android-ui-runtime-pending-xml]
+    branches: [main, android-ui-runtime-pending-xml, spiderman-daedalus-android]
     paths-ignore: ['**/*.md']
   workflow_dispatch:
 
@@ -19,7 +19,8 @@ jobs:
     timeout-minutes: 180
     env:
       WORK: ${{ github.workspace }}/.android-work
-      APP_ID: com.daedalus.uncharted
+      SPIDER_MAN: ${{ github.ref_name == 'spiderman-daedalus-android' && '1' || '0' }}
+      APP_ID: ${{ github.ref_name == 'spiderman-daedalus-android' && 'com.daedalus.spiderman' || 'com.daedalus.uncharted' }}
       CMAKE_BUILD_PARALLEL_LEVEL: '2'
     steps:
       - uses: actions/checkout@v4
@@ -38,6 +39,9 @@ jobs:
           "$RUNNER_TEMP/guest-pattern-tests"
           g++ -std=c++20 -Wall -Wextra -Werror -I. tests/test_ui_composition.cpp -o "$RUNNER_TEMP/ui-composition-test"
           "$RUNNER_TEMP/ui-composition-test"
+          g++ -std=c++20 -UNDEBUG -Wall -Wextra -Werror -Igpu/shadps4 \
+            tests/test_spider_demand_readbacks.cpp -o "$RUNNER_TEMP/spider-demand-readbacks-test"
+          "$RUNNER_TEMP/spider-demand-readbacks-test"
       - name: Install native build tools and SDK
         shell: bash
         run: |
@@ -68,12 +72,12 @@ jobs:
           printf '%s' "$SIGNING_PASSWORD" > "$RUNNER_TEMP/elden-signing-password"
           echo "KEYSTORE_PASS=file:$RUNNER_TEMP/elden-signing-password" >> "$GITHUB_ENV"
           keytool -exportcert -keystore "$KEYSTORE" -storepass:env SIGNING_PASSWORD -alias androiddebugkey | sha256sum | grep -q '^dee7320b7a2dcb0cba5048736456efbd9076f2f369a4d7bce91c3f94eaf318b1 '
-      - name: Build Uncharted Android
+      - name: Build Android APK
         shell: bash
         run: |
           mkdir -p "$WORK"
           set -o pipefail
-          bash android/scripts/build_all.sh 2>&1 | tee "$WORK/build.log"
+          SPIDER_MAN="$SPIDER_MAN" bash android/scripts/build_all.sh 2>&1 | tee "$WORK/build.log"
       - name: Verify shared translations and FSR preset mapping
         shell: bash
         run: |
@@ -110,29 +114,48 @@ jobs:
           cc -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I"$WORK/deps/src/sdl3/include" -Isrc tests/test_audio_port_lifetime.c -pthread -o "$RUNNER_TEMP/audio-lifetime-test"
           ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 "$RUNNER_TEMP/audio-lifetime-test" > "$RUNNER_TEMP/audio-lifetime.log"
           tail -1 "$RUNNER_TEMP/audio-lifetime.log"
-      - name: Verify APK and record source revision
+      - name: Verify signed APK and record source revision
+        id: apk
         shell: bash
         run: |
           mkdir -p dist
-          apk="$WORK/apk/uncharted-android.apk"
+          if [ "$SPIDER_MAN" = 1 ]; then
+            app_id=com.daedalus.spiderman
+            label='Spider-Man Daedalus'
+            version=$(tr -d '[:space:]' < android/SPIDER_MAN_VERSION)
+            apk="$WORK/apk/spider-man-android.apk"
+            artifact="Spider-Man-Daedalus-$version"
+            output="Spider-Man-Daedalus-$version.apk"
+          else
+            app_id=com.daedalus.uncharted
+            label='Uncharted Daedalus'
+            version=0.2.5
+            apk="$WORK/apk/uncharted-android.apk"
+            artifact="Uncharted-Daedalus-$version"
+            output="Uncharted-Daedalus-$version.apk"
+          fi
+          IFS=. read -r major minor patch <<< "$version"
+          version_code=$((100000 + major * 10000 + minor * 100 + patch))
+          "$SDK/build-tools/35.0.1/zipalign" -c -P 16 4 "$apk"
           "$SDK/build-tools/35.0.1/apksigner" verify --verbose --print-certs "$apk" > dist/signature.txt
           "$SDK/build-tools/35.0.1/aapt2" dump badging "$apk" > dist/package.txt
           "$SDK/build-tools/35.0.1/aapt2" dump xmltree "$apk" --file AndroidManifest.xml > dist/manifest.txt
           grep -q "appCategory" dist/manifest.txt
           grep -q "isGame" dist/manifest.txt
           grep -q "android.game_mode_config" dist/manifest.txt
-          grep -q "package: name='com.daedalus.uncharted'" dist/package.txt
-          grep -q "application-label:'Uncharted Daedalus'" dist/package.txt
-          grep -q "versionName='0.2.5'" dist/package.txt
-          grep -q "versionCode='100205'" dist/package.txt
+          grep -q "package: name='$app_id'" dist/package.txt
+          grep -q "application-label:'$label'" dist/package.txt
+          grep -q "versionName='$version'" dist/package.txt
+          grep -q "versionCode='$version_code'" dist/package.txt
           grep -q "native-code: 'arm64-v8a'" dist/package.txt
-          cp "$apk" dist/Uncharted-Daedalus-0.2.5.apk
+          cp "$apk" "dist/$output"
           git rev-parse HEAD > dist/source-commit.txt
           sha256sum dist/*.apk > dist/SHA256SUMS
-      - name: Upload installable APK
+          echo "artifact_name=$artifact" >> "$GITHUB_OUTPUT"
+      - name: Upload signed Android APK
         uses: actions/upload-artifact@v4
         with:
-          name: Uncharted-Daedalus-0.2.5
+          name: ${{ steps.apk.outputs.artifact_name }}
           path: dist/
           if-no-files-found: error
           retention-days: 30

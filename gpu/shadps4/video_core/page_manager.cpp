@@ -49,8 +49,9 @@ constexpr size_t PM_PAGE_BITS = 12;
 struct PageManager::Impl {
     struct PageState {
         u8 num_write_watchers : 7;
-        // At the moment only buffer cache can request read watchers.
-        // And buffers cannot overlap, thus only 1 can exist per page.
+        // Read watchers are a bit, not a counter. Callers must deduplicate them by page and
+        // avoid sharing pages with another read-watch subsystem (the Spider demand path does
+        // both, and is disabled when precise buffer readbacks are selected).
         u8 num_read_watchers : 1;
 
         Core::MemoryPermission WritePerm() const noexcept {
@@ -501,9 +502,9 @@ void PageManager::OnGpuUnmap(VAddr address, size_t size) {
     impl->OnUnmap(address, size);
 }
 
-template <bool track>
+template <bool track, bool is_read>
 void PageManager::UpdatePageWatchers(VAddr addr, u64 size) const {
-    impl->UpdatePageWatchers<track, false>(addr, size);
+    impl->UpdatePageWatchers<track, is_read>(addr, size);
 }
 
 template <bool track, bool is_read>
@@ -513,6 +514,8 @@ void PageManager::UpdatePageWatchersForRegion(VAddr base_addr, RegionBits& mask)
 
 template void PageManager::UpdatePageWatchers<true>(VAddr addr, u64 size) const;
 template void PageManager::UpdatePageWatchers<false>(VAddr addr, u64 size) const;
+template void PageManager::UpdatePageWatchers<true, true>(VAddr addr, u64 size) const;
+template void PageManager::UpdatePageWatchers<false, true>(VAddr addr, u64 size) const;
 template void PageManager::UpdatePageWatchersForRegion<true, true>(VAddr base_addr,
                                                                    RegionBits& mask) const;
 template void PageManager::UpdatePageWatchersForRegion<true, false>(VAddr base_addr,

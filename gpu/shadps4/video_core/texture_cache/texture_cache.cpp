@@ -168,6 +168,16 @@ static bool SpiderFencedReadbackEnabled() {
     return enabled && !BbToggle::Disabled(BbToggle::OrderedGuestWrites);
 }
 
+static bool SpiderDemandReadbackEnabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_SPIDERMAN_DEMAND_READBACK");
+        return !env || env[0] != '0';
+    }();
+    // Precise buffer readbacks already use the page's single read watcher. Keep their existing
+    // semantics until page-watch reference counting can cover both systems.
+    return enabled && EmulatorSettings.GetReadbacksMode() != GpuReadbacksMode::Precise;
+}
+
 std::shared_ptr<Buffer> TextureCache::AcquireSpiderReadbackBuffer() {
     auto slot = std::ranges::find_if(spider_readback_buffers, [](const auto& buffer) {
         return !buffer || buffer.use_count() == 1;
@@ -194,6 +204,9 @@ static Vulkan::StagingBufferRef SpiderReadbackStaging(const std::shared_ptr<Buff
 
 bool TextureCache::PrepareSpiderSceneReadback(bool replace_stale) {
     if (spider_gameplay_frames < 4 || !SpiderFencedReadbackEnabled()) {
+        return false;
+    }
+    if (SpiderDemandReadbackEnabled()) {
         return false;
     }
     static const bool enabled = [] {
@@ -236,8 +249,156 @@ bool TextureCache::PrepareSpiderSceneReadback(bool replace_stale) {
     return false;
 }
 
+void TextureCache::QueueSpiderDemandReadbacks() {
+    for (auto it = download_images.begin(); it != download_images.end();) {
+        const ImageId image_id = *it;
+        auto& image = slot_images[image_id];
+        if (False(image.flags & ImageFlagBits::GpuModified)) {
+            it = download_images.erase(it);
+            continue;
+        }
+        const auto download_size = ImageDownloadSize(image);
+        if (!image.IsTracked() || image.track_addr > image.info.guest_address ||
+            image.track_addr_end < image.info.guest_address + download_size) {
+            ++it;
+            continue;
+        }
+        if (spider_demand_readbacks.Contains(image_id.index)) {
+            // A pending image always resolves from its latest GPU contents.
+            it = download_images.erase(it);
+            continue;
+        }
+        Vulkan::SpiderDemandReadbacks::Changes changes;
+        if (!spider_demand_readbacks.Track(image_id.index, image.info.guest_address,
+                                           download_size, changes)) {
+            ++it;
+            continue;
+        }
+        for (const auto page : changes.watch_pages) {
+            tracker.UpdatePageWatchers<true, true>(page, Vulkan::SpiderDemandReadbacks::PageSize);
+        }
+        BbStats::spider_demand_readback_queued.fetch_add(1, std::memory_order_relaxed);
+        it = download_images.erase(it);
+    }
+}
+
+void TextureCache::ResolveSpiderReadbacks(VAddr addr, u64 size, bool is_write,
+                                           bool assume_locks) {
+    if (!BbSettings::Get().spider_man || !SpiderDemandReadbackEnabled() ||
+        !spider_demand_readbacks.MayContain(addr, size)) {
+        return;
+    }
+    const auto resolve = [this, addr, size, is_write] {
+        std::unique_lock lock{download_images_mutex};
+        auto changes = spider_demand_readbacks.Resolve(addr, size);
+        if (changes.images.empty()) {
+            return;
+        }
+        BbStats::WaitTimer wait_timer{BbStats::spider_demand_readback_wait_ns};
+        std::vector<ImageId> pending_images;
+        u64 bytes = 0;
+        for (const auto index : changes.images) {
+            const ImageId image_id{index};
+            if (!slot_images.is_allocated(image_id)) {
+                continue;
+            }
+            auto& image = slot_images[image_id];
+            if (False(image.flags & ImageFlagBits::GpuModified)) {
+                download_images.erase(image_id);
+                continue;
+            }
+            const u64 image_size = ImageDownloadSize(image);
+            const bool access_overlaps_image =
+                addr < image.info.guest_address + image_size &&
+                image.info.guest_address < addr + size;
+            if (!access_overlaps_image) {
+                // Page protection is 4 KiB granular: this CPU access may be to an adjacent
+                // allocation sharing a watched page, not to bytes belonging to this image.
+                BbStats::spider_demand_readback_page_alias_hits.fetch_add(
+                    1, std::memory_order_relaxed);
+            }
+            bytes += image_size;
+            pending_images.push_back(image_id);
+            download_images.erase(image_id);
+            auto& hits = is_write ? BbStats::spider_demand_readback_write_hits
+                                  : BbStats::spider_demand_readback_read_hits;
+            hits.fetch_add(1, std::memory_order_relaxed);
+        }
+        DownloadImageMemoryBatch(pending_images);
+        for (const auto page : changes.unwatch_pages) {
+            tracker.UpdatePageWatchers<false, true>(page, Vulkan::SpiderDemandReadbacks::PageSize);
+        }
+        spider_demand_readbacks.UnwatchComplete(changes.unwatch_pages);
+        BbStats::spider_demand_readback_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    };
+    if (assume_locks) {
+        resolve();
+    } else {
+        liverpool->SendCommand<true>(resolve);
+    }
+}
+
+void TextureCache::RemoveSpiderDemandReadback(ImageId image_id) {
+    if (!spider_demand_readbacks.Contains(image_id.index)) {
+        return;
+    }
+    const auto changes = spider_demand_readbacks.Remove(image_id.index);
+    for (const auto page : changes.unwatch_pages) {
+        tracker.UpdatePageWatchers<false, true>(page, Vulkan::SpiderDemandReadbacks::PageSize);
+    }
+    spider_demand_readbacks.UnwatchComplete(changes.unwatch_pages);
+}
+
+void TextureCache::DownloadImageMemoryBatch(std::span<const ImageId> image_ids) {
+    struct Copy {
+        ImageId id;
+        u64 offset;
+        u64 size;
+    };
+    boost::container::static_vector<Copy, 64> pending;
+    u64 size_bytes = 0;
+    const auto submit = [&] {
+        if (pending.empty()) {
+            return;
+        }
+        const auto download = runtime.GetStagingPool().Request(size_bytes, MemoryType::HostCached,
+                                                               16);
+        for (const auto& copy : pending) {
+            RecordImageDownload(runtime, slot_images[copy.id], download, copy.offset, true);
+        }
+        scheduler.Finish();
+        download.Invalidate();
+        for (const auto& copy : pending) {
+            const auto address = slot_images[copy.id].info.guest_address;
+            Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(address),
+                                                      download.mapped + copy.offset, copy.size);
+        }
+        pending.clear();
+        size_bytes = 0;
+    };
+
+    constexpr u64 alignment = 16;
+    constexpr u64 batch_bytes = 16_MB;
+    for (const auto image_id : image_ids) {
+        if (False(slot_images[image_id].flags & ImageFlagBits::GpuModified)) {
+            continue;
+        }
+        const u64 size = ImageDownloadSize(slot_images[image_id]);
+        ASSERT(size <= slot_images[image_id].info.guest_size);
+        if (pending.size() == pending.capacity() ||
+            Common::AlignUp(size_bytes, alignment) + size > batch_bytes) {
+            submit();
+        }
+        const u64 offset = Common::AlignUp(size_bytes, alignment);
+        pending.push_back({image_id, offset, size});
+        size_bytes = offset + size;
+    }
+    submit();
+}
+
 bool TextureCache::TryDeferSpiderReadback(Image& image) {
-    if (!SpiderFencedReadbackEnabled() || spider_gameplay_frames < 4 ||
+    if (!SpiderFencedReadbackEnabled() ||
+        spider_gameplay_frames < 4 ||
         !IsSpiderFenceImage(image) || False(image.flags & ImageFlagBits::GpuModified)) {
         return false;
     }
@@ -275,6 +436,9 @@ bool TextureCache::TryDeferSpiderReadback(Image& image) {
 
 void TextureCache::ProcessDownloadImages(bool before_deferred_fence) {
     std::unique_lock lk{download_images_mutex};
+    if (BbSettings::Get().spider_man && SpiderDemandReadbackEnabled()) {
+        QueueSpiderDemandReadbacks();
+    }
     if (before_deferred_fence && BbSettings::Get().spider_man && download_images.size() == 1 &&
         TryDeferSpiderReadback(slot_images[*download_images.begin()])) {
         download_images.clear();
@@ -1882,6 +2046,7 @@ void TextureCache::DeleteImage(ImageId image_id) {
 
     {
         std::unique_lock lk{download_images_mutex};
+        RemoveSpiderDemandReadback(image_id);
         if (download_images.contains(image_id)) {
             download_images.erase(image_id);
         }

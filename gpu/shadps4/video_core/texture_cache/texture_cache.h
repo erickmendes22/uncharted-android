@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <span>
 #include "bbport_toggles.h"
 
 #include <condition_variable>
@@ -20,6 +21,7 @@
 #include "common/slot_vector.h"
 #include "shader_recompiler/resource.h"
 #include "video_core/multi_level_page_table.h"
+#include "video_core/renderer_vulkan/vk_spider_demand_readbacks.h"
 #include "video_core/texture_cache/blit_helper.h"
 #include "video_core/texture_cache/image.h"
 #include "video_core/texture_cache/image_registry.h"
@@ -129,6 +131,9 @@ public:
         return spider_readback_writes.load(std::memory_order_relaxed);
     }
     void NoteGuestFlip(u32 frame, u64 draws);
+    /// Resolves only linear-readback surfaces whose protected guest pages are accessed.
+    void ResolveSpiderReadbacks(VAddr addr, u64 size, bool is_write,
+                                bool assume_locks = false);
 
     /// Retrieves the image handle of the image with the provided attributes.
     [[nodiscard]] ImageId FindImage(ImageDesc& desc, bool exact_fmt = false);
@@ -373,6 +378,9 @@ private:
     void DownloadImageMemory(ImageId image_id, bool sync = false);
 
     bool TryDeferSpiderReadback(Image& image);
+    void QueueSpiderDemandReadbacks();
+    void RemoveSpiderDemandReadback(ImageId image_id);
+    void DownloadImageMemoryBatch(std::span<const ImageId> image_ids);
     std::shared_ptr<Buffer> AcquireSpiderReadbackBuffer();
 
     /// Thread function for copying downloaded images out to CPU memory.
@@ -408,6 +416,10 @@ private:
 
     void FreeImage(ImageId image_id, u32 line = __builtin_LINE()) {
         NoteFreeImage(image_id, line); // g2-arm64 diagnosis (BB_POOL_LOG): the caller's line
+        {
+            std::scoped_lock lock{download_images_mutex};
+            RemoveSpiderDemandReadback(image_id);
+        }
         UntrackImage(image_id);
         UnregisterImage(image_id);
         DeleteImage(image_id);
@@ -439,6 +451,7 @@ private:
     // A hit has already touched the same sampler's LRU entry this GC tick.
     std::array<SamplerLookup, 32> recent_samplers{};
     std::unordered_set<ImageId> download_images;
+    Vulkan::SpiderDemandReadbacks spider_demand_readbacks;
     u64 total_used_memory = 0;
     u64 registered_image_bytes = 0; ///< bbport: guest bytes of registered images (diagnostics)
     std::array<u64,64> gc_tick_at_second{};
