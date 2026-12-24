@@ -17,6 +17,13 @@ import java.util.regex.Pattern;
 /** Guest entries which need explicit coverage when bb-recomp prepares this image. */
 final class SpiderAotEntries {
     private static final long BOOT5 = 0x3545424f52504242L;
+    // This exact prepared Spider-Man image stopped at a missing native entry (+0x268d172).
+    // Seed it before the first AOT launch so the app compiles the repair
+    // instead of reaching the strict miss exit. The profile is derived from the complete boot
+    // image and baseline patch recipe, so this does not affect other game versions.
+    private static final String SPIDER_PROFILE_268D172 =
+            "29f6cf9ac136b679b988a49ae45c3a99787c267519ee860039c731511c892e84";
+    private static final long SPIDER_ENTRY_268D172 = 0x268d172L;
     private static final Pattern MISSING = Pattern.compile(
             "^miss \\+0x([0-9a-fA-F]{1,8}) kind=(?:call|jump|unwind)(?:\\s|$)");
 
@@ -43,6 +50,12 @@ final class SpiderAotEntries {
     }
 
     private SpiderAotEntries() {}
+
+    static void addKnownEntries(String profile, NavigableSet<Long> entries) {
+        if (SPIDER_PROFILE_268D172.equals(profile)) {
+            entries.add(SPIDER_ENTRY_268D172);
+        }
+    }
 
     static NavigableSet<Long> reported(File log, boolean lastSession) throws IOException {
         NavigableSet<Long> entries = new TreeSet<>();

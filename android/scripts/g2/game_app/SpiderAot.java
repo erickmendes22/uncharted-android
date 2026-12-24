@@ -81,6 +81,7 @@ final class SpiderAot {
         List<String> active = readProfile(cacheKey);
         File misses = profileMissLog(dir, profile);
         NavigableSet<Long> reported = SpiderAotEntries.reported(misses, false);
+        SpiderAotEntries.addKnownEntries(profile, reported);
         if (active.equals(List.of(profile))) {
             // Import the old global log only if its cached executable and patches match.
             NavigableSet<Long> old = SpiderAotEntries.reported(new File(dir, "aot-misses.log"), true);

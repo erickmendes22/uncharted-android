@@ -42,6 +42,9 @@ jobs:
           g++ -std=c++20 -UNDEBUG -Wall -Wextra -Werror -Igpu/shadps4 -Igpu/shim \
             tests/test_spider_demand_readbacks.cpp -o "$RUNNER_TEMP/spider-demand-readbacks-test"
           "$RUNNER_TEMP/spider-demand-readbacks-test"
+          mkdir -p "$RUNNER_TEMP/spider-aot-test"
+          javac -d "$RUNNER_TEMP/spider-aot-test" android/scripts/g2/game_app/SpiderAotEntries.java tests/TestSpiderAotEntries.java
+          java -cp "$RUNNER_TEMP/spider-aot-test" dev.unchartedg2.game.TestSpiderAotEntries
       - name: Install native build tools and SDK
         shell: bash
         run: |
@@ -178,6 +181,9 @@ jobs:
             }
             strings "$shared_gpu" | grep -q 'Spider-Man GPU: readbacks=' || {
               echo "APK shared FEX/AOT readback policy missing" >&2; exit 1;
+            }
+            strings "$shared_gpu" | grep -q 'demand page readback=off, VMA epoch reuse=off' || {
+              echo "APK did not restore the 0.2.75 Spider-Man FEX/GPU policy" >&2; exit 1;
             }
             strings "$shared_gpu" | grep -q 'BB_SPIDERMAN_DEMAND_READBACK' || {
               echo "APK shared Spider-Man readback implementation missing" >&2; exit 1;

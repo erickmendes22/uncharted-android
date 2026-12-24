@@ -153,12 +153,15 @@ u64 MemoryManager::ClampRangeSize(VAddr virtual_addr, u64 size) {
     return runtime_memory_clamp(virtual_addr, size);
 }
 u64 MemoryManager::MappingEpoch() const noexcept {
+    if (BbSettings::Get().spider_man) {
+        return BbMemoryEpochPolicy::Resolve(true, 1);
+    }
 #if defined(__ANDROID__)
     if (runtime_memory_vma_epoch) {
-        return runtime_memory_vma_epoch();
+        return BbMemoryEpochPolicy::Resolve(false, runtime_memory_vma_epoch());
     }
 #endif
-    return 1; // No valid mapping snapshot is available through this loader.
+    return BbMemoryEpochPolicy::Resolve(false, 1); // No valid snapshot is available.
 }
 bool MemoryManager::IsHostMapped(VAddr virtual_addr, u64 size) {
     return runtime_memory_is_mapped(virtual_addr, size) != 0;
@@ -286,15 +289,23 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
     if (settings.spider_man) {
         settings.upscaler = BbSettings::UpscalerOff;
         settings.object_motion = false;
-        // Spider-Man keeps the linear-image path but disables the independent general buffer
-        // readback mode. This shared GPU shim is used by both the FEX and AOT launchers.
+        // The relaxed/general mode stays disabled for Spider-Man; its separate linear-image
+        // readback remains on. This matches the working 0.2.75 log.
         EmulatorSettings.SetReadbacksModeOverride(GpuReadbacksMode::Disabled);
 #ifdef _WIN32
         if (!std::getenv("BB_READBACK_LINEAR")) _putenv_s("BB_READBACK_LINEAR", "1");
 #else
         setenv("BB_READBACK_LINEAR", "1", 0);
 #endif
-        std::printf("Spider-Man GPU: readbacks=%u, linear image readback=%s\n",
+        // The working 0.2.75 binary predates this demand-page readback path. Keep the newer
+        // experiment off in both CPU backends until a complete boot-to-game run validates it.
+#ifdef _WIN32
+        _putenv_s("BB_SPIDERMAN_DEMAND_READBACK", "0");
+#else
+        setenv("BB_SPIDERMAN_DEMAND_READBACK", "0", 1);
+#endif
+        std::printf("Spider-Man GPU: readbacks=%u, linear image readback=%s, "
+                    "demand page readback=off, VMA epoch reuse=off\n",
                     EmulatorSettings.GetReadbacksMode(),
                     EmulatorSettings.IsReadbackLinearImagesEnabled() ? "on" : "off");
     }

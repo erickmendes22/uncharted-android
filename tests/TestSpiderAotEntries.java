@@ -6,6 +6,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Set;
+import java.util.TreeSet;
 
 public final class TestSpiderAotEntries {
     public static void main(String[] args) throws Exception {
@@ -23,7 +24,6 @@ public final class TestSpiderAotEntries {
             image.putLong(0, 0x3545424f52504242L).putLong(8, 1024).putLong(24, 2).putLong(96, 1);
             image.position(168);
             image.putLong(0).putLong(512).putLong(5).putLong(512).putLong(512).putLong(4);
-            // cmp dl,1; ja 0x90; lea r9,[table]; the two signed table entries point into code.
             String code = "80fa010f8747000000488b074c8d0dad010000496314914989c04c01ca490fc8ffe2";
             byte[] test = new byte[code.length() / 2];
             for (int i = 0; i < test.length; i++)
@@ -55,6 +55,17 @@ public final class TestSpiderAotEntries {
             Files.write(boot, image.array());
             scan = SpiderAotEntries.scan(boot.toFile(), List.of());
             if (!scan.entries.isEmpty() || !scan.repairs.isEmpty()) throw new AssertionError(scan.entries);
+
+            var exactProfile = new TreeSet<Long>();
+            SpiderAotEntries.addKnownEntries(
+                    "29f6cf9ac136b679b988a49ae45c3a99787c267519ee860039c731511c892e84",
+                    exactProfile);
+            if (!exactProfile.equals(new TreeSet<>(Set.of(0x268d172L))))
+                throw new AssertionError("known AOT miss was not seeded for the matching game profile");
+            var otherProfile = new TreeSet<Long>();
+            SpiderAotEntries.addKnownEntries("different-game-profile", otherProfile);
+            if (!otherProfile.isEmpty())
+                throw new AssertionError("Spider-Man AOT repair leaked to another game profile");
         } finally {
             Files.deleteIfExists(boot);
             Files.deleteIfExists(log);

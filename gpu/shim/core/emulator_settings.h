@@ -14,12 +14,18 @@ void BbNoteGameDisplaySize(unsigned width, unsigned height); // bbport_settings.
 enum GpuReadbacksMode : int { Disabled, Relaxed, Precise };
 
 namespace BbReadbackPolicy {
-// -1 means keep the configured value; non-negative overrides are used for a game whose
-// correctness is known to depend on a narrower readback path.
 inline constexpr u32 ResolveMode(u32 configured, int override_mode) {
     return override_mode >= 0 ? static_cast<u32>(override_mode) : configured;
 }
 } // namespace BbReadbackPolicy
+
+namespace BbMemoryEpochPolicy {
+// Keep the 0.2.75 Spider-Man ring-binding path: it always revalidates mappings and
+// does not reuse size snapshots across VMA-table generations.
+inline constexpr u64 Resolve(bool spider_man, u64 runtime_epoch) noexcept {
+    return spider_man ? 1 : runtime_epoch;
+}
+} // namespace BbMemoryEpochPolicy
 
 class EmulatorSettingsImpl {
 public:
