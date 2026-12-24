@@ -39,7 +39,7 @@ jobs:
           "$RUNNER_TEMP/guest-pattern-tests"
           g++ -std=c++20 -Wall -Wextra -Werror -I. tests/test_ui_composition.cpp -o "$RUNNER_TEMP/ui-composition-test"
           "$RUNNER_TEMP/ui-composition-test"
-          g++ -std=c++20 -UNDEBUG -Wall -Wextra -Werror -Igpu/shadps4 \
+          g++ -std=c++20 -UNDEBUG -Wall -Wextra -Werror -Igpu/shadps4 -Igpu/shim \
             tests/test_spider_demand_readbacks.cpp -o "$RUNNER_TEMP/spider-demand-readbacks-test"
           "$RUNNER_TEMP/spider-demand-readbacks-test"
       - name: Install native build tools and SDK
@@ -168,7 +168,21 @@ jobs:
               assets/runtime-source-commit.txt; do
               grep -Fxq "$entry" "$contents" || { echo "APK missing $entry" >&2; exit 1; }
             done
-            rm -f "$contents"
+            runtime="$RUNNER_TEMP/spider-fex-runtime.so"
+            shared_gpu="$RUNNER_TEMP/spider-shared-gpu.so"
+            unzip -p "$apk" lib/arm64-v8a/libmain.so > "$runtime"
+            unzip -p "$apk" lib/arm64-v8a/libbbgpu.so > "$shared_gpu"
+            strings "$runtime" | grep -q 'FEXCore' || { echo "APK FEX runtime marker missing" >&2; exit 1; }
+            strings "$runtime" | grep -q 'runtime_memory_vma_epoch' || {
+              echo "APK is missing the Spider-Man FEX memory epoch hook" >&2; exit 1;
+            }
+            strings "$shared_gpu" | grep -q 'Spider-Man GPU: readbacks=' || {
+              echo "APK shared FEX/AOT readback policy missing" >&2; exit 1;
+            }
+            strings "$shared_gpu" | grep -q 'BB_SPIDERMAN_DEMAND_READBACK' || {
+              echo "APK shared Spider-Man readback implementation missing" >&2; exit 1;
+            }
+            rm -f "$contents" "$runtime" "$shared_gpu"
           fi
           cp "$apk" "dist/$output"
           git rev-parse HEAD > dist/source-commit.txt

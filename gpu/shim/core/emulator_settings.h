@@ -13,6 +13,14 @@ void BbNoteGameDisplaySize(unsigned width, unsigned height); // bbport_settings.
 
 enum GpuReadbacksMode : int { Disabled, Relaxed, Precise };
 
+namespace BbReadbackPolicy {
+// -1 means keep the configured value; non-negative overrides are used for a game whose
+// correctness is known to depend on a narrower readback path.
+inline constexpr u32 ResolveMode(u32 configured, int override_mode) {
+    return override_mode >= 0 ? static_cast<u32>(override_mode) : configured;
+}
+} // namespace BbReadbackPolicy
+
 class EmulatorSettingsImpl {
 public:
     static EmulatorSettingsImpl* GetInstance() { static EmulatorSettingsImpl s; return &s; }
@@ -31,7 +39,14 @@ public:
     int GetRcasAttenuation() { static const auto value = int(Number("BB_RCAS_ATTENUATION", 250)); return value; }
     // bbport: Relaxed by default: without readbacks FaceGen reads stale GPU-written vertices
     // (vertex explosions); in Hunter's Nightmare it costs no measurable frame rate.
-    u32 GetReadbacksMode() { static const auto value = u32(Number("BB_READBACKS", GpuReadbacksMode::Relaxed)); return value; }
+    u32 GetReadbacksMode() {
+        static const auto configured = u32(Number("BB_READBACKS", GpuReadbacksMode::Relaxed));
+        return BbReadbackPolicy::ResolveMode(
+            configured, readbacks_mode_override.load(std::memory_order_acquire));
+    }
+    void SetReadbacksModeOverride(int mode) {
+        readbacks_mode_override.store(mode, std::memory_order_release);
+    }
     // bbport: BB_VBLANK_HZ=0 (uncapped presets): vblank runs at 480 Hz so a finished frame is
     // shown within ~2 ms instead of waiting for the next display-rate vblank (below the display
     // rate frames alternated 10/20 ms at 100 Hz: judder), and GetFrameLimit() caps the rate at
@@ -88,6 +103,7 @@ public:
     bool IsUPnPEnabled() { static const auto value = Flag("BB_UPNP", true); return value; }
 
 private:
+    std::atomic<int> readbacks_mode_override{-1};
     std::atomic<bool> shadnet_session_disabled{false};
 };
 #define EmulatorSettings (*EmulatorSettingsImpl::GetInstance())

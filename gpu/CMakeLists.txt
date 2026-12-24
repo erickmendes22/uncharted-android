@@ -389,7 +389,7 @@ target_include_directories(ui-composition-test PRIVATE ..)
 
 add_executable(spider-demand-readback-test EXCLUDE_FROM_ALL ../tests/test_spider_demand_readbacks.cpp)
 target_compile_options(spider-demand-readback-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
-target_include_directories(spider-demand-readback-test PRIVATE shadps4)
+target_include_directories(spider-demand-readback-test PRIVATE shim shadps4)
 
 add_executable(scene-resolution-test EXCLUDE_FROM_ALL ../tests/test_scene_resolution.cpp ../tests/test_gpu_runtime_stubs.cpp)
 target_include_directories(scene-resolution-test PRIVATE shim shadps4 third_party/gcn/include)

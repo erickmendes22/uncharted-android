@@ -286,6 +286,9 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
     if (settings.spider_man) {
         settings.upscaler = BbSettings::UpscalerOff;
         settings.object_motion = false;
+        // Spider-Man keeps the linear-image path but disables the independent general buffer
+        // readback mode. This shared GPU shim is used by both the FEX and AOT launchers.
+        EmulatorSettings.SetReadbacksModeOverride(GpuReadbacksMode::Disabled);
 #ifdef _WIN32
         if (!std::getenv("BB_READBACK_LINEAR")) _putenv_s("BB_READBACK_LINEAR", "1");
 #else

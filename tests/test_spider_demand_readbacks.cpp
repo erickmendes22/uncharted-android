@@ -1,8 +1,17 @@
 #include "video_core/renderer_vulkan/vk_spider_demand_readbacks.h"
+#include "core/emulator_settings.h"
 
 #include <cassert>
 
 int main() {
+    // Spider-Man's app-level override suppresses general readbacks without changing the
+    // independent linear-image setting; games without an override keep their selected mode.
+    assert(BbReadbackPolicy::ResolveMode(GpuReadbacksMode::Relaxed, -1) ==
+           GpuReadbacksMode::Relaxed);
+    assert(BbReadbackPolicy::ResolveMode(GpuReadbacksMode::Precise,
+                                         GpuReadbacksMode::Disabled) ==
+           GpuReadbacksMode::Disabled);
+
     Vulkan::SpiderDemandReadbacks pending;
     Vulkan::SpiderDemandReadbacks::Changes changes;
 
