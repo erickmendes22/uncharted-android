@@ -15,6 +15,10 @@ ROOT=$(cd -- "$(dirname -- "$0")/../../.." && pwd)
 SRC=${SRC:-$ROOT}
 OUT=${OUT:-$HOME/src/uncharted-android-build}
 TARGETS=${*:-bbgpu scene-resolution-test}
+BB_SPIDER_AOT_ANDROID=OFF
+if [ "${SPIDER_MAN:-0}" = 1 ]; then
+    BB_SPIDER_AOT_ANDROID=ON
+fi
 # Source paths in the binaries (__FILE__ in shadPS4's log and assert messages) relative to the tree,
 # not this machine's directories. The NDK's toolchain file puts its own flags before these.
 MAP="-ffile-prefix-map=$SRC/="
@@ -36,6 +40,7 @@ cmake -S "$SRC/gpu" -B "$OUT" -G Ninja \
     -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_FIND_ROOT_PATH="$P" -DCMAKE_PREFIX_PATH="$P" \
     -DCMAKE_C_FLAGS="$MAP" -DCMAKE_CXX_FLAGS="$MAP" \
     -DVulkan_INCLUDE_DIR="$P/include" -DBB_LTO=OFF -DBB_NET=OFF \
+    -DBB_SPIDER_AOT_ANDROID="$BB_SPIDER_AOT_ANDROID" \
     -DANDROID_ALLOW_UNDEFINED_SYMBOLS=ON "${DIRS[@]}"  # runtime_*: from the loader (or test stubs)
 cmake --build "$OUT" -j"$(nproc)" --target $TARGETS
-ls -la "$OUT"/libbbgpu.so "$OUT"/scene-resolution-test 2>/dev/null || true
+ls -la "$OUT"/libbbgpu.so "$OUT"/libmain.so "$OUT"/libmain_aot.so "$OUT"/libbbcpu.so 2>/dev/null || true

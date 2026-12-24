@@ -46,7 +46,7 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y ninja-build python3-venv bison flex pkg-config curl zip binutils glslang-tools
+          sudo apt-get install -y ninja-build python3-venv bison flex pkg-config curl zip binutils xz-utils glslang-tools
           sdkmanager 'ndk;30.0.16248370' 'build-tools;35.0.1' 'platforms;android-35'
           echo "NDK=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
           echo "SDK=$ANDROID_HOME" >> "$GITHUB_ENV"
@@ -148,6 +148,28 @@ jobs:
           grep -q "versionName='$version'" dist/package.txt
           grep -q "versionCode='$version_code'" dist/package.txt
           grep -q "native-code: 'arm64-v8a'" dist/package.txt
+          if [ "$SPIDER_MAN" = 1 ]; then
+            contents=$(mktemp)
+            unzip -Z1 "$apk" > "$contents"
+            for entry in \
+              lib/arm64-v8a/libmain.so \
+              lib/arm64-v8a/libmain_aot.so \
+              lib/arm64-v8a/libbbgpu.so \
+              lib/arm64-v8a/libbbcpu.so \
+              lib/arm64-v8a/libbbrecomp.so \
+              lib/arm64-v8a/liborbis_pkg.so \
+              lib/arm64-v8a/libvulkan_freedreno.so \
+              assets/art/collection.png \
+              assets/art/hero.png \
+              assets/drivers/Turnip_Gen8_V37.zip \
+              assets/spider-aot/bundle/helpers-aarch64.o \
+              assets/spider-aot/VERSION \
+              assets/source-commit.txt \
+              assets/runtime-source-commit.txt; do
+              grep -Fxq "$entry" "$contents" || { echo "APK missing $entry" >&2; exit 1; }
+            done
+            rm -f "$contents"
+          fi
           cp "$apk" "dist/$output"
           git rev-parse HEAD > dist/source-commit.txt
           sha256sum dist/*.apk > dist/SHA256SUMS

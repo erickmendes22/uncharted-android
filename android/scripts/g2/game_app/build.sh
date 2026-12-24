@@ -23,6 +23,13 @@ SPIDER_MAN=${SPIDER_MAN:-0}
 if [ "$SPIDER_MAN" = 1 ]; then
     PUBLIC=1
     APP_ID=com.daedalus.spiderman
+    : "${SPIDER_AOT_TOOLCHAIN:?SPIDER_AOT_TOOLCHAIN must point to the verified bb-recomp Android bundle}"
+    for path in libbbrecomp.so bundle licenses VERSION README-ANDROID.md; do
+        [ -e "$SPIDER_AOT_TOOLCHAIN/$path" ] || {
+            echo "Spider-Man AOT bundle is missing $path: $SPIDER_AOT_TOOLCHAIN" >&2
+            exit 1
+        }
+    done
 fi
 ASSETS_DIR=${ASSETS_DIR:-${PRESETS_DIR:-}}
 KEYSTORE=${KEYSTORE:-$HOME/android/debug.keystore}
@@ -71,6 +78,9 @@ Source: https://github.com/ducvd89/Bloodborne-android-rebuild-tool
 License: GPL-3.0-or-later. Notices are in assets/spider-aot/licenses.
 AOT CPU runtime source: https://github.com/ducvd89/Bloodborne-Android/tree/b6d4cfb6972c84d4029f54765406ec143df3c30e
 NOTICE
+    PROJECT_ROOT=$(cd -- "$HERE/../../../.." && pwd)
+    git -C "$PROJECT_ROOT" rev-parse HEAD > "$W/assets/source-commit.txt"
+    git -C "$PROJECT_ROOT" rev-parse HEAD > "$W/assets/runtime-source-commit.txt"
 fi
 if [ "$SPIDER_MAN" != 1 ]; then
     if [ ! -f "$W/assets/art/collection.png" ]; then bash "$HERE/../../fetch_art.sh" "$W/assets"; fi

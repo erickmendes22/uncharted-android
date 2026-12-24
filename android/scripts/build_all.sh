@@ -42,7 +42,7 @@ ADRENOTOOLS_REV=8fae8ce254dfc1344527e05301e43f37dea2df80
 need() { command -v "$1" > /dev/null || { echo "missing: $1 (install $2)" >&2; exit 1; }; }
 need git git; need cmake cmake; need ninja ninja-build; need python3 python3-venv; need bison bison
 need flex flex; need pkg-config pkg-config; need curl curl; need zip zip; need javac "a JDK"
-need keytool "a JDK"; need strings binutils
+need keytool "a JDK"; need strings binutils; need xz xz-utils
 grep -qs 'Pkg.ReleaseName = r30' "$NDK/source.properties" ||
     { echo "no NDK r30 at $NDK (NDK=...)" >&2; exit 1; }
 [ -x "$SDK/build-tools/35.0.1/aapt2" ] && [ -f "$SDK/platforms/android-35/android.jar" ] ||
@@ -109,10 +109,23 @@ if todo adrenotools; then
     done_step adrenotools
 fi
 
+# Spider-Man ships both runtime choices: the already-built FEX path and the optional AOT path.
+# Fetch only the compiler/runtime bundle here; game-derived AOT output is always produced locally.
+if [ "$SPIDER_MAN" = 1 ]; then
+    SPIDER_AOT_TOOLCHAIN="$WORK/spider-aot/android"
+    bash "$HERE/fetch_spider_aot_toolchain.sh" "$WORK/spider-aot"
+    export SPIDER_AOT_TOOLCHAIN
+fi
+
 echo "== the loader, the renderer, the launcher's library"
+GPU_TARGETS=(bbgpu main bbprepare)
+if [ "$SPIDER_MAN" = 1 ]; then
+    GPU_TARGETS+=(main_aot bbcpu)
+fi
 DEPS=$WORK/deps OUT=$WORK/build FEX_SOURCE_DIR=$WORK/fex FEX_BUILD_DIR=$WORK/fex-android \
     ADRENOTOOLS_SOURCE_DIR=$WORK/libadrenotools ADRENOTOOLS_BUILD_DIR=$WORK/adrenotools-android \
-    bash "$HERE/port-arm64/build_gpu_android.sh" bbgpu main bbprepare > "$WORK/port.log" 2>&1 ||
+    SPIDER_MAN=$SPIDER_MAN bash "$HERE/port-arm64/build_gpu_android.sh" "${GPU_TARGETS[@]}" \
+    > "$WORK/port.log" 2>&1 ||
     { grep -E 'error|FAILED' "$WORK/port.log" | head -20; exit 1; }
 grep -A2 'libadrenotools not found' "$WORK/port.log" || true
 
