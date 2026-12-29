@@ -10,6 +10,7 @@
 // Host -> guest: ExecuteThread up to a hlt (outermost call on a host thread) or HandleCallback
 // (a nested call from inside a host function).
 #include "guest_cpu.h"
+#include "guest_host_registry.h"
 extern "C" {
 void runtime_report(void);
 int runtime_fiber_describe(char* out, size_t size, uint64_t rsp);
@@ -71,15 +72,6 @@ constexpr size_t kVeneerSize = 16;
 constexpr size_t kVeneerRetOffset = 10; // the ret after `syscall`
 constexpr size_t kChunk = 64 * 1024;
 
-struct HostFunction {
-  const void* fn;
-  const char* name;
-  GuestAbi abi;
-  uintptr_t veneer;
-};
-
-std::mutex g_functions_mutex;
-std::vector<HostFunction> g_functions; // id = index
 std::atomic<uintptr_t> g_veneer_begin {0}, g_veneer_end {0};
 uint8_t* g_chunk = nullptr;
 size_t g_chunk_used = kChunk;
@@ -87,6 +79,9 @@ size_t g_chunk_used = kChunk;
 // One mapping for every veneer page so a range check finds them (MAP_NORESERVE: 64 MiB of address
 // space, pages are touched as veneers are written).
 constexpr size_t kVeneerSpace = 64ull << 20;
+// Adapted from Elden Ring Daedalus. Only registration holds a lock.
+// Two slots are reserved for the original return stubs.
+GuestHost::Registry<kVeneerSpace / kVeneerSize - 2> g_functions;
 uint8_t* g_veneer_space = nullptr;
 size_t g_veneer_space_used = 0;
 
@@ -198,12 +193,9 @@ public:
   uint64_t HandleSyscall(FEXCore::Core::CpuStateFrame* frame, FEXCore::HLE::SyscallArguments*) override {
     auto& st = frame->State;
     const uint32_t id = static_cast<uint32_t>(st.gregs[REG_RAX]);
-    HostFunction f;
-    {
-      std::scoped_lock lock {g_functions_mutex};
-      if (id >= g_functions.size()) Fatal("syscall outside a veneer (guest executed a raw syscall)");
-      f = g_functions[id];
-    }
+    const auto* entry = g_functions.Find(id);
+    if (!entry) Fatal("syscall outside a veneer (guest executed a raw syscall)");
+    const auto& f = *entry;
     uint64_t x[8], d[8], out[4], stack[8];
     const uint64_t rsp = st.gregs[REG_RSP]; // [rsp] = return address of the veneer call
     // Integer arguments 9..16 are read too (the guest caller's frame is above rsp).
@@ -357,7 +349,8 @@ void ProfReport(size_t n, double secs) {
   for (const auto& e : entries) {
     if (shown++ == 60) break;
     if (e.kind == 1) {
-      const char* name = e.key < g_functions.size() ? g_functions[e.key].name : nullptr;
+      const auto* entry = g_functions.Find(e.key);
+      const char* name = entry ? entry->name : nullptr;
       std::printf("  %5.1f%%  host function %s\n", 100.0 * e.count / n, name ? name : "?");
       continue;
     }
@@ -496,13 +489,9 @@ int guest_cpu_init(void) {
 
 uintptr_t guest_host_function(const void* fn, const char* name, GuestAbi abi) {
   if (!fn) return 0;
-  std::scoped_lock lock {g_functions_mutex};
-  for (const auto& f : g_functions)
-    if (f.fn == fn && f.abi == abi) return f.veneer;
-  const uint32_t id = static_cast<uint32_t>(g_functions.size());
-  const uintptr_t veneer = AllocateVeneer(id);
-  g_functions.push_back({fn, name, abi, veneer});
-  return veneer;
+  const auto* entry = g_functions.Register(fn, name, abi, AllocateVeneer);
+  if (!entry) Fatal("FEX host registration failed");
+  return entry->veneer;
 }
 
 static void SetArguments(FEXCore::Core::CPUState& state, const uint64_t* args, unsigned count) {
@@ -641,7 +630,9 @@ int guest_context_get(GuestContext* out) {
   if (!t.hle_frame) return 0;
   const auto& st = t.hle_frame->State;
   std::memcpy(out->gpr, st.gregs, sizeof(out->gpr));
-  out->rip = g_functions[t.hle_id].veneer + kVeneerRetOffset; // resumes at the veneer's ret
+  const auto* entry = g_functions.Find(t.hle_id);
+  if (!entry) Fatal("active host function is not registered");
+  out->rip = entry->veneer + kVeneerRetOffset; // resumes at the veneer's ret
   out->mxcsr = st.mxcsr;
   out->fcw = st.FCW;
   return 1;
@@ -656,7 +647,6 @@ int guest_context_set(const GuestContext* in) {
   // gets its rip pushed, so that ret jumps there with rsp as requested.
   uint64_t veneer_ret = 0;
   {
-    std::scoped_lock lock {g_functions_mutex};
     const uint64_t r = in->rip;
     if (r >= g_veneer_begin && r < g_veneer_end && (r & (kVeneerSize - 1)) == kVeneerRetOffset) veneer_ret = r;
   }
@@ -680,7 +670,8 @@ int guest_cpu_describe_thread(char* out, size_t size) {
   }
   uint64_t ret = 0;
   std::memcpy(&ret, reinterpret_cast<const void*>(st.gregs[REG_RSP]), sizeof(ret));
-  const char* name = t.hle_id < g_functions.size() ? g_functions[t.hle_id].name : "?";
+  const auto* entry = g_functions.Find(t.hle_id);
+  const char* name = entry ? entry->name : "?";
   return std::snprintf(out, size, "  guest in host function %s, called from %#llx (rdi=%#llx rsi=%#llx)\n",
                        name ? name : "?", (unsigned long long)ret, (unsigned long long)st.gregs[REG_RDI],
                        (unsigned long long)st.gregs[REG_RSI]);

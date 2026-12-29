@@ -42,6 +42,8 @@ jobs:
           g++ -std=c++20 -UNDEBUG -Wall -Wextra -Werror -Igpu/shadps4 -Igpu/shim \
             tests/test_spider_demand_readbacks.cpp -o "$RUNNER_TEMP/spider-demand-readbacks-test"
           "$RUNNER_TEMP/spider-demand-readbacks-test"
+          g++ -std=c++20 -O2 -pthread -Isrc tests/test_guest_host_registry.cpp -o "$RUNNER_TEMP/registry-test"
+          timeout 30 "$RUNNER_TEMP/registry-test"
           for name in flow graphics_copy render_retry; do
             g++ -O2 -std=c++20 -pthread -UNDEBUG -Igpu/shadps4 -Igpu/shim "tests/test_spider_$name.cpp" -o "$RUNNER_TEMP/$name"
             timeout 30 "$RUNNER_TEMP/$name"
@@ -192,6 +194,7 @@ jobs:
             grep -aFq 'BB_SPIDERMAN_DEMAND_READBACK' "$shared_gpu" || {
               echo "APK shared Spider-Man readback implementation missing" >&2; exit 1;
             }
+            grep -aFq "FEX host registration failed" "$runtime" || exit 1
             for marker in 'Spider-Man R32: ordered guest publication' 'Spider-Man DrawRec event joins' 'Spider-Man linear mode=' 'Spider-Man flow/frame'; do
               grep -aFq "$marker" "$shared_gpu" || { echo "Missing restored GPU path $marker"; exit 1; }
             done
