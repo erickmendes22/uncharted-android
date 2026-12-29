@@ -486,7 +486,6 @@ private:
     StagedSpiderReadback spider_early_readback;
     std::atomic<u64> spider_readback_writes{0};
     u64 spider_previous_flip_draws = 0;
-    SpiderFlow::Gate spider_gate;
     u32 spider_gameplay_frames = 0;
     /// bbport: tiny render results (a few pixels) the game reads on the CPU, copied back to
     /// guest memory without waiting (TinyReadback).

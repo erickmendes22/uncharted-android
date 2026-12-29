@@ -309,6 +309,13 @@ bool QueryPauseIfKnown(GuestState* s, uint64_t vaddr) {
             // first retry and allow more sleep only after a timeout on the same query.
             WaitAfterWorkRetry(query_retry, query_event, 1, false, "Render occlusion",
                                SpiderCpuWait::OcclusionRetryNs);
+            // Only this signature-checked, untimed caller has a publication
+            // event. Return to its real condition after a short retry hint.
+            // Timed callers below retain the original 50 YIELDs.
+            asm volatile(".rept 4\n\tyield\n\t.endr" ::: "memory");
+            s->gregs[RSP] = sp + 8;
+            s->rip = ret;
+            return true;
         }
     }
     asm volatile(".rept 50\n\tyield\n\t.endr" ::: "memory");

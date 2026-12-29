@@ -251,7 +251,8 @@ void Install() {
         return;
     }
     const auto* cumulative = std::getenv("BB_SPIDER_CUMULATIVE");
-    short_render_retry = cumulative && std::strcmp(cumulative, "1") == 0;
+    // Only the signature-checked idle loop may coalesce retries.
+    short_render_retry = !cumulative || std::strcmp(cumulative, "1") == 0;
     wait_stats = Enabled("BB_SPIDER_WAIT_STATS");
     cpu_samples = Enabled("BB_SPIDER_CPU_SAMPLES");
     // Direct calls in the existing cache also pass through its dirty-entry check.

@@ -62,8 +62,7 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
       readback_linear_images{EmulatorSettings.IsReadbackLinearImagesEnabled()} {
 
     if (BbSettings::Get().spider_man && readback_linear_images) {
-        spider_gate.mode = SpiderFlow::Parse(std::getenv("BB_SPIDER_LINEAR_MODE"));
-        std::printf("Spider-Man linear mode=%u startup=full\n", unsigned(spider_gate.mode));
+        std::puts("Spider-Man linear mode=0 ordered R32/R16 publication");
         const auto physical_device = instance.GetPhysicalDevice();
         const auto queues = physical_device.getQueueFamilyProperties();
         const u32 timestamp_bits =
@@ -148,27 +147,18 @@ void TextureCache::NoteGuestFlip(u32 frame, u64 draws) {
             spider_gameplay_frames = 0;
         }
     }
-    if (spider_gate.mode != SpiderFlow::Mode::Full && !spider_gate.active) {
-        std::unique_lock lock{download_images_mutex};
-        const auto count = draws >= spider_previous_flip_draws ? draws - spider_previous_flip_draws : 0;
-        if (spider_gate.Flip(frame, count, !download_images.empty() || spider_early_readback.tick)) {
-            std::printf("Spider-Man linear mode=%u active at guest flip %u after 24 scene frames\n",
-                        unsigned(spider_gate.mode), frame);
-        }
-    }
     spider_previous_flip_draws = draws;
 }
 
 static constexpr u64 SpiderResultBytes = 384 * 208 * sizeof(float);
-static constexpr u64 SpiderFenceImageBytes = 256 * 128 * sizeof(u16);
+
 
 static bool IsSpiderFenceImage(const Image& image) {
     const auto& info = image.info;
     return info.guest_address != 0 && info.pixel_format == vk::Format::eR16Unorm &&
-           info.size.width == 256 && info.size.height == 128 && info.size.depth == 1 &&
-           info.pitch == 256 && info.resources.levels == 1 && info.resources.layers == 1 &&
-           info.num_samples == 1 && !info.props.is_tiled &&
-           info.guest_size >= SpiderFenceImageBytes;
+           SpiderFlow::FenceBytes(info.size.width, info.size.height, info.pitch, info.guest_size) &&
+           info.size.depth == 1 && info.resources.levels == 1 && info.resources.layers == 1 &&
+           info.num_samples == 1 && !info.props.is_tiled;
 }
 
 // The other recurring linear download is independent of the 256x128
@@ -215,11 +205,13 @@ std::shared_ptr<Buffer> TextureCache::AcquireSpiderReadbackBuffer() {
     return *slot;
 }
 
-static Vulkan::StagingBufferRef SpiderReadbackStaging(const std::shared_ptr<Buffer>& buffer) {
+static Vulkan::StagingBufferRef SpiderReadbackStaging(const std::shared_ptr<Buffer>& buffer,
+                                                       const Image& image, bool result) {
     return {
         .buffer = buffer.get(),
         .offset = 0,
-        .size = SpiderFenceImageBytes,
+        .size = result ? SpiderResultBytes : SpiderFlow::FenceBytes(
+            image.info.size.width, image.info.size.height, image.info.pitch, image.info.guest_size),
         .mapped = buffer->mapped_data.data(),
         .type = MemoryType::HostCached,
     };
@@ -246,8 +238,7 @@ bool TextureCache::PrepareSpiderSceneReadback(bool replace_stale) {
     }
     auto& image = slot_images[*download_images.begin()];
     const bool result = SpiderResultSurface(image);
-    if (spider_gate.Skip(result, IsSpiderFenceImage(image)) ||
-        (!IsSpiderFenceImage(image) && !result) || image.scene_proxy ||
+    if ((!IsSpiderFenceImage(image) && !result) || image.scene_proxy ||
         True(image.flags & ImageFlagBits::Dirty) ||
         False(image.flags & ImageFlagBits::GpuModified)) {
         return false;
@@ -262,8 +253,7 @@ bool TextureCache::PrepareSpiderSceneReadback(bool replace_stale) {
         runtime.ClearReadbackWatch();
     }
     if (auto buffer = AcquireSpiderReadbackBuffer()) {
-        auto transfer = SpiderReadbackStaging(buffer);
-        if (result) transfer.size = SpiderResultBytes;
+        auto transfer = SpiderReadbackStaging(buffer, image, result);
         RecordImageDownload(runtime, image, transfer, 0, true);
         runtime.WatchReadbackImage(image);
         // A later image write can invalidate publication before the GPU
@@ -442,9 +432,8 @@ bool TextureCache::TryDeferSpiderReadback(Image& image) {
     if (!buffer) {
         return false;
     }
-    auto download = SpiderReadbackStaging(buffer);
+    auto download = SpiderReadbackStaging(buffer, image, result);
     if (result) {
-        download.size = SpiderResultBytes;
         static std::atomic<bool> reported{false};
         if (!reported.exchange(true, std::memory_order_relaxed))
             std::puts("Spider-Man R32: ordered guest publication, dedicated staging");
@@ -480,26 +469,8 @@ void TextureCache::ProcessDownloadImages(bool before_deferred_fence) {
     if (BbSettings::Get().spider_man && SpiderDemandReadbackEnabled()) {
         QueueSpiderDemandReadbacks();
     }
-    // Skip only single, known scene downloads at a deferrable fence. Preserve
-    // mixed batches, profiling, submitted copies and all other publications.
-    if (before_deferred_fence && spider_gate.active && download_images.size() == 1 &&
-        !spider_early_readback.tick && SpiderFencedReadbackEnabled()) {
-        auto& image = slot_images[*download_images.begin()];
-        const bool result = SpiderResultSurface(image);
-        if (spider_gate.Skip(result, IsSpiderFenceImage(image)) && !image.scene_proxy &&
-            True(image.flags & ImageFlagBits::GpuModified)) {
-            const auto* profiler = Vulkan::GpuProfiler::ForReadback(scheduler);
-            if (!profiler || !profiler->ReadbackSamplePending()) {
-                // A scene boundary also resets the prefix submission budget.
-                // Preserve it even when there is no GPU transfer to publish.
-                scheduler.ReadbackOverlapBoundary(
-                    VideoCore::g_guest_frames.load(std::memory_order_relaxed), !result);
-                (result ? BbStats::spider_skip_r32 : BbStats::spider_skip_r16)
-                    .fetch_add(1, std::memory_order_relaxed);
-                download_images.clear();
-            }
-        }
-    }
+    // Both surfaces are inputs to guest polling. Only retire the queued image
+    // once the ordered publication owns its copy. Otherwise fall through.
     if (before_deferred_fence && BbSettings::Get().spider_man && download_images.size() == 1 &&
         TryDeferSpiderReadback(slot_images[*download_images.begin()])) {
         download_images.clear();

@@ -330,11 +330,13 @@ private:
 #endif
                 // With few hardware threads (Steam Deck: 8) a long spin takes time from the
                 // game's own threads. BB_PIPE_SPIN_US overrides.
-                static const u64 spin_us = [] {
+                // Keep the original wake protocol. Limit polling between
+                // Spider-Man packets without changing explicit overrides.
+                static thread_local const u64 spin_us = [backlog = sleep_on_backlog] {
                     if (const char* env = std::getenv("BB_PIPE_SPIN_US")) {
                         return static_cast<u64>(std::max(0, std::atoi(env)));
                     }
-                    return u64{BbThreads::Available() >= 12 ? 200u : 50u};
+                    return u64{backlog ? 32u : (BbThreads::Available() >= 12 ? 200u : 50u)};
                 }();
                 // g2-arm64: the counter, not a steady_clock call each time the pipe runs dry;
                 // with wfe (bb_wait_word) the core idles until stage A writes the line

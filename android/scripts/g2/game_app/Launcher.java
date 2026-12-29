@@ -548,25 +548,7 @@ public class Launcher extends Activity {
             check(root, "FEX: fixed JIT L1 cache", "spider_fixed_l1", false);
             text(root, "Applies on next FEX launch. Disabling TSO may cause freezes or crashes. Fixed L1 can use more RAM.", 14, false);
             text(root, "Linear readback after startup", 16, true);
-            RadioGroup linear = new RadioGroup(this);
-            linear.setOrientation(RadioGroup.VERTICAL);
-            String[] modes = {"Keep all (default)", "Skip R32 only", "Skip R32 and R16"};
-            int saved = prefs.getInt("spider_linear_mode", 0);
-            if (saved < 0 || saved >= modes.length) saved = 0;
-            for (int i = 0; i < modes.length; i++) {
-                RadioButton choice = new RadioButton(this);
-                choice.setId(View.generateViewId());
-                choice.setText(AppLanguage.text(modes[i]));
-                choice.setTag(i);
-                linear.addView(choice);
-                if (i == saved) linear.check(choice.getId());
-            }
-            linear.setOnCheckedChangeListener((g, id) -> {
-                RadioButton b = g.findViewById(id);
-                if (b != null) prefs.edit().putInt("spider_linear_mode", (Integer)b.getTag()).apply();
-            });
-            root.addView(linear);
-            note(root, "Full during startup. Experimental modes may affect gameplay. Applies on next launch.");
+            text(root, "Keep all (default)", 14, false);
         }
         text(root, "Frame rate limit:", 14, false);
         fpsLimit = new RadioGroup(this);
@@ -1456,8 +1438,6 @@ public class Launcher extends Activity {
             e.append("BB_SPIDER_FEX_ADJACENT=").append(optJit ? 15 : 0).append('\n');
             e.append("BB_SPIDER_FIXED_L1=").append(prefs.getBoolean("spider_fixed_l1", false) ? 1 : 0).append('\n');
         }
-        if (spiderman) e.append("BB_SPIDER_LINEAR_MODE=")
-            .append(prefs.getInt("spider_linear_mode", 0)).append('\n');
         writeText(new File(files, "env.txt"), e.toString());
         for (int i = 0; i < games.length; i++) writeText(new File(files, "env-" + games[i][0] + ".txt"), env[i]);
         new File(files, "loadexec.txt").delete();
