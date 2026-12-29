@@ -43,6 +43,20 @@
  
          if (ExtendedDebugInfo || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
            Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
+--- a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+@@ -1212,6 +1212,11 @@
+   const auto EmitSize = ConvertSize(IROp);
+ 
+   const auto Dst = GetReg(Node);
++  uint64_t Base;
++  if (IsInlineConstant(Op->Dest, &Base) && !Base) {
++    ubfiz(EmitSize, Dst, GetReg(Op->Src), Op->lsb, Op->Width);
++    return;
++  }
+   const auto SrcDst = GetReg(Op->Dest);
+   const auto Src = GetReg(Op->Src);
+ 
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 @@ -1711,6 +1711,21 @@
@@ -88,7 +102,7 @@
          // If we don't care about the sign or carry, we can optimize testnz.
          // Carry is inverted between testz and testnz so we check that too. Note
          // this flag is outside of the if, since the TestNZ might result from
-@@ -691,6 +703,139 @@
+@@ -691,6 +703,156 @@
  
    // Gather CFG
    for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
@@ -98,6 +112,23 @@
 +    Ref HintedBase[12]{}; Ref Redundant[24]{}; unsigned Count=0;
 +    for (auto [Code, Use] : CurrentIR.GetCode(BlockNode)) {
 +      const auto Op = Use->Op;
++      // Combine the common zero-extended 32-bit index and 64-bit shift.
++      if (Op == OP_LSHL && Use->Size == OpSize::i64Bit) {
++        auto Base = CurrentIR.GetOp<IROp_Header>(Use->Args[0]);
++        auto Shift = CurrentIR.GetOp<IROp_Header>(Use->Args[1]);
++        if (Base->Op == OP_BFE && Base->Size == OpSize::i64Bit &&
++            Shift->Op == OP_INLINECONSTANT && Base->C<IROp_Bfe>()->lsb == 0) {
++          uint64_t Amount = Shift->C<IROp_InlineConstant>()->Constant;
++          auto Width = Base->C<IROp_Bfe>()->Width;
++          if (Amount && Amount < 64 && Amount + Width <= 64) {
++            auto Cursor = IREmit->GetWriteCursor();
++            IREmit->SetWriteCursorBefore(Code);
++            Ref New = IREmit->_Bfi(OpSize::i64Bit, Width, Amount, IREmit->_InlineConstant(0), CurrentIR.GetNode(Base->Args[0]));
++            IREmit->ReplaceUsesWithAfter(Code, New, Code);
++            IREmit->SetWriteCursor(Cursor);
++          }
++        }
++      }
 +      if (Op == OP_VSSHRI && Use->Size == OpSize::i128Bit) {
 +        auto Source = CurrentIR.GetOp<IROp_Header>(Use->Args[0]);
 +        if (Source->Size == Use->Size && Source->ElementSize == Use->ElementSize &&
@@ -228,7 +259,7 @@
      auto Block = BlockHeader->C<IROp_CodeBlock>();
      auto CodeLast = CurrentIR.at(Block->Last);
      --CodeLast;
-@@ -744,7 +889,66 @@
+@@ -744,7 +906,66 @@
  
    if (CurrentIR.GetHeader()->ReadsParity) {
      OptimizeParity(IREmit, CurrentIR, CFG);
@@ -296,3 +327,14 @@
  }
  
  fextl::unique_ptr<Pass> CreateDeadFlagCalculationEliminination() {
+--- a/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
+@@ -383,7 +383,7 @@
+     }
+ 
+     // Try to handle tied registers. This can fail, the JIT will insert moves.
+-    if (int TiedIdx = IR::TiedSource(IROp->Op); TiedIdx >= 0) {
++    if (int TiedIdx = IR::TiedSource(IROp->Op); TiedIdx >= 0 && IROp->Args[TiedIdx].IsImmediate()) {
+       auto Reg = PhysicalRegister(IROp->Args[TiedIdx]);
+       RegisterClassData* Class = GetClass(Reg);
+       uint32_t RegBits = GetRegBits(Reg);

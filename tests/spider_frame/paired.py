@@ -32,9 +32,9 @@ def bench(d,a,b,cases,repeats=3,n=36):
         delta=[round(x[-3]-y[-3],3) for x,y in zip(results[(-1,0)],series)]
         print('summary',d,a,b,profile,'role',med[0],med[3],'total',med[-3:],'delta',delta,'median',statistics.median(delta),flush=True)
 print('host',subprocess.getoutput("lscpu | grep -E 'Model name|L[123].*cache'"),flush=True)
-cases=[(2,6),(2,14),(2,15),(12,14)]
+cases=[(2,6),(2,14),(2,15),(2,0)]
 bench(1801,613,618,[(2,14)],3,32)
 bench(*size(1801,613,618,26.77,27.67),cases,3,32)
 print('summary shared page model',flush=True)
 env["PAGE_MODEL"]="1"
-bench(*size(1801,613,618,26.77,27.67),[(2,14),(22,14)],3,32)
+bench(*size(1801,613,618,26.77,27.67),[(2,14),(2,15)],3,32)

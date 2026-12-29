@@ -25,7 +25,7 @@ mv .cpu/frame .cpu/ref
 python3 "$D/rebuild.py"
 link_frame .cpu/override*.o
 mkdir -p .cpu/ir
-BB_SPIDER_FEX_SCOPE=2 BB_SPIDER_FEX_ADJACENT=126 DUMP_GUEST=1 FEX_HOSTFEATURES=disablesve .cpu/frame .cpu/guest.bin 1801 613 618 8
+BB_SPIDER_FEX_SCOPE=2 BB_SPIDER_FEX_ADJACENT=14 DUMP_GUEST=1 FEX_HOSTFEATURES=disablesve .cpu/frame .cpu/guest.bin 1801 613 618 8
 if cmp -s .cpu/ref .cpu/frame; then echo "unchanged binary"; exit 1; fi
 python3 "$D/paired.py"
 if test -s .cpu/jit.bin; then objdump -D -b binary -maarch64 .cpu/jit.bin; fi
