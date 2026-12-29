@@ -88,7 +88,7 @@
          // If we don't care about the sign or carry, we can optimize testnz.
          // Carry is inverted between testz and testnz so we check that too. Note
          // this flag is outside of the if, since the TestNZ might result from
-@@ -691,6 +703,106 @@
+@@ -691,6 +703,139 @@
  
    // Gather CFG
    for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
@@ -98,6 +98,26 @@
 +    Ref HintedBase[12]{}; Ref Redundant[24]{}; unsigned Count=0;
 +    for (auto [Code, Use] : CurrentIR.GetCode(BlockNode)) {
 +      const auto Op = Use->Op;
++      if (Op == OP_VSSHRI && Use->Size == OpSize::i128Bit) {
++        auto Source = CurrentIR.GetOp<IROp_Header>(Use->Args[0]);
++        if (Source->Size == Use->Size && Source->ElementSize == Use->ElementSize &&
++            (Source->Op == OP_VFCMPLT || Source->Op == OP_VFCMPGT ||
++             Source->Op == OP_VFCMPEQ || Source->Op == OP_VFCMPLE)) {
++          // Each lane is already either all zeros or all ones.
++          IREmit->ReplaceUsesWithAfter(Code, CurrentIR.GetNode(Use->Args[0]), Code);
++        }
++      }
++      if (Op == OP_VZIP && Use->Size == OpSize::i128Bit) {
++        auto Left = CurrentIR.GetOp<IROp_Header>(Use->Args[0]);
++        auto Right = CurrentIR.GetOp<IROp_Header>(Use->Args[1]);
++        if (Left->Op == OP_VDUPELEMENT && Right->Op == OP_VDUPELEMENT &&
++            Left->Size == Use->Size && Right->Size == Use->Size &&
++            Left->ElementSize == Right->ElementSize && Left->ElementSize <= Use->ElementSize &&
++            Left->Args[0].NodeOffset == Right->Args[0].NodeOffset &&
++            Left->C<IROp_VDupElement>()->Index == Right->C<IROp_VDupElement>()->Index) {
++          IREmit->ReplaceUsesWithAfter(Code, CurrentIR.GetNode(Use->Args[0]), Code);
++        }
++      }
 +      if (Op == OP_PREFETCH && !Use->Args[1].IsInvalid()) {
 +        auto Def = CurrentIR.GetOp<IROp_Header>(Use->Args[0]);
 +        auto Offset = CurrentIR.GetOp<IROp_Header>(Use->Args[1]);
@@ -192,10 +212,23 @@
 +        if (Input->GetUses() == 1 && CanNarrow(Def)) Narrow(Def);
 +      }
 +    }
++    for (auto [Code, Use] : CurrentIR.GetCode(BlockNode)) {
++      const auto Op = Use->Op;
++      bool NarrowRead = (Op == OP_VFADD || Op == OP_VFSUB || Op == OP_VFMUL || Op == OP_VFDIV ||
++                         Op == OP_VECTOR_FTOISIZED) && Use->Size == Use->ElementSize;
++      if (!NarrowRead) continue;
++      for (unsigned i = 0; i < (Op == OP_VECTOR_FTOISIZED ? 1u : 2u); ++i) {
++        auto Arg = CurrentIR.GetOp<IROp_Header>(Use->Args[i]);
++        if (Arg->Op != OP_VINSELEMENT || Arg->ElementSize != Use->ElementSize) continue;
++        auto Insert = Arg->C<IROp_VInsElement>();
++        if (!Insert->DestIdx && !Insert->SrcIdx)
++          IREmit->ReplaceNodeArgument(Code, i, CurrentIR.GetNode(Arg->Args[1]));
++      }
++    }
      auto Block = BlockHeader->C<IROp_CodeBlock>();
      auto CodeLast = CurrentIR.at(Block->Last);
      --CodeLast;
-@@ -744,7 +856,66 @@
+@@ -744,7 +889,66 @@
  
    if (CurrentIR.GetHeader()->ReadsParity) {
      OptimizeParity(IREmit, CurrentIR, CFG);

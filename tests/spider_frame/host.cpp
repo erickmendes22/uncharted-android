@@ -44,11 +44,11 @@ static void publish(U count,U) {
 }
 static void ignore(U,U) {}
 static double ms(Clock::duration t){return std::chrono::duration<double,std::milli>(t).count();}
-static void initialize(std::vector<U>& a,U role) {
+static void initialize(U* a,U role) {
     U x=349+role;
     auto rand=[&](){x=x*1664525u+1013904223u;return x^(x>>16);};
     for(U i=0;i<32768;i++){
-        auto p=a.data()+i*32;
+        auto p=a+i*32;
         p[0]=(i+1)&32767; p[1]=(i+1+(rand()%23))&32767;
         p[2]=rand(); p[3]=rand();
         for(U j=4;j<16;j++){
@@ -72,14 +72,20 @@ int main(int argc,char **argv) {
     if(guest_cpu_init()) return 6;
     auto cb=guest_host_function((const void*)publish,"publish",GUEST_ABI_SYSV);
     std::barrier start(4),end(4);
-    std::vector<U> nodes[2],output[2];
+    std::vector<U> backing[2],output[2];
+    U *nodes[2];
     std::array<double,3> times{};
     std::array<Q,2> sums{};
     for(U role:{0u,1u}){
-        nodes[role].resize(32768*32);
-        if(getenv("TEST_HUGE")){
-            auto ptr=(uintptr_t)nodes[role].data();
-            if(madvise((void *)((ptr+4095)&~uintptr_t(4095)),nodes[role].size()*4-4096,MADV_HUGEPAGE)) return 19;
+        if(getenv("PAGE_MODEL")) {
+            constexpr size_t len=32768*128;
+            void *area=mmap(nullptr,len,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
+            if(area==MAP_FAILED) return 19;
+            if(getenv("TEST_HUGE") && madvise(area,len,MADV_HUGEPAGE)) return 20;
+            nodes[role]=(U*)area;
+        } else {
+            backing[role].resize(32768*32);
+            nodes[role]=backing[role].data();
         }
         initialize(nodes[role],role);
         output[role].resize(draws*64);
@@ -91,7 +97,7 @@ int main(int argc,char **argv) {
     U total=warmup+frames;
     auto worker=[&](U role){
         pin(role);
-        uint64_t args[]={(uintptr_t)nodes[role].data(),(uintptr_t)output[role].data(),
+        uint64_t args[]={(uintptr_t)nodes[role],(uintptr_t)output[role].data(),
                          draws,visits[role],role,cb};
         for(U frame=0;frame<total;frame++){
             start.arrive_and_wait();
@@ -133,9 +139,9 @@ int main(int argc,char **argv) {
         if(!frame){
             for(U r:{0u,1u}){
                 std::vector<U> check(32768*32),packets(draws*64);
-                initialize(check,r);
+                initialize(check.data(),r);
                 Q expected=scene(check.data(),packets.data(),draws,visits[r],r,ignore);
-                if(expected!=sums[r]||check!=nodes[r]||packets!=output[r]){
+                if(expected!=sums[r]||!std::equal(check.begin(),check.end(),nodes[r])||packets!=output[r]){
                     printf("oracle mismatch %u %llx %llx\n",r,expected,sums[r]);return 10;
                 }
             }
