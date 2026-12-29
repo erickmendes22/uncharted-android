@@ -27,6 +27,16 @@ int runtime_clock_register_args(const void*){return 0;}
 int runtime_sema_register_args(const void*){return 0;}
 }
 
+// Only pin test workers, preserving the runner's allowed set.
+static void pin(unsigned index) {
+    cpu_set_t allowed;
+    if(sched_getaffinity(0,sizeof allowed,&allowed) || CPU_COUNT(&allowed)<4) return;
+    for(int i=0;i<CPU_SETSIZE;++i) if(CPU_ISSET(i,&allowed) && index--==0) {
+        CPU_ZERO(&allowed); CPU_SET(i,&allowed);
+        if(sched_setaffinity(0,sizeof allowed,&allowed)) std::abort();
+        return;
+    }
+}
 static std::atomic<U> batch;
 static void publish(U count,U) {
     batch.store(count,std::memory_order_release);
@@ -80,6 +90,7 @@ int main(int argc,char **argv) {
     constexpr U warmup=10;
     U total=warmup+frames;
     auto worker=[&](U role){
+        pin(role);
         uint64_t args[]={(uintptr_t)nodes[role].data(),(uintptr_t)output[role].data(),
                          draws,visits[role],role,cb};
         for(U frame=0;frame<total;frame++){
@@ -92,6 +103,7 @@ int main(int argc,char **argv) {
         }
     };
     std::thread main_worker(worker,0),render_worker(worker,1),copy_worker([&]{
+        pin(2);
         for(U frame=0;frame<total;frame++){
             start.arrive_and_wait();
             auto t=Clock::now();
@@ -110,6 +122,7 @@ int main(int argc,char **argv) {
             end.arrive_and_wait();
         }
     });
+    pin(3);
     std::vector<double> samples[4];
     for(U frame=0;frame<total;frame++){
         batch.store(0,std::memory_order_relaxed);

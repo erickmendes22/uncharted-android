@@ -3,7 +3,7 @@ import os, statistics, subprocess
 env=dict(os.environ,FEX_HOSTFEATURES="disablesve")
 def run(d,a,b,scope,look,n):
     exe='.cpu/frame' if scope>=0 else '.cpu/ref'
-    opts=dict(env,BB_SPIDER_FEX_SCOPE=str(scope))
+    opts=dict(env,BB_SPIDER_FEX_SCOPE=str(scope%10),BB_SPIDER_NO_TSO=str(int(scope>=10)))
     if look: opts['BB_SPIDER_FEX_ADJACENT']=str(look)
     out=subprocess.check_output([exe,'.cpu/guest.bin',str(d),str(a),str(b),str(n)],env=opts,timeout=60,text=True)
     row=next(s.split() for s in out.splitlines() if s.startswith("RESULT "))
@@ -31,5 +31,6 @@ def bench(d,a,b,cases,repeats=3,n=36):
         delta=[round(x[-3]-y[-3],3) for x,y in zip(results[(-1,0)],series)]
         print('summary',d,a,b,profile,'role',med[0],med[3],'total',med[-3:],'delta',delta,'median',statistics.median(delta),flush=True)
 print('host',subprocess.getoutput("lscpu | grep -E 'Model name|L[123].*cache'"),flush=True)
-bench(1801,613,618,[(2,m) for m in (14,30,62,63,126,254,510)])
-bench(*size(1801,613,618,26.77,27.67),[(2,m) for m in (14,30,62,63,126,254,510)])
+cases=[(s,m) for s in (2,12) for m in (0,6,14,63)]
+bench(1801,613,618,cases)
+bench(*size(1801,613,618,26.77,27.67),cases)
