@@ -1079,6 +1079,7 @@ private:
     bool is_rendering = false;
     bool readback_overlap_enabled = false;
     ReadbackOverlap readback_overlap;
+    std::atomic<unsigned> readback_pressure{0};
     SceneSubmit scene_submit;
     bool scene_submit_enabled = false;
     // bbport: threaded recording

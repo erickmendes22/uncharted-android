@@ -14,6 +14,8 @@ flags=(-std=c++20 -O2 -pthread -UNDEBUG -I"$tmp" -Igpu/shim -Igpu/shadps4)
 sed -n '/^bool PauseIfKnown(GuestState\* s, uint64_t vaddr);/,/^void Install() {/p' src/spider_aot/guest_cpu_spider_wait.inc | sed '$d' > "$tmp/routing.inc"
 clang++-18 "${flags[@]}" "$D/route86.cpp" -o "$tmp/route"
 "$tmp/route"
+clang++-18 "${flags[@]}" "$D/scene86.cpp" -o "$tmp/scene"
+timeout 45 "$tmp/scene"
 for test in spider_flow spider_render_retry android_mobile_policy; do
     clang++-18 "${flags[@]}" tests/test_"$test".cpp -o "$tmp/test"
     timeout 45 "$tmp/test"

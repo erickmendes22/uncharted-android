@@ -633,18 +633,25 @@ void Scheduler::TrySubmitScenePass(const std::function<bool()>& prepare_readback
         const char* value = std::getenv("BB_SPIDER_CUMULATIVE");
         return value && value[0] == '1' && value[1] == 0;
     }();
+    static const bool automatic = [] {
+        const char* value = std::getenv("BB_SPIDER_GRAPHICS_PREFIX");
+        return value && std::strcmp(value, "1-auto") == 0;
+    }();
+    const bool early = automatic && idle_only && !prepare_readback;
+    const auto pressure = early ? readback_pressure.load(std::memory_order_relaxed) : 0u;
+    if (early && !scene_submit.GraphicsWindow(pressure)) return;
     const bool copy_prefix = idle_only && bool(prepare_readback);
     const bool producer = reserve_last && copy_prefix && scene_submit.CanStageProducer();
     if (!producer && !scene_submit.NeedsTimeCheck()) return;
     const auto now = SceneSubmit::Clock::now();
     const bool copy_only = copy_prefix || (reserve_last && scene_submit.ReserveLastPrefix());
     if (copy_only && !prepare_readback) return;
-    if (!copy_only && !scene_submit.CanTry(now)) return;
+    if (!early && !copy_only && !scene_submit.CanTry(now)) return;
     const u64 current_tick = CurrentTick();
     u64 completed_tick = work_semaphore.KnownGpuTick();
-    // A verified copy prefix can follow one submitted tick. Ordinary
-    // graphics splits retain the idle-only limit and the same split budget.
-    const bool allow_one = !idle_only || producer;
+    // Permit one older tick only for the first automatic graphics split.
+    // A second graphics split requires an idle queue.
+    const bool allow_one = !idle_only || producer || (early && scene_submit.FirstPrefix());
     const auto ready = [&] {
         if (ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, allow_one)) return true;
         work_semaphore.Refresh();
@@ -653,7 +660,9 @@ void Scheduler::TrySubmitScenePass(const std::function<bool()>& prepare_readback
         BbStats::spider_overlap_backlog_skips.fetch_add(1, std::memory_order_relaxed);
         return false;
     };
-    if (copy_only) {
+    if (early) {
+        if (!scene_submit.TryGraphics(now, pressure, ready)) return;
+    } else if (copy_only) {
         const auto prepare = [&] {
             BbStats::WaitTimer timer{BbStats::spider_overlap_submit_ns};
             return prepare_readback();
@@ -1080,7 +1089,14 @@ void Scheduler::PriorityPendingOpsThread(std::stop_token stoken, PriorityOps& la
 
         if (op.readback_publication) {
             BbStats::WaitTimer timer{BbStats::spider_readback_tick_wait_ns};
+            const auto begin = SceneSubmit::Clock::now();
             work_semaphore.Wait(op.gpu_tick);
+            if (&lane == &guest_fence_ops) {
+                const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                    SceneSubmit::Clock::now() - begin).count();
+                const auto old = readback_pressure.load(std::memory_order_relaxed);
+                readback_pressure.store(SceneSubmit::Pressure(old, us), std::memory_order_relaxed);
+            }
         } else {
             work_semaphore.Wait(op.gpu_tick);
         }

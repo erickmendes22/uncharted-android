@@ -20,6 +20,7 @@ public:
         seen_boundary = true;
         boundary_draw = recorded_draws;
         last_attempt_draw = recorded_draws;
+        graphics = 0;
         splits = 0;
         producer_used = false;
     }
@@ -73,6 +74,36 @@ public:
         producer_used = true;
         last_attempt_draw = recorded_draws;
         return true;
+    }
+
+    // The previous scene must be substantial and the readback worker must
+    // have observed sustained GPU waits. Keep the late compute slots free.
+    bool FirstPrefix() const noexcept { return splits == 0; }
+
+    bool GraphicsWindow(unsigned pressure) const noexcept {
+        return learned && previous_scene_draws >= 1500 && pressure >= 4 &&
+               graphics < 2 && splits < 2 &&
+               recorded_draws - boundary_draw < previous_scene_draws * 2 / 3;
+    }
+
+    template<class Ready>
+    bool TryGraphics(Clock::time_point now, unsigned pressure, Ready ready) {
+        if (!GraphicsWindow(pressure)) return false;
+        const auto prior = last_attempt_draw;
+        if (!CanTry(now)) return false;
+        if (!ready()) {
+            // A full queue must not suppress the next compute boundary.
+            last_attempt_draw = prior;
+            return false;
+        }
+        ++graphics;
+        Split();
+        return true;
+    }
+
+    static constexpr unsigned Pressure(unsigned prior, std::uint64_t wait_us) {
+        if (wait_us >= 2000) return prior < 8 ? prior + 1 : 8;
+        return prior > 1 ? prior - 2 : 0;
     }
 
     void Split() noexcept {
@@ -134,6 +165,7 @@ private:
     uint64_t previous_scene_draws = 0;
     uint64_t submit_draw = 0;
     uint64_t last_attempt_draw = 0;
+    unsigned graphics = 0;
     unsigned splits = 0;
     bool producer_used = false;
     bool seen_boundary = false;

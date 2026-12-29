@@ -1454,6 +1454,7 @@ public class Launcher extends Activity {
         if (uncapped.isChecked()) e.append("BB_VBLANK_HZ=0\n");
         if (spiderMan60Hz) e.append("BB_SPIDERMAN_FRAME_PACING=1\n");
         e.append("BB_SHOW_FPS=").append(showFps.isChecked()?1:0).append('\n');
+        if (spiderman) e.append("BB_SPIDER_GRAPHICS_PREFIX=1-auto\n");
         e.append(extraEnv.getText().toString().trim()).append('\n');
         if (spiderman) {
             e.append("BB_SPIDER_NO_TSO=").append(prefs.getBoolean("spider_no_tso", false) ? 1 : 0).append('\n');
