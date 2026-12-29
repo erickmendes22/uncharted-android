@@ -25,7 +25,7 @@ mv .cpu/frame .cpu/ref
 python3 "$D/rebuild.py"
 link_frame .cpu/override*.o
 mkdir -p .cpu/ir
-FEX_DUMPIR="$PWD/.cpu/ir" FEX_PASSMANAGERDUMPIR=beforeopt BB_SPIDER_FEX_SCOPE=2 BB_SPIDER_FEX_ADJACENT=1 DUMP_GUEST=1 FEX_HOSTFEATURES=disablesve .cpu/frame .cpu/guest.bin 1801 613 618 8
+FEX_DUMPIR="$PWD/.cpu/ir" FEX_PASSMANAGERDUMPIR=beforeopt BB_SPIDER_FEX_SCOPE=2 BB_SPIDER_FEX_ADJACENT=7 DUMP_GUEST=1 FEX_HOSTFEATURES=disablesve .cpu/frame .cpu/guest.bin 1801 613 618 8
 find .cpu/ir -type f -name '*-pre.ir' -printf '%s %p\n' | sort -rn | head -1 | cut -d' ' -f2- | xargs -r cat
 if cmp -s .cpu/ref .cpu/frame; then echo "unchanged binary"; exit 1; fi
 python3 "$D/paired.py"

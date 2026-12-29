@@ -24,15 +24,35 @@
    auto Shifted = _Lshr(Size, Src1, Start);
 --- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
 +++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
-@@ -691,6 +691,58 @@
+@@ -691,6 +691,78 @@
  
    // Gather CFG
    for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
 +    // Only share a pure address calculation inside the same SSA block.
 +    // Leave each access, its order and its fault boundary intact.
 +    Ref Prior = nullptr;
++    Ref HintedBase[6]{}; Ref Redundant[12]{}; unsigned Count=0;
 +    for (auto [Code, Use] : CurrentIR.GetCode(BlockNode)) {
 +      const auto Op = Use->Op;
++      if (Op == OP_PREFETCH) {
++        auto Def = CurrentIR.GetOp<IROp_Header>(Use->Args[0]);
++        auto Offset = CurrentIR.GetOp<IROp_Header>(Use->Args[1]);
++        if (Def->Op == OP_ADD && Offset->Op == OP_INLINECONSTANT) {
++          auto Bytes = Offset->C<IROp_InlineConstant>()->Constant;
++          if (Bytes > 0 && Bytes <= 384 && Bytes%64 == 0) {
++            auto& Cached = HintedBase[Bytes/64-1];
++            if (Cached) {
++              auto Other = CurrentIR.GetOp<IROp_Header>(Cached);
++              if (Other->Args[0].NodeOffset == Def->Args[0].NodeOffset &&
++                  Other->Args[1].NodeOffset == Def->Args[1].NodeOffset) {
++                if (Count < 12) Redundant[Count++]=Code;
++                continue;
++              }
++            }
++            Cached = CurrentIR.GetNode(Use->Args[0]);
++          }
++        }
++      }
 +      if (Op == OP_LOADMEM || Op == OP_LOADMEMTSO || Op == OP_STOREMEM || Op == OP_STOREMEMTSO) {
 +        const uint8_t Index = Op == OP_STOREMEM || Op == OP_STOREMEMTSO;
 +        auto Addr = CurrentIR.GetNode(Use->Args[Index]);
@@ -51,7 +71,7 @@
 +      }
 +    }
 +
-+    // Scalar-insert reads only lane zero of its second operand. If that
++    while (Count) IREmit->Remove(Redundant[--Count]);    // Scalar-insert reads only lane zero of its second operand. If that
 +    // operand has no other use, it need not merge the rest of its lanes.
 +    auto It = CurrentIR.at(BlockHeader->C<IROp_CodeBlock>()->Last);
 +    const auto First = CurrentIR.GetNode(BlockHeader->C<IROp_CodeBlock>()->Begin);
@@ -105,15 +125,21 @@
            Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
 --- a/FEXCore/Source/Interface/Core/Addressing.cpp
 +++ b/FEXCore/Source/Interface/Core/Addressing.cpp
-@@ -100,8 +100,14 @@
+@@ -100,8 +100,20 @@
      AddressMode B = A;
      B.Offset = 0;
  
 +    auto Addr = LoadEffectiveAddress(IREmit, B, GPRSize, true /* AddSegmentBase */, false);
-+    static const bool Prefetch = std::getenv("BB_SPIDER_FEX_ADJACENT") != nullptr;
++    static const unsigned Prefetch = [] {
++      const char* v = std::getenv("BB_SPIDER_FEX_ADJACENT");
++      return v ? unsigned(std::atoi(v)) : 0u;
++    }();
 +    if (Prefetch && Vector && !Is32Bit && AccessSize == OpSize::i128Bit && A.Base && A.Index &&
 +        A.Offset > 0 && A.Offset < 64 && A.IndexScale == 1) {
-+      IREmit->_Prefetch(false, false, 1, Addr, IREmit->_InlineConstant(64), MemOffsetType::SXTX, 1);
++      for (unsigned bit=0;bit<6;bit++) {
++        if (!(Prefetch & (1u<<bit))) continue;
++        IREmit->_Prefetch(false, false, 1, Addr, IREmit->_InlineConstant(64*(bit+1)), MemOffsetType::SXTX, 1);
++      }
 +    }
      return {
 -      .Base = LoadEffectiveAddress(IREmit, B, GPRSize, true /* AddSegmentBase */, false),
