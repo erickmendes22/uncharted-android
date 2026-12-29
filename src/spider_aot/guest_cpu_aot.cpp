@@ -387,12 +387,43 @@ namespace SpiderWait {
 SpiderCpuWait::Event job_unlock;
 thread_local uint32_t job_error;
 thread_local unsigned job_ticket;
+using MutexFn = int32_t (*)(void*);
+std::atomic<MutexFn> mutex_targets[6]{};
+// Only exact runtime registrations. These integer-only pthread wrappers
+// cannot replace the guest context or invoke a guest callback.
+inline bool MutexCall(GuestState* s, void* fn, uint64_t ret, uint64_t sp) {
+    const auto target = reinterpret_cast<MutexFn>(fn);
+    if (target != mutex_targets[0].load(std::memory_order_relaxed) &&
+        target != mutex_targets[1].load(std::memory_order_relaxed) &&
+        target != mutex_targets[2].load(std::memory_order_relaxed) &&
+        target != mutex_targets[3].load(std::memory_order_relaxed) &&
+        target != mutex_targets[4].load(std::memory_order_relaxed) &&
+        target != mutex_targets[5].load(std::memory_order_relaxed)) return false;
+    const auto arg = s->gregs[RDI];
+    const bool job = arg == E.base + 0x503e6e0;
+    const bool probe = job && ret == E.base + 0x15ab60e;
+    const unsigned ticket = probe ? job_unlock.Observe() : 0;
+    const auto result = uint32_t(target(reinterpret_cast<void*>(arg)));
+    if (probe) {
+        job_error = result;
+        job_ticket = ticket;
+    } else if (job && !result && ret == E.base + 0x15ab62e) {
+        job_unlock.PublishAll();
+    }
+    s->gregs[RAX] = result;
+    s->gregs[RSP] = sp + 8;
+    s->rip = ret;
+    return true;
+}
 }
 #endif
 inline void HostCall(GuestState* s, void* fn, Thread* t) {
     if (E.stats || t->spider_wait_stats) ++t->host_calls;
     const uint64_t sp = s->gregs[RSP];
     const uint64_t ret = *reinterpret_cast<const uint64_t*>(sp);
+#if defined(__ANDROID__) && defined(__aarch64__)
+    if (!E.stats && !E.trace && SpiderWait::MutexCall(s, fn, ret, sp)) return;
+#endif
     Trace(t, EvHost, reinterpret_cast<uint64_t>(fn), sp, ret);
     const uint64_t h0 = E.stats && !t->host_depth ? Ticks() : 0;
     ++t->host_depth;
@@ -1246,6 +1277,10 @@ BBR_EXPORT void spider_aot_register_readable_segment(uint64_t offset, uint64_t s
     }
 }
 
+BBR_EXPORT void spider_aot_mutex_target(unsigned slot, SpiderWait::MutexFn fn) {
+    if (slot < std::size(SpiderWait::mutex_targets) && fn)
+        SpiderWait::mutex_targets[slot].store(fn, std::memory_order_release);
+}
 BBR_EXPORT void spider_aot_cond_signaled(const void* cond) {
     SpiderWait::CondSignaled(reinterpret_cast<uintptr_t>(cond));
 }
@@ -1267,6 +1302,7 @@ BBR_EXPORT void bbr_dirty_entry(GuestState* s, uint64_t vaddr) {
         return;
     }
     if (SpiderWait::PauseIfKnown(s, vaddr)) return;
+    if (SpiderWait::LeafAt(s, vaddr)) return;
     if (SpiderWait::QueryPauseIfKnown(s, vaddr)) return;
 #endif
     if (RunSpiderLibc(s, vaddr)) return;

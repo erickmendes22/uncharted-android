@@ -106,6 +106,11 @@ final class SpiderAot {
         if (matchesBoot(boot, 0x13a7a10, 0x12, 0x30e6cc9b42ed0465L)) {
             addMissingHookParts(hookParts, repairs, STREAM_WAIT);
         }
+        if (matchesBoot(boot, 0x1549560, 0x161, 0xc5dcb510ed60f742L)) {
+            // Keep an exact compiled fallback for capacity changes and callbacks.
+            addMissingHookParts(hookParts, repairs, new HookPart("arena-v1", "0x1549560",
+                    "hook 0x154959e 4 regs\n"));
+        }
         boolean current = reuse && active.equals(nextProfile);
         if (current && hookParts.isEmpty()) return;
 

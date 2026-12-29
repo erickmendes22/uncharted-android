@@ -119,6 +119,12 @@ struct WorkWaitPart {
     ExecutableRange text{};
     std::optional<ExactWaitRoute> route;
 };
+constexpr Signature ArenaAlloc{0x1549560, 0x161, 0xc5dcb510ed60f742ull};
+constexpr Signature ArenaRoom{0x15498a0, 0x2b, 0x43c16c7fa4050c86ull};
+constexpr Signature ObjectView{0x126c000, 5, 0x52971bd69e9b0186ull};
+uint64_t ArenaCold(GuestState*, uint64_t) { return GUEST_HOOK_CONTINUE; }
+WorkWaitPart arena_fallback{"part-arena-v1.so", ArenaAlloc.offset, 1,
+                            {{0x154959e,4,ArenaCold}}};
 WorkWaitPart work_wait_parts[]{
     {"part-stream-retry-v1.so", 0x13a79d0, 1, {{0x13a7a10, 3, StreamRetryHook}}},
     {"part-stream-progress-v1.so", StreamScanEntry, 2,
@@ -173,6 +179,7 @@ constexpr UnitFn WorkWaitDispatch[]{
 static_assert(std::size(WorkWaitDispatch) == std::size(work_wait_parts));
 
 WorkWaitPart* FindWorkWaitPart(const std::string& name) {
+    if (name == arena_fallback.name) return &arena_fallback;
     const auto part = std::ranges::find_if(work_wait_parts, [&](const auto& item) {
         return name == item.name;
     });
@@ -261,6 +268,8 @@ void InstallWorkWaits() {
 }
 
 uint32_t WorkWaitEntryAt(uintptr_t pc) {
+    if (pc >= arena_fallback.text.begin && pc < arena_fallback.text.end)
+        return ArenaAlloc.offset;
     if (stream_parts_installed.load(std::memory_order_acquire)) {
         for (const auto& item : work_wait_parts) {
             if (pc >= item.text.begin && pc < item.text.end) return item.entry;

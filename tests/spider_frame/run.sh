@@ -11,6 +11,23 @@ git fetch -q --depth 1 origin "$base"
 pipe=gpu/shadps4/video_core/renderer_vulkan
 git show "$base:$pipe/vk_draw_pipe.h" > "$tmp/base/vk_draw_pipe.h"
 flags=(-std=c++20 -O2 -pthread -UNDEBUG -I"$tmp" -Igpu/shim -Igpu/shadps4)
+# Use production AOT dispatcher and ABI in both arms. Select Android paths
+# for the Linux ARM64 runner without defining Android macros in system headers.
+git archive "$base" src/spider_aot src/runtime.h src/runtime_mutex.c | tar -x -C "$tmp/base"
+for tag in old new; do
+    root=.
+    opts=(-I"$pipe" -DCANDIDATE)
+    if [ "$tag" = old ]; then root="$tmp/base"; opts=(-I"$tmp/base"); fi
+    src="$root/src/spider_aot"
+    mkdir -p "$tmp/$tag-src"
+    sed 's/defined(__ANDROID__) \&\& defined(__aarch64__)/defined(__aarch64__)/g' "$src/guest_cpu_aot.cpp" > "$tmp/$tag-src/guest_cpu_aot.cpp"
+    sed 's/defined(__ANDROID__) \&\& defined(__aarch64__)/defined(__aarch64__)/g' "$root/src/runtime_mutex.c" > "$tmp/$tag-src/rt.c"
+    clang-18 -O2 -DBB_SPIDER_AOT -I"$src" -I"$root/src" -ffunction-sections -c "$tmp/$tag-src/rt.c" -o "$tmp/$tag.o"
+    clang++-18 "${flags[@]}" "${opts[@]}" -I"$tmp/$tag-src" -I"$src" -I"$root/src" -DBB_SPIDER_AOT \
+        -ffunction-sections -fdata-sections -Wl,--gc-sections "$D/render86.cpp" "$src/host_call_arm64.S" \
+        "$src/guest_cpu_native.cpp" "$tmp/$tag.o" -ldl -o "$tmp/$tag"
+done
+python3 -u "$D/aot86.py" "$tmp"
 sed -n '/^bool PauseIfKnown(GuestState\* s, uint64_t vaddr);/,/^void Install() {/p' src/spider_aot/guest_cpu_spider_wait.inc | sed '$d' > "$tmp/routing.inc"
 clang++-18 "${flags[@]}" "$D/route86.cpp" -o "$tmp/route"
 "$tmp/route"

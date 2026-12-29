@@ -200,6 +200,7 @@ bool Enabled(const char* name) {
 }
 
 #include "guest_cpu_spider_work_wait.inc"
+#include "spider_render.inc"
 
 bool RunExactWaitPart(GuestState* state, uint64_t entry) {
     if (entry != RenderEntry) {
@@ -235,6 +236,8 @@ void RoutePause(uint64_t index, UnitFn target, UnitFn& saved) {
 void Install() {
     main_tid = pid_t(syscall(SYS_gettid));
     InstallWorkWaits();
+    InstallRenderLeaves();
+    InstallPollBatch();
     if (query_pause_installed.load(std::memory_order_acquire)) {
         const auto end = E.units + E.count;
         const auto* q = std::lower_bound(E.units, end, QueryPause.offset,
@@ -296,6 +299,8 @@ bool Touches(uint64_t lo, uint64_t hi, Signature sig) {
 
 void CodeChanged(uint64_t lo, uint64_t hi) {
     InvalidateWorkWaits(lo, hi);
+    for (unsigned i = 0; i < std::size(leaves); ++i)
+        if (Touches(lo, hi, leaves[i])) leaf_mask.fetch_and(~(1u << i), std::memory_order_release);
     if (!native_pause.load(std::memory_order_relaxed)) {
         return;
     }
@@ -588,6 +593,7 @@ bool PauseIfKnown(GuestState* s, uint64_t vaddr) {
         if (MaybePark(render_wait, Render)) {
             s->gregs[RSP] = sp + 8;
             s->rip = ret;
+            if (!busy) BatchReadyJobs(s, sp, ret);
             return true;
         }
     } else if (offset == MainReturn && (enabled & Main) && s->gregs[RBX] == E.base + RenderState) {

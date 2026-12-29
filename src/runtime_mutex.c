@@ -306,6 +306,15 @@ static ABI int32_t posix_cond_signal(void *c) {
     return result;
 }
 static ABI int32_t posix_cond_broadcast(void *c) { return posix_result(cond_broadcast(c)); }
+#if defined(BB_SPIDER_AOT) && defined(__ANDROID__) && defined(__aarch64__)
+extern void spider_aot_mutex_target(unsigned slot, int32_t (*target)(void *));
+static uintptr_t render_mutex_target(unsigned slot, int32_t (*target)(void *)) {
+    spider_aot_mutex_target(slot,target);
+    return (uintptr_t)target;
+}
+#else
+#define render_mutex_target(slot,target) ((uintptr_t)(target))
+#endif
 uintptr_t runtime_mutex_resolve(const char *name) {
     if (!strcmp(name,"m5-2bsNfv7s#p#J")) return (uintptr_t)condattr_init;
     if (!strcmp(name,"waPcxYiR3WA#p#J")) return (uintptr_t)condattr_destroy;
@@ -329,17 +338,17 @@ uintptr_t runtime_mutex_resolve(const char *name) {
     if (!strcmp(name,"HF7lK46xzjY#I#J")) return (uintptr_t)posix_attr_destroy;
     if (!strcmp(name,"ttHNfU+qDBU#I#J")) return (uintptr_t)posix_mutex_init;
     if (!strcmp(name,"ltCfaGr2JGE#I#J")) return (uintptr_t)posix_mutex_destroy;
-    if (!strcmp(name,"7H0iTOciTLo#I#J")) return (uintptr_t)posix_mutex_lock;
-    if (!strcmp(name,"K-jXhbt2gn4#I#J")) return (uintptr_t)posix_mutex_trylock;
-    if (!strcmp(name,"2Z+PpY6CaJg#I#J")) return (uintptr_t)posix_mutex_unlock;
+    if (!strcmp(name,"7H0iTOciTLo#I#J")) return render_mutex_target(4,posix_mutex_lock);
+    if (!strcmp(name,"K-jXhbt2gn4#I#J")) return render_mutex_target(0,posix_mutex_trylock);
+    if (!strcmp(name,"2Z+PpY6CaJg#I#J")) return render_mutex_target(1,posix_mutex_unlock);
     if (!strcmp(name, "F8bUHwAG284#p#J")) return (uintptr_t)attr_init;
     if (!strcmp(name, "iMp8QpE+XO4#p#J")) return (uintptr_t)attr_type;
     if (!strcmp(name, "smWEktiyyG0#p#J")) return (uintptr_t)attr_destroy;
     if (!strcmp(name, "1FGvU0i9saQ#p#J")) return (uintptr_t)attr_protocol;
     if (!strcmp(name, "cmo1RIYva9o#p#J")) return (uintptr_t)mutex_init;
-    if (!strcmp(name, "9UK1vLZQft4#p#J")) return (uintptr_t)mutex_lock;
-    if (!strcmp(name, "upoVrzMHFeE#p#J")) return (uintptr_t)mutex_trylock;
-    if (!strcmp(name, "tn3VlD0hG60#p#J")) return (uintptr_t)mutex_unlock;
+    if (!strcmp(name, "9UK1vLZQft4#p#J")) return render_mutex_target(5,mutex_lock);
+    if (!strcmp(name, "upoVrzMHFeE#p#J")) return render_mutex_target(2,mutex_trylock);
+    if (!strcmp(name, "tn3VlD0hG60#p#J")) return render_mutex_target(3,mutex_unlock);
     if (!strcmp(name, "2Of0f+3mhhE#p#J")) return (uintptr_t)mutex_destroy;
     return 0;
 }
