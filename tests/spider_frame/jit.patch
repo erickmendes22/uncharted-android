@@ -1,6 +1,6 @@
 --- a/FEXCore/Source/Interface/Core/Addressing.cpp
 +++ b/FEXCore/Source/Interface/Core/Addressing.cpp
-@@ -100,8 +100,20 @@
+@@ -100,8 +100,21 @@
      AddressMode B = A;
      B.Offset = 0;
  
@@ -11,9 +11,10 @@
 +    }();
 +    if (Prefetch && Vector && !Is32Bit && AccessSize == OpSize::i128Bit && A.Base && A.Index &&
 +        A.Offset > 0 && A.Offset < 64 && A.IndexScale == 1) {
-+      for (unsigned bit=0;bit<9;bit++) {
++      for (unsigned bit=0;bit<12;bit++) {
 +        if (!(Prefetch & (1u<<bit))) continue;
-+        IREmit->_Prefetch(false, false, 1, Addr, IREmit->_InlineConstant(64*(bit+1)), MemOffsetType::SXTX, 1);
++        unsigned Bytes = bit<9 ? 64*(bit+1) : (1024u<<(bit-9));
++        IREmit->_Prefetch((Prefetch & 4096) != 0, (Prefetch & 8192) != 0, 1, Addr, IREmit->_InlineConstant(Bytes), MemOffsetType::SXTX, 1);
 +      }
 +    }
      return {
@@ -75,7 +76,7 @@
 +    // Only share a pure address calculation inside the same SSA block.
 +    // Leave each access, its order and its fault boundary intact.
 +    Ref Prior = nullptr;
-+    Ref HintedBase[9]{}; Ref Redundant[18]{}; unsigned Count=0;
++    Ref HintedBase[12]{}; Ref Redundant[24]{}; unsigned Count=0;
 +    for (auto [Code, Use] : CurrentIR.GetCode(BlockNode)) {
 +      const auto Op = Use->Op;
 +      if (Op == OP_PREFETCH && !Use->Args[1].IsInvalid()) {
@@ -83,13 +84,13 @@
 +        auto Offset = CurrentIR.GetOp<IROp_Header>(Use->Args[1]);
 +        if (Def->Op == OP_ADD && Offset->Op == OP_INLINECONSTANT) {
 +          auto Bytes = Offset->C<IROp_InlineConstant>()->Constant;
-+          if (Bytes > 0 && Bytes <= 576 && Bytes%64 == 0) {
-+            auto& Cached = HintedBase[Bytes/64-1];
++          if (Bytes > 0 && (Bytes <= 576 || Bytes == 1024 || Bytes == 2048 || Bytes == 4096) && Bytes%64 == 0) {
++            auto& Cached = HintedBase[Bytes <= 576 ? Bytes/64-1 : Bytes == 1024 ? 9 : Bytes == 2048 ? 10 : 11];
 +            if (Cached) {
 +              auto Other = CurrentIR.GetOp<IROp_Header>(Cached);
 +              if (Other->Args[0].NodeOffset == Def->Args[0].NodeOffset &&
 +                  Other->Args[1].NodeOffset == Def->Args[1].NodeOffset) {
-+                if (Count < 18) Redundant[Count++]=Code;
++                if (Count < 24) Redundant[Count++]=Code;
 +                continue;
 +              }
 +            }
@@ -175,3 +176,68 @@
      auto Block = BlockHeader->C<IROp_CodeBlock>();
      auto CodeLast = CurrentIR.at(Block->Last);
      --CodeLast;
+@@ -745,6 +845,64 @@
+   if (CurrentIR.GetHeader()->ReadsParity) {
+     OptimizeParity(IREmit, CurrentIR, CFG);
+   }
++  // If two conditional branches lead to the same target, avoid predicting
++  // the first branch. The second arm must only compare registers, must be
++  // entered exclusively from the first, and all outgoing flags must be dead.
++  for (auto [Node, BlockHeader] : CurrentIR.GetBlocks()) {
++    auto FirstBlock = BlockHeader->C<IROp_CodeBlock>();
++    auto End = CurrentIR.at(FirstBlock->Last);
++    --End;
++    auto [Branch, Exit] = End();
++    if (Exit->Op != OP_CONDJUMP) continue;
++    auto A = Exit->C<IROp_CondJump>();
++    if (!A->FromNZCV || (A->Cond != CondClass::NEQ && A->Cond != CondClass::EQ)) continue;
++    auto Mid = CurrentIR.GetOp<IROp_CodeBlock>(A->FalseBlock);
++    if (Mid->EntryPoint || Mid == FirstBlock || Mid->ID == 0 ||
++        CFG.Get(A->FalseBlock)->Predecessors.size() != 1) continue;
++    auto End2 = CurrentIR.at(Mid->Last);
++    --End2;
++    auto [Last, Exit2] = End2();
++    if (Exit2->Op != OP_CONDJUMP) continue;
++    auto B = Exit2->C<IROp_CondJump>();
++    if (!B->FromNZCV || B->TrueBlock.NodeOffset != A->TrueBlock.NodeOffset ||
++        (CFG.Get(B->TrueBlock)->Flags | CFG.Get(B->FalseBlock)->Flags) != 0) continue;
++    uint8_t Flags;
++    switch (B->Cond) {
++      case CondClass::ULT: case CondClass::NEQ: Flags = 0; break;
++      case CondClass::EQ: Flags = FLAG_Z; break;
++      default: continue;
++    }
++    Ref Compare = nullptr;
++    bool Valid = true;
++    for (auto [Insn, Op] : CurrentIR.GetCode(CurrentIR.GetNode(A->FalseBlock))) {
++      switch (Op->Op) {
++        case OP_BEGINBLOCK: case OP_ENDBLOCK: case OP_GUESTOPCODE:
++        case OP_LOADREGISTER: case OP_CONSTANT: case OP_INLINECONSTANT: break;
++        case OP_CONDJUMP: Valid &= Insn == Last; break;
++        case OP_SUBNZCV: Valid &= Compare == nullptr; Compare = Insn; break;
++        default: Valid = false; break;
++      }
++    }
++    if (!Valid || !Compare) continue;
++    auto C = CurrentIR.GetOp<IROp_Header>(Compare);
++    if (C->Size != OpSize::i32Bit && C->Size != OpSize::i64Bit) continue;
++    auto Saved = IREmit->GetWriteCursor();
++    IREmit->SetWriteCursorBefore(Compare);
++    Ref Rhs = CurrentIR.GetNode(C->Args[1]);
++    auto Right = CurrentIR.GetOp<IROp_Header>(Rhs);
++    if (Right->Op == OP_INLINECONSTANT && Right->C<IROp_InlineConstant>()->Constant > 31)
++      Rhs = IREmit->_Constant(Right->C<IROp_InlineConstant>()->Constant);
++    Ref Conditional = IREmit->_CondSubNZCV(C->Size, CurrentIR.GetNode(C->Args[0]), IREmit->_InlineConstant(0),
++                         A->Cond == CondClass::NEQ ? CondClass::EQ : CondClass::NEQ, Flags);
++    // CCMP accepts a five-bit immediate, not the twelve bits of CMP.
++    IREmit->ReplaceNodeArgument(Conditional, 1, Rhs);
++    IREmit->SetWriteCursorBefore(Branch);
++    IREmit->_Jump(CurrentIR.GetNode(A->FalseBlock));
++    IREmit->SetWriteCursor(Saved);
++    IREmit->Remove(Compare);
++    IREmit->Remove(Branch);
++  }
++
+ }
+ 
+ fextl::unique_ptr<Pass> CreateDeadFlagCalculationEliminination() {

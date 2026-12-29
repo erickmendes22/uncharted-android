@@ -31,6 +31,6 @@ def bench(d,a,b,cases,repeats=3,n=36):
         delta=[round(x[-3]-y[-3],3) for x,y in zip(results[(-1,0)],series)]
         print('summary',d,a,b,profile,'role',med[0],med[3],'total',med[-3:],'delta',delta,'median',statistics.median(delta),flush=True)
 print('host',subprocess.getoutput("lscpu | grep -E 'Model name|L[123].*cache'"),flush=True)
-cases=[(s,m) for s in (2,12) for m in (0,6,14,63)]
-bench(1801,613,618,cases)
-bench(*size(1801,613,618,26.77,27.67),cases)
+cases=[(2,m) for m in (14,4110,8206,2062,3086,3598)]
+bench(1801,613,618,cases[:2],3,30)
+bench(*size(1801,613,618,26.77,27.67),cases,3,30)
