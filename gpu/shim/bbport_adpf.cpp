@@ -173,7 +173,8 @@ bool ReserveRenderCores() {
 
 bool FixedSpiderProfile() {
     static const bool fixed = [] {
-        const char* flag = std::getenv("BB_SPIDER_CUMULATIVE");
+        const char* flag = std::getenv("BB_SPIDER_AOT_LANES");
+        if (!flag) flag = std::getenv("BB_SPIDER_CUMULATIVE");
         const char* manual = std::getenv("BB_RENDER_CPUS");
         return flag && std::strcmp(flag, "1") == 0 && !(manual && *manual);
     }();

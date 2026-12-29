@@ -299,6 +299,10 @@ private:
             return u64(ts.tv_sec) * 1'000'000'000ull + ts.tv_nsec;
         };
 #endif
+        // After consecutive parks, limit speculative polling until the producer
+        // delivers a packet inside the poll window. Do not alter manual settings.
+        const bool adaptive = sleep_on_backlog && !short_poll && !std::getenv("BB_PIPE_SPIN_US");
+        unsigned consecutive_parks = 0;
         u64 at = 0;
         while (true) {
             // Packets follow each other within microseconds while a frame is decoded: spin,
@@ -343,7 +347,9 @@ private:
                 // (published, drain_requested).
                 // On the cumulative path, bound short polling even when WFE
                 // has no event pending. Preserve the drain and wake protocol.
-                const BbSpinDeadline spin_until{short_poll ? std::min<u64>(private_park ? 4 : 2, spin_us) : spin_us};
+                const BbSpinDeadline spin_until{short_poll ? std::min<u64>(private_park ? 4 : 2, spin_us) :
+                    (consecutive_parks >= 2 ? std::min<u64>(8, spin_us) : spin_us)};
+                bool parked = false;
                 for (u32 spins = 1; available == at; ++spins) {
                     if (stop.stop_requested()) {
                         return;
@@ -372,12 +378,14 @@ private:
                                 BbStats::spider_idle_sleeps.fetch_add(1, std::memory_order_relaxed);
                             }
 #endif
+                            parked = adaptive;
                             ParkSequence(wake, seen, false);
                         }
                         sleeping.store(false, std::memory_order_relaxed);
                     }
                     available = published.load(std::memory_order_acquire);
                 }
+                consecutive_parks = parked ? std::min(2u, consecutive_parks + 1) : 0;
 #ifdef __ANDROID__
                 if (begin) {
                     const auto end = cpu_time();

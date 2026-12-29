@@ -2,12 +2,51 @@
 #include "video_core/spider_flow.h"
 #include "video_core/renderer_vulkan/vk_scene_submit.h"
 #include "video_core/amdgpu/retirement_event.h"
+#include "video_core/renderer_vulkan/vk_spider_demand_readbacks.h"
 #include <cassert>
 #include <thread>
 #include <cstdio>
 
 int main() {
     using namespace SpiderFlow;
+    static_assert(ReadMode(nullptr) == 0 && ReadMode("12") == 0 && ReadMode("-1") == 0);
+    static_assert(ReadMode("1") == 1 && ReadMode("2") == 2);
+    for (unsigned mode : {0u,1u,2u}) {
+        SceneReads gate{mode};
+        for (unsigned f = 1; f < 600; ++f) assert(!gate.Flip(f, 2500, false));
+        for (unsigned f = 600; f < 1790; ++f) assert(!gate.Flip(f, 32, false));
+        for (unsigned f = 1790; f < 1813; ++f) assert(!gate.Flip(f, 2500, false));
+        assert(!gate.Flip(1813, 2500, true));
+        assert(!gate.Select(true, false) && !gate.Select(false, true));
+        assert(gate.Flip(1814, 2500, false) == (mode != 0));
+        assert(gate.Select(true,false) == (mode != 0));
+        assert(gate.Select(false,true) == (mode == 2));
+        assert(!gate.Select(false,false));
+        Vulkan::SpiderDemandReadbacks watches;
+        std::uint64_t armed = 0, released = 0;
+        unsigned eager = 0, accessed = 0;
+        for (unsigned frame = 1; frame <= 240; ++frame) {
+            for (unsigned id : {1u, 2u}) {
+                if (!gate.Select(id == 1, id == 2)) { ++eager; continue; }
+                const std::uint64_t addr = id == 1 ? 0x1185b0d000ull : 0x1185b6b400ull;
+                if (!watches.Contains(id)) {
+                    Vulkan::SpiderDemandReadbacks::Changes delta;
+                    assert(watches.Track(id, addr, id == 1 ? 319488 : 65536, delta));
+                    PageRuns(delta.watch_pages, 4096, [&](auto, auto size) { armed += size; });
+                }
+                if (frame % 4) continue;
+                assert(watches.MayContain(addr, 8));
+                auto hit = watches.Resolve(addr, 8);
+                assert(hit.images.size() == 1 && hit.images.front() == id);
+                PageRuns(hit.unwatch_pages, 4096, [&](auto, auto size) { released += size; });
+                watches.UnwatchComplete(hit.unwatch_pages);
+                assert(!watches.MayContain(addr, 8));
+                ++accessed;
+            }
+        }
+        assert(eager == (2-mode)*240 && accessed == mode*60);
+        assert(armed == released && watches.PendingImages() == 0);
+    }
     static_assert(FenceBytes(128,128,128,32768) == 32768);
     static_assert(FenceBytes(256,128,256,65536) == 65536);
     static_assert(!FenceBytes(128,128,256,65536));

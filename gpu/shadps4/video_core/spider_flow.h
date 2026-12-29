@@ -12,6 +12,37 @@ constexpr std::uint64_t FenceBytes(unsigned width, unsigned height, unsigned pit
     return available >= bytes ? bytes : 0;
 }
 
+constexpr unsigned ReadMode(const char* value) {
+    if (!value || !value[0] || value[1]) return 0;
+    return value[0] == '1' ? 1 : value[0] == '2' ? 2 : 0;
+}
+
+struct SceneReads {
+    unsigned mode = 0, consecutive = 0;
+    bool active = false;
+    bool Flip(unsigned frame, std::uint64_t draws, bool pending) {
+        if (!mode || active) return false;
+        if (frame < 600 || draws < 512) consecutive = 0;
+        else if (consecutive < 24) ++consecutive;
+        if (consecutive < 24 || pending) return false;
+        active = true;
+        return true;
+    }
+    bool Select(bool result, bool fence) const {
+        return active && (result || (mode == 2 && fence));
+    }
+};
+
+template<class Pages, class Apply>
+void PageRuns(const Pages& pages, std::uint64_t size, Apply apply) {
+    for (auto i = pages.begin(); i != pages.end();) {
+        const auto start = *i++;
+        auto end = start + size;
+        while (i != pages.end() && *i == end) { ++i; end += size; }
+        apply(start, end - start);
+    }
+}
+
 // ASC can give a peer one turn, never forwarding an uncommitted label.
 constexpr bool CanTurn(unsigned op, bool memory, bool me, bool unconditional,
                        unsigned swap, unsigned mask, std::uint64_t address) {

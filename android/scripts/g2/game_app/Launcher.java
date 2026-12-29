@@ -548,7 +548,28 @@ public class Launcher extends Activity {
             check(root, "FEX: fixed JIT L1 cache", "spider_fixed_l1", false);
             text(root, "Applies on next FEX launch. Disabling TSO may cause freezes or crashes. Fixed L1 can use more RAM.", 14, false);
             text(root, "Linear readback after startup", 16, true);
-            text(root, "Keep all (default)", 14, false);
+            RadioGroup linear = new RadioGroup(this);
+            linear.setOrientation(RadioGroup.VERTICAL);
+            boolean pt = "pt".equals(getResources().getConfiguration().getLocales().get(0).getLanguage());
+            String[] modes = {"Keep all (default)", pt ? "R32 sob demanda" : "R32 on demand",
+                pt ? "R32 e R16 sob demanda" : "R32 and R16 on demand"};
+            int saved = prefs.getInt("spider_demand_mode", 0);
+            if (saved < 0 || saved >= modes.length) saved = 0;
+            for (int i = 0; i < modes.length; i++) {
+                RadioButton choice = new RadioButton(this);
+                choice.setId(View.generateViewId());
+                choice.setText(AppLanguage.text(modes[i]));
+                choice.setTag(i);
+                linear.addView(choice);
+                if (i == saved) linear.check(choice.getId());
+            }
+            linear.setOnCheckedChangeListener((g, id) -> {
+                RadioButton b = g.findViewById(id);
+                if (b != null) prefs.edit().putInt("spider_demand_mode", (Integer)b.getTag()).apply();
+            });
+            root.addView(linear);
+            note(root, pt ? "Após a abertura, copia as superfícies selecionadas quando a CPU acessa os dados. Vale na próxima inicialização."
+                          : "After startup, copy selected surfaces when the CPU accesses them. Applies on next launch.");
         }
         text(root, "Frame rate limit:", 14, false);
         fpsLimit = new RadioGroup(this);
@@ -1409,8 +1430,11 @@ public class Launcher extends Activity {
             e.append("BB_CS_SPLIT=256:8f067540\nBB_OBJECT_MOTION=0\nBB_MAX_FRAMES_AHEAD=2\n");
         }
         e.append("BB_DUMP_REQUEST=").append(d).append("/dump-request\n");
-        if (spiderman && (prefs.getBoolean("spider_fast_render_cores", false) ||
-                (aot && cumulativeProfile(extraEnv.getText().toString())))) {
+        if (spiderman && aot) {
+            // Use a separate setting so this does not change the JIT or the DrawPipe backend.
+            e.append("BB_SPIDER_AOT_LANES=1\n");
+        }
+        if (spiderman && (aot || prefs.getBoolean("spider_fast_render_cores", false))) {
             e.append("BB_SPIDERMAN_CPU_AFFINITY=1\n");
         } else {
             String cpus = fastCpus();
@@ -1433,6 +1457,8 @@ public class Launcher extends Activity {
         e.append(extraEnv.getText().toString().trim()).append('\n');
         if (spiderman) {
             e.append("BB_SPIDER_NO_TSO=").append(prefs.getBoolean("spider_no_tso", false) ? 1 : 0).append('\n');
+            int linearMode = prefs.getInt("spider_demand_mode", 0);
+            e.append("BB_SPIDER_LINEAR_MODE=").append(linearMode == 1 || linearMode == 2 ? linearMode : 0).append('\n');
             boolean optJit = prefs.getBoolean("spider_opt_jit", true);
             e.append("BB_SPIDER_FEX_SCOPE=").append(optJit ? 2 : 0).append('\n');
             e.append("BB_SPIDER_FEX_ADJACENT=").append(optJit ? 15 : 0).append('\n');

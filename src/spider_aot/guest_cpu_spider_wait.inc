@@ -214,9 +214,34 @@ bool RunExactWaitPart(GuestState* state, uint64_t entry) {
            EnterExactWait(state, entry, render_wake_route->part_index);
 }
 
+// Indirect calls to the two validated PAUSE units can enter the same
+// handlers as direct calls without taking a second dirty-entry branch.
+// Keep the original function for resume entries and code invalidations.
+bool PauseIfKnown(GuestState* s, uint64_t vaddr);
+UnitFn saved_pause{}, saved_query_pause{};
+void DispatchPause(GuestState* s) {
+    if (s->_pad1 || !PauseIfKnown(s, PauseEntry)) saved_pause(s);
+}
+void DispatchQueryPause(GuestState* s) {
+    if (s->_pad1 || !QueryPauseIfKnown(s, QueryPause.offset)) saved_query_pause(s);
+}
+void RoutePause(uint64_t index, UnitFn target, UnitFn& saved) {
+    if (!E.dirty_flags || !E.dirty[index] || E.extra[index] || !E.units[index].fn ||
+        CurrentUnitFn(index) != E.units[index].fn) return;
+    saved = E.units[index].fn;
+    SetUnitFn(index, target);
+}
+
 void Install() {
     main_tid = pid_t(syscall(SYS_gettid));
     InstallWorkWaits();
+    if (query_pause_installed.load(std::memory_order_acquire)) {
+        const auto end = E.units + E.count;
+        const auto* q = std::lower_bound(E.units, end, QueryPause.offset,
+            [](const UnitEntry& item, uint32_t addr) { return item.vaddr < addr; });
+        if (q != end && q->vaddr == QueryPause.offset)
+            RoutePause(q - E.units, DispatchQueryPause, saved_query_pause);
+    }
     if (!E.dirty_flags || !E.ehashes || E.text_end <= PauseEntry || !Matches(Pause) ||
         !Matches(NotifyCondition)) {
         return;
@@ -260,6 +285,7 @@ void Install() {
     DirtyOne(index);
     native_pause.store(true, std::memory_order_release);
     roles.store(enabled, std::memory_order_release);
+    RoutePause(index, DispatchPause, saved_pause);
     std::printf("Spider-Man CPU waits: Render Thread %s, Main Thread %s\n",
                 enabled & Render ? "adaptive" : "original", enabled & Main ? "adaptive" : "original");
 }
