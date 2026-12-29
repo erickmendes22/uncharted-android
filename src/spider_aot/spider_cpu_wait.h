@@ -13,6 +13,7 @@ namespace SpiderCpuWait {
 
 constexpr std::uint64_t SpinNs = 24'000;
 constexpr std::uint64_t ResetGapNs = 250'000;
+constexpr long ResultRetryNs = 150'000;
 constexpr long PollNs = 50'000;
 constexpr long OcclusionRetryNs = 250'000;
 
@@ -21,6 +22,29 @@ inline std::uint64_t MonotonicNs() {
     clock_gettime(CLOCK_MONOTONIC, &now);
     return std::uint64_t(now.tv_sec) * 1'000'000'000u + now.tv_nsec;
 }
+
+// POSIX pthread_mutex_trylock returns positive guest errno. The sce
+// wrapper returns the encoded error. Leave the actual guest result intact.
+inline constexpr bool JobBusy(std::uint32_t result) {
+    return result == 16u || result == 0x80020010u;
+}
+
+class JobRetry {
+public:
+    bool ShouldPark(bool busy, bool waiting) {
+        if (!busy || !waiting) {
+            misses = 0;
+            return false;
+        }
+        if (misses < 3) ++misses;
+        return misses == 3;
+    }
+    void Completed(int error) {
+        if (error != ETIMEDOUT) misses = 0;
+    }
+private:
+    unsigned misses = 0;
+};
 
 class Backoff {
 public:

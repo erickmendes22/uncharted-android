@@ -131,6 +131,16 @@ public:
     /// buffers, DMA, WriteData, fences); constants overlapping it are bound there, not copied here.
     void NotePendingGpuWrite(VAddr address, u64 size);
     /// Before a guest-visible write: fences deferred earlier are written first.
+    template<class Closing, class Ready>
+    bool JoinQueuedBatch(Closing closing, Ready ready) {
+        return draw_pipe && OnStageA() && draw_pipe->JoinQueuedBatch(closing, ready);
+    }
+    bool IndependentSpiderPoll(VAddr address) {
+        return draw_pipe && OnStageA() && !PendingWriteOverlaps(address, 4) &&
+               !scheduler.HasDeferredSignals();
+    }
+    bool HasPendingLinearSignal() const { return scheduler.PendingGuestReadbackSignal(); }
+    void KickLinearSignal() { scheduler.KickRecording(true); }
     void WaitDeferredSignals(BbStats::GuestFenceWait site = BbStats::GuestFenceWait::Other) {
         scheduler.WaitDeferredSignals(site);
     }

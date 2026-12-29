@@ -185,6 +185,7 @@ public class GameActivity extends SDLActivity {
                 Os.setenv("BB_AOT", SpiderAot.library(this).getAbsolutePath(), true);
                 Os.setenv("BB_AOT_MISS_LOG", SpiderAot.missLog(this).getAbsolutePath(), true);
                 Os.setenv("BB_AOT_PARTS", SpiderAot.repairPath(this), true);
+                Os.setenv("BB_READBACKS", "0", true);
                 Os.setenv("BB_READBACK_LINEAR", "1", true);
                 // One opt-in profile for paired runs. Keep ReadbackLinear at 1.
                 if ("1".equals(System.getenv("BB_SPIDER_CUMULATIVE"))) {

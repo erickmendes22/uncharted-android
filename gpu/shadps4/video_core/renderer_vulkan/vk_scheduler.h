@@ -903,6 +903,10 @@ public:
     /// it to the copy threads' completion (BbCopy::AfterCopies).
     void SignalAfterHostCopies(std::function<void()> signal);
 
+    [[nodiscard]] bool HasDeferredSignals() const noexcept {
+        return deferred_signals_done->load(std::memory_order_acquire) !=
+               deferred_signals_issued.load(std::memory_order_acquire);
+    }
     [[nodiscard]] bool PendingGuestReadbackSignal() const noexcept {
         return guest_readback_tick != 0 &&
                deferred_signals_done->load(std::memory_order_acquire) <
@@ -1015,6 +1019,7 @@ public:
     }
 
     static std::mutex submit_mutex;
+    std::mutex submit_order;
 
 private:
     void AllocateWorkerCommandBuffers();

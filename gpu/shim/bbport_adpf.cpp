@@ -16,6 +16,8 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <fcntl.h>
+#include <cerrno>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -66,6 +68,10 @@ struct Probe {
     int fd = -1;
     bool valid = false;
     u64 last_run = 0, last_wait = 0;
+    u64 slices = 0, last_slices = 0, window_slices = 0, worst_queue = 0;
+    u64 queue_over_10 = 0;
+    u64 voluntary = 0, forced = 0;
+    bool switches_valid = false;
     u64 window_run = 0, window_wait = 0, window_frames = 0;
     u64 affinity_run = 0, affinity_wait = 0, affinity_frames = 0;
     u64 baseline_run = 0, baseline_wait = 0;
@@ -108,6 +114,8 @@ struct State {
     std::vector<int> copy_tids;
     std::size_t session_threads = 0; ///< threads the session has now
     std::atomic<bool> dirty{false};  ///< a thread joined since the session was made
+    int priority_tid = -1;
+    int recorder_priority_tid = -1;
     Probe main_probe, gpu_probe, draw_probe, render_probe;
     DrawPlacement draw_placement;
     BbAndroidCpu::FixedLayout fixed_layout{};
@@ -266,6 +274,31 @@ void MaintainFixedPlacement(State& s) {
         }
         updated = true;
     }
+    const auto boost = [&](int tid, int& last_tid, const char* role) {
+        if (tid != last_tid) {
+            last_tid = tid;
+            const char* manual = std::getenv("BB_NICE");
+            errno = 0;
+            const int before = getpriority(PRIO_PROCESS, tid);
+            int error = errno;
+            if (!error && !(manual && *manual) && before > -12) {
+                for (const int value : {-12, -10, -8, -6, -4}) {
+                    if (value >= before) break;
+                    if (setpriority(PRIO_PROCESS, tid, value) == 0) {
+                        error = 0;
+                        break;
+                    }
+                    error = errno;
+                    if (error != EACCES && error != EPERM) break;
+                }
+            }
+            const int actual = getpriority(PRIO_PROCESS, tid);
+            std::printf("Spider-Man %s priority: tid=%d nice=%d effective=%d error=%d\n",
+                        role, tid, before, actual, error);
+        }
+    };
+    boost(tids[GuestRender], s.priority_tid, "Render");
+    boost(tids[Recorder], s.recorder_priority_tid, "DrawRec");
     if (updated) {
         std::printf("Spider-Man CPU fixed: Render=%d DrawRec=%d verified, other affinities unchanged\n",
                     plan.render, plan.draw);
@@ -739,8 +772,38 @@ i64 TargetNs() {
     return 1000000000ll / (limit ? limit : std::max(BbDisplayRefreshHz(),60u));
 }
 
+// schedstat reports runnable delay but cannot distinguish voluntary
+// handoffs from preemption. Read counters at the reporting cadence only.
+void ReadThreadSwitches(Probe& p, const char* role) {
+    char path[96];
+    std::snprintf(path, sizeof(path), "/proc/self/task/%d/status", p.tid);
+    auto* file = std::fopen(path, "r");
+    if (!file) {
+        p.switches_valid = false;
+        return;
+    }
+    char line[256];
+    unsigned long long voluntary = 0, forced = 0;
+    bool v = false, f = false;
+    while (std::fgets(line, sizeof(line), file)) {
+        if (line[0] == 'v' && std::sscanf(line, "voluntary_ctxt_switches: %llu", &voluntary) == 1) v = true;
+        if (line[0] == 'n' && std::sscanf(line, "nonvoluntary_ctxt_switches: %llu", &forced) == 1) f = true;
+    }
+    std::fclose(file);
+    if (role && v && f && p.switches_valid && p.window_frames &&
+        voluntary >= p.voluntary && forced >= p.forced) {
+        std::printf("Spider-Man switches %s: voluntary/frame=%.2f involuntary/frame=%.2f\n",
+                    role, double(voluntary - p.voluntary) / p.window_frames,
+                    double(forced - p.forced) / p.window_frames);
+    }
+    p.switches_valid = v && f;
+    p.voluntary = voluntary;
+    p.forced = forced;
+}
+
 void OpenProbe(Probe& p, int tid) {
     p.tid = tid;
+    ReadThreadSwitches(p, nullptr);
     char path[64];
     std::snprintf(path, sizeof(path), "/proc/self/task/%d/schedstat", tid);
     p.fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -759,7 +822,8 @@ bool Sample(Probe& p, u64& run_ns, u64& wait_ns) {
             buf[n] = 0;
             char* end = nullptr;
             run_ns = std::strtoull(buf, &end, 10);
-            wait_ns = std::strtoull(end, nullptr, 10);
+            wait_ns = std::strtoull(end, &end, 10);
+            p.slices = std::strtoull(end, nullptr, 10);
             return true;
         }
         close(p.fd);
@@ -1036,6 +1100,9 @@ void FrameSubmitted() {
             if (spider) {
                 p->window_run += run_delta;
                 p->window_wait += wait_delta;
+                if (p->slices >= p->last_slices) p->window_slices += p->slices - p->last_slices;
+                p->worst_queue = std::max(p->worst_queue, wait_delta);
+                p->queue_over_10 += wait_delta > 10'000'000;
                 ++p->window_frames;
                 if (role == Command && !FixedSpiderProfile()) {
                     CheckSpiderManAffinity(*p, run_delta, wait_delta);
@@ -1049,6 +1116,7 @@ void FrameSubmitted() {
         }
         p->last_run = run;
         p->last_wait = wait;
+        p->last_slices = p->slices;
         p->valid = true;
     }
     if (spider) {
@@ -1061,6 +1129,20 @@ void FrameSubmitted() {
         if (s.next_cpu_report == 0) {
             s.next_cpu_report = now + 5000000000ull;
         } else if (now >= s.next_cpu_report) {
+            for (auto* p : {&s.render_probe, &s.draw_probe, &s.gpu_probe, &s.main_probe}) {
+                if (p->fd < 0 || !p->window_frames) continue;
+                const char* role_name = p == &s.render_probe ? "Render" : p == &s.draw_probe ? "DrawRec" :
+                                        p == &s.gpu_probe ? "GpuComm" : "Main";
+                ReadThreadSwitches(*p, role_name);
+                std::printf("Spider-Man runqueue %s: nice=%d slices/frame=%.2f "
+                            "wait/slice=%.3f ms max/frame=%.3f ms over10=%llu/%llu\n",
+                            role_name, getpriority(PRIO_PROCESS, p->tid),
+                            double(p->window_slices) / p->window_frames,
+                            p->window_slices ? p->window_wait * 1e-6 / p->window_slices : 0.,
+                            p->worst_queue * 1e-6, (unsigned long long)p->queue_over_10,
+                            (unsigned long long)p->window_frames);
+                p->window_slices = p->worst_queue = p->queue_over_10 = 0;
+            }
             const auto report = [](const char* name, Probe& p) {
                 if (p.window_frames == 0) {
                     return;

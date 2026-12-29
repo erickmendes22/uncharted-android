@@ -292,6 +292,7 @@ void CodeChanged(uint64_t lo, uint64_t hi) {
 }
 
 struct WaitStats {
+    unsigned posix_busy = 0, sce_busy = 0, job_parks = 0, job_timeouts = 0;
     uint64_t began = 0, parked_ns = 0;
     unsigned parks = 0, woken = 0, timeouts = 0, repeated = 0;
 };
@@ -456,6 +457,10 @@ void NotePark(WaitState& wait, Role role, uint64_t begin, int error) {
                     (end - stats.began) / 1e9,
                     static_cast<unsigned long long>(imports >= wait.imports_at_report
                                                         ? imports - wait.imports_at_report : 0), stats.repeated);
+        if (role == Render) {
+            std::printf("Spider-Man Render job mutex: posix_busy=%u sce_busy=%u parks=%u timeouts=%u\n",
+                        stats.posix_busy, stats.sce_busy, stats.job_parks, stats.job_timeouts);
+        }
         stats = {};
     }
 }
@@ -528,6 +533,31 @@ bool PauseIfKnown(GuestState* s, uint64_t vaddr) {
     const auto enabled = roles.load(std::memory_order_acquire);
     const uint64_t offset = ret - E.base;
     if (offset == RenderReturn && (enabled & Render) && s->gregs[R13] == E.base + RenderState) {
+        // Do not delay a successful job or an uncontended attempt. Only
+        // the original PAUSE following repeated EBUSY may sleep on unlock.
+        static thread_local SpiderCpuWait::JobRetry retry;
+        const auto result = std::exchange(job_error, 0u);
+        const bool busy = SpiderCpuWait::JobBusy(result);
+        if (busy && wait_stats) {
+            if (result == 16) ++render_wait.stats.posix_busy;
+            else ++render_wait.stats.sce_busy;
+        }
+        if (short_render_retry && !render_wait.unavailable &&
+            retry.ShouldPark(busy, busy && Load<uint32_t>(RenderState) == 1)) {
+            const auto begin = wait_stats ? SpiderCpuWait::MonotonicNs() : 0;
+            const int error = job_unlock.ParkAfter(1, job_ticket, SpiderCpuWait::PollNs);
+            if (wait_stats) {
+                ++render_wait.stats.job_parks;
+                render_wait.stats.job_timeouts += error == ETIMEDOUT;
+                NotePark(render_wait, Render, begin, error);
+            }
+            retry.Completed(error);
+            if (error == ENOSYS || error == EPERM || error == EINVAL || error == EFAULT)
+                render_wait.unavailable = true;
+            s->gregs[RSP] = sp + 8;
+            s->rip = ret;
+            return true;
+        }
         if (MaybePark(render_wait, Render)) {
             s->gregs[RSP] = sp + 8;
             s->rip = ret;

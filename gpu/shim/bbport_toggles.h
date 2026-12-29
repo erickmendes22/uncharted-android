@@ -94,6 +94,8 @@ inline std::atomic<std::int64_t> hot_pages{0};
 inline std::atomic<std::uint64_t> images_registered{0};
 inline std::atomic<std::uint64_t> image_upload_bytes{0};
 inline std::atomic<std::uint64_t> spider_alias_pages_skipped{0}, spider_shadow_page_probes_skipped{0};
+inline std::atomic<std::uint64_t> spider_skip_r32{0}, spider_skip_r16{0},
+    spider_asc_turns{0}, spider_asc_passed{0}, spider_queue_ns{0};
 inline std::atomic<std::uint64_t> spider_fenced_linear_readbacks{0},
     spider_guest_fence_wait_ns{0};
 inline std::atomic<std::uint64_t> spider_demand_readback_queued{0},

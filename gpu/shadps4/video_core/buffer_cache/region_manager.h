@@ -133,8 +133,8 @@ public:
             if constexpr (type == Type::GPU) {
                 const bool track_frames = g_track_gpu_write_frames.load(std::memory_order_relaxed);
                 const u64 tick = g_gpu_write_done_tick ? g_gpu_write_done_tick() : 0;
-                const bool relaxed = EmulatorSettings.GetReadbacksMode() == GpuReadbacksMode::Relaxed;
-                if (relaxed && !track_frames &&
+                const bool reuse_marks = EmulatorSettings.GetReadbacksMode() != GpuReadbacksMode::Precise;
+                if (reuse_marks && !track_frames &&
                     (MultiRegion() ? tick == proof_tick && proofs.AllInRange(start_page, end_page)
                                    : tick == last_tick_written && synchronized_end &&
                                          start_page >= synchronized_start &&
@@ -156,10 +156,10 @@ public:
                     last_tick_end = static_cast<u32>(end_page);
                 }
                 DropHotPages(start_page, end_page);
-                if (relaxed && !MultiRegion()) {
+                if (reuse_marks && !MultiRegion()) {
                     synchronized_start = static_cast<u32>(start_page);
                     synchronized_end = static_cast<u32>(end_page);
-                } else if (relaxed) {
+                } else if (reuse_marks) {
                     if (tick != proof_tick) {
                         ResetProofs();
                         proof_tick = tick;

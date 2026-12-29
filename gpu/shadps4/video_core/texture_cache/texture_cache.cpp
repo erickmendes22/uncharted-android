@@ -62,6 +62,8 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
       readback_linear_images{EmulatorSettings.IsReadbackLinearImagesEnabled()} {
 
     if (BbSettings::Get().spider_man && readback_linear_images) {
+        spider_gate.mode = SpiderFlow::Parse(std::getenv("BB_SPIDER_LINEAR_MODE"));
+        std::printf("Spider-Man linear mode=%u startup=full\n", unsigned(spider_gate.mode));
         const auto physical_device = instance.GetPhysicalDevice();
         const auto queues = physical_device.getQueueFamilyProperties();
         const u32 timestamp_bits =
@@ -146,9 +148,18 @@ void TextureCache::NoteGuestFlip(u32 frame, u64 draws) {
             spider_gameplay_frames = 0;
         }
     }
+    if (spider_gate.mode != SpiderFlow::Mode::Full && !spider_gate.active) {
+        std::unique_lock lock{download_images_mutex};
+        const auto count = draws >= spider_previous_flip_draws ? draws - spider_previous_flip_draws : 0;
+        if (spider_gate.Flip(frame, count, !download_images.empty() || spider_early_readback.tick)) {
+            std::printf("Spider-Man linear mode=%u active at guest flip %u after 24 scene frames\n",
+                        unsigned(spider_gate.mode), frame);
+        }
+    }
     spider_previous_flip_draws = draws;
 }
 
+static constexpr u64 SpiderResultBytes = 384 * 208 * sizeof(float);
 static constexpr u64 SpiderFenceImageBytes = 256 * 128 * sizeof(u16);
 
 static bool IsSpiderFenceImage(const Image& image) {
@@ -158,6 +169,17 @@ static bool IsSpiderFenceImage(const Image& image) {
            info.pitch == 256 && info.resources.levels == 1 && info.resources.layers == 1 &&
            info.num_samples == 1 && !info.props.is_tiled &&
            info.guest_size >= SpiderFenceImageBytes;
+}
+
+// The other recurring linear download is independent of the 256x128
+// fence surface. Only the Vulkan transfer can run ahead of publication.
+static bool SpiderResultSurface(const Image& image) {
+    const auto& info = image.info;
+    return info.guest_address && !image.scene_proxy && !info.props.is_tiled &&
+           info.pixel_format == vk::Format::eR32Sfloat && info.size.width == 384 &&
+           info.size.height == 208 && info.pitch == 384 && info.size.depth == 1 &&
+           info.resources.layers == 1 && info.resources.levels == 1 &&
+           info.num_samples == 1 && info.guest_size >= 384u * 208 * sizeof(float);
 }
 
 static bool SpiderFencedReadbackEnabled() {
@@ -187,7 +209,7 @@ std::shared_ptr<Buffer> TextureCache::AcquireSpiderReadbackBuffer() {
         return {};
     }
     if (!*slot) {
-        *slot = std::make_shared<Buffer>(instance, 0, SpiderFenceImageBytes, MemoryType::HostCached,
+        *slot = std::make_shared<Buffer>(instance, 0, SpiderResultBytes, MemoryType::HostCached,
                                          "Spider-Man linear readback");
     }
     return *slot;
@@ -223,7 +245,9 @@ bool TextureCache::PrepareSpiderSceneReadback(bool replace_stale) {
         return false;
     }
     auto& image = slot_images[*download_images.begin()];
-    if (!IsSpiderFenceImage(image) || image.scene_proxy ||
+    const bool result = SpiderResultSurface(image);
+    if (spider_gate.Skip(result, IsSpiderFenceImage(image)) ||
+        (!IsSpiderFenceImage(image) && !result) || image.scene_proxy ||
         True(image.flags & ImageFlagBits::Dirty) ||
         False(image.flags & ImageFlagBits::GpuModified)) {
         return false;
@@ -238,7 +262,9 @@ bool TextureCache::PrepareSpiderSceneReadback(bool replace_stale) {
         runtime.ClearReadbackWatch();
     }
     if (auto buffer = AcquireSpiderReadbackBuffer()) {
-        RecordImageDownload(runtime, image, SpiderReadbackStaging(buffer), 0, true);
+        auto transfer = SpiderReadbackStaging(buffer);
+        if (result) transfer.size = SpiderResultBytes;
+        RecordImageDownload(runtime, image, transfer, 0, true);
         runtime.WatchReadbackImage(image);
         // A later image write can invalidate publication before the GPU
         // finishes this transfer. Keep its staging slot leased until the tick.
@@ -398,9 +424,9 @@ void TextureCache::DownloadImageMemoryBatch(std::span<const ImageId> image_ids) 
 }
 
 bool TextureCache::TryDeferSpiderReadback(Image& image) {
-    if (!SpiderFencedReadbackEnabled() ||
-        spider_gameplay_frames < 4 ||
-        !IsSpiderFenceImage(image) || False(image.flags & ImageFlagBits::GpuModified)) {
+    const bool result = SpiderResultSurface(image);
+    if (!SpiderFencedReadbackEnabled() || spider_gameplay_frames < 4 ||
+        (!IsSpiderFenceImage(image) && !result) || False(image.flags & ImageFlagBits::GpuModified)) {
         return false;
     }
     const auto* profiler = Vulkan::GpuProfiler::ForReadback(scheduler);
@@ -416,9 +442,15 @@ bool TextureCache::TryDeferSpiderReadback(Image& image) {
     if (!buffer) {
         return false;
     }
-    const auto download = SpiderReadbackStaging(buffer);
+    auto download = SpiderReadbackStaging(buffer);
+    if (result) {
+        download.size = SpiderResultBytes;
+        static std::atomic<bool> reported{false};
+        if (!reported.exchange(true, std::memory_order_relaxed))
+            std::puts("Spider-Man R32: ordered guest publication, dedicated staging");
+    }
     scheduler.ReadbackOverlapBoundary(VideoCore::g_guest_frames.load(std::memory_order_relaxed),
-                                      true);
+                                      !result);
     if (!staged) {
         RecordImageDownload(runtime, image, download, 0, true);
     } else {
@@ -431,6 +463,14 @@ bool TextureCache::TryDeferSpiderReadback(Image& image) {
     }, tick);
     BbStats::linear_readback_batches.fetch_add(1, std::memory_order_relaxed);
     BbStats::linear_readback_bytes.fetch_add(download.size, std::memory_order_relaxed);
+    if (result) {
+        static unsigned total, early;
+        early += staged;
+        if (++total == 180) {
+            std::printf("Spider-Man R32 ordered copies: %u early / %u deferred\n", early, total);
+            total = early = 0;
+        }
+    }
     BbStats::spider_fenced_linear_readbacks.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -439,6 +479,22 @@ void TextureCache::ProcessDownloadImages(bool before_deferred_fence) {
     std::unique_lock lk{download_images_mutex};
     if (BbSettings::Get().spider_man && SpiderDemandReadbackEnabled()) {
         QueueSpiderDemandReadbacks();
+    }
+    // Skip only single, known scene downloads at a deferrable fence. Preserve
+    // mixed batches, profiling, submitted copies and all other publications.
+    if (before_deferred_fence && spider_gate.active && download_images.size() == 1 &&
+        !spider_early_readback.tick && SpiderFencedReadbackEnabled()) {
+        auto& image = slot_images[*download_images.begin()];
+        const bool result = SpiderResultSurface(image);
+        if (spider_gate.Skip(result, IsSpiderFenceImage(image)) && !image.scene_proxy &&
+            True(image.flags & ImageFlagBits::GpuModified)) {
+            const auto* profiler = Vulkan::GpuProfiler::ForReadback(scheduler);
+            if (!profiler || !profiler->ReadbackSamplePending()) {
+                (result ? BbStats::spider_skip_r32 : BbStats::spider_skip_r16)
+                    .fetch_add(1, std::memory_order_relaxed);
+                download_images.clear();
+            }
+        }
     }
     if (before_deferred_fence && BbSettings::Get().spider_man && download_images.size() == 1 &&
         TryDeferSpiderReadback(slot_images[*download_images.begin()])) {
@@ -504,10 +560,11 @@ void TextureCache::ProcessDownloadImages(bool before_deferred_fence) {
                     std::chrono::duration_cast<std::chrono::nanoseconds>(
                         submitted - timer.start).count();
                 BbStats::linear_readback_submit_ns.fetch_add(submit_ns, std::memory_order_relaxed);
+                const auto wait_start = submitted;
                 scheduler.Wait(tick);
                 if (profiler) {
                     gpu_wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                      std::chrono::steady_clock::now() - submitted).count();
+                                      std::chrono::steady_clock::now() - wait_start).count();
                 }
             }
             if (sample_copy) {
@@ -1304,11 +1361,12 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, Vi
     if (desc.type == BindingType::Storage) {
         runtime.NoteImageWrite(image);
         image.flags |= ImageFlagBits::GpuModified;
-        if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8) &&
+        if (readback_linear_images && (!image.info.props.is_tiled ||
+            (image.info.size.width <= 8 && !BbSettings::Get().spider_man)) &&
             image.info.guest_address != 0) {
             std::unique_lock lk{download_images_mutex};
             download_images.emplace(image_id);
-            if (image.info.pixel_format == vk::Format::eR16Unorm && IsSpiderFenceImage(image) &&
+            if ((IsSpiderFenceImage(image) || SpiderResultSurface(image)) &&
                 BbSettings::Get().spider_man) {
                 spider_readback_writes.fetch_add(1, std::memory_order_relaxed);
             }
@@ -1340,10 +1398,11 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
     Image& image = slot_images[image_id];
     runtime.NoteImageWrite(image);
     image.flags |= ImageFlagBits::GpuModified;
-    if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8)) {
+    if (readback_linear_images && (!image.info.props.is_tiled ||
+            (image.info.size.width <= 8 && !BbSettings::Get().spider_man))) {
         std::unique_lock lk{download_images_mutex};
         download_images.emplace(image_id);
-        if (image.info.pixel_format == vk::Format::eR16Unorm && IsSpiderFenceImage(image) &&
+        if ((IsSpiderFenceImage(image) || SpiderResultSurface(image)) &&
             BbSettings::Get().spider_man) {
             spider_readback_writes.fetch_add(1, std::memory_order_relaxed);
         }

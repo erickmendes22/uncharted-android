@@ -12,6 +12,9 @@
 #endif
 #include <time.h>
 #include "bbport_copy.h"
+#include "bbport_owner_wait.h"
+#include "retirement_event.h"
+#include "video_core/spider_flow.h"
 #ifdef __ANDROID__
 #include "bbport_cp_wait.h"
 #include "bbport_settings.h"
@@ -262,6 +265,7 @@ Liverpool::Liverpool() : guest_markers_enabled{EmulatorSettings.IsVkGuestMarkers
 
 Liverpool::~Liverpool() {
     process_thread.request_stop();
+    BbRetire::progress.Publish();
     process_thread.join();
 }
 
@@ -537,7 +541,8 @@ void Liverpool::Process(std::stop_token stoken) {
         const u64 t_decoded = frame_end ? SteadyNs() : 0;
         u64 t_flushed = t_decoded, t_piped = t_decoded, t_submitted = t_decoded;
         const u64 pending = frame_end && rasterizer ? rasterizer->DrawPipePending() : 0;
-        if (submit_done) {
+        const bool closing_frame = submit_done.load(std::memory_order_acquire);
+        if (closing_frame) {
             VideoCore::EndCapture();
             if (rasterizer) {
                 if (frame_end) {
@@ -562,12 +567,62 @@ void Liverpool::Process(std::stop_token stoken) {
         // decoded (num_submits 0) is not done until then (work_retired).
         u64 t_drained = 0;
         if (rasterizer) {
+#ifdef __ANDROID__
+            if (event_wait && !closing_frame && rasterizer->DrawPipePending() >= 16) {
+                const auto start = SteadyNs();
+                const bool joined = rasterizer->JoinQueuedBatch(
+                    [&] { return submit_done || num_commands || stoken.stop_requested(); },
+                    [&] { return num_submits.load(std::memory_order_acquire) != 0; });
+                static thread_local u64 join_ns{};
+                static thread_local unsigned tries{}, resumed{};
+                join_ns += SteadyNs() - start;
+                resumed += joined;
+                if (++tries == 120) {
+                    std::printf("Spider-Man DrawRec event joins=%u/%u total_ms=%.3f\n",
+                                resumed, tries, join_ns / 1e6);
+                    tries = resumed = 0;
+                    join_ns = 0;
+                }
+                if (joined) continue;
+            }
+#endif
             rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonSubmissionEnd);
             t_drained = frame_end ? SteadyNs() : 0;
             // g2-arm64: guest memory copies queued for the recording thread are done before the
             // guest may rewrite their sources (a submission deferred to that thread no longer
             // waits for them here, BB_DEFERRED_SUBMIT).
             rasterizer->WaitHostCopies();
+#ifdef __ANDROID__
+            // Both Stage B and host copies have drained. No idle notification
+            // until the actual completion counter catches up. Only new GPU
+            // batches can interrupt this probe, never a submit-done boundary.
+            if (event_wait && !closing_frame && rasterizer->HasPendingLinearSignal()) {
+                const auto begin = SteadyNs();
+                const BbOwnerWait::Scope owner;
+                rasterizer->KickLinearSignal();
+                BbCopy::FlushBatch();
+                const bool resume = BbRetire::progress.Resume(
+                    [&] { return rasterizer->HasPendingLinearSignal(); },
+                    [&] { return submit_done || num_commands || stoken.stop_requested(); },
+                    [&] { return num_submits.load(std::memory_order_acquire) != 0; });
+                const auto elapsed = SteadyNs() - begin;
+                BbStats::host_copies_wait_ns.fetch_add(elapsed, std::memory_order_relaxed);
+                BbStats::spider_guest_fence_wait_ns.fetch_add(elapsed, std::memory_order_relaxed);
+                BbStats::spider_guest_fence_site_ns[static_cast<std::size_t>(
+                    BbStats::GuestFenceWait::Retirement)].fetch_add(elapsed, std::memory_order_relaxed);
+                static thread_local unsigned count{}, joined{};
+                static thread_local u64 duration{};
+                joined += resume;
+                duration += elapsed;
+                if (++count == 120) {
+                    std::printf("Spider-Man linear waits resumed=%u/%u total_ms=%.3f\n",
+                                joined, count, duration / 1e6);
+                    joined = count = 0;
+                    duration = 0;
+                }
+                if (resume) continue;
+            }
+#endif
             rasterizer->WaitDeferredSignals(BbStats::GuestFenceWait::Retirement);
         }
         if (frame_end) {
@@ -2447,7 +2502,35 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
             if (!wait_reg_mem->Test(regs.reg_array)) {
                 const WaitTimer wait_timer{1, wait_reg_mem->Address<VAddr>()};
+                // GoW R142/R151: let an independent producer run once before
+                // draining Stage B. Recheck hazards AND the real masked comparison.
+                // No forwarding, no second turn on a failed comparison.
+                [[maybe_unused]] bool turned = false;
                 while (!wait_reg_mem->Test(regs.reg_array)) {
+#ifdef __ANDROID__
+                    if (!turned && CpEventWaitEnabled() && rasterizer && !rasterizer->DrawPipeIdle() &&
+                        !BbToggle::Disabled(BbToggle::PendingFenceWaits) &&
+                        num_submits.load(std::memory_order_acquire) > 1 &&
+                        SpiderFlow::CanTurn(static_cast<unsigned>(wait_reg_mem->function.Value()),
+                            wait_reg_mem->mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory,
+                            wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me,
+                            wait_reg_mem->header.predicate.Value() == PM4Predicate::PredDisable,
+                            wait_reg_mem->swap.Value(), wait_reg_mem->mask, wait_reg_mem->Address<VAddr>()) &&
+                        rasterizer->IndependentSpiderPoll(wait_reg_mem->Address<VAddr>()) && [&] {
+                            auto& current = mapped_queues[vqid + 1];
+                            std::scoped_lock lock{current.m_access};
+                            return num_submits.load(std::memory_order_acquire) > current.submits.size();
+                        }()) {
+                        turned = true;
+                        BbStats::spider_asc_turns.fetch_add(1, std::memory_order_relaxed);
+                        YIELD_ASC(vqid);
+                        if (rasterizer->IndependentSpiderPoll(wait_reg_mem->Address<VAddr>()) &&
+                            wait_reg_mem->Test(regs.reg_array)) {
+                            BbStats::spider_asc_passed.fetch_add(1, std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+#endif
                     // The value may come from work handed to the draw recording thread.
                     if (rasterizer && !rasterizer->DrawPipeIdle()) {
                         rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonCompute);
@@ -2578,6 +2661,7 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
     std::scoped_lock lk{submit_mutex};
     ++num_submits;
     work_retired = false;
+    BbRetire::progress.Publish();
     submit_cv.notify_one();
 #ifdef __ANDROID__
     if (CpEventWaitEnabled()) {
@@ -2604,6 +2688,7 @@ void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
     num_mapped_queues = std::max(num_mapped_queues, gnm_vqid + 1);
     ++num_submits;
     work_retired = false;
+    BbRetire::progress.Publish();
     submit_cv.notify_one();
 #ifdef __ANDROID__
     if (CpEventWaitEnabled()) {

@@ -21,6 +21,7 @@ public:
         boundary_draw = recorded_draws;
         last_attempt_draw = recorded_draws;
         splits = 0;
+        producer_used = false;
     }
 
     void DrawRecorded() noexcept {
@@ -57,6 +58,20 @@ public:
             return false;
         }
         Split();
+        return true;
+    }
+
+    // Allow a single verified linear producer even when ordinary
+    // prefix pacing has no budget. The caller requires an idle queue.
+    bool CanStageProducer() const noexcept {
+        return learned && !producer_used;
+    }
+
+    template <class Ready, class Prepare>
+    bool StageProducer(Ready ready, Prepare prepare) {
+        if (!CanStageProducer() || !ready() || !prepare()) return false;
+        producer_used = true;
+        last_attempt_draw = recorded_draws;
         return true;
     }
 
@@ -120,6 +135,7 @@ private:
     uint64_t submit_draw = 0;
     uint64_t last_attempt_draw = 0;
     unsigned splits = 0;
+    bool producer_used = false;
     bool seen_boundary = false;
     bool learned = false;
     bool heavy = false;

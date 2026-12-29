@@ -289,10 +289,13 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
     if (settings.spider_man) {
         settings.upscaler = BbSettings::UpscalerOff;
         settings.object_motion = false;
-        // The relaxed/general mode stays disabled for Spider-Man; its separate linear-image
-        // readback remains on. This matches the working 0.2.75 log.
         EmulatorSettings.SetReadbacksModeOverride(GpuReadbacksMode::Disabled);
-#ifdef _WIN32
+#if defined(__ANDROID__)
+        // The two settings are cached independently on first use.
+        setenv("BB_READBACKS", "0", 1);
+        setenv("BB_READBACK_LINEAR", "1", 1);
+        setenv("BB_TINY_READBACK", "0", 1);
+#elif defined(_WIN32)
         if (!std::getenv("BB_READBACK_LINEAR")) _putenv_s("BB_READBACK_LINEAR", "1");
 #else
         setenv("BB_READBACK_LINEAR", "1", 0);

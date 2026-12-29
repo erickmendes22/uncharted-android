@@ -3,6 +3,7 @@
 
 #include <thread>
 #include <chrono>
+#include <cstring>
 #include <algorithm>
 #include <cstdio>
 #include "bbport_tsc.h"
@@ -17,6 +18,7 @@
 #include <functional>
 
 #include "bbport_copy.h"
+#include "video_core/amdgpu/retirement_event.h"
 #include "bbport_owner_wait.h"
 #include "bbport_settings.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
@@ -118,6 +120,13 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
     profiler_scope = reinterpret_cast<tracy::VkCtxScope*>(std::malloc(sizeof(tracy::VkCtxScope)));
 #endif
     AllocateWorkerCommandBuffers();
+    // Start on the original process mask, before DrawRec is pinned and
+    // promoted. Lazy creation on DrawRec would inherit its single prime.
+    if (threaded_recording && BbSettings::Get().spider_man) {
+        guest_fence_ops.thread = std::jthread([this](std::stop_token stop) {
+            PriorityPendingOpsThread(stop, guest_fence_ops, "bb:Readback");
+        });
+    }
     priority_ops.thread = std::jthread([this](std::stop_token stop) {
         PriorityPendingOpsThread(stop, priority_ops, "shadPS4:GpuSchedPriorityPendingOpsRunner");
     });
@@ -332,6 +341,7 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
                 signal();
                 done->fetch_add(1, std::memory_order_release);
                 done->notify_all();
+                BbRetire::progress.Publish();
             });
             return;
         }
@@ -352,6 +362,7 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
                 signal();
                 done->fetch_add(1, std::memory_order_release);
                 done->notify_all();
+                BbRetire::progress.Publish();
             });
         });
         KickRecording(true);
@@ -369,6 +380,7 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
             signal();
             done->fetch_add(1, std::memory_order_release);
             done->notify_all();
+            BbRetire::progress.Publish();
         });
     });
     KickRecording(true);
@@ -384,14 +396,20 @@ void Scheduler::SubmitGuestReadback(Common::UniqueFunction<void>&& publish, u64 
     // Keep the fence's present submission boundary. A staged publication only waits on
     // its earlier transfer, after the recorder and memory copies have reached this point.
     Flush();
-    QueuePriorityOperation(guest_fence_ops, tick,
-                           [this, tick, publish = std::move(publish)]() mutable {
-        publish();
-        guest_readback_published.store(tick, std::memory_order_release);
-        if (const auto notify = spider_readback_notify.load(std::memory_order_acquire)) {
-            notify();
-        }
-    }, true);
+    // Prior guest fences are enqueued on the Vulkan recorder. Submit the
+    // publication from that same FIFO, even when the GPU tick is already
+    // complete, so it cannot overtake a guest write waiting on host copies.
+    Record([this, tick, publish = std::move(publish)](vk::CommandBuffer) mutable {
+        QueuePriorityOperation(guest_fence_ops, tick,
+                               [this, tick, publish = std::move(publish)]() mutable {
+            publish();
+            guest_readback_published.store(tick, std::memory_order_release);
+            if (const auto notify = spider_readback_notify.load(std::memory_order_acquire)) {
+                notify();
+            }
+        }, true);
+    });
+    KickRecording(true);
     guest_readback_tick = tick;
 }
 
@@ -611,31 +629,37 @@ void Scheduler::Flush() {
 }
 
 void Scheduler::TrySubmitScenePass(const std::function<bool()>& prepare_readback, bool idle_only) {
-    if (!scene_submit.NeedsTimeCheck()) return;
-    const auto now = SceneSubmit::Clock::now();
     static const bool reserve_last = [] {
         const char* value = std::getenv("BB_SPIDER_CUMULATIVE");
         return value && value[0] == '1' && value[1] == 0;
     }();
     const bool copy_prefix = idle_only && bool(prepare_readback);
+    const bool producer = reserve_last && copy_prefix && scene_submit.CanStageProducer();
+    if (!producer && !scene_submit.NeedsTimeCheck()) return;
+    const auto now = SceneSubmit::Clock::now();
     const bool copy_only = copy_prefix || (reserve_last && scene_submit.ReserveLastPrefix());
     if (copy_only && !prepare_readback) return;
     if (!copy_only && !scene_submit.CanTry(now)) return;
     const u64 current_tick = CurrentTick();
     u64 completed_tick = work_semaphore.KnownGpuTick();
+    // A verified copy prefix can follow one submitted tick. Ordinary
+    // graphics splits retain the idle-only limit and the same split budget.
+    const bool allow_one = !idle_only || producer;
     const auto ready = [&] {
-        if (ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, !idle_only)) return true;
+        if (ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, allow_one)) return true;
         work_semaphore.Refresh();
         completed_tick = work_semaphore.KnownGpuTick();
-        if (ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, !idle_only)) return true;
+        if (ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, allow_one)) return true;
         BbStats::spider_overlap_backlog_skips.fetch_add(1, std::memory_order_relaxed);
         return false;
     };
     if (copy_only) {
-        if (!scene_submit.TryPrefixCopy(now, ready, [&] {
-                BbStats::WaitTimer timer{BbStats::spider_overlap_submit_ns};
-                return prepare_readback();
-            })) return;
+        const auto prepare = [&] {
+            BbStats::WaitTimer timer{BbStats::spider_overlap_submit_ns};
+            return prepare_readback();
+        };
+        if (producer ? !scene_submit.StageProducer(ready, prepare)
+                     : !scene_submit.TryPrefixCopy(now, ready, prepare)) return;
         if (copy_prefix) BbStats::spider_graphics_copy_submits.fetch_add(1, std::memory_order_relaxed);
     } else {
         if (!ready()) return;
@@ -675,10 +699,17 @@ void Scheduler::TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame, bo
     }();
     const bool regular_prefix = legacy_prefix &&
         !(exclusive_cadence && scene_submit_enabled && scene_submit.Learned());
-    if (!learned_producer && !regular_prefix) {
+    static const bool cumulative = [] {
+        const char* flag = std::getenv("BB_SPIDER_CUMULATIVE");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    const bool direct = !learned_producer && !regular_prefix;
+    if (direct && !(cumulative && readback_producer && scene_submit_enabled &&
+                    scene_submit.CanStageProducer())) {
         return;
     }
-    const bool long_tail = learned_producer || learned_scene;
+    // Direct copies also verify the producer and reserve its single staging slot.
+    const bool long_tail = direct || learned_producer || learned_scene;
     const u64 current_tick = CurrentTick();
     u64 completed_tick = work_semaphore.KnownGpuTick();
     if (!ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, long_tail)) {
@@ -691,7 +722,9 @@ void Scheduler::TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame, bo
     }
     // A producer-only prefix needs a staging slot. On the other prefixes a
     // compatible image can ride along, with publication still ordered by EOP.
-    if (!prepare_scene_readback() && !regular_prefix) {
+    if (direct) {
+        if (!scene_submit.StageProducer([] { return true; }, prepare_scene_readback)) return;
+    } else if (!prepare_scene_readback() && !regular_prefix) {
         return;
     }
     readback_overlap.Split(guest_frame);
@@ -805,6 +838,11 @@ void Scheduler::SubmitExecution(SubmitInfo& info, bool defer_prefix) {
     // pending while this thread holds it and waits for that thread. A synchronous
     // submission may follow an asynchronous Spider-Man prefix.
     FrontCheck check{this, "SubmitExecution"};
+    // GoW R141: serialize producers per scheduler. The recorder takes only
+    // submit_mutex, so a deferred packet can finish while we wait for it.
+    const bool split = BbSettings::Get().spider_man && !TRACY_GPU_ENABLED;
+    std::unique_lock order{submit_order, std::defer_lock};
+    if (split) order.lock();
     const bool submitted_later = DeferredSubmitsPending();
     const bool has_sparse_binds = (defer_prefix || submitted_later) &&
                                   queue_work_pending && queue_work_pending();
@@ -815,7 +853,13 @@ void Scheduler::SubmitExecution(SubmitInfo& info, bool defer_prefix) {
         // submissions reach it first, as before.
         SyncRecording();
     }
-    std::scoped_lock lk{submit_mutex};
+    std::unique_lock queue_lock{submit_mutex, std::defer_lock};
+    const auto lock_queue = [&] {
+        BbStats::WaitTimer measure{BbStats::spider_queue_ns};
+        queue_lock.lock();
+    };
+    // Keep sparse binds and the submit callback serialized on the actual queue.
+    if (!split || on_submit) lock_queue();
     // bbport: BB_SUBMIT_THREADS=1 names each thread that submits through this scheduler (once).
 #ifdef _WIN32 // g2-arm64: Windows-only diagnostics
     static const bool submit_threads = std::getenv("BB_SUBMIT_THREADS") != nullptr;
@@ -870,6 +914,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info, bool defer_prefix) {
     if (on_submit) {
         on_submit(info);
     }
+    if (split && queue_lock.owns_lock()) queue_lock.unlock();
     if (readback_overlap_enabled) {
         readback_overlap.Submitted();
     }
@@ -899,7 +944,9 @@ void Scheduler::SubmitExecution(SubmitInfo& info, bool defer_prefix) {
     // Guest memory copies into staging read by this submission (copy threads).
     WaitHostCopies();
     Check(current_cmdbuf.end());
+    if (split) lock_queue();
     QueueSubmit(current_cmdbuf, info, signal_value);
+    if (split) queue_lock.unlock();
     work_semaphore.Refresh();
     AllocateWorkerCommandBuffers();
 
@@ -930,7 +977,9 @@ void Scheduler::QueueSubmit(vk::CommandBuffer cmdbuf, SubmitInfo& info, u64 sign
 
     static constexpr std::array<vk::PipelineStageFlags, 2> wait_stage_masks = {
         vk::PipelineStageFlagBits::eAllCommands,
-        vk::PipelineStageFlagBits::eColorAttachmentOutput,
+        // The second wait is frame->ready_semaphore. The presenter may
+        // sample or blit the source before color attachment output.
+        vk::PipelineStageFlagBits::eAllCommands,
     };
 
     const vk::TimelineSemaphoreSubmitInfo timeline_si = {

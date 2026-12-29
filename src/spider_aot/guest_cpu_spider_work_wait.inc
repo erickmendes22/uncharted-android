@@ -21,7 +21,8 @@ struct WorkRetry {
     std::uintptr_t key = 0;
     uint32_t observed = 0;
     unsigned parks = 0, wakes = 0;
-    uint64_t last_report = 0;
+    uint64_t last_report = 0, parked_ns = 0, max_park_ns = 0;
+    unsigned timeouts = 0;
     bool parked = false;
     bool unavailable = false;
 };
@@ -50,7 +51,12 @@ void WaitAfterWorkRetry(WorkRetry& retry, SpiderCpuWait::Event& event, std::uint
         return;
     }
     const auto timeout_ns = retry.parked ? repeated_timeout_ns : SpiderCpuWait::PollNs;
+    const auto start = SpiderCpuWait::MonotonicNs();
     const int error = event.ParkAfter(key, sequence, timeout_ns);
+    const auto elapsed = SpiderCpuWait::MonotonicNs() - start;
+    retry.parked_ns += elapsed;
+    retry.max_park_ns = std::max(retry.max_park_ns, elapsed);
+    retry.timeouts += error == ETIMEDOUT;
     if (error == ENOSYS || error == EPERM || error == EINVAL || error == EFAULT) {
         retry.unavailable = true;
         return;
@@ -58,14 +64,15 @@ void WaitAfterWorkRetry(WorkRetry& retry, SpiderCpuWait::Event& event, std::uint
     retry.parked = error == ETIMEDOUT;
     ++retry.parks;
     retry.wakes += error == 0;
-    if ((retry.parks & 511u) == 0) {
-        const uint64_t now = SpiderCpuWait::MonotonicNs();
-        if (now - retry.last_report >= 5'000'000'000ull) {
-            std::printf("Spider-Man %s: %u parks, %u notified\n",
-                        name, retry.parks, retry.wakes);
-            retry.last_report = now;
-            retry.parks = retry.wakes = 0;
-        }
+    if (!retry.last_report) retry.last_report = start;
+    if (start - retry.last_report >= 5'000'000'000ull) {
+        std::printf("Spider-Man %s: %u parks, %u notified, %u timed out, %.3f ms parked "
+                    "over %.3f s, max %.3f ms\n", name, retry.parks, retry.wakes,
+                    retry.timeouts, retry.parked_ns * 1e-6,
+                    (start - retry.last_report) * 1e-9, retry.max_park_ns * 1e-6);
+        retry.last_report = start;
+        retry.parks = retry.wakes = retry.timeouts = 0;
+        retry.parked_ns = retry.max_park_ns = 0;
     }
 }
 
@@ -89,6 +96,11 @@ uint64_t StreamPublishHook(GuestState* s, uint64_t) {
     if (stream_wait_enabled.load(std::memory_order_relaxed)) {
         // Both sites follow the original locked write of the publication bit.
         stream_event.Publish(s->gregs[RBX]);
+    }
+    // The Main result loop pumps the streaming queues. Allow an extended
+    // retry only while progress can notify the registered waiter.
+    if (stream_poll_enabled.load(std::memory_order_relaxed)) {
+        stream_poll_event.PublishAll();
     }
     return GUEST_HOOK_CONTINUE;
 }
@@ -127,7 +139,8 @@ bool EnterStreamScan(GuestState* state, size_t part_index) {
         Current()->tid == main_tid) {
         const auto key = state->gregs[R14] + 4 * state->gregs[RBX] - 4;
         WaitAfterWorkRetry(stream_poll_retry, stream_poll_event, key,
-                           std::exchange(stream_poll_progress, false), "Main result polling");
+                           std::exchange(stream_poll_progress, false), "Main result polling",
+                           SpiderCpuWait::ResultRetryNs);
     }
     state->rip = E.base + StreamScanEntry;
     state->_pad1 = 0;

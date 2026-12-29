@@ -43,6 +43,19 @@ int main() {
     assert(heavy.ReserveLastPrefix());
     for (int i = 780; i < 1350; ++i) heavy.DrawRecorded();
     assert(!heavy.ReserveLastPrefix());
+    auto yes = [] { return true; };
+    auto no = [] { return false; };
+    auto unexpected = [] { assert(false); return false; };
+    SceneSubmit cold;
+    assert(!cold.StageProducer(unexpected, unexpected));
+    heavy.Split();
+    assert(!heavy.NeedsTimeCheck());
+    assert(!heavy.StageProducer(no, unexpected));
+    assert(!heavy.StageProducer(yes, no));
+    assert(heavy.StageProducer(yes, yes));
+    assert(!heavy.StageProducer(unexpected, unexpected));
+    heavy.SceneReadback();
+    assert(heavy.StageProducer(yes, yes));
     for (unsigned tick = 0; tick < 6; ++tick)
         for (unsigned current = 1; current < 6; ++current)
             for (unsigned id : {3u, 4u})

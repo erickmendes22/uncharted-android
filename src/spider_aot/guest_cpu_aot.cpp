@@ -382,6 +382,13 @@ Thread* Current() {
 }
 
 // ------------------------------------------------------------------------------------------ dispatching ----
+#if defined(__ANDROID__) && defined(__aarch64__)
+namespace SpiderWait {
+SpiderCpuWait::Event job_unlock;
+thread_local uint32_t job_error;
+thread_local unsigned job_ticket;
+}
+#endif
 inline void HostCall(GuestState* s, void* fn, Thread* t) {
     if (E.stats || t->spider_wait_stats) ++t->host_calls;
     const uint64_t sp = s->gregs[RSP];
@@ -392,7 +399,24 @@ inline void HostCall(GuestState* s, void* fn, Thread* t) {
 
     HostFrame frame{s, ret};
     auto* previous_frame = std::exchange(t->host_frame, &frame);
+#if defined(__ANDROID__) && defined(__aarch64__)
+    // The job helper uses a non-blocking guest mutex. Observe the release
+    // generation before calling it, so an intervening unlock cancels parking.
+    const bool job_lock = s->gregs[RDI] == E.base + 0x503e6e0;
+    const bool probe = job_lock && ret == E.base + 0x15ab60e;
+    const unsigned ticket = probe ? SpiderWait::job_unlock.Observe() : 0;
+#endif
     CallHostFn(s, fn, frame);
+#if defined(__ANDROID__) && defined(__aarch64__)
+    if (job_lock && !frame.replaced) {
+        if (probe) {
+            SpiderWait::job_error = uint32_t(s->gregs[RAX]);
+            SpiderWait::job_ticket = ticket;
+        } else if (ret == E.base + 0x15ab62e && !uint32_t(s->gregs[RAX])) {
+            SpiderWait::job_unlock.PublishAll();
+        }
+    }
+#endif
     t->host_frame = previous_frame;
     --t->host_depth;
     if (h0) t->host_ticks += Ticks() - h0;

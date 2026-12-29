@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
+#include "video_core/amdgpu/retirement_event.h"
 
 #include <cstdlib>
 
@@ -112,6 +113,7 @@ public:
         mapped_queues[GfxQueueId].dcb_buffer_offset = 0;
         submit_done = true;
         submit_cv.notify_one();
+        BbRetire::progress.Publish();
     }
 
     /// g2-arm64 diagnosis (BB_IDLE_STATS=1): the end of a guest frame (sceGnmSubmitDone) to
@@ -161,6 +163,7 @@ public:
                 });
                 ++num_commands;
                 submit_cv.notify_one();
+                BbRetire::progress.Publish();
             }
             sem.acquire();
         } else {
@@ -168,6 +171,7 @@ public:
             command_queue.emplace(std::move(func));
             ++num_commands;
             submit_cv.notify_one();
+            BbRetire::progress.Publish();
         }
     }
 

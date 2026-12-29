@@ -12,7 +12,14 @@
 #pragma once
 
 #include <cstdlib>
+#if defined(__linux__)
+#include <cerrno>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include "bbport_threads.h"
+#include "video_core/amdgpu/retirement_event.h"
 
 #include <array>
 #include <atomic>
@@ -48,7 +55,7 @@ public:
         thread.request_stop();
         published.fetch_add(0, std::memory_order_seq_cst);
         wake.fetch_add(1, std::memory_order_seq_cst);
-        wake.notify_one();
+        NotifySequence(wake);
     }
 
     /// True on the draw recording thread.
@@ -93,7 +100,7 @@ public:
         if (sleeping.load(std::memory_order_seq_cst) &&
             sleeping.exchange(false, std::memory_order_seq_cst)) {
             wake.fetch_add(1, std::memory_order_seq_cst);
-            wake.notify_one();
+            NotifySequence(wake);
         }
     }
 
@@ -112,6 +119,19 @@ public:
 
     /// Stage A: waits until stage B has run every committed packet (and recorded the work it
     /// held back, SetHeld).
+    // For transient gaps only. There is still exactly one producer and
+    // Stage B keeps ownership. Leave held work to the ordinary drain.
+    template<class Closing, class Ready>
+    bool JoinQueuedBatch(Closing closing, Ready ready) {
+        if (PendingPackets() < 16 || closing()) return false;
+        join_target.store(head, std::memory_order_seq_cst);
+        const bool resume = BbRetire::progress.Resume(
+            [&]{ return consumed.load(std::memory_order_seq_cst) != head; },
+            closing, ready);
+        join_target.store(0, std::memory_order_seq_cst);
+        return resume;
+    }
+
     void Drain(u32 reason = ReasonRasterizer) {
         if (consumed.load(std::memory_order_acquire) == head &&
             !held_work.load(std::memory_order_acquire)) {
@@ -147,7 +167,7 @@ public:
                 if (!(consumed.load(std::memory_order_seq_cst) == head &&
                       !held_work.load(std::memory_order_seq_cst))) {
                     ++drain_sleeps;
-                    drain_wake.wait(seen, std::memory_order_seq_cst);
+                    ParkSequence(drain_wake, seen, true);
                 }
                 drain_sleeping.store(false, std::memory_order_relaxed);
                 continue;
@@ -216,6 +236,38 @@ private:
 
     static constexpr u32 Align(u32 size) {
         return (size + 63) & ~63u;
+    }
+
+    // This pipe has one consumer and a 32-bit wake sequence. After the
+    // bounded poll, avoid another library spin/yield phase. Preserve the
+    // SC publication check and re-read the cursor on every return.
+    void ParkSequence(std::atomic<u32>& word, u32 seen, bool draining) {
+#if defined(__linux__)
+        if (private_park) {
+            static_assert(sizeof(wake) == sizeof(u32) && decltype(wake)::is_always_lock_free);
+            const int saved = errno;
+            // A drain has outstanding work. Recheck its completion periodically,
+            // without timing out an idle recorder or retiring a pending packet.
+            constexpr timespec limit{0, 2000000};
+            syscall(SYS_futex, &word, FUTEX_WAIT_PRIVATE, seen,
+                    draining ? &limit : nullptr, nullptr, 0);
+            errno = saved;
+            return;
+        }
+#endif
+        word.wait(seen, std::memory_order_seq_cst);
+    }
+
+    void NotifySequence(std::atomic<u32>& word) {
+#if defined(__linux__)
+        if (private_park) {
+            const int saved = errno;
+            syscall(SYS_futex, &word, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+            errno = saved;
+            return;
+        }
+#endif
+        word.notify_one();
     }
 
     void WaitForSpace(u64 at, u64 size) {
@@ -287,7 +339,9 @@ private:
                 // g2-arm64: the counter, not a steady_clock call each time the pipe runs dry;
                 // with wfe (bb_wait_word) the core idles until stage A writes the line
                 // (published, drain_requested).
-                const BbSpinDeadline spin_until{spin_us};
+                // On the cumulative path, bound short polling even when WFE
+                // has no event pending. Preserve the drain and wake protocol.
+                const BbSpinDeadline spin_until{short_poll ? std::min<u64>(private_park ? 4 : 2, spin_us) : spin_us};
                 for (u32 spins = 1; available == at; ++spins) {
                     if (stop.stop_requested()) {
                         return;
@@ -297,8 +351,13 @@ private:
                         drain_requested.load(std::memory_order_acquire)) {
                         flush_idle();
                     }
-                    bb_wait_word(&published, at);
-                    if ((bb_wfe_enabled() || !(spins & 255)) && spin_until.Passed()) {
+                    if (short_poll) {
+                        bb_cpu_relax();
+                    } else {
+                        bb_wait_word(&published, at);
+                    }
+                    if ((short_poll ? !(spins & 7) : (bb_wfe_enabled() || !(spins & 255))) &&
+                        spin_until.Passed()) {
                         if (held_work.load(std::memory_order_relaxed)) {
                             flush_idle(); // not across a sleep
                         }
@@ -311,7 +370,7 @@ private:
                                 BbStats::spider_idle_sleeps.fetch_add(1, std::memory_order_relaxed);
                             }
 #endif
-                            wake.wait(seen, std::memory_order_seq_cst);
+                            ParkSequence(wake, seen, false);
                         }
                         sleeping.store(false, std::memory_order_relaxed);
                     }
@@ -350,7 +409,12 @@ private:
 
     /// Stage B, after it advanced consumed or released held work: wakes a sleeping drain whose
     /// condition now holds (one flag load per packet otherwise).
+    std::atomic<u64> join_target{};
     void WakeDrain() noexcept {
+        if (const u64 end = join_target.load(std::memory_order_seq_cst);
+            end && consumed.load(std::memory_order_relaxed) == end) {
+            BbRetire::progress.Publish();
+        }
         if (!drain_sleeping.load(std::memory_order_seq_cst)) {
             return;
         }
@@ -358,7 +422,7 @@ private:
             !held_work.load(std::memory_order_seq_cst)) {
             drain_sleeping.store(false, std::memory_order_relaxed);
             drain_wake.fetch_add(1, std::memory_order_seq_cst);
-            drain_wake.notify_one();
+            NotifySequence(drain_wake);
         }
     }
 
@@ -370,6 +434,11 @@ private:
     alignas(64) Handler handler; ///< read-only while packets flow
     void* context;
     const bool sleep_on_backlog;
+    const bool short_poll = sleep_on_backlog && [] {
+        const char* flag = std::getenv("BB_SPIDER_CUMULATIVE");
+        return flag && flag[0] == '1' && !flag[1];
+    }();
+    const bool private_park = short_poll && !std::getenv("BB_PIPE_STD_WAIT");
     std::unique_ptr<u8[]> ring;
     IdleHandler idle_handler = nullptr;
     alignas(64) u64 head = 0; ///< stage A's write position

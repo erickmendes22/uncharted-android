@@ -1,4 +1,19 @@
 {
+  "Linear readback after startup": {
+    "pt": "Readback linear após a abertura"
+  },
+  "Keep all (default)": {
+    "pt": "Manter todas as cópias (padrão)"
+  },
+  "Skip R32 only": {
+    "pt": "Pular apenas R32"
+  },
+  "Skip R32 and R16": {
+    "pt": "Pular R32 e R16"
+  },
+  "Full during startup. Experimental modes may affect gameplay. Applies on next launch.": {
+    "pt": "Todas as cópias ficam ativas na abertura. Os modos experimentais podem afetar o jogo. A mudança vale na próxima inicialização."
+  },
   "Play with AOT (ARM64)": { "pt": "Jogar com AOT (ARM64)" },
   "Preparing ARM64 AOT": { "pt": "Preparando AOT ARM64" },
   "AOT build failed": { "pt": "Falha na compilação AOT" },

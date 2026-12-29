@@ -1244,6 +1244,8 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     // Begin() may wrap the ring. Neither the previous packet's end nor the
     // start of this one proves that the recorder has handled its writes.
     pending_writes.Commit(draw_pipe->Head());
+    static const bool report_packets = std::getenv("BB_FRAME_STATS") != nullptr;
+    if (!report_packets) return;
     g_stage_a_copies.packets += static_cast<u64>(out - start);
     g_stage_a_copies.regs += num_blocks * AmdGpu::RegDirty::BlockWords * sizeof(u32);
     for (const auto* stage : stages) {
@@ -3937,9 +3939,48 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 auto& lds_buffer = buffer_cache.GetStreamBuffer();
                 const auto& cs_program = CsRegs();
                 const auto lds_size = cs_program.SharedMemSize() * cs_program.NumWorkgroups();
-                const auto [data, offset] = lds_buffer.Map(lds_size, alignment);
-                std::memset(data, 0, lds_size);
-                lds_buffer.Commit();
+                // Large emulated LDS scratch has no guest-visible CPU consumer.
+                // Reserve a fresh stream slice and order its clear before compute.
+                static const bool gpu_scratch = [] {
+                    const char* value = std::getenv("BB_SPIDER_CUMULATIVE");
+                    return value && std::strcmp(value, "1") == 0;
+                }();
+                const auto reserved = gpu_scratch && lds_size >= 20u * 1024 * 1024 &&
+                                              (lds_size & 3) == 0 && (alignment & 3) == 0
+                                          ? lds_buffer.Reserve(lds_size, alignment)
+                                          : std::nullopt;
+                u64 offset;
+                if (reserved) {
+                    offset = *reserved;
+                    scheduler.EndRendering();
+                    scheduler.Record([buffer = lds_buffer.Handle(), offset, lds_size](vk::CommandBuffer cmd) {
+                        cmd.fillBuffer(buffer, offset, lds_size, 0);
+                        const vk::BufferMemoryBarrier2 barrier{
+                            .srcStageMask = vk::PipelineStageFlagBits2::eClear,
+                            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                            .dstAccessMask = vk::AccessFlagBits2::eShaderRead |
+                                             vk::AccessFlagBits2::eShaderWrite,
+                            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                            .buffer = buffer,
+                            .offset = offset,
+                            .size = lds_size,
+                        };
+                        cmd.pipelineBarrier2(vk::DependencyInfo{.bufferMemoryBarrierCount = 1,
+                                                               .pBufferMemoryBarriers = &barrier});
+                    });
+                    static std::atomic<bool> logged{false};
+                    if (!logged.exchange(true, std::memory_order_relaxed)) {
+                        std::printf("Spider-Man GPU scratch clear active: %llu bytes\n",
+                                    static_cast<unsigned long long>(lds_size));
+                    }
+                } else {
+                    const auto mapped = lds_buffer.Map(lds_size, alignment);
+                    offset = mapped.second;
+                    std::memset(mapped.first, 0, lds_size);
+                    lds_buffer.Commit();
+                }
                 buffer_infos.emplace_back(lds_buffer.Handle(), offset, lds_size);
             } else {
                 UNREACHABLE_MSG("Unexpected buffer type {}", u32(desc.buffer_type));

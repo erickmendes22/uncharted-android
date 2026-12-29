@@ -8,6 +8,7 @@
 #include <chrono>
 #include <span>
 #include "bbport_toggles.h"
+#include "video_core/spider_flow.h"
 
 #include <condition_variable>
 #include <mutex>
@@ -474,7 +475,9 @@ private:
     u64 readback_timestamp_mask = 0;
     double readback_timestamp_period = 0;
     u32 readback_probe_batch = 0;
-    std::array<std::shared_ptr<Buffer>, 3> spider_readback_buffers{};
+    // Two linear surfaces for two frames in flight, plus two leases for
+    // superseded early copies. Allocation stays lazy, with synchronous fallback.
+    std::array<std::shared_ptr<Buffer>, 6> spider_readback_buffers{};
     struct StagedSpiderReadback {
         std::shared_ptr<Buffer> buffer;
         u64 uid = 0;
@@ -483,6 +486,7 @@ private:
     StagedSpiderReadback spider_early_readback;
     std::atomic<u64> spider_readback_writes{0};
     u64 spider_previous_flip_draws = 0;
+    SpiderFlow::Gate spider_gate;
     u32 spider_gameplay_frames = 0;
     /// bbport: tiny render results (a few pixels) the game reads on the CPU, copied back to
     /// guest memory without waiting (TinyReadback).

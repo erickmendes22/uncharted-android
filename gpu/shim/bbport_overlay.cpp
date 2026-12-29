@@ -850,6 +850,7 @@ void NotePresentedFrame(bool original, bool generated) {
             u64 requested = 0;
             u64 submitted = 0;
             u64 submit_wait_ns = 0;
+            u64 skip32{}, skip16{}, asc_turns{}, asc_passed{}, queue_ns{};
             u64 readback_batches = 0;
             u64 readback_bytes = 0;
             u64 readbacks_in_general = 0;
@@ -922,6 +923,11 @@ void NotePresentedFrame(bool original, bool generated) {
             current.requested = BbStats::game_flips_requested.load(std::memory_order_relaxed);
             current.submitted = BbStats::game_flips_submitted.load(std::memory_order_relaxed);
             current.submit_wait_ns = BbStats::game_submit_wait_ns.load(std::memory_order_relaxed);
+            current.skip32 = BbStats::spider_skip_r32.load(std::memory_order_relaxed);
+            current.skip16 = BbStats::spider_skip_r16.load(std::memory_order_relaxed);
+            current.asc_turns = BbStats::spider_asc_turns.load(std::memory_order_relaxed);
+            current.asc_passed = BbStats::spider_asc_passed.load(std::memory_order_relaxed);
+            current.queue_ns = BbStats::spider_queue_ns.load(std::memory_order_relaxed);
             current.readback_batches = BbStats::linear_readback_batches.load(std::memory_order_relaxed);
             current.readback_bytes = BbStats::linear_readback_bytes.load(std::memory_order_relaxed);
             current.readbacks_in_general =
@@ -1088,6 +1094,13 @@ void NotePresentedFrame(bool original, bool generated) {
                                 static_cast<unsigned long long>(sampled), idle_estimate,
                                 std::max(0.0, draw_record_ms - idle_estimate));
                 }
+                std::printf("Spider-Man flow/frame: skipped R32 %.2f R16 %.2f, ASC passed %.2f "
+                            "of %.2f turns, queue lock %.3f ms\n",
+                            double(current.skip32 - previous.skip32) / frames,
+                            double(current.skip16 - previous.skip16) / frames,
+                            double(current.asc_passed - previous.asc_passed) / frames,
+                            double(current.asc_turns - previous.asc_turns) / frames,
+                            double(current.queue_ns - previous.queue_ns) / (1e6 * frames));
                 std::printf("Spider-Man host waits (all schedulers): recorder %.2f ms/frame; "
                             "copy pool %.2f ms/frame\n",
                             (current.sync_recording_ns - previous.sync_recording_ns) *
