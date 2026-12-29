@@ -1,19 +1,21 @@
-"""Paired runs of the same guest inputs with identical FEX policy."""
+"""Compare sub-block scheduling and independent adjacent-line hints."""
 import os, statistics, subprocess
 env=dict(os.environ,FEX_HOSTFEATURES="disablesve")
-for d,a,b in [(1801,613,618),(1136,808,862)]:
-    for tso in ['0','1']:
-        results=[[],[]]
-        checksum=None
-        for pair in range(4):
-            for mode in (pair%2,1-pair%2):
-                exe=['.cpu/ref','.cpu/frame'][mode]
-                out=subprocess.check_output([exe,'.cpu/guest.bin',str(d),str(a),str(b),'64'],
-                        env=dict(env,BB_SPIDER_NO_TSO=tso),timeout=40,text=True)
-                row=next(s.split() for s in out.splitlines() if s.startswith("RESULT "))
-                if not checksum: checksum=row[4:6]
-                assert checksum==row[4:6]
-                results[mode].append(list(map(float,row[6:])))
-        med=lambda vs:[round(statistics.median(col),3) for col in zip(*vs)]
-        delta=[round(x[-3]-y[-3],3) for x,y in zip(*results)]
-        print('summary',d,'no-tso',tso,'ref',med(results[0]),'new',med(results[1]),'paired',delta,flush=True)
+d,a,b=1801,613,618
+cases=[(-1,0),(1,0),(2,0),(3,0),(0,1),(1,1),(2,1),(3,1)]
+results={c:[] for c in cases}
+checksum=None
+for pair in range(3):
+    for profile in (cases if pair%2==0 else reversed(cases)):
+        scope,prefetch=profile
+        exe='.cpu/frame' if scope>=0 else '.cpu/ref'
+        opts=dict(env,BB_SPIDER_FEX_SCOPE=str(scope))
+        if prefetch: opts['BB_SPIDER_FEX_ADJACENT']='1'
+        out=subprocess.check_output([exe,'.cpu/guest.bin',str(d),str(a),str(b),'44'],env=opts,timeout=40,text=True)
+        row=next(s.split() for s in out.splitlines() if s.startswith("RESULT "))
+        if not checksum: checksum=row[4:6]
+        assert checksum==row[4:6]
+        results[profile].append(list(map(float,row[6:])))
+for profile,series in results.items():
+    med=[round(statistics.median(col),3) for col in zip(*series)]
+    print('summary',profile,med,'all',[v[-3] for v in series],flush=True)

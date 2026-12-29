@@ -83,3 +83,41 @@
      auto Block = BlockHeader->C<IROp_CodeBlock>();
      auto CodeLast = CurrentIR.at(Block->Last);
      --CodeLast;
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -630,7 +630,16 @@
+         // It is potentially correctness bearing in that sense, but that is a
+         // side effect here and (if that behaviour is required) we should handle
+         // that more explicitly later.
+-        Thread->OpDispatcher->FlushRegisterCache(true);
++        static const int Scope = [] {
++          const char* v = std::getenv("BB_SPIDER_FEX_SCOPE");
++          return v ? std::atoi(v) : 0;
++        }();
++        const bool Strict = ExtendedDebugInfo || IsLocked || Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL ||
++                            Block.ForceFullSMCDetection || i == 0;
++        if (!Scope || Strict || (Scope == 1 && Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) ||
++            (Scope == 3 && !(i % 8))) {
++          Thread->OpDispatcher->FlushRegisterCache(true);
++        }
+ 
+         if (ExtendedDebugInfo || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
+           Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
+--- a/FEXCore/Source/Interface/Core/Addressing.cpp
++++ b/FEXCore/Source/Interface/Core/Addressing.cpp
+@@ -100,8 +100,14 @@
+     AddressMode B = A;
+     B.Offset = 0;
+ 
++    auto Addr = LoadEffectiveAddress(IREmit, B, GPRSize, true /* AddSegmentBase */, false);
++    static const bool Prefetch = std::getenv("BB_SPIDER_FEX_ADJACENT") != nullptr;
++    if (Prefetch && Vector && !Is32Bit && AccessSize == OpSize::i128Bit && A.Base && A.Index &&
++        A.Offset > 0 && A.Offset < 64 && A.IndexScale == 1) {
++      IREmit->_Prefetch(false, false, 1, Addr, IREmit->_InlineConstant(64), MemOffsetType::SXTX, 1);
++    }
+     return {
+-      .Base = LoadEffectiveAddress(IREmit, B, GPRSize, true /* AddSegmentBase */, false),
++      .Base = Addr,
+       .Index = IREmit->Constant(A.Offset),
+       .IndexType = MemOffsetType::SXTX,
+       .IndexScale = 1,
