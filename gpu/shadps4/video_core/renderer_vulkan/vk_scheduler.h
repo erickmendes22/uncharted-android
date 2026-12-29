@@ -942,6 +942,8 @@ public:
         readback_overlap_enabled = true;
     }
 
+    void ObserveSpiderFlip(u32 frame, u64 draws) noexcept;
+
     void EnableSceneSubmit() noexcept {
         scene_submit_enabled = true;
     }
@@ -1079,6 +1081,8 @@ private:
     bool is_rendering = false;
     bool readback_overlap_enabled = false;
     ReadbackOverlap readback_overlap;
+    SceneTrial scene_trial;
+    std::atomic<bool> trial_enabled{false};
     std::atomic<unsigned> readback_pressure{0};
     SceneSubmit scene_submit;
     bool scene_submit_enabled = false;

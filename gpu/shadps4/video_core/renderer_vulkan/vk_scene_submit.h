@@ -1,10 +1,84 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 
 namespace Vulkan {
+
+// Qualify early submissions on full guest flip intervals. Only the flip
+// owner mutates this state. The recorder consumes a separate atomic flag.
+class SceneTrial {
+public:
+    using Clock = std::chrono::steady_clock;
+    bool Next(std::uint32_t frame, std::uint64_t draws, unsigned pressure,
+              Clock::time_point now) {
+        auto us = std::chrono::duration_cast<std::chrono::microseconds>(now - last).count();
+        const bool sequential = frame == previous + 1;
+        previous = frame;
+        last = now;
+        if (cooldown) { --cooldown; return false; }
+        if (frame < 600 || draws < 1500 || !sequential || us < 1000 || us > 100000 ||
+            (anchor && (draws < anchor - anchor/16 || draws > anchor + anchor/16))) {
+            Reset();
+            return false;
+        }
+        if (!anchor) {
+            if (pressure < 4) return false;
+            anchor = draws;
+        }
+        if (accepted) {
+            if (us > reference + 2000 || pressure < 2) ++slow;
+            else slow = 0;
+            if (slow >= 4 || --accepted == 0) {
+                Reset();
+                cooldown = 120;
+                return false;
+            }
+            return true;
+        }
+        // ABBA: omit four transition frames per block. Reject changes in
+        // workload, a worse p95, or either comparison below four milliseconds.
+        if (offset >= 4) {
+            times[block][offset-4] = us;
+            counts[block] += draws;
+        }
+        if (++offset == 36) {
+            std::sort(times[block].begin(), times[block].end());
+            offset = 0;
+            if (++block == 4) {
+                bool ok = true;
+                for (unsigned i : {0u,3u}) {
+                    const auto j = i == 0 ? 1u : 2u;
+                    ok = ok && counts[j]*100 >= counts[i]*98 && counts[j]*100 <= counts[i]*102 &&
+                         times[i][16] >= times[j][16]+4000 && times[j][30] <= times[i][30] &&
+                         times[j][31] <= times[i][31];
+                }
+                if (!ok) { Reset(); cooldown = 600; return false; }
+                reference = (times[0][16]+times[3][16])/2;
+                accepted = 600;
+                return true;
+            }
+        }
+        return block == 1 || block == 2;
+    }
+private:
+    void Reset() {
+        block = offset = accepted = slow = 0;
+        anchor = 0;
+        counts = {};
+    }
+    std::array<std::array<std::int64_t,32>,4> times{};
+    std::array<std::uint64_t,4> counts{};
+    unsigned block{}, offset{}, accepted{}, slow{}, cooldown{};
+    std::uint32_t previous{};
+    std::uint64_t anchor{};
+    std::int64_t reference{};
+    Clock::time_point last{};
+};
+
 
 // Submit completed passes during a heavy scene, without touching readback publication.
 // Owned by the graphics recording scheduler, under the same ordering as the draw count.

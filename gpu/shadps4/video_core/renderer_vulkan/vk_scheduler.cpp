@@ -628,16 +628,32 @@ void Scheduler::Flush() {
     Flush(info);
 }
 
+// Explicit test mode only. The normal path and manual prefix mode stay unchanged.
+static bool AutomaticGraphicsTrial() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("BB_SPIDER_GRAPHICS_PREFIX");
+        return value && std::strcmp(value, "1-auto") == 0;
+    }();
+    return enabled;
+}
+
+void Scheduler::ObserveSpiderFlip(u32 frame, u64 draws) noexcept {
+    if (!AutomaticGraphicsTrial() || !scene_submit_enabled) return;
+    const bool next = scene_trial.Next(frame, draws, readback_pressure.load(std::memory_order_relaxed),
+                                       SceneTrial::Clock::now());
+    if (trial_enabled.exchange(next, std::memory_order_relaxed) != next) {
+        std::printf("Spider-Man graphics trial frame=%u draws=%llu next=%u\n", frame,
+                    static_cast<unsigned long long>(draws), unsigned(next));
+    }
+}
+
 void Scheduler::TrySubmitScenePass(const std::function<bool()>& prepare_readback, bool idle_only) {
     static const bool reserve_last = [] {
         const char* value = std::getenv("BB_SPIDER_CUMULATIVE");
         return value && value[0] == '1' && value[1] == 0;
     }();
-    static const bool automatic = [] {
-        const char* value = std::getenv("BB_SPIDER_GRAPHICS_PREFIX");
-        return value && std::strcmp(value, "1-auto") == 0;
-    }();
-    const bool early = automatic && idle_only && !prepare_readback;
+    const bool early = AutomaticGraphicsTrial() && idle_only && !prepare_readback;
+    if (early && !trial_enabled.load(std::memory_order_relaxed)) return;
     const auto pressure = early ? readback_pressure.load(std::memory_order_relaxed) : 0u;
     if (early && !scene_submit.GraphicsWindow(pressure)) return;
     const bool copy_prefix = idle_only && bool(prepare_readback);
@@ -1091,7 +1107,7 @@ void Scheduler::PriorityPendingOpsThread(std::stop_token stoken, PriorityOps& la
             BbStats::WaitTimer timer{BbStats::spider_readback_tick_wait_ns};
             const auto begin = SceneSubmit::Clock::now();
             work_semaphore.Wait(op.gpu_tick);
-            if (&lane == &guest_fence_ops) {
+            if (&lane == &guest_fence_ops && AutomaticGraphicsTrial()) {
                 const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                     SceneSubmit::Clock::now() - begin).count();
                 const auto old = readback_pressure.load(std::memory_order_relaxed);

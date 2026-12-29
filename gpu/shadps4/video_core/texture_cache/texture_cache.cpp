@@ -164,6 +164,8 @@ void TextureCache::NoteGuestFlip(u32 frame, u64 draws) {
             std::printf("Spider-Man linear mode=%u on demand at flip %u\n", spider_reads.mode, frame);
         }
     }
+    scheduler.ObserveSpiderFlip(frame, draws >= spider_previous_flip_draws
+                                      ? draws - spider_previous_flip_draws : 0);
     spider_previous_flip_draws = draws;
 }
 

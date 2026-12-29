@@ -59,7 +59,26 @@ Result run(Input a,double gpu,bool change) {
     assert(publications==2&&prev==1&&early<=2);
     return {wait,host,early};
 }
+bool trial(int gain, bool spike=false, bool drift=false) {
+    SceneTrial ctrl;
+    T now{};
+    bool enabled=ctrl.Next(599,2588,8,now);
+    for(unsigned i=0;i<144;i++){
+        now+=microseconds(27800-(enabled?gain:0)+(i==60&&spike?12000:0));
+        enabled=ctrl.Next(600+i,enabled&&drift?2460:2588,8,now);
+    }
+    bool accepted=enabled;
+    for(unsigned i=0;i<4;i++){
+        now+=milliseconds(35);
+        enabled=ctrl.Next(744+i,2588,8,now);
+    }
+    assert(!enabled);
+    return accepted;
+}
 int main(){
+    assert(!trial(3999) && trial(4000) && !trial(6000,true) && !trial(5000,false,true));
+    assert(!trial(0) && !trial(-5000));
+    puts("SCENE86 guard: gain floor, tail, load drift, runtime rollback PASS");
     SceneSubmit p;
     assert(!p.GraphicsWindow(8));
     p.SceneReadback();
