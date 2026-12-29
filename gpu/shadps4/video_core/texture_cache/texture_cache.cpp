@@ -501,8 +501,11 @@ void TextureCache::ProcessDownloadImages(bool before_deferred_fence) {
         if (spider_reads.Select(result, IsSpiderFenceImage(image)) && !image.scene_proxy &&
             True(image.flags & ImageFlagBits::GpuModified) && False(image.flags & ImageFlagBits::Dirty) &&
             (!profiler || !profiler->ReadbackSamplePending())) {
-            QueueSpiderDemandReadbacks();
+            if (spider_reads.Allow(result, id.index, spider_demand_readbacks.Contains(id.index))) {
+                QueueSpiderDemandReadbacks();
+            }
             if (download_images.empty() && spider_demand_readbacks.Contains(id.index)) {
+                spider_reads.Deferred(result);
                 scheduler.ReadbackOverlapBoundary(VideoCore::g_guest_frames.load(std::memory_order_relaxed),
                                                   !result);
                 scheduler.SubmitGuestReadback([] {});

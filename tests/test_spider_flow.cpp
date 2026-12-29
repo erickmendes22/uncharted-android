@@ -9,6 +9,25 @@
 
 int main() {
     using namespace SpiderFlow;
+    {
+        SceneReads gate{2};
+        for (unsigned i=0;i<3;i++) {
+            assert(gate.Allow(true, 9, false));
+            gate.Deferred(true);
+        }
+        for (unsigned i=0;i<60;i++) {
+            assert(!gate.Allow(true, 9, false));
+            assert(gate.Allow(false, 7, true));
+            gate.Deferred(false);
+        }
+        assert(gate.Allow(true, 9, false));
+        gate.Deferred(true);
+        for (unsigned i=0;i<200;i++) {
+            assert(gate.Allow(true, 9, true));
+            gate.Deferred(true);
+        }
+        assert(gate.Allow(true, 10, false));
+    }
     static_assert(ReadMode(nullptr) == 0 && ReadMode("12") == 0 && ReadMode("-1") == 0);
     static_assert(ReadMode("1") == 1 && ReadMode("2") == 2);
     for (unsigned mode : {0u,1u,2u}) {

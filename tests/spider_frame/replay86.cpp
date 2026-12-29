@@ -39,7 +39,7 @@ int main(int argc,char** argv) {
     SpiderFlow::SceneReads gate{mode};
     for(unsigned f=600;f<624;f++) gate.Flip(f,draws,false);
 #endif
-    unsigned issued=0,copies=0;
+    unsigned issued=0,copies=0,tracked=0;
     std::vector<double> times;
     constexpr unsigned frames=144;
     auto copy=[&](unsigned i){memcpy(dst[i].data(),src[i].data(),size[i]);++copies;};
@@ -59,9 +59,10 @@ int main(int argc,char** argv) {
         for (unsigned i:{0u,1u}) {
             memset(src[i].data(),f,size[i]);
 #ifdef CANDIDATE
-            if (gate.Select(!i,i)) {
+            if (gate.Select(!i,i) && gate.Allow(!i,i,pending.Contains(i))) {
                 Vulkan::SpiderDemandReadbacks::Changes changes;
                 if (!pending.Contains(i)) assert(pending.Track(i,base[i],size[i],changes));
+                gate.Deferred(!i); ++tracked;
             } else
 #endif
             copy(i);
@@ -78,6 +79,11 @@ int main(int argc,char** argv) {
         if(f>16) times.push_back(duration<double,std::milli>(steady_clock::now()-t).count());
     }
     assert(!pending.PendingImages());
+    if (mode==2 && period==1) {
+#ifdef CANDIDATE
+        assert(tracked==18);
+#endif
+    }
     std::sort(times.begin(),times.end());
     double total=0;
     for(auto n:times)total+=n;
