@@ -48,6 +48,7 @@ static void initialize(std::vector<U>& a,U role) {
         for(U j=16;j<32;j++) p[j]=rand();
     }
 }
+extern "C" void inspect_guest(uintptr_t);
 int main(int argc,char **argv) {
     if(argc!=6) return 2;
     std::setvbuf(stdout,nullptr,_IOLBF,0);
@@ -66,6 +67,10 @@ int main(int argc,char **argv) {
     std::array<Q,2> sums{};
     for(U role:{0u,1u}){
         nodes[role].resize(32768*32);
+        if(getenv("TEST_HUGE")){
+            auto ptr=(uintptr_t)nodes[role].data();
+            if(madvise((void *)((ptr+4095)&~uintptr_t(4095)),nodes[role].size()*4-4096,MADV_HUGEPAGE)) return 19;
+        }
         initialize(nodes[role],role);
         output[role].resize(draws*64);
     }
@@ -82,6 +87,7 @@ int main(int argc,char **argv) {
             auto t=Clock::now();
             sums[role]=guest_call((uintptr_t)code,args,6);
             times[role]=ms(Clock::now()-t);
+            if(frame==0 && role && getenv("DUMP_GUEST")) inspect_guest((uintptr_t)code);
             end.arrive_and_wait();
         }
     };
