@@ -823,5 +823,492 @@
       ],
       "note": "Uses a one-refresh interval in both live display modes and lets VideoOut pace the flips."
     }
+  ],
+  "revisions": [
+    {
+      "checks": [
+        {
+          "address": "0x22ec370",
+          "length": 64,
+          "sha256": "edd6b0bcea852c4b924053635a458bd09d5fb89c1a9c372c14afa6e83bacc50a",
+          "edits": []
+        },
+        {
+          "address": "0x1921800",
+          "length": 64,
+          "sha256": "9933498aa17dad7394fd7a9834df39bbd11a4847942d71bb2684a2534a453f1d",
+          "edits": []
+        }
+      ],
+      "groups": {
+        "720": [
+          {
+            "address": "0x1921876",
+            "length": 33,
+            "sha256": "ba2e210ecb4ad769ce7338a4c0e11b3b43acca36684a7a136e42d1aa1db39172",
+            "edits": [
+              {
+                "offset": 2,
+                "bytes": "eb09"
+              },
+              {
+                "offset": 15,
+                "bytes": "00050000d0020000"
+              }
+            ]
+          },
+          {
+            "address": "0x175a763",
+            "length": 34,
+            "sha256": "54c2c82d70f360e79f851e2c67bf679347263f05e151d26257056e43a9e5c332",
+            "edits": [
+              {
+                "offset": 24,
+                "bytes": "b800050000b9d0020000"
+              }
+            ]
+          }
+        ],
+        "900": [
+          {
+            "address": "0x1921876",
+            "length": 33,
+            "sha256": "ba2e210ecb4ad769ce7338a4c0e11b3b43acca36684a7a136e42d1aa1db39172",
+            "edits": [
+              {
+                "offset": 2,
+                "bytes": "eb09"
+              },
+              {
+                "offset": 15,
+                "bytes": "4006000084030000"
+              }
+            ]
+          },
+          {
+            "address": "0x175a763",
+            "length": 34,
+            "sha256": "54c2c82d70f360e79f851e2c67bf679347263f05e151d26257056e43a9e5c332",
+            "edits": [
+              {
+                "offset": 24,
+                "bytes": "b840060000b984030000"
+              }
+            ]
+          }
+        ],
+        "shadows": [
+          {
+            "address": "0x1741bcd",
+            "length": 6,
+            "sha256": "83f392e2e04d24ef52f1dcfe16716089252afd5bb70cb5a6796140d50d13c096",
+            "edits": [
+              {
+                "offset": 0,
+                "bytes": "e99b00000090"
+              }
+            ]
+          }
+        ],
+        "ssao": [
+          {
+            "address": "0x1862dc3",
+            "length": 20,
+            "sha256": "3ed5a0566c39522c7c8f23128d043cec1c7c0fa8c676f032ad6b0a3a12495323",
+            "edits": [
+              {
+                "offset": 0,
+                "bytes": "eb"
+              }
+            ]
+          }
+        ],
+        "traffic": [
+          {
+            "address": "0x496d4d",
+            "length": 8,
+            "sha256": "e317c84699ddfb9b808170051977616ec83a17f0f37061ec50f53528dac71c25",
+            "edits": [
+              {
+                "offset": 4,
+                "bytes": "675f8402"
+              }
+            ]
+          },
+          {
+            "address": "0x496d7f",
+            "length": 8,
+            "sha256": "5a19e49f60b4752da53da7f9d5adad6ac376c1ae939cd9e43c0599a37811a9a4",
+            "edits": [
+              {
+                "offset": 4,
+                "bytes": "355f8402"
+              }
+            ]
+          },
+          {
+            "address": "0x496db1",
+            "length": 8,
+            "sha256": "bab823d5967a9efeab5b290c5b7032aac0e36049b2608c2089576c98e4b72415",
+            "edits": [
+              {
+                "offset": 4,
+                "bytes": "035f8402"
+              }
+            ]
+          },
+          {
+            "address": "0x496d62",
+            "length": 8,
+            "sha256": "646317574f17561d8e55232c988a937ff638a601d9768566d7210480c2e8cb9f",
+            "edits": [
+              {
+                "offset": 4,
+                "bytes": "1ed79f02"
+              }
+            ]
+          },
+          {
+            "address": "0x496d94",
+            "length": 8,
+            "sha256": "27f0eaa89835e6e73e7195a8c1f0011d12df176d56abf0d276cb94e9e3ff4bdb",
+            "edits": [
+              {
+                "offset": 4,
+                "bytes": "ecd69f02"
+              }
+            ]
+          },
+          {
+            "address": "0x496dc6",
+            "length": 8,
+            "sha256": "e7ed510a8306c774dd785c37beb3d8f1ec5e97387f2ad8ef6a77d68326f9047f",
+            "edits": [
+              {
+                "offset": 4,
+                "bytes": "bad69f02"
+              }
+            ]
+          },
+          {
+            "address": "0x495e39",
+            "length": 34,
+            "sha256": "e8192a2a36765341833b3fd5ee24001b78e8794639c4891eb985f3d822b0767c",
+            "edits": [
+              {
+                "offset": 2,
+                "bytes": "0000803e0000803e"
+              },
+              {
+                "offset": 30,
+                "bytes": "0000803e"
+              }
+            ]
+          },
+          {
+            "address": "0x496c85",
+            "length": 25,
+            "sha256": "db897b1e744182cc11acd79ed2cb16cd007c6f4fb9a536a03f0f9535445848d4",
+            "edits": [
+              {
+                "offset": 4,
+                "bytes": "2f608402"
+              },
+              {
+                "offset": 10,
+                "bytes": "0000803e0000803e"
+              }
+            ]
+          },
+          {
+            "address": "0x4956a6",
+            "length": 5,
+            "sha256": "d3be37413470e2c81bc189fc1504e0819a9df06d7af44dea977fa89e19bc0398",
+            "edits": [
+              {
+                "offset": 1,
+                "bytes": "06000000"
+              }
+            ]
+          },
+          {
+            "address": "0x4956cb",
+            "length": 5,
+            "sha256": "3540e93e4362d43ea29cacf921cefaaa5d638fafa3af6f01e10f5d5ddb5bf603",
+            "edits": [
+              {
+                "offset": 1,
+                "bytes": "06000000"
+              }
+            ]
+          },
+          {
+            "address": "0x4976cb",
+            "length": 5,
+            "sha256": "d3be37413470e2c81bc189fc1504e0819a9df06d7af44dea977fa89e19bc0398",
+            "edits": [
+              {
+                "offset": 1,
+                "bytes": "06000000"
+              }
+            ]
+          },
+          {
+            "address": "0x4976e5",
+            "length": 5,
+            "sha256": "3540e93e4362d43ea29cacf921cefaaa5d638fafa3af6f01e10f5d5ddb5bf603",
+            "edits": [
+              {
+                "offset": 1,
+                "bytes": "06000000"
+              }
+            ]
+          },
+          {
+            "address": "0x4981fb",
+            "length": 6,
+            "sha256": "977d93267b16eb1ad5bd9783a0b1f9c76fdb529ecc2e2472f43fc52780b90155",
+            "edits": [
+              {
+                "offset": 2,
+                "bytes": "06000000"
+              }
+            ]
+          },
+          {
+            "address": "0x498218",
+            "length": 5,
+            "sha256": "3540e93e4362d43ea29cacf921cefaaa5d638fafa3af6f01e10f5d5ddb5bf603",
+            "edits": [
+              {
+                "offset": 1,
+                "bytes": "06000000"
+              }
+            ]
+          },
+          {
+            "address": "0x498294",
+            "length": 5,
+            "sha256": "d3be37413470e2c81bc189fc1504e0819a9df06d7af44dea977fa89e19bc0398",
+            "edits": [
+              {
+                "offset": 1,
+                "bytes": "06000000"
+              }
+            ]
+          },
+          {
+            "address": "0x4982ad",
+            "length": 5,
+            "sha256": "3540e93e4362d43ea29cacf921cefaaa5d638fafa3af6f01e10f5d5ddb5bf603",
+            "edits": [
+              {
+                "offset": 1,
+                "bytes": "06000000"
+              }
+            ]
+          },
+          {
+            "address": "0x4994e0",
+            "length": 5,
+            "sha256": "d3be37413470e2c81bc189fc1504e0819a9df06d7af44dea977fa89e19bc0398",
+            "edits": [
+              {
+                "offset": 1,
+                "bytes": "06000000"
+              }
+            ]
+          },
+          {
+            "address": "0x4994f9",
+            "length": 5,
+            "sha256": "3540e93e4362d43ea29cacf921cefaaa5d638fafa3af6f01e10f5d5ddb5bf603",
+            "edits": [
+              {
+                "offset": 1,
+                "bytes": "06000000"
+              }
+            ]
+          },
+          {
+            "address": "0x465814",
+            "length": 10,
+            "sha256": "c1b28f9ab7d4bfea0753a37e0b4184039b84aabef0bc27daaabe1eebf9c698fd",
+            "edits": [
+              {
+                "offset": 0,
+                "bytes": "4139c4440f43e041d1ec"
+              }
+            ]
+          },
+          {
+            "address": "0x467449",
+            "length": 8,
+            "sha256": "3ed11b96c0e74d99cf22df2c997442fc74779c8e034933a67f7c44c88afac11a",
+            "edits": [
+              {
+                "offset": 0,
+                "bytes": "39c10f43c8d1e990"
+              }
+            ]
+          },
+          {
+            "address": "0x2cdccbc",
+            "length": 4,
+            "sha256": "75e253f50979177eba47b2d0805ad36038789108924514d2a761a70de057d16f",
+            "edits": []
+          },
+          {
+            "address": "0x2e94488",
+            "length": 4,
+            "sha256": "48d80cf1e5f92c5011698b07ad46af99eb7506f6b8ff0cfc73e648dfc3651738",
+            "edits": []
+          }
+        ],
+        "pedestrians": [
+          {
+            "address": "0x4b2420",
+            "length": 8,
+            "sha256": "06adeded004a8ca215cc226b6eba7e4045cd973ce7c613605896807f0ff04c85",
+            "edits": [
+              {
+                "offset": 4,
+                "bytes": "78e98002"
+              }
+            ]
+          },
+          {
+            "address": "0x4b2451",
+            "length": 8,
+            "sha256": "8871ab4998b11bd2d8d2a50029c2c782fc04f2cdb6d9c856e2122a6960ec8517",
+            "edits": [
+              {
+                "offset": 4,
+                "bytes": "07078102"
+              }
+            ]
+          },
+          {
+            "address": "0x4dcac9",
+            "length": 24,
+            "sha256": "dcee4f655a5135a60a18bfef4fda3f1d514a6fea6fb870e3daddfc36e1155033",
+            "edits": [
+              {
+                "offset": 0,
+                "bytes": "c4c17a2ac5c5fa59058e41a504c5fa2cc0d1f89090909090"
+              }
+            ]
+          },
+          {
+            "address": "0x2e8eaa0",
+            "length": 12,
+            "sha256": "aff662a1de98a4cdf1876a465993880bff0bd272cd790c05ebf8a79745bd1ea3",
+            "edits": [
+              {
+                "offset": 0,
+                "bytes": "600000001800000008000000"
+              }
+            ]
+          },
+          {
+            "address": "0x2e8eab0",
+            "length": 12,
+            "sha256": "aff662a1de98a4cdf1876a465993880bff0bd272cd790c05ebf8a79745bd1ea3",
+            "edits": [
+              {
+                "offset": 0,
+                "bytes": "600000001800000008000000"
+              }
+            ]
+          },
+          {
+            "address": "0x168b6ff",
+            "length": 6,
+            "sha256": "06e8ee6902cfb7432e14f0d525dbedd25babd216e385a11c1002e7df4c005b0b",
+            "edits": [
+              {
+                "offset": 2,
+                "bytes": "60000000"
+              }
+            ]
+          },
+          {
+            "address": "0x168b70b",
+            "length": 7,
+            "sha256": "8f013c6c71386aac0809d90ce4bc52c884a7b193f4709cd868541df378bd6a98",
+            "edits": [
+              {
+                "offset": 3,
+                "bytes": "18000000"
+              }
+            ]
+          },
+          {
+            "address": "0x168b718",
+            "length": 7,
+            "sha256": "0ad7f335383e93714d7f07d640d9b45d1ed579cb432aa36c4549f8199385b6c8",
+            "edits": [
+              {
+                "offset": 3,
+                "bytes": "08000000"
+              }
+            ]
+          },
+          {
+            "address": "0x2cc0da0",
+            "length": 4,
+            "sha256": "4f4b9b7d8b86633e2824e2f439819357b0cd010ab410ea1a691b12c5f94e91e0",
+            "edits": []
+          },
+          {
+            "address": "0x2cc2b60",
+            "length": 4,
+            "sha256": "b4aca42ecf5564cfe99159477eca089c5e6fab949131340c16c3b71eb637c630",
+            "edits": []
+          }
+        ],
+        "fps60": [
+          {
+            "address": "0x176a933",
+            "length": 10,
+            "sha256": "4a6bf4469e570901bcaff5d7160bc8178db9fa3c30437f7ca76687203766718e",
+            "edits": [
+              {
+                "offset": 2,
+                "bytes": "0000803f"
+              }
+            ]
+          },
+          {
+            "address": "0x173f215",
+            "length": 8,
+            "sha256": "f104d85d2848d0b1a291b413673ef3fd181e1dba65a62cebba5db03caf5d6593",
+            "edits": [
+              {
+                "offset": 4,
+                "bytes": "ffe07501"
+              }
+            ]
+          },
+          {
+            "address": "0x179f307",
+            "length": 30,
+            "sha256": "de5a259f860892629c1f2127de27f53e7b44d3a97ca9d27bc01e480645f42820",
+            "edits": [
+              {
+                "offset": 0,
+                "bytes": "31c041894750b80000803f4189471cc5f96ec089c1c5f82ec141894f2090"
+              }
+            ]
+          },
+          {
+            "address": "0x2e9d31c",
+            "length": 4,
+            "sha256": "8b28d83cb5ddc0a51f24f23094cbfa145fee5d22bd205753291d42ccfef0ccc9",
+            "edits": []
+          }
+        ]
+      }
+    }
   ]
 }

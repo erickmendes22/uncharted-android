@@ -95,6 +95,19 @@ final class PatchRecipe {
                             List<String> included, boolean aotBaseline) throws JSONException {
         String base = catalog.getString("base");
         JSONArray patches = catalog.getJSONArray("patches");
+        // Choose one layout for the whole preset. The original layout keeps its
+        // own per-range checks and cached AOT baseline. New layouts never inherit
+        // old addresses, even when an optional group fails verification.
+        JSONObject groups = null;
+        JSONArray revisions = catalog.optJSONArray("revisions");
+        for (int r = 0; revisions != null && r < revisions.length(); r++) {
+            JSONObject revision = revisions.getJSONObject(r);
+            JSONArray checks = revision.getJSONArray("checks");
+            if (checks.length() == 0 || build(new JSONObject().put("base", base)
+                    .put("writes", checks), boot, width, height) == null) continue;
+            if (groups != null) return null;
+            groups = revision.getJSONObject("groups");
+        }
         JSONArray writes = new JSONArray();
         List<String> labels = new ArrayList<>();
         boolean resolutionMatched = false;
@@ -103,9 +116,9 @@ final class PatchRecipe {
             String id = patch.getString("id");
             boolean isResolution = patch.has("height");
             if (isResolution ? patch.getInt("height") != height : !enabled.test(id)) continue;
-            JSONArray group = patch.getJSONArray(
+            JSONArray group = groups != null ? groups.optJSONArray(id) : patch.getJSONArray(
                     aotBaseline && patch.has("aotBaselineWrites") ? "aotBaselineWrites" : "writes");
-            if (build(new JSONObject().put("base", base).put("writes", group), boot, width, height) == null) {
+            if (group == null || group.length() == 0 || build(new JSONObject().put("base", base).put("writes", group), boot, width, height) == null) {
                 skipped.add(patch.getString("label"));
                 continue;
             }
