@@ -1,20 +1,18 @@
 --- a/FEXCore/Source/Interface/Core/Addressing.cpp
 +++ b/FEXCore/Source/Interface/Core/Addressing.cpp
-@@ -100,8 +100,21 @@
+@@ -100,8 +100,19 @@
      AddressMode B = A;
      B.Offset = 0;
  
 +    auto Addr = LoadEffectiveAddress(IREmit, B, GPRSize, true /* AddSegmentBase */, false);
 +    static const unsigned Prefetch = [] {
 +      const char* v = std::getenv("BB_SPIDER_FEX_ADJACENT");
-+      return v ? unsigned(std::atoi(v)) : 0u;
++      return v && std::atoi(v) == 15 ? 15u : 0u;
 +    }();
 +    if (Prefetch && Vector && !Is32Bit && AccessSize == OpSize::i128Bit && A.Base && A.Index &&
 +        A.Offset > 0 && A.Offset < 64 && A.IndexScale == 1) {
-+      for (unsigned bit=0;bit<12;bit++) {
-+        if (!(Prefetch & (1u<<bit))) continue;
-+        unsigned Bytes = bit<9 ? 64*(bit+1) : (1024u<<(bit-9));
-+        IREmit->_Prefetch((Prefetch & 4096) != 0, (Prefetch & 8192) != 0, 1, Addr, IREmit->_InlineConstant(Bytes), MemOffsetType::SXTX, 1);
++      for (unsigned Bytes = 64; Bytes <= 256; Bytes += 64) {
++        IREmit->_Prefetch(false, false, 1, Addr, IREmit->_InlineConstant(Bytes), MemOffsetType::SXTX, 1);
 +      }
 +    }
      return {
@@ -25,19 +23,18 @@
        .IndexScale = 1,
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
-@@ -630,7 +630,16 @@
+@@ -630,7 +630,15 @@
          // It is potentially correctness bearing in that sense, but that is a
          // side effect here and (if that behaviour is required) we should handle
          // that more explicitly later.
 -        Thread->OpDispatcher->FlushRegisterCache(true);
-+        static const int Scope = [] {
++        static const bool Reuse = [] {
 +          const char* v = std::getenv("BB_SPIDER_FEX_SCOPE");
-+          return v ? std::atoi(v) : 0;
++          return v && v[0] == '2' && !v[1];
 +        }();
 +        const bool Strict = ExtendedDebugInfo || IsLocked || Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL ||
 +                            Block.ForceFullSMCDetection || i == 0;
-+        if (!Scope || Strict || (Scope == 1 && Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) ||
-+            (Scope == 3 && !(i % 8))) {
++        if (!Reuse || Strict) {
 +          Thread->OpDispatcher->FlushRegisterCache(true);
 +        }
  
@@ -117,7 +114,7 @@
          // If we don't care about the sign or carry, we can optimize testnz.
          // Carry is inverted between testz and testnz so we check that too. Note
          // this flag is outside of the if, since the TestNZ might result from
-@@ -689,8 +705,133 @@
+@@ -689,8 +705,135 @@
    ControlFlowGraph CFG {.IR = CurrentIR};
    CFG.Init(Worklist, CurrentIR.GetHeader()->BlockCount);
  
@@ -131,7 +128,9 @@
 +      // Only share a pure address calculation inside the same SSA block.
 +      // Leave each access, its order and its fault boundary intact.
 +      Ref Prior = nullptr;
-+      Ref HintedBase[12]{}; Ref Redundant[24]{}; unsigned Count=0;
++      Ref HintedBase[4]{};
++      Ref Redundant[16]{};
++      unsigned Count = 0;
 +      for (auto [Code, Use] : CurrentIR.GetCode(BlockNode)) {
 +        const auto Op = Use->Op;
 +        // Combine the common zero-extended 32-bit index and 64-bit shift.
@@ -176,13 +175,13 @@
 +          auto Offset = CurrentIR.GetOp<IROp_Header>(Use->Args[1]);
 +          if (Def->Op == OP_ADD && Offset->Op == OP_INLINECONSTANT) {
 +            auto Bytes = Offset->C<IROp_InlineConstant>()->Constant;
-+            if (Bytes > 0 && (Bytes <= 576 || Bytes == 1024 || Bytes == 2048 || Bytes == 4096) && Bytes%64 == 0) {
-+              auto& Cached = HintedBase[Bytes <= 576 ? Bytes/64-1 : Bytes == 1024 ? 9 : Bytes == 2048 ? 10 : 11];
++            if (Bytes > 0 && Bytes <= 256 && Bytes%64 == 0) {
++              auto& Cached = HintedBase[Bytes / 64 - 1];
 +              if (Cached) {
 +                auto Other = CurrentIR.GetOp<IROp_Header>(Cached);
 +                if (Other->Args[0].NodeOffset == Def->Args[0].NodeOffset &&
 +                    Other->Args[1].NodeOffset == Def->Args[1].NodeOffset) {
-+                  if (Count < 24) Redundant[Count++]=Code;
++                  if (Count < 16) Redundant[Count++]=Code;
 +                  continue;
 +                }
 +              }
@@ -251,7 +250,7 @@
      auto Block = BlockHeader->C<IROp_CodeBlock>();
      auto CodeLast = CurrentIR.at(Block->Last);
      --CodeLast;
-@@ -744,7 +885,67 @@
+@@ -744,7 +887,67 @@
  
    if (CurrentIR.GetHeader()->ReadsParity) {
      OptimizeParity(IREmit, CurrentIR, CFG);

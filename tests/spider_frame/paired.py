@@ -3,10 +3,11 @@ import os, statistics, subprocess
 env=dict(os.environ,FEX_HOSTFEATURES="disablesve")
 def run(d,a,b,scope,look,n):
     exe='.cpu/frame' if scope>=0 else '.cpu/ref'
-    opts=dict(env,BB_SPIDER_FEX_SCOPE=str(scope%10),BB_SPIDER_NO_TSO=str(int(10<=scope<20)))
-    if scope>=20: opts['TEST_HUGE']='1'
+    opts=dict(env,BB_SPIDER_FEX_SCOPE=str(max(0,scope)),BB_SPIDER_NO_TSO="0")
+
     if look: opts['BB_SPIDER_FEX_ADJACENT']=str(look)
     out=subprocess.check_output([exe,'.cpu/guest.bin',str(d),str(a),str(b),str(n)],env=opts,timeout=60,text=True)
+    assert "TSO=1 " in out
     row=next(s.split() for s in out.splitlines() if s.startswith("RESULT "))
     return row[4:6], list(map(float,row[6:]))
 
@@ -35,7 +36,17 @@ print('host',subprocess.getoutput("lscpu | grep -E 'Model name|L[123].*cache'"),
 # Report a fixed control, then the log-sized CPU budgets with both allocators.
 def calibrated(draws, a, b, main, render):
     dims=size(draws,a,b,main,render)
-    bench(*dims,[(2,15)],5,48)
+    bench(*dims,[(2,15)],6,64)
+# Cover small and unbalanced work, partial batches and both alternative
+# memory layouts. Scope zero must preserve the fallback as well.
+for layout in ('heap','shared'):
+    if layout=='shared':env['PAGE_MODEL']='1'
+    for dims in ((1,1,1),(11,2,37),(12,47,5),(13,11,33),(191,113,225),(417,347,128)):
+        oracle=run(*dims,-1,0,5)[0]
+        for mode in [(0,0),(2,15)]:
+            assert oracle==run(*dims,*mode,5)[0],(dims,mode)
+    print('oracle ok',layout,flush=True)
+env.pop('PAGE_MODEL',None)
 print('summary fixed',flush=True)
 bench(1801,613,618,[(2,15)],3,36)
 print('summary heap',flush=True)

@@ -153,6 +153,12 @@ int main(int argc,char **argv) {
     }
     main_worker.join();render_worker.join();copy_worker.join();
     if(upload!=staging) return 11;
+    // Check the full final arrays as well as the guest's two return values.
+    // This runs outside the timed region.
+    for(U r:{0u,1u}) {
+        for(size_t i=0;i<32768*32;i++) sums[r]=(sums[r]^nodes[r][i])*1099511628211ULL;
+        for(auto word:output[r]) sums[r]=(sums[r]^word)*1099511628211ULL;
+    }
     printf("RESULT %u %u %u %llx %llx",draws,visits[0],visits[1],sums[0],sums[1]);
     for(auto& v:samples){
         std::sort(v.begin(),v.end());
