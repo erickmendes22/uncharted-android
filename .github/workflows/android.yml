@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   spider-hle:
-    if: github.ref_name == 'spiderman-daedalus-android'
+    if: github.ref_name == 'spiderman-daedalus-android' && !contains(github.event.head_commit.message, '[cpu-only]')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 12
     steps:
@@ -28,7 +28,42 @@ jobs:
       - name: Compare real ARM64 call adapters and synchronization with 0.2.80
         run: SPIDER_BASE_SRC=baseline-080/src python3 tests/bench_spider_hle.py 6
 
+  spider-fex-frame:
+    if: github.ref_name == 'spiderman-daedalus-android' && contains(github.event.head_commit.message, '[cpu-only]')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare CPU test tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ninja-build clang-18 lld-18 binutils-x86-64-linux-gnu
+      - uses: actions/cache@v4
+        id: fex-replay
+        with:
+          path: .cpu
+          key: spider-arm-jit-v1-f2b679f-${{ hashFiles('android/scripts/port-arm64/patches/fex-*.patch') }}
+      - name: Compile pinned FEX libraries for ARM64 Linux
+        if: steps.fex-replay.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .cpu/fex
+          git -C .cpu/fex init -q
+          git -C .cpu/fex fetch -q --depth 1 https://github.com/FEX-Emu/FEX.git f2b679f6028ce1c38875233aecfcf5d3f8ebecec
+          git -C .cpu/fex checkout -q FETCH_HEAD
+          git -C .cpu/fex submodule update -q --init --depth 1 External/{fmt,xxhash,range-v3,unordered_dense,rpmalloc,jemalloc_glibc,vixl,zydis} Source/Common/cpp-optparse
+          for p in "$PWD"/android/scripts/port-arm64/patches/fex-*.patch; do git -C .cpu/fex apply "$p"; done
+          CC=clang-18 CXX=clang++-18 cmake -S .cpu/fex -B .cpu/out -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_FEXCORE_ONLY=ON -DBUILD_FEXCONFIG=OFF \
+            -DBUILD_TESTING=OFF -DBUILD_THUNKS=OFF -DENABLE_JEMALLOC_GLIBC_ALLOC=OFF \
+            -DENABLE_LTO=OFF -DENABLE_OFFLINE_TELEMETRY=OFF -DENABLE_CCACHE=OFF -DTUNE_CPU=cortex-a78
+          cmake --build .cpu/out --parallel 4 --target FEXCore Common CommonTools JemallocLibs rpmalloc
+          find .cpu/out -name '*.a' | sort
+      - name: Replay guest workloads without packaging Android
+        if: hashFiles('tests/spider_frame/run.sh') != ''
+        run: bash tests/spider_frame/run.sh
+
   build:
+    if: "!contains(github.event.head_commit.message, '[cpu-only]')"
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
