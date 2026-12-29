@@ -490,6 +490,10 @@ void TextureCache::ProcessDownloadImages(bool before_deferred_fence) {
             True(image.flags & ImageFlagBits::GpuModified)) {
             const auto* profiler = Vulkan::GpuProfiler::ForReadback(scheduler);
             if (!profiler || !profiler->ReadbackSamplePending()) {
+                // A scene boundary also resets the prefix submission budget.
+                // Preserve it even when there is no GPU transfer to publish.
+                scheduler.ReadbackOverlapBoundary(
+                    VideoCore::g_guest_frames.load(std::memory_order_relaxed), !result);
                 (result ? BbStats::spider_skip_r32 : BbStats::spider_skip_r16)
                     .fetch_add(1, std::memory_order_relaxed);
                 download_images.clear();

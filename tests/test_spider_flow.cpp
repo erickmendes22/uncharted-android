@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "video_core/spider_flow.h"
+#include "video_core/renderer_vulkan/vk_scene_submit.h"
 #include "video_core/amdgpu/retirement_event.h"
 #include <cassert>
 #include <thread>
@@ -25,8 +26,15 @@ int main() {
         assert(!gate.Flip(2126, 800, false));
         for (unsigned draws : {1142u, 1801u}) {
             unsigned bytes = 0, turns = 0;
+            Vulkan::SceneSubmit scene;
+            scene.SceneReadback();
             for (unsigned i = 0; i < 120; ++i) {
                 assert(!gate.Flip(2127+i, draws, false));
+                for (unsigned draw=0; draw<draws; ++draw) scene.DrawRecorded();
+                scene.SceneReadback();
+                assert(scene.Learned() && scene.CanStageProducer());
+                assert(scene.StageProducer([] {return true;}, [&] {return !gate.Skip(false,true);})
+                       == (mode != 2));
                 bytes += gate.Skip(true, false) ? 0 : 319488;
                 bytes += gate.Skip(false, true) ? 0 : 65536;
                 for (unsigned op=0; op<8; ++op)
