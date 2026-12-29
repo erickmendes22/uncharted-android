@@ -544,6 +544,7 @@ public class Launcher extends Activity {
             check(root, "Prefer fast CPU cores for rendering", "spider_fast_render_cores", false);
         if (spiderMan) {
             check(root, "FEX: disable TSO (experimental)", "spider_no_tso", false);
+            check(root, "Optimized FEX translation (experimental)", "spider_opt_jit", true);
             check(root, "FEX: fixed JIT L1 cache", "spider_fixed_l1", false);
             text(root, "Applies on next FEX launch. Disabling TSO may cause freezes or crashes. Fixed L1 can use more RAM.", 14, false);
             text(root, "Linear readback after startup", 16, true);
@@ -1450,6 +1451,9 @@ public class Launcher extends Activity {
         e.append(extraEnv.getText().toString().trim()).append('\n');
         if (spiderman) {
             e.append("BB_SPIDER_NO_TSO=").append(prefs.getBoolean("spider_no_tso", false) ? 1 : 0).append('\n');
+            boolean optJit = prefs.getBoolean("spider_opt_jit", true);
+            e.append("BB_SPIDER_FEX_SCOPE=").append(optJit ? 2 : 0).append('\n');
+            e.append("BB_SPIDER_FEX_ADJACENT=").append(optJit ? 15 : 0).append('\n');
             e.append("BB_SPIDER_FIXED_L1=").append(prefs.getBoolean("spider_fixed_l1", false) ? 1 : 0).append('\n');
         }
         if (spiderman) e.append("BB_SPIDER_LINEAR_MODE=")

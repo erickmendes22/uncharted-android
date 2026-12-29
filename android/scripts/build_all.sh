@@ -73,15 +73,27 @@ if todo deps; then
     DEPS=$WORK/deps bash "$HERE/port-arm64/android_deps.sh"
     done_step deps
 fi
+FEX_VARIANT=standard
+if [ "$SPIDER_MAN" = 1 ]; then
+    SPIDER_JIT="$ROOT/tests/spider_frame/jit.patch"
+    FEX_VARIANT=$(sha256sum "$SPIDER_JIT" | cut -d' ' -f1)
+fi
+if [ "$(cat "$WORK/done/fex-variant" 2>/dev/null || echo standard)" != "$FEX_VARIANT" ]; then
+    rm -f "$WORK/done/fex"
+fi
 if todo fex; then
     echo "== FEXCore"
     fetch_rev "$WORK/fex" "$FEX_URL" "$FEX_REV"
     # shellcheck disable=SC2086
     git -C "$WORK/fex" submodule update -q --init --depth 1 $FEX_SUBMODULES
     apply_patches "$WORK/fex" "$PATCHES"/fex-*.patch
+    if [ "$SPIDER_MAN" = 1 ]; then
+        apply_patches "$WORK/fex" "$SPIDER_JIT"
+    fi
     rm -rf "$WORK/fex-android"
     SRC=$WORK/fex OUT=$WORK/fex-android SMOKE= bash "$HERE/port-arm64/build_fex_android.sh" > "$WORK/fex.log" 2>&1 ||
         { tail -20 "$WORK/fex.log"; exit 1; }
+    echo "$FEX_VARIANT" > "$WORK/done/fex-variant"
     done_step fex
 fi
 if todo turnip; then

@@ -118,7 +118,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .android-work
-          key: android-native-v1-${{ runner.os }}-${{ hashFiles('android/scripts/build_all.sh', 'android/scripts/port-arm64/**', '.gitmodules') }}
+          key: android-native-v1-${{ runner.os }}-${{ hashFiles('android/scripts/build_all.sh', 'tests/spider_frame/jit.patch', 'android/scripts/port-arm64/**', '.gitmodules') }}
           restore-keys: |
             android-native-v1-${{ runner.os }}-
       - name: Prepare private Android signing key
@@ -247,6 +247,10 @@ jobs:
             grep -aFq 'BB_SPIDERMAN_DEMAND_READBACK' "$shared_gpu" || {
               echo "APK shared Spider-Man readback implementation missing" >&2; exit 1;
             }
+            grep -aFq 'Spider-Man FEX translation:' "$runtime" || exit 1
+            grep -aFq 'BB_SPIDER_FEX_SCOPE' "$runtime" || exit 1
+            grep -aFq 'BB_SPIDER_FEX_ADJACENT' "$runtime" || exit 1
+            grep -q 'ubfiz(EmitSize, Dst, GetReg(Op->Src)' "$WORK/fex/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp" || exit 1
             grep -aFq 'Spider-Man FEX config:' "$runtime" || exit 1
             grep -aFq 'Spider-Man sync window:' "$runtime" || exit 1
             grep -aFq "FEX host registration failed" "$runtime" || exit 1
@@ -283,4 +287,4 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: .android-work
-          key: android-native-v1-${{ runner.os }}-${{ hashFiles('android/scripts/build_all.sh', 'android/scripts/port-arm64/**', '.gitmodules') }}
+          key: android-native-v1-${{ runner.os }}-${{ hashFiles('android/scripts/build_all.sh', 'tests/spider_frame/jit.patch', 'android/scripts/port-arm64/**', '.gitmodules') }}

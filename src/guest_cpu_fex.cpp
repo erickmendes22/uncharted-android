@@ -567,6 +567,10 @@ int guest_cpu_init(void) {
       Set(CONFIG_MEMCPYSETTSOENABLED, "0");
       Set(CONFIG_HALFBARRIERTSOENABLED, "0");
     }
+    const char* reuse = std::getenv("BB_SPIDER_FEX_SCOPE");
+    const char* lookahead = std::getenv("BB_SPIDER_FEX_ADJACENT");
+    std::printf("Spider-Man FEX translation: optimized=%d adjacent=%d\n",
+        reuse && !std::strcmp(reuse, "2"), lookahead && std::atoi(lookahead)==15);
     if (enabled("BB_SPIDER_FIXED_L1")) Set(CONFIG_DYNAMICL1CACHE, "0");
     std::printf("Spider-Man FEX config: TSO=%d vector=%d memcpy=%d halfBarrier=%d dynamicL1=%d\n",
         GetConv<bool>(CONFIG_TSOENABLED).value_or(true),
