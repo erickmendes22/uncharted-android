@@ -1,4 +1,4 @@
-/* Linux pthread-backed opaque PS4 mutex handles. No guest threads yet. */
+/* Linux pthread-backed opaque PS4 mutex handles. */
 #define _GNU_SOURCE
 #include "runtime.h"
 #include <stdio.h>
@@ -59,7 +59,35 @@ static ABI int32_t attr_destroy(GuestAttr **attr) {
     if (!attr || !*attr) return orbis_error(EINVAL);
     free(*attr); *attr = NULL; return 0;
 }
-static ABI int32_t mutex_init(GuestMutex **out, GuestAttr **attr, const char *name) {
+/* Guest code may pack a pointer into a 4-byte aligned field crossing a
+ * cache line. ARM64 LDAR/STLR cannot safely access such a slot. Serialize
+ * the byte copies, not the guest mutex or the wait. Only static_init can
+ * nest this lock, never the other way around. */
+static pthread_mutex_t packed_slots = PTHREAD_MUTEX_INITIALIZER;
+typedef uintptr_t SlotWord __attribute__((may_alias));
+static __attribute__((noinline)) uintptr_t packed_load(const void *slot) {
+    uintptr_t value;
+    pthread_mutex_lock(&packed_slots);
+    memcpy(&value,slot,sizeof(value));
+    pthread_mutex_unlock(&packed_slots);
+    return value;
+}
+static inline uintptr_t slot_load(const void *slot) {
+    if (__builtin_expect(((uintptr_t)slot % sizeof(uintptr_t)) != 0, 0))
+        return packed_load(slot);
+    return __atomic_load_n((const SlotWord *)slot, __ATOMIC_ACQUIRE);
+}
+static void slot_store(void *slot, uintptr_t value) {
+    if ((uintptr_t)slot % sizeof(value) == 0) {
+        __atomic_store_n((SlotWord *)slot,value,__ATOMIC_RELEASE);
+        return;
+    }
+    pthread_mutex_lock(&packed_slots);
+    memcpy(slot,&value,sizeof(value));
+    pthread_mutex_unlock(&packed_slots);
+}
+
+static ABI int32_t mutex_init(void *out, GuestAttr **attr, const char *name) {
     (void)name;
     if (!out || (attr && !*attr)) return orbis_error(EINVAL);
     int type = attr ? (*attr)->type : 1;
@@ -74,33 +102,37 @@ static ABI int32_t mutex_init(GuestMutex **out, GuestAttr **attr, const char *na
     if (!e) e = pthread_mutex_init(&mutex->native, &native_attr);
     pthread_mutexattr_destroy(&native_attr);
     if (e) { free(mutex); return orbis_error(e); }
-    *out = mutex;
+    slot_store(out,(uintptr_t)mutex);
     atomic_fetch_add_explicit(&created,1,memory_order_relaxed);
     return 0;
 }
 static pthread_mutex_t static_init = PTHREAD_MUTEX_INITIALIZER;
 /* Statically initialized handles (0/1) are created once, even under contention. */
-static __attribute__((cold,noinline)) int32_t create_static_mutex(GuestMutex **mutex, GuestMutex **ready) {
+static __attribute__((cold,noinline)) int32_t create_static_mutex(void *mutex, GuestMutex **ready) {
     pthread_mutex_lock(&static_init);
     int32_t e = 0;
-    if ((uintptr_t)*mutex < 2) {
+    uintptr_t value=slot_load(mutex);
+    if (value < 2) {
         GuestMutex *created_mutex = NULL;
         e = mutex_init(&created_mutex, NULL, NULL);
-        if (!e) __atomic_store_n(mutex, created_mutex, __ATOMIC_RELEASE);
+        if (!e) {
+            value=(uintptr_t)created_mutex;
+            slot_store(mutex,value);
+        }
     }
-    if (!e && (uintptr_t)*mutex == 2) e=orbis_error(EINVAL);
-    if (!e) *ready=*mutex;
+    if (!e && value == 2) e=orbis_error(EINVAL);
+    if (!e) *ready=(GuestMutex *)value;
     pthread_mutex_unlock(&static_init);
     return e;
 }
-static inline int32_t ensure_mutex(GuestMutex **mutex, GuestMutex **ready) {
+static inline int32_t ensure_mutex(void *mutex, GuestMutex **ready) {
     if (!mutex) return orbis_error(EINVAL);
-    uintptr_t value = __atomic_load_n((uintptr_t *)mutex, __ATOMIC_ACQUIRE);
+    uintptr_t value = slot_load(mutex);
     if (__builtin_expect(value > 2, 1)) { *ready=(GuestMutex *)value; return 0; }
     if (value == 2) return orbis_error(EINVAL);
     return create_static_mutex(mutex,ready);
 }
-static ABI int32_t mutex_lock(GuestMutex **mutex) {
+static ABI int32_t mutex_lock(void *mutex) {
     GuestMutex *ready;
     int32_t e = ensure_mutex(mutex,&ready);
     if (e) return e;
@@ -108,7 +140,7 @@ static ABI int32_t mutex_lock(GuestMutex **mutex) {
     if (!e) count_mutex_op(&locks);
     return e;
 }
-static ABI int32_t mutex_trylock(GuestMutex **mutex) {
+static ABI int32_t mutex_trylock(void *mutex) {
     GuestMutex *ready;
     int32_t e = ensure_mutex(mutex,&ready);
     if (e) return e;
@@ -116,9 +148,9 @@ static ABI int32_t mutex_trylock(GuestMutex **mutex) {
     if (!e) count_mutex_op(&locks);
     return e;
 }
-static ABI int32_t mutex_unlock(GuestMutex **mutex) {
+static ABI int32_t mutex_unlock(void *mutex) {
     if (!mutex) return orbis_error(EINVAL);
-    GuestMutex *ready = __atomic_load_n(mutex, __ATOMIC_ACQUIRE);
+    GuestMutex *ready = (GuestMutex *)slot_load(mutex);
     if (__builtin_expect((uintptr_t)ready > 2, 1)) {
         int32_t e = orbis_error(pthread_mutex_unlock(&ready->native));
         if (!e) count_mutex_op(&unlocks);
@@ -126,11 +158,14 @@ static ABI int32_t mutex_unlock(GuestMutex **mutex) {
     }
     return orbis_error((uintptr_t)ready == 2 ? EINVAL : EPERM);
 }
-static ABI int32_t mutex_destroy(GuestMutex **mutex) {
-    if (!mutex || (uintptr_t)*mutex == 2) return orbis_error(EINVAL);
-    if ((uintptr_t)*mutex < 2) return 0;
-    int e = pthread_mutex_destroy(&(*mutex)->native);
-    if (!e) { free(*mutex); *mutex = (GuestMutex *)(uintptr_t)2; }
+static ABI int32_t mutex_destroy(void *mutex) {
+    if (!mutex) return orbis_error(EINVAL);
+    uintptr_t value=slot_load(mutex);
+    if (value == 2) return orbis_error(EINVAL);
+    if (value < 2) return 0;
+    GuestMutex *ready=(GuestMutex *)value;
+    int e = pthread_mutex_destroy(&ready->native);
+    if (!e) { free(ready); slot_store(mutex,2); }
     return orbis_error(e);
 }
 static int deadline_after(struct timespec *end, uint64_t usec) {
@@ -141,7 +176,7 @@ static int deadline_after(struct timespec *end, uint64_t usec) {
     return 0;
 }
 static int32_t timed_error(int e) { return e == ETIMEDOUT ? (int32_t)UINT32_C(0x8002003c) : orbis_error(e); }
-static ABI int32_t mutex_timedlock(GuestMutex **mutex, uint32_t usec) {
+static ABI int32_t mutex_timedlock(void *mutex, uint32_t usec) {
     GuestMutex *ready;
     int32_t e = ensure_mutex(mutex,&ready);
     if (e) return e;
@@ -155,71 +190,81 @@ static ABI int32_t mutex_timedlock(GuestMutex **mutex, uint32_t usec) {
  * like FreeBSD's default), sharing the host mutex behind GuestMutex. */
 typedef struct { pthread_cond_t native; } GuestCond;
 static _Atomic size_t conds, waits, wakeups;
-static ABI int32_t cond_init(GuestCond **out, void **attr, const char *name) {
+static ABI int32_t cond_init(void *out, void **attr, const char *name) {
     (void)attr; (void)name;
     if (!out) return orbis_error(EINVAL);
     GuestCond *c = malloc(sizeof(*c));
     if (!c) return orbis_error(ENOMEM);
     int e = pthread_cond_init(&c->native, NULL);
     if (e) { free(c); return orbis_error(e); }
-    *out = c;
+    slot_store(out,(uintptr_t)c);
     atomic_fetch_add_explicit(&conds,1,memory_order_relaxed);
     return 0;
 }
-static int32_t ensure_cond(GuestCond **cond) {
+static int32_t ensure_cond(void *cond, GuestCond **ready) {
     if (!cond) return orbis_error(EINVAL);
-    if (__atomic_load_n((uintptr_t *)cond, __ATOMIC_ACQUIRE) >= 2) return 0;
+    uintptr_t value=slot_load(cond);
+    if (value >= 2) { *ready=(GuestCond *)value; return 0; }
     pthread_mutex_lock(&static_init);
     int32_t e = 0;
-    if ((uintptr_t)*cond < 2) {
+    value=slot_load(cond);
+    if (value < 2) {
         GuestCond *c = NULL;
         e = cond_init(&c, NULL, NULL);
-        if (!e) __atomic_store_n(cond, c, __ATOMIC_RELEASE);
+        if (!e) {
+            value=(uintptr_t)c;
+            slot_store(cond,value);
+        }
     }
+    if (!e) *ready=(GuestCond *)value;
     pthread_mutex_unlock(&static_init);
     return e;
 }
-static ABI int32_t cond_destroy(GuestCond **cond) {
+static ABI int32_t cond_destroy(void *cond) {
     if (!cond) return orbis_error(EINVAL);
-    if ((uintptr_t)*cond < 2) return 0;
-    int e = pthread_cond_destroy(&(*cond)->native);
-    if (!e) { free(*cond); *cond = NULL; }
+    uintptr_t value=slot_load(cond);
+    if (value < 2) return 0;
+    GuestCond *ready=(GuestCond *)value;
+    int e = pthread_cond_destroy(&ready->native);
+    if (!e) { free(ready); slot_store(cond,0); }
     return orbis_error(e);
 }
-static ABI int32_t cond_wait(GuestCond **cond, GuestMutex **mutex) {
-    int32_t e = ensure_cond(cond);
+static int32_t cond_wait_until(void *cond, void *mutex, const struct timespec *end) {
+    GuestCond *c;
+    int32_t e = ensure_cond(cond,&c);
     if (e) return e;
-    if (!mutex || (uintptr_t)*mutex < 3) return orbis_error(EINVAL);
+    if (!mutex) return orbis_error(EINVAL);
+    GuestMutex *m=(GuestMutex *)slot_load(mutex);
+    if ((uintptr_t)m < 3) return orbis_error(EINVAL);
     count_mutex_op(&waits);
-    return orbis_error(pthread_cond_wait(&(*cond)->native, &(*mutex)->native));
+    if (!end) return orbis_error(pthread_cond_wait(&c->native,&m->native));
+    return timed_error(pthread_cond_timedwait(&c->native,&m->native,end));
 }
-static int32_t cond_wait_until(GuestCond **cond, GuestMutex **mutex, const struct timespec *end) {
-    int32_t e = ensure_cond(cond);
-    if (e) return e;
-    if (!mutex || (uintptr_t)*mutex < 3 || !end) return orbis_error(EINVAL);
-    count_mutex_op(&waits);
-    return timed_error(pthread_cond_timedwait(&(*cond)->native, &(*mutex)->native, end));
+static ABI int32_t cond_wait(void *cond, void *mutex) {
+    return cond_wait_until(cond,mutex,NULL);
 }
-static ABI int32_t cond_timedwait(GuestCond **cond, GuestMutex **mutex, uint32_t usec) {
+static ABI int32_t cond_timedwait(void *cond, void *mutex, uint32_t usec) {
     struct timespec end;
     if (deadline_after(&end, usec)) return orbis_error(EINVAL);
     return cond_wait_until(cond, mutex, &end);
 }
-static ABI int32_t cond_signal(GuestCond **cond) {
-    int32_t e = ensure_cond(cond);
+static ABI int32_t cond_signal(void *cond) {
+    GuestCond *ready;
+    int32_t e = ensure_cond(cond,&ready);
     if (e) return e;
     count_mutex_op(&wakeups);
-    return orbis_error(pthread_cond_signal(&(*cond)->native));
+    return orbis_error(pthread_cond_signal(&ready->native));
 }
-static ABI int32_t cond_broadcast(GuestCond **cond) {
-    int32_t e = ensure_cond(cond);
+static ABI int32_t cond_broadcast(void *cond) {
+    GuestCond *ready;
+    int32_t e = ensure_cond(cond,&ready);
     if (e) return e;
     count_mutex_op(&wakeups);
-    return orbis_error(pthread_cond_broadcast(&(*cond)->native));
+    return orbis_error(pthread_cond_broadcast(&ready->native));
 }
 /* PS4 struct timespec is {int64 sec, int64 nsec}, identical to Linux x86-64. */
 typedef struct { int64_t sec, nsec; } GuestTimespec;
-static ABI int32_t cond_abs_timedwait(GuestCond **cond, GuestMutex **mutex, const GuestTimespec *abs) {
+static ABI int32_t cond_abs_timedwait(void *cond, void *mutex, const GuestTimespec *abs) {
     if (!abs || abs->nsec < 0 || abs->nsec >= 1000000000) return orbis_error(EINVAL);
     struct timespec end = {.tv_sec = (time_t)abs->sec, .tv_nsec = (long)abs->nsec};
     return cond_wait_until(cond, mutex, &end);
@@ -239,28 +284,28 @@ static int32_t posix_result(int32_t result) { return result ? (int32_t)((uint32_
 static ABI int32_t posix_attr_init(GuestAttr **out) { return posix_result(attr_init(out)); }
 static ABI int32_t posix_attr_type(GuestAttr **attr,int type) { return posix_result(attr_type(attr,type)); }
 static ABI int32_t posix_attr_destroy(GuestAttr **attr) { return posix_result(attr_destroy(attr)); }
-static ABI int32_t posix_mutex_init(GuestMutex **out,GuestAttr **attr) { return posix_result(mutex_init(out,attr,NULL)); }
-static ABI int32_t posix_mutex_destroy(GuestMutex **m) { return posix_result(mutex_destroy(m)); }
-static ABI int32_t posix_mutex_lock(GuestMutex **m) { return posix_result(mutex_lock(m)); }
-static ABI int32_t posix_mutex_trylock(GuestMutex **m) { return posix_result(mutex_trylock(m)); }
-static ABI int32_t posix_mutex_unlock(GuestMutex **m) { return posix_result(mutex_unlock(m)); }
+static ABI int32_t posix_mutex_init(void *out,GuestAttr **attr) { return posix_result(mutex_init(out,attr,NULL)); }
+static ABI int32_t posix_mutex_destroy(void *m) { return posix_result(mutex_destroy(m)); }
+static ABI int32_t posix_mutex_lock(void *m) { return posix_result(mutex_lock(m)); }
+static ABI int32_t posix_mutex_trylock(void *m) { return posix_result(mutex_trylock(m)); }
+static ABI int32_t posix_mutex_unlock(void *m) { return posix_result(mutex_unlock(m)); }
 static ABI int32_t posix_condattr_init(void **a) { return posix_result(condattr_init(a)); }
 static ABI int32_t posix_condattr_destroy(void **a) { return posix_result(condattr_destroy(a)); }
-static ABI int32_t posix_cond_init(GuestCond **c, void **a) { return posix_result(cond_init(c, a, NULL)); }
-static ABI int32_t posix_cond_destroy(GuestCond **c) { return posix_result(cond_destroy(c)); }
-static ABI int32_t posix_cond_wait(GuestCond **c, GuestMutex **m) { return posix_result(cond_wait(c, m)); }
-static ABI int32_t posix_cond_timedwait(GuestCond **c, GuestMutex **m, const GuestTimespec *t) { return posix_result(cond_abs_timedwait(c, m, t)); }
+static ABI int32_t posix_cond_init(void *c, void **a) { return posix_result(cond_init(c, a, NULL)); }
+static ABI int32_t posix_cond_destroy(void *c) { return posix_result(cond_destroy(c)); }
+static ABI int32_t posix_cond_wait(void *c, void *m) { return posix_result(cond_wait(c, m)); }
+static ABI int32_t posix_cond_timedwait(void *c, void *m, const GuestTimespec *t) { return posix_result(cond_abs_timedwait(c, m, t)); }
 #if defined(BB_SPIDER_AOT) && defined(__ANDROID__) && defined(__aarch64__)
 void spider_aot_cond_signaled(const void *cond);
 #endif
-static ABI int32_t posix_cond_signal(GuestCond **c) {
+static ABI int32_t posix_cond_signal(void *c) {
     int32_t result = posix_result(cond_signal(c));
 #if defined(BB_SPIDER_AOT) && defined(__ANDROID__) && defined(__aarch64__)
     if (!result) spider_aot_cond_signaled(c);
 #endif
     return result;
 }
-static ABI int32_t posix_cond_broadcast(GuestCond **c) { return posix_result(cond_broadcast(c)); }
+static ABI int32_t posix_cond_broadcast(void *c) { return posix_result(cond_broadcast(c)); }
 uintptr_t runtime_mutex_resolve(const char *name) {
     if (!strcmp(name,"m5-2bsNfv7s#p#J")) return (uintptr_t)condattr_init;
     if (!strcmp(name,"waPcxYiR3WA#p#J")) return (uintptr_t)condattr_destroy;

@@ -25,6 +25,14 @@ jobs:
           ref: 64117197c22af837ad6f2a33d7798d8807f7c255
           sparse-checkout: src
           path: baseline-080
+      - name: Exercise packed guest mutex and condition slots on ARM64
+        run: |
+          for mode in FEX AOT; do
+            cc -std=gnu11 -O2 -pthread -DBB_SPIDER_$mode -Isrc \
+              -fsanitize=undefined,alignment -fno-sanitize-recover=all \
+              tests/test_spider_packed_sync.c -o "$RUNNER_TEMP/packed-sync"
+            timeout 30 "$RUNNER_TEMP/packed-sync"
+          done
       - name: Compare real ARM64 call adapters and synchronization with 0.2.80
         run: SPIDER_BASE_SRC=baseline-080/src python3 tests/bench_spider_hle.py 6
 
