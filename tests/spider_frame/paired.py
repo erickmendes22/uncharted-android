@@ -1,21 +1,35 @@
-"""Compare sub-block scheduling and independent adjacent-line hints."""
+"""Size on the reference alone. Across a pair only the translator changes."""
 import os, statistics, subprocess
 env=dict(os.environ,FEX_HOSTFEATURES="disablesve")
-d,a,b=1801,613,618
-cases=[(-1,0),(2,0),(2,1),(2,2),(2,3),(2,6),(2,7),(2,10),(2,15),(2,31),(2,63)]
-results={c:[] for c in cases}
-checksum=None
-for pair in range(3):
-    for profile in (cases if pair%2==0 else reversed(cases)):
-        scope,prefetch=profile
-        exe='.cpu/frame' if scope>=0 else '.cpu/ref'
-        opts=dict(env,BB_SPIDER_FEX_SCOPE=str(scope))
-        if prefetch: opts['BB_SPIDER_FEX_ADJACENT']=str(prefetch)
-        out=subprocess.check_output([exe,'.cpu/guest.bin',str(d),str(a),str(b),'38'],env=opts,timeout=40,text=True)
-        row=next(s.split() for s in out.splitlines() if s.startswith("RESULT "))
-        if not checksum: checksum=row[4:6]
-        assert checksum==row[4:6]
-        results[profile].append(list(map(float,row[6:])))
-for profile,series in results.items():
-    med=[round(statistics.median(col),3) for col in zip(*series)]
-    print('summary',profile,med,'all',[v[-3] for v in series],flush=True)
+def run(d,a,b,scope,look,n):
+    exe='.cpu/frame' if scope>=0 else '.cpu/ref'
+    opts=dict(env,BB_SPIDER_FEX_SCOPE=str(scope))
+    if look: opts['BB_SPIDER_FEX_ADJACENT']=str(look)
+    out=subprocess.check_output([exe,'.cpu/guest.bin',str(d),str(a),str(b),str(n)],env=opts,timeout=60,text=True)
+    row=next(s.split() for s in out.splitlines() if s.startswith("RESULT "))
+    return row[4:6], list(map(float,row[6:]))
+
+def size(d,a,b,main,render):
+    for _ in range(2):
+        _,t=run(d,a,b,-1,0,19)
+        print('sizing',d,a,b,t[0],t[3],t[-3],flush=True)
+        a,b=max(1,round(a*main/t[0])),max(1,round(b*render/t[3]))
+    return d,a,b
+
+def bench(d,a,b,cases,repeats=3,n=36):
+    cases=[(-1,0)]+cases
+    results={c:[] for c in cases}
+    checksum=None
+    for pair in range(repeats):
+        for profile in (cases if pair%2==0 else reversed(cases)):
+            check,times=run(d,a,b,*profile,n)
+            if not checksum: checksum=check
+            assert checksum==check
+            results[profile].append(times)
+    for profile,series in results.items():
+        med=[round(statistics.median(col),3) for col in zip(*series)]
+        delta=[round(x[-3]-y[-3],3) for x,y in zip(results[(-1,0)],series)]
+        print('summary',d,a,b,profile,'role',med[0],med[3],'total',med[-3:],'delta',delta,'median',statistics.median(delta),flush=True)
+print('host',subprocess.getoutput("lscpu | grep -E 'Model name|L[123].*cache'"),flush=True)
+bench(1801,613,618,[(2,m) for m in (14,30,62,63,126,254,510)])
+bench(*size(1801,613,618,26.77,27.67),[(2,m) for m in (14,30,62,63,126,254,510)])

@@ -31,7 +31,7 @@
 +    // Only share a pure address calculation inside the same SSA block.
 +    // Leave each access, its order and its fault boundary intact.
 +    Ref Prior = nullptr;
-+    Ref HintedBase[6]{}; Ref Redundant[12]{}; unsigned Count=0;
++    Ref HintedBase[9]{}; Ref Redundant[18]{}; unsigned Count=0;
 +    for (auto [Code, Use] : CurrentIR.GetCode(BlockNode)) {
 +      const auto Op = Use->Op;
 +      if (Op == OP_PREFETCH) {
@@ -39,13 +39,13 @@
 +        auto Offset = CurrentIR.GetOp<IROp_Header>(Use->Args[1]);
 +        if (Def->Op == OP_ADD && Offset->Op == OP_INLINECONSTANT) {
 +          auto Bytes = Offset->C<IROp_InlineConstant>()->Constant;
-+          if (Bytes > 0 && Bytes <= 384 && Bytes%64 == 0) {
++          if (Bytes > 0 && Bytes <= 576 && Bytes%64 == 0) {
 +            auto& Cached = HintedBase[Bytes/64-1];
 +            if (Cached) {
 +              auto Other = CurrentIR.GetOp<IROp_Header>(Cached);
 +              if (Other->Args[0].NodeOffset == Def->Args[0].NodeOffset &&
 +                  Other->Args[1].NodeOffset == Def->Args[1].NodeOffset) {
-+                if (Count < 12) Redundant[Count++]=Code;
++                if (Count < 18) Redundant[Count++]=Code;
 +                continue;
 +              }
 +            }
@@ -136,7 +136,7 @@
 +    }();
 +    if (Prefetch && Vector && !Is32Bit && AccessSize == OpSize::i128Bit && A.Base && A.Index &&
 +        A.Offset > 0 && A.Offset < 64 && A.IndexScale == 1) {
-+      for (unsigned bit=0;bit<6;bit++) {
++      for (unsigned bit=0;bit<9;bit++) {
 +        if (!(Prefetch & (1u<<bit))) continue;
 +        IREmit->_Prefetch(false, false, 1, Addr, IREmit->_InlineConstant(64*(bit+1)), MemOffsetType::SXTX, 1);
 +      }
