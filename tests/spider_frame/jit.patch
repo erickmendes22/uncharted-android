@@ -69,7 +69,26 @@
    auto Shifted = _Lshr(Size, Src1, Start);
 --- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
 +++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
-@@ -691,6 +691,106 @@
+@@ -579,6 +579,18 @@
+           IROp->Op = Info.ReplacementNoWrite();
+         }
+ 
++        // CMP (x & mask), 0 and TST have identical N,Z,V. C differs.
++        if (!Eliminated && IROp->Op == OP_SUBNZCV && !(FlagsRead & FLAG_C) &&
++            (IROp->Size == OpSize::i32Bit || IROp->Size == OpSize::i64Bit)) {
++          auto Masked = CurrentIR.GetOp<IROp_Header>(IROp->Args[0]);
++          auto Zero = CurrentIR.GetOp<IROp_Header>(IROp->Args[1]);
++          if (Masked->Op == OP_AND && Masked->Size == IROp->Size && Zero->Op == OP_INLINECONSTANT &&
++              Zero->C<IROp_InlineConstant>()->Constant == 0 && CurrentIR.GetNode(IROp->Args[0])->GetUses() == 1) {
++            IREmit->ReplaceNodeArgument(CodeNode, 0, CurrentIR.GetNode(Masked->Args[0]));
++            IREmit->ReplaceNodeArgument(CodeNode, 1, CurrentIR.GetNode(Masked->Args[1]));
++            IROp->Op = OP_TESTNZ;
++          }
++        }
+         // If we don't care about the sign or carry, we can optimize testnz.
+         // Carry is inverted between testz and testnz so we check that too. Note
+         // this flag is outside of the if, since the TestNZ might result from
+@@ -691,6 +703,106 @@
  
    // Gather CFG
    for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
@@ -176,10 +195,13 @@
      auto Block = BlockHeader->C<IROp_CodeBlock>();
      auto CodeLast = CurrentIR.at(Block->Last);
      --CodeLast;
-@@ -745,6 +845,64 @@
+@@ -744,7 +856,66 @@
+ 
    if (CurrentIR.GetHeader()->ReadsParity) {
      OptimizeParity(IREmit, CurrentIR, CFG);
-   }
+-  }
++    return;
++  }
 +  // If two conditional branches lead to the same target, avoid predicting
 +  // the first branch. The second arm must only compare registers, must be
 +  // entered exclusively from the first, and all outgoing flags must be dead.
