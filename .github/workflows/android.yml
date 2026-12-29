@@ -32,6 +32,10 @@ jobs:
     if: github.ref_name == 'spiderman-daedalus-android' && contains(github.event.head_commit.message, '[cpu-only]')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        replica: [1, 2]
     steps:
       - uses: actions/checkout@v4
       - name: Prepare CPU test tools

@@ -32,9 +32,15 @@ def bench(d,a,b,cases,repeats=3,n=36):
         delta=[round(x[-3]-y[-3],3) for x,y in zip(results[(-1,0)],series)]
         print('summary',d,a,b,profile,'role',med[0],med[3],'total',med[-3:],'delta',delta,'median',statistics.median(delta),flush=True)
 print('host',subprocess.getoutput("lscpu | grep -E 'Model name|L[123].*cache'"),flush=True)
-cases=[(2,6),(2,14),(2,15),(2,0)]
-bench(1801,613,618,[(2,14)],3,32)
-bench(*size(1801,613,618,26.77,27.67),cases,3,32)
-print('summary shared page model',flush=True)
+# Report a fixed control, then the log-sized CPU budgets with both allocators.
+def calibrated(draws, a, b, main, render):
+    dims=size(draws,a,b,main,render)
+    bench(*dims,[(2,15)],5,48)
+print('summary fixed',flush=True)
+bench(1801,613,618,[(2,15)],3,36)
+print('summary heap',flush=True)
+calibrated(1801,613,618,26.77,27.67)
+print('summary shared',flush=True)
 env["PAGE_MODEL"]="1"
-bench(*size(1801,613,618,26.77,27.67),[(2,14),(2,15)],3,32)
+calibrated(1801,613,618,26.77,27.67)
+calibrated(1136,808,862,22.41,26.72)

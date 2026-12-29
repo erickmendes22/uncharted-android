@@ -59,14 +59,18 @@
  
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
-@@ -1711,6 +1711,21 @@
+@@ -1711,6 +1711,25 @@
    const auto MaxSrcBit = SrcSize - 1;
    auto MaxSrcBitOp = Constant(MaxSrcBit);
  
 +  // A constant BMI control can be represented by one ARM bitfield op.
 +  // Preserve the 32-bit destination write and the original NZCV path.
++  static const bool SpiderJit = [] {
++    const char* Value = std::getenv("BB_SPIDER_FEX_SCOPE");
++    return Value && Value[0] == '2' && !Value[1];
++  }();
 +  uint64_t Control;
-+  if (IsValueConstant(WrapNode(Src2), &Control)) {
++  if (SpiderJit && IsValueConstant(WrapNode(Src2), &Control)) {
 +    const unsigned StartBit = Control & 255;
 +    const unsigned LengthBits = (Control >> 8) & 255;
 +    if (StartBit < SrcSize && LengthBits && LengthBits <= SrcSize - StartBit) {
@@ -83,12 +87,23 @@
    auto Shifted = _Lshr(Size, Src1, Start);
 --- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
 +++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
-@@ -579,6 +579,18 @@
+@@ -521,6 +521,10 @@
+  * @brief This pass removes dead code locally.
+  */
+ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListView& CurrentIR, Ref Block, ControlFlowGraph& CFG) {
++  static const bool SpiderJit = [] {
++    const char* Value = std::getenv("BB_SPIDER_FEX_SCOPE");
++    return Value && Value[0] == '2' && !Value[1];
++  }();
+   uint32_t FlagsRead = FLAG_ALL;
+ 
+   // Reverse iteration is not yet working with the iterators
+@@ -579,6 +583,18 @@
            IROp->Op = Info.ReplacementNoWrite();
          }
  
 +        // CMP (x & mask), 0 and TST have identical N,Z,V. C differs.
-+        if (!Eliminated && IROp->Op == OP_SUBNZCV && !(FlagsRead & FLAG_C) &&
++        if (SpiderJit && !Eliminated && IROp->Op == OP_SUBNZCV && !(FlagsRead & FLAG_C) &&
 +            (IROp->Size == OpSize::i32Bit || IROp->Size == OpSize::i64Bit)) {
 +          auto Masked = CurrentIR.GetOp<IROp_Header>(IROp->Args[0]);
 +          auto Zero = CurrentIR.GetOp<IROp_Header>(IROp->Args[1]);
@@ -102,170 +117,148 @@
          // If we don't care about the sign or carry, we can optimize testnz.
          // Carry is inverted between testz and testnz so we check that too. Note
          // this flag is outside of the if, since the TestNZ might result from
-@@ -691,6 +703,156 @@
+@@ -689,8 +705,133 @@
+   ControlFlowGraph CFG {.IR = CurrentIR};
+   CFG.Init(Worklist, CurrentIR.GetHeader()->BlockCount);
  
++  static const bool SpiderJit = [] {
++    const char* Value = std::getenv("BB_SPIDER_FEX_SCOPE");
++    return Value && Value[0] == '2' && !Value[1];
++  }();
    // Gather CFG
    for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
-+    // Only share a pure address calculation inside the same SSA block.
-+    // Leave each access, its order and its fault boundary intact.
-+    Ref Prior = nullptr;
-+    Ref HintedBase[12]{}; Ref Redundant[24]{}; unsigned Count=0;
-+    for (auto [Code, Use] : CurrentIR.GetCode(BlockNode)) {
-+      const auto Op = Use->Op;
-+      // Combine the common zero-extended 32-bit index and 64-bit shift.
-+      if (Op == OP_LSHL && Use->Size == OpSize::i64Bit) {
-+        auto Base = CurrentIR.GetOp<IROp_Header>(Use->Args[0]);
-+        auto Shift = CurrentIR.GetOp<IROp_Header>(Use->Args[1]);
-+        if (Base->Op == OP_BFE && Base->Size == OpSize::i64Bit &&
-+            Shift->Op == OP_INLINECONSTANT && Base->C<IROp_Bfe>()->lsb == 0) {
-+          uint64_t Amount = Shift->C<IROp_InlineConstant>()->Constant;
-+          auto Width = Base->C<IROp_Bfe>()->Width;
-+          if (Amount && Amount < 64 && Amount + Width <= 64) {
-+            auto Cursor = IREmit->GetWriteCursor();
-+            IREmit->SetWriteCursorBefore(Code);
-+            Ref New = IREmit->_Bfi(OpSize::i64Bit, Width, Amount, IREmit->_InlineConstant(0), CurrentIR.GetNode(Base->Args[0]));
-+            IREmit->ReplaceUsesWithAfter(Code, New, Code);
-+            IREmit->SetWriteCursor(Cursor);
++    if (SpiderJit) {
++      // Only share a pure address calculation inside the same SSA block.
++      // Leave each access, its order and its fault boundary intact.
++      Ref Prior = nullptr;
++      Ref HintedBase[12]{}; Ref Redundant[24]{}; unsigned Count=0;
++      for (auto [Code, Use] : CurrentIR.GetCode(BlockNode)) {
++        const auto Op = Use->Op;
++        // Combine the common zero-extended 32-bit index and 64-bit shift.
++        if (Op == OP_LSHL && Use->Size == OpSize::i64Bit) {
++          auto Base = CurrentIR.GetOp<IROp_Header>(Use->Args[0]);
++          auto Shift = CurrentIR.GetOp<IROp_Header>(Use->Args[1]);
++          if (Base->Op == OP_BFE && Base->Size == OpSize::i64Bit &&
++              Shift->Op == OP_INLINECONSTANT && Base->C<IROp_Bfe>()->lsb == 0) {
++            uint64_t Amount = Shift->C<IROp_InlineConstant>()->Constant;
++            auto Width = Base->C<IROp_Bfe>()->Width;
++            if (Amount && Amount < 64 && Amount + Width <= 64) {
++              auto Cursor = IREmit->GetWriteCursor();
++              IREmit->SetWriteCursorBefore(Code);
++              Ref New = IREmit->_Bfi(OpSize::i64Bit, Width, Amount, IREmit->_InlineConstant(0), CurrentIR.GetNode(Base->Args[0]));
++              IREmit->ReplaceUsesWithAfter(Code, New, Code);
++              IREmit->SetWriteCursor(Cursor);
++            }
 +          }
 +        }
-+      }
-+      if (Op == OP_VSSHRI && Use->Size == OpSize::i128Bit) {
-+        auto Source = CurrentIR.GetOp<IROp_Header>(Use->Args[0]);
-+        if (Source->Size == Use->Size && Source->ElementSize == Use->ElementSize &&
-+            (Source->Op == OP_VFCMPLT || Source->Op == OP_VFCMPGT ||
-+             Source->Op == OP_VFCMPEQ || Source->Op == OP_VFCMPLE)) {
-+          // Each lane is already either all zeros or all ones.
-+          IREmit->ReplaceUsesWithAfter(Code, CurrentIR.GetNode(Use->Args[0]), Code);
++        if (Op == OP_VSSHRI && Use->Size == OpSize::i128Bit) {
++          auto Source = CurrentIR.GetOp<IROp_Header>(Use->Args[0]);
++          if (Source->Size == Use->Size && Source->ElementSize == Use->ElementSize &&
++              (Source->Op == OP_VFCMPLT || Source->Op == OP_VFCMPGT ||
++               Source->Op == OP_VFCMPEQ || Source->Op == OP_VFCMPLE)) {
++            // Each lane is already either all zeros or all ones.
++            IREmit->ReplaceUsesWithAfter(Code, CurrentIR.GetNode(Use->Args[0]), Code);
++          }
 +        }
-+      }
-+      if (Op == OP_VZIP && Use->Size == OpSize::i128Bit) {
-+        auto Left = CurrentIR.GetOp<IROp_Header>(Use->Args[0]);
-+        auto Right = CurrentIR.GetOp<IROp_Header>(Use->Args[1]);
-+        if (Left->Op == OP_VDUPELEMENT && Right->Op == OP_VDUPELEMENT &&
-+            Left->Size == Use->Size && Right->Size == Use->Size &&
-+            Left->ElementSize == Right->ElementSize && Left->ElementSize <= Use->ElementSize &&
-+            Left->Args[0].NodeOffset == Right->Args[0].NodeOffset &&
-+            Left->C<IROp_VDupElement>()->Index == Right->C<IROp_VDupElement>()->Index) {
-+          IREmit->ReplaceUsesWithAfter(Code, CurrentIR.GetNode(Use->Args[0]), Code);
++        if (Op == OP_VZIP && Use->Size == OpSize::i128Bit) {
++          auto Left = CurrentIR.GetOp<IROp_Header>(Use->Args[0]);
++          auto Right = CurrentIR.GetOp<IROp_Header>(Use->Args[1]);
++          if (Left->Op == OP_VDUPELEMENT && Right->Op == OP_VDUPELEMENT &&
++              Left->Size == Use->Size && Right->Size == Use->Size &&
++              Left->ElementSize == Right->ElementSize && Left->ElementSize <= Use->ElementSize &&
++              Left->Args[0].NodeOffset == Right->Args[0].NodeOffset &&
++              Left->C<IROp_VDupElement>()->Index == Right->C<IROp_VDupElement>()->Index) {
++            IREmit->ReplaceUsesWithAfter(Code, CurrentIR.GetNode(Use->Args[0]), Code);
++          }
 +        }
-+      }
-+      if (Op == OP_PREFETCH && !Use->Args[1].IsInvalid()) {
-+        auto Def = CurrentIR.GetOp<IROp_Header>(Use->Args[0]);
-+        auto Offset = CurrentIR.GetOp<IROp_Header>(Use->Args[1]);
-+        if (Def->Op == OP_ADD && Offset->Op == OP_INLINECONSTANT) {
-+          auto Bytes = Offset->C<IROp_InlineConstant>()->Constant;
-+          if (Bytes > 0 && (Bytes <= 576 || Bytes == 1024 || Bytes == 2048 || Bytes == 4096) && Bytes%64 == 0) {
-+            auto& Cached = HintedBase[Bytes <= 576 ? Bytes/64-1 : Bytes == 1024 ? 9 : Bytes == 2048 ? 10 : 11];
-+            if (Cached) {
-+              auto Other = CurrentIR.GetOp<IROp_Header>(Cached);
-+              if (Other->Args[0].NodeOffset == Def->Args[0].NodeOffset &&
-+                  Other->Args[1].NodeOffset == Def->Args[1].NodeOffset) {
-+                if (Count < 24) Redundant[Count++]=Code;
++        if (Op == OP_PREFETCH && !Use->Args[1].IsInvalid()) {
++          auto Def = CurrentIR.GetOp<IROp_Header>(Use->Args[0]);
++          auto Offset = CurrentIR.GetOp<IROp_Header>(Use->Args[1]);
++          if (Def->Op == OP_ADD && Offset->Op == OP_INLINECONSTANT) {
++            auto Bytes = Offset->C<IROp_InlineConstant>()->Constant;
++            if (Bytes > 0 && (Bytes <= 576 || Bytes == 1024 || Bytes == 2048 || Bytes == 4096) && Bytes%64 == 0) {
++              auto& Cached = HintedBase[Bytes <= 576 ? Bytes/64-1 : Bytes == 1024 ? 9 : Bytes == 2048 ? 10 : 11];
++              if (Cached) {
++                auto Other = CurrentIR.GetOp<IROp_Header>(Cached);
++                if (Other->Args[0].NodeOffset == Def->Args[0].NodeOffset &&
++                    Other->Args[1].NodeOffset == Def->Args[1].NodeOffset) {
++                  if (Count < 24) Redundant[Count++]=Code;
++                  continue;
++                }
++              }
++              Cached = CurrentIR.GetNode(Use->Args[0]);
++            }
++          }
++        }
++        if (Op == OP_LOADMEM || Op == OP_LOADMEMTSO || Op == OP_STOREMEM || Op == OP_STOREMEMTSO) {
++          const uint8_t Index = Op == OP_STOREMEM || Op == OP_STOREMEMTSO;
++          auto Addr = CurrentIR.GetNode(Use->Args[Index]);
++          auto Add = CurrentIR.GetOp<IROp_Header>(Addr);
++          if (Add->Op == OP_ADD && Add->Size == OpSize::i64Bit) {
++            if (Prior && Prior != Addr) {
++              auto Other = CurrentIR.GetOp<IROp_Header>(Prior);
++              if (Add->Args[0].NodeOffset == Other->Args[0].NodeOffset &&
++                  Add->Args[1].NodeOffset == Other->Args[1].NodeOffset) {
++                IREmit->ReplaceNodeArgument(Code, Index, Prior);
 +                continue;
 +              }
 +            }
-+            Cached = CurrentIR.GetNode(Use->Args[0]);
++            Prior = Addr;
 +          }
 +        }
 +      }
-+      if (Op == OP_LOADMEM || Op == OP_LOADMEMTSO || Op == OP_STOREMEM || Op == OP_STOREMEMTSO) {
-+        const uint8_t Index = Op == OP_STOREMEM || Op == OP_STOREMEMTSO;
-+        auto Addr = CurrentIR.GetNode(Use->Args[Index]);
-+        auto Add = CurrentIR.GetOp<IROp_Header>(Addr);
-+        if (Add->Op == OP_ADD && Add->Size == OpSize::i64Bit) {
-+          if (Prior && Prior != Addr) {
-+            auto Other = CurrentIR.GetOp<IROp_Header>(Prior);
-+            if (Add->Args[0].NodeOffset == Other->Args[0].NodeOffset &&
-+                Add->Args[1].NodeOffset == Other->Args[1].NodeOffset) {
-+              IREmit->ReplaceNodeArgument(Code, Index, Prior);
-+              continue;
-+            }
-+          }
-+          Prior = Addr;
-+        }
-+      }
-+    }
 +
-+    while (Count) IREmit->Remove(Redundant[--Count]);
-+    // Scalar-insert reads only lane zero of its second operand. If that
-+    // operand has no other use, it need not merge the rest of its lanes.
-+    auto It = CurrentIR.at(BlockHeader->C<IROp_CodeBlock>()->Last);
-+    const auto First = CurrentIR.GetNode(BlockHeader->C<IROp_CodeBlock>()->Begin);
-+    while (true) {
-+      auto [Code, Use] = It();
-+      if (Code == First) break;
-+      --It;
-+      const auto Op = Use->Op;
-+      const bool Insert = Op == OP_VFADDSCALARINSERT || Op == OP_VFSUBSCALARINSERT ||
-+                          Op == OP_VFMULSCALARINSERT || Op == OP_VFDIVSCALARINSERT;
-+      const bool Scalar = (Op == OP_VFADD || Op == OP_VFSUB || Op == OP_VFMUL || Op == OP_VFDIV) &&
-+                          Use->Size == Use->ElementSize;
-+      if (!Insert && !Scalar) continue;
-+      const auto Element = Use->ElementSize;
-+      if (Element != OpSize::i32Bit && Element != OpSize::i64Bit) continue;
-+      auto CanNarrow = [&](const IROp_Header* Def) {
-+        return Def->ElementSize == Element && Def->Size == OpSize::i128Bit &&
-+               (Def->Op == OP_VFADDSCALARINSERT || Def->Op == OP_VFSUBSCALARINSERT ||
-+                Def->Op == OP_VFMULSCALARINSERT || Def->Op == OP_VFDIVSCALARINSERT);
-+      };
-+      auto Narrow = [](IROp_Header* Def) {
-+        switch (Def->Op) {
-+          case OP_VFADDSCALARINSERT: Def->Op = OP_VFADD; break;
-+          case OP_VFSUBSCALARINSERT: Def->Op = OP_VFSUB; break;
-+          case OP_VFMULSCALARINSERT: Def->Op = OP_VFMUL; break;
-+          case OP_VFDIVSCALARINSERT: Def->Op = OP_VFDIV; break;
-+          default: return;
-+        }
-+        Def->Size = Def->ElementSize;
-+      };
-+      if (Insert && CanNarrow(Use)) {
++      while (Count) IREmit->Remove(Redundant[--Count]);
++      // Split scalar arithmetic from preservation of the other lanes.
++      // A lane-zero consumer can then use the scalar directly, even when
++      // a register store also needs the packed result. DCE drops dead merges.
++      for (auto [Code, Use] : CurrentIR.GetCode(BlockNode)) {
++        const auto Op = Use->Op;
++        const auto Element = Use->ElementSize;
++        if (Element != OpSize::i32Bit && Element != OpSize::i64Bit) continue;
++        const bool Convert = Op == OP_VECTOR_FTOISIZED && Use->Size == Element;
++        const bool Scalar = (Op == OP_VFADD || Op == OP_VFSUB || Op == OP_VFMUL || Op == OP_VFDIV) &&
++                            Use->Size == Element;
++        const bool Insert = Use->Size == OpSize::i128Bit &&
++            (Op == OP_VFADDSCALARINSERT || Op == OP_VFSUBSCALARINSERT ||
++             Op == OP_VFMULSCALARINSERT || Op == OP_VFDIVSCALARINSERT);
++        if (!Insert && !Scalar && !Convert) continue;
 +        Ref Upper = CurrentIR.GetNode(Use->Args[0]);
-+        unsigned Depth = 0;
-+        while (Upper->GetUses() == 1) {
-+          auto Def = CurrentIR.GetOp<IROp_Header>(Upper);
-+          if (!CanNarrow(Def)) break;
-+          Narrow(Def);
-+          ++Depth;
-+          Upper = CurrentIR.GetNode(Def->Args[0]);
++        for (unsigned i=0; i<(Convert ? 1u : 2u); ++i) {
++          auto Def = CurrentIR.GetOp<IROp_Header>(Use->Args[i]);
++          if (Def->Op != OP_VINSELEMENT || Def->Size != OpSize::i128Bit || Def->ElementSize != Element) continue;
++          auto Merge = Def->C<IROp_VInsElement>();
++          if (Merge->DestIdx || Merge->SrcIdx) continue;
++          if (i == 0) Upper = CurrentIR.GetNode(Def->Args[0]);
++          IREmit->ReplaceNodeArgument(Code, i, CurrentIR.GetNode(Def->Args[1]));
 +        }
-+        if (Depth) {
-+          Narrow(Use);
-+          auto Saved = IREmit->GetWriteCursor();
-+          IREmit->SetWriteCursor(Code);
-+          Ref Merge = IREmit->_VInsElement(OpSize::i128Bit, Element, 0, 0, Upper, Code);
-+          IREmit->SetWriteCursor(Saved);
-+          IREmit->ReplaceUsesWithAfter(Code, Merge, Merge);
++        if (!Insert) continue;
++        switch (Op) {
++          case OP_VFADDSCALARINSERT: Use->Op = OP_VFADD; break;
++          case OP_VFSUBSCALARINSERT: Use->Op = OP_VFSUB; break;
++          case OP_VFMULSCALARINSERT: Use->Op = OP_VFMUL; break;
++          case OP_VFDIVSCALARINSERT: Use->Op = OP_VFDIV; break;
++          default: continue;
 +        }
-+      }
-+      for (unsigned i = Insert ? 1 : 0; i < 2; ++i) {
-+        auto Input = CurrentIR.GetNode(Use->Args[i]);
-+        auto Def = CurrentIR.GetOp<IROp_Header>(Input);
-+        if (Input->GetUses() == 1 && CanNarrow(Def)) Narrow(Def);
-+      }
-+    }
-+    for (auto [Code, Use] : CurrentIR.GetCode(BlockNode)) {
-+      const auto Op = Use->Op;
-+      bool NarrowRead = (Op == OP_VFADD || Op == OP_VFSUB || Op == OP_VFMUL || Op == OP_VFDIV ||
-+                         Op == OP_VECTOR_FTOISIZED) && Use->Size == Use->ElementSize;
-+      if (!NarrowRead) continue;
-+      for (unsigned i = 0; i < (Op == OP_VECTOR_FTOISIZED ? 1u : 2u); ++i) {
-+        auto Arg = CurrentIR.GetOp<IROp_Header>(Use->Args[i]);
-+        if (Arg->Op != OP_VINSELEMENT || Arg->ElementSize != Use->ElementSize) continue;
-+        auto Insert = Arg->C<IROp_VInsElement>();
-+        if (!Insert->DestIdx && !Insert->SrcIdx)
-+          IREmit->ReplaceNodeArgument(Code, i, CurrentIR.GetNode(Arg->Args[1]));
++        Use->Size = Element;
++        auto Saved = IREmit->GetWriteCursor();
++        IREmit->SetWriteCursor(Code);
++        Ref Merge = IREmit->_VInsElement(OpSize::i128Bit, Element, 0, 0, Upper, Code);
++        IREmit->SetWriteCursor(Saved);
++        IREmit->ReplaceUsesWithAfter(Code, Merge, Merge);
 +      }
 +    }
      auto Block = BlockHeader->C<IROp_CodeBlock>();
      auto CodeLast = CurrentIR.at(Block->Last);
      --CodeLast;
-@@ -744,7 +906,66 @@
+@@ -744,7 +885,67 @@
  
    if (CurrentIR.GetHeader()->ReadsParity) {
      OptimizeParity(IREmit, CurrentIR, CFG);
 -  }
 +    return;
 +  }
++  if (!SpiderJit) return;
 +  // If two conditional branches lead to the same target, avoid predicting
 +  // the first branch. The second arm must only compare registers, must be
 +  // entered exclusively from the first, and all outgoing flags must be dead.
