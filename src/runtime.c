@@ -24,6 +24,11 @@ static uint64_t capabilities;
 static _Atomic size_t guards_acquired, guards_released;
 static uint64_t stack_canary;
 static _Atomic size_t memory_calls;
+#if defined(BB_SPIDER_FEX) || defined(BB_SPIDER_AOT)
+static int track_memory_ops;
+#else
+static const int track_memory_ops=1;
+#endif
 /* Dynamic TLS of linked modules: module IDs 2..7 (1 is the eboot's static TLS). */
 #define TLS_MODULES 8
 static struct { const void *data; uint64_t filesz, memsz; } tls_modules[TLS_MODULES];
@@ -57,6 +62,10 @@ static ABI void *guest_tls_get_addr(const uint64_t *index) {
 
 void runtime_start(uint64_t flags) {
     capabilities = flags;
+#if defined(BB_SPIDER_FEX) || defined(BB_SPIDER_AOT)
+    const char *stats=getenv("BB_MEMORY_STATS");
+    track_memory_ops=stats && !strcmp(stats,"1");
+#endif
     if (!(flags & 1)) return;
 #ifdef _WIN32
     unsigned int halves[2];
@@ -87,7 +96,7 @@ void runtime_report(void) {
     runtime_savedata_report();
     runtime_file_report();
     runtime_fiber_report();
-    printf("Runtime: memory operations=%zu\n", (size_t)memory_calls);
+    if (track_memory_ops) printf("Runtime: memory operations=%zu\n", (size_t)memory_calls);
 }
 static ABI void init_env(void) {
     /* prepare.py verified the supplied libc export consists of exactly C3. */
@@ -185,16 +194,20 @@ static ABI __attribute__((noreturn)) void stack_fail(void) {
     exit(22);
 }
 static ABI void *guest_memset(void *dst, int value, size_t size) {
-    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed); return memset(dst, value, size);
+    if (track_memory_ops) atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed);
+    return memset(dst, value, size);
 }
 static ABI void *guest_memcpy(void *dst, const void *src, size_t size) {
-    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed); return memcpy(dst, src, size);
+    if (track_memory_ops) atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed);
+    return memcpy(dst, src, size);
 }
 static ABI void *guest_memmove(void *dst, const void *src, size_t size) {
-    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed); return memmove(dst, src, size);
+    if (track_memory_ops) atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed);
+    return memmove(dst, src, size);
 }
 static ABI int guest_memcmp(const void *a, const void *b, size_t size) {
-    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed); return memcmp(a, b, size);
+    if (track_memory_ops) atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed);
+    return memcmp(a, b, size);
 }
 static ABI size_t guest_strlen(const char *text) { return strlen(text); }
 typedef struct {
@@ -303,4 +316,10 @@ uintptr_t runtime_lookup(const RuntimeExport *table,size_t count,const char *nid
 const char *runtime_import_name(const char *name) {
     const char *symbol=runtime_symbol(name);
     return symbol ? symbol : "name not resolved; see analysis.json import_name_hints";
+}
+
+int runtime_libc_register_args(const void *fn) {
+    return fn==(const void *)guest_memcpy || fn==(const void *)guest_memmove ||
+           fn==(const void *)guest_memset || fn==(const void *)guest_memcmp ||
+           fn==(const void *)guest_strlen || fn==(const void *)guest_tls_get_addr;
 }

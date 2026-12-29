@@ -11,7 +11,7 @@
 typedef struct { int type; } GuestAttr;
 typedef struct { pthread_mutex_t native; } GuestMutex;
 static _Atomic size_t created, locks, unlocks;
-#ifdef BB_SPIDER_AOT
+#if defined(BB_SPIDER_AOT) || defined(BB_SPIDER_FEX)
 static int track_mutex_ops;
 void runtime_mutex_init_stats(void) {
     const char *value=getenv("BB_MUTEX_STATS");
@@ -80,11 +80,7 @@ static ABI int32_t mutex_init(GuestMutex **out, GuestAttr **attr, const char *na
 }
 static pthread_mutex_t static_init = PTHREAD_MUTEX_INITIALIZER;
 /* Statically initialized handles (0/1) are created once, even under contention. */
-static int32_t ensure_mutex(GuestMutex **mutex) {
-    if (!mutex) return orbis_error(EINVAL);
-    uintptr_t value = __atomic_load_n((uintptr_t *)mutex, __ATOMIC_ACQUIRE);
-    if (value == 2) return orbis_error(EINVAL);
-    if (value >= 2) return 0;
+static __attribute__((cold,noinline)) int32_t create_static_mutex(GuestMutex **mutex, GuestMutex **ready) {
     pthread_mutex_lock(&static_init);
     int32_t e = 0;
     if ((uintptr_t)*mutex < 2) {
@@ -92,29 +88,43 @@ static int32_t ensure_mutex(GuestMutex **mutex) {
         e = mutex_init(&created_mutex, NULL, NULL);
         if (!e) __atomic_store_n(mutex, created_mutex, __ATOMIC_RELEASE);
     }
+    if (!e && (uintptr_t)*mutex == 2) e=orbis_error(EINVAL);
+    if (!e) *ready=*mutex;
     pthread_mutex_unlock(&static_init);
     return e;
 }
+static inline int32_t ensure_mutex(GuestMutex **mutex, GuestMutex **ready) {
+    if (!mutex) return orbis_error(EINVAL);
+    uintptr_t value = __atomic_load_n((uintptr_t *)mutex, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(value > 2, 1)) { *ready=(GuestMutex *)value; return 0; }
+    if (value == 2) return orbis_error(EINVAL);
+    return create_static_mutex(mutex,ready);
+}
 static ABI int32_t mutex_lock(GuestMutex **mutex) {
-    int32_t e = ensure_mutex(mutex);
+    GuestMutex *ready;
+    int32_t e = ensure_mutex(mutex,&ready);
     if (e) return e;
-    e = orbis_error(pthread_mutex_lock(&(*mutex)->native));
+    e = orbis_error(pthread_mutex_lock(&ready->native));
     if (!e) count_mutex_op(&locks);
     return e;
 }
 static ABI int32_t mutex_trylock(GuestMutex **mutex) {
-    int32_t e = ensure_mutex(mutex);
+    GuestMutex *ready;
+    int32_t e = ensure_mutex(mutex,&ready);
     if (e) return e;
-    e = orbis_error(pthread_mutex_trylock(&(*mutex)->native));
+    e = orbis_error(pthread_mutex_trylock(&ready->native));
     if (!e) count_mutex_op(&locks);
     return e;
 }
 static ABI int32_t mutex_unlock(GuestMutex **mutex) {
-    if (!mutex || (uintptr_t)*mutex == 2) return orbis_error(EINVAL);
-    if ((uintptr_t)*mutex < 2) return orbis_error(EPERM);
-    int32_t e = orbis_error(pthread_mutex_unlock(&(*mutex)->native));
-    if (!e) count_mutex_op(&unlocks);
-    return e;
+    if (!mutex) return orbis_error(EINVAL);
+    GuestMutex *ready = __atomic_load_n(mutex, __ATOMIC_ACQUIRE);
+    if (__builtin_expect((uintptr_t)ready > 2, 1)) {
+        int32_t e = orbis_error(pthread_mutex_unlock(&ready->native));
+        if (!e) count_mutex_op(&unlocks);
+        return e;
+    }
+    return orbis_error((uintptr_t)ready == 2 ? EINVAL : EPERM);
 }
 static ABI int32_t mutex_destroy(GuestMutex **mutex) {
     if (!mutex || (uintptr_t)*mutex == 2) return orbis_error(EINVAL);
@@ -132,11 +142,12 @@ static int deadline_after(struct timespec *end, uint64_t usec) {
 }
 static int32_t timed_error(int e) { return e == ETIMEDOUT ? (int32_t)UINT32_C(0x8002003c) : orbis_error(e); }
 static ABI int32_t mutex_timedlock(GuestMutex **mutex, uint32_t usec) {
-    int32_t e = ensure_mutex(mutex);
+    GuestMutex *ready;
+    int32_t e = ensure_mutex(mutex,&ready);
     if (e) return e;
     struct timespec end;
     if (deadline_after(&end, usec)) return orbis_error(EINVAL);
-    e = timed_error(pthread_mutex_timedlock(&(*mutex)->native, &end));
+    e = timed_error(pthread_mutex_timedlock(&ready->native, &end));
     if (!e) count_mutex_op(&locks);
     return e;
 }
@@ -304,3 +315,21 @@ void runtime_mutex_report(void) {
     }
 }
 
+
+int runtime_mutex_register_args(const void *fn) {
+    return fn == (const void *)mutex_lock ||
+           fn == (const void *)mutex_unlock ||
+           fn == (const void *)mutex_trylock ||
+           fn == (const void *)mutex_timedlock ||
+           fn == (const void *)cond_wait ||
+           fn == (const void *)cond_timedwait ||
+           fn == (const void *)cond_signal ||
+           fn == (const void *)cond_broadcast ||
+           fn == (const void *)posix_mutex_lock ||
+           fn == (const void *)posix_mutex_trylock ||
+           fn == (const void *)posix_mutex_unlock ||
+           fn == (const void *)posix_cond_wait ||
+           fn == (const void *)posix_cond_timedwait ||
+           fn == (const void *)posix_cond_signal ||
+           fn == (const void *)posix_cond_broadcast;
+}

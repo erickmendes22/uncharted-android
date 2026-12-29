@@ -353,6 +353,7 @@ if (ANDROID)
     target_link_libraries(main PRIVATE PkgConfig::SDL3)
     option(BB_SPIDER_AOT_ANDROID "Build Spider-Man's native AOT loader" OFF)
     if (BB_SPIDER_AOT_ANDROID)
+        target_compile_definitions(main PRIVATE BB_SPIDER_FEX)
         enable_language(ASM)
         add_library(bbcpu SHARED ../src/spider_aot/guest_cpu_aot.cpp
             ../src/spider_aot/guest_cpu_native.cpp ../src/spider_aot/host_call_arm64.S)

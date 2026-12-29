@@ -23,12 +23,30 @@ typedef struct Sema {
     Waiter *first;
     struct Sema *next;
 } Sema;
-static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
-static Sema *registry;
+/* Only allocating IDs needs a global lock. Wait, cancellation and deletion
+ * all use the same permanent mutex for a given ID, even after unlink. */
+static pthread_mutex_t id_lock=PTHREAD_MUTEX_INITIALIZER;
+typedef struct {
+    _Alignas(64) pthread_mutex_t mutex;
+    size_t created, deleted, acquired, signaled, timed_out;
+    size_t sem_blocks, flag_blocks, polls, grants, unrelated;
+} WaitShard;
+#define WAIT_SHARD { .mutex=PTHREAD_MUTEX_INITIALIZER }
+#define WAIT_GROUP WAIT_SHARD,WAIT_SHARD,WAIT_SHARD,WAIT_SHARD
+#define WAIT_ROW WAIT_GROUP,WAIT_GROUP,WAIT_GROUP,WAIT_GROUP
+enum { WAIT_SHARDS = 64 };
+static WaitShard shards[WAIT_SHARDS]={WAIT_ROW,WAIT_ROW,WAIT_ROW,WAIT_ROW};
+#undef WAIT_ROW
+#undef WAIT_GROUP
+#undef WAIT_SHARD
+/* Keep membership, waiter lifetime and unlinking under the same lock.
+ * Distinct full IDs can share a bucket, including after a deletion. */
+enum { ID_BUCKETS = 256 };
+static Sema *registry[ID_BUCKETS];
 static uint32_t next_id=1;
-static size_t created, deleted, acquired, signaled, timed_out;
+
 static Sema *find(uint32_t id) {
-    for (Sema *s=registry;s;s=s->next) if (s->id==id) return s;
+    for (Sema *s=registry[id % ID_BUCKETS];s;s=s->next) if (s->id==id) return s;
     return NULL;
 }
 static void host_check(int e) {
@@ -52,29 +70,37 @@ static ABI int32_t sem_create(uint32_t *out,const char *name,uint32_t attr,
     if (options) { fputs("STOP: semaphore options are not implemented\n",stderr); exit(21); }
     Sema *s=calloc(1,sizeof(*s));
     if (!s) return ERR(12);
-    pthread_mutex_lock(&lock);
-    if (next_id==UINT32_MAX) { pthread_mutex_unlock(&lock); free(s); return ERR(28); }
-    s->id=next_id++; s->attr=attr; s->count=s->initial=initial; s->maximum=maximum;
-    s->next=registry; registry=s; *out=s->id; ++created;
+    pthread_mutex_lock(&id_lock);
+    if (next_id==UINT32_MAX) { pthread_mutex_unlock(&id_lock); free(s); return ERR(28); }
+    s->id=next_id++;
+    pthread_mutex_unlock(&id_lock);
+    uint32_t id=s->id;
+    WaitShard *shard=&shards[id % WAIT_SHARDS];
+    pthread_mutex_lock(&shard->mutex);
+    s->attr=attr; s->count=s->initial=initial; s->maximum=maximum;
+    s->next=registry[s->id % ID_BUCKETS];
+    registry[s->id % ID_BUCKETS]=s; *out=s->id; ++shard->created;
     if (strcmp(name,"POSIX") || getenv("BB_TRACE_SEMA"))
         printf("Runtime: semaphore id=%u, attr=%u, initial=%d, max=%d\n",s->id,attr,initial,maximum);
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&shard->mutex);
     return 0;
 }
 static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block,
                           const struct timespec *absolute) {
-    pthread_mutex_lock(&lock);
+    WaitShard *shard=&shards[id % WAIT_SHARDS];
+    pthread_mutex_lock(&shard->mutex);
     Sema *s=find(id);
     int32_t result=0;
     if (!s) result=ERR(3);
     else if (need<=0 || need>s->maximum) result=ERR(22);
-    else if (s->count>=need) { s->count-=need; ++acquired; }
+    else if (s->count>=need) { s->count-=need; ++shard->acquired; }
     else if (!block) result=ERR(16);
-    else if (timeout && !*timeout) { result=ERR(60); ++timed_out; }
+    else if (timeout && !*timeout) { result=ERR(60); ++shard->timed_out; }
     else {
         /* Priority-ordered semaphores (attr 2) are served FIFO: there is no
            PS4 priority scheduler, host threads run at equal priority. */
         if (getenv("BB_TRACE_SEMA")) fprintf(stderr,"Runtime: blocking wait on semaphore %u (need %d, count %d)\n",id,need,s->count); /* deadlock diagnosis */
+        ++shard->sem_blocks;
         Waiter w={.need=need};
         pthread_condattr_t attr;
         host_check(pthread_condattr_init(&attr));
@@ -88,16 +114,16 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block,
         struct timespec end=absolute ? *absolute
             : (struct timespec){.tv_sec=(time_t)(deadline/1000000000),.tv_nsec=(long)(deadline%1000000000)};
         while (!w.done) {
-            int e=(timeout || absolute) ? pthread_cond_timedwait(&w.event,&lock,&end)
-                                       : pthread_cond_wait(&w.event,&lock);
+            int e=(timeout || absolute) ? pthread_cond_timedwait(&w.event,&shard->mutex,&end)
+                                       : pthread_cond_wait(&w.event,&shard->mutex);
             if (e==ETIMEDOUT && !w.done) {
                 Waiter **p=&s->first;
                 while (*p!=&w) p=&(*p)->next;
-                *p=w.next; w.result=ERR(60); w.done=1; ++timed_out;
+                *p=w.next; w.result=ERR(60); w.done=1; ++shard->timed_out;
             } else if (e!=ETIMEDOUT) host_check(e);
         }
         result=w.result;
-        if (!result) ++acquired;
+        if (!result) ++shard->acquired;
         if (timeout) {
             uint64_t now=now_ns();
             *timeout=result ? 0 : (uint32_t)(now>=deadline ? 0 : (deadline-now)/1000);
@@ -105,19 +131,20 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block,
         host_check(pthread_cond_destroy(&w.event));
         if (!--s->active && s->deleted) free(s);
     }
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&shard->mutex);
     return result;
 }
 static ABI int32_t sem_wait(uint32_t id,int32_t need,uint32_t *timeout) { return wait_count(id,need,timeout,1,NULL); }
 static ABI int32_t sem_poll(uint32_t id,int32_t need) { return wait_count(id,need,NULL,0,NULL); }
 static ABI int32_t sem_signal(uint32_t id,int32_t count) {
-    pthread_mutex_lock(&lock);
+    WaitShard *shard=&shards[id % WAIT_SHARDS];
+    pthread_mutex_lock(&shard->mutex);
     Sema *s=find(id);
     int32_t result=0;
     if (!s) result=ERR(3);
     else if (count<=0 || count>s->maximum-s->count) result=ERR(22);
     else {
-        s->count+=count; ++signaled;
+        s->count+=count; ++shard->signaled;
         Waiter **p=&s->first;
         while (*p) {
             Waiter *w=*p;
@@ -126,7 +153,7 @@ static ABI int32_t sem_signal(uint32_t id,int32_t count) {
             host_check(pthread_cond_signal(&w->event));
         }
     }
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&shard->mutex);
     return result;
 }
 static int32_t wake_all(Sema *s,int32_t result) {
@@ -139,7 +166,8 @@ static int32_t wake_all(Sema *s,int32_t result) {
     return count;
 }
 static ABI int32_t sem_cancel(uint32_t id,int32_t count,int32_t *waiters) {
-    pthread_mutex_lock(&lock);
+    WaitShard *shard=&shards[id % WAIT_SHARDS];
+    pthread_mutex_lock(&shard->mutex);
     Sema *s=find(id);
     int32_t result=0;
     if (!s) result=ERR(3);
@@ -149,18 +177,19 @@ static ABI int32_t sem_cancel(uint32_t id,int32_t count,int32_t *waiters) {
         if (waiters) *waiters=n;
         s->count=count<0 ? s->initial : count;
     }
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&shard->mutex);
     return result;
 }
 static ABI int32_t sem_delete(uint32_t id) {
-    pthread_mutex_lock(&lock);
-    Sema **p=&registry;
+    WaitShard *shard=&shards[id % WAIT_SHARDS];
+    pthread_mutex_lock(&shard->mutex);
+    Sema **p=&registry[id % ID_BUCKETS];
     while (*p && (*p)->id!=id) p=&(*p)->next;
-    if (!*p) { pthread_mutex_unlock(&lock); return ERR(3); }
-    Sema *s=*p; *p=s->next; s->deleted=1; ++deleted;
+    if (!*p) { pthread_mutex_unlock(&shard->mutex); return ERR(3); }
+    Sema *s=*p; *p=s->next; s->deleted=1; ++shard->deleted;
     wake_all(s,ERR(13));
     if (!s->active) free(s);
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&shard->mutex);
     return 0;
 }
 /* A PS4 POSIX sem_t is an opaque handle stored in an eight-byte guest slot.
@@ -208,6 +237,7 @@ typedef struct FlagWaiter {
     uint64_t mask,result;
     uint32_t mode;
     int priority,done;
+    pthread_cond_t changed;
     int32_t error;
     struct FlagWaiter *next;
 } FlagWaiter;
@@ -215,20 +245,15 @@ typedef struct EventFlag {
     uint64_t id,bits;
     uint32_t attributes,active;
     int deleted;
-    pthread_cond_t changed;
     FlagWaiter *waiters;
     struct EventFlag *next;
 } EventFlag;
-static EventFlag *flags;
+static EventFlag *flags[ID_BUCKETS];
 static uint64_t next_flag=1;
 
 static EventFlag *find_flag(uint64_t id) {
-    for (EventFlag *f=flags;f;f=f->next) if (f->id==id) return f;
+    for (EventFlag *f=flags[id % ID_BUCKETS];f;f=f->next) if (f->id==id) return f;
     return NULL;
-}
-static void free_flag(EventFlag *f) {
-    host_check(pthread_cond_destroy(&f->changed));
-    free(f);
 }
 static ABI int32_t flag_create(uint64_t *out,const char *name,uint32_t attributes,
                                uint64_t bits,const void *options) {
@@ -237,16 +262,16 @@ static ABI int32_t flag_create(uint64_t *out,const char *name,uint32_t attribute
     if (strlen(name)>=32) return ERR(63);
     EventFlag *f=calloc(1,sizeof(*f));
     if (!f) return ERR(12);
-    pthread_condattr_t attr;
-    host_check(pthread_condattr_init(&attr));
-    host_check(pthread_condattr_setclock(&attr,WAIT_CLOCK));
-    host_check(pthread_cond_init(&f->changed,&attr));
-    host_check(pthread_condattr_destroy(&attr));
     f->bits=bits; f->attributes=attributes;
-    pthread_mutex_lock(&lock);
+    pthread_mutex_lock(&id_lock);
     f->id=next_flag++;
-    f->next=flags; flags=f; *out=f->id;
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&id_lock);
+    uint64_t id=f->id;
+    WaitShard *shard=&shards[id % WAIT_SHARDS];
+    pthread_mutex_lock(&shard->mutex);
+    f->next=flags[f->id % ID_BUCKETS];
+    flags[f->id % ID_BUCKETS]=f; *out=f->id;
+    pthread_mutex_unlock(&shard->mutex);
     return 0;
 }
 static int flag_grant(EventFlag *f,FlagWaiter *w) {
@@ -263,22 +288,32 @@ static int32_t flag_wait_for(uint64_t id,uint64_t mask,uint32_t mode,uint64_t *r
                              uint32_t *timeout,int poll) {
     if (!mask || (mode & ~0x33u) || !(mode & 3) ||
         (mode & 3)==3 || (mode & 0x30)==0x30) return ERR(22);
-    FlagWaiter w={.mask=mask,.mode=mode,.priority=runtime_thread_priority()};
-    pthread_mutex_lock(&lock);
+    FlagWaiter w={.mask=mask,.mode=mode,.priority=(poll || (timeout && !*timeout)) ? 0 : runtime_thread_priority()};
+    WaitShard *shard=&shards[id % WAIT_SHARDS];
+    pthread_mutex_lock(&shard->mutex);
     EventFlag *f=find_flag(id);
     if (!f) {
-        pthread_mutex_unlock(&lock);
+        pthread_mutex_unlock(&shard->mutex);
         return ERR(3);
     }
     if (!(f->attributes & 0x20) && f->waiters) {
-        pthread_mutex_unlock(&lock);
+        pthread_mutex_unlock(&shard->mutex);
         return ERR(1);
     }
+    if (poll) ++shard->polls;
     if (!flag_grant(f,&w)) {
         if (poll || (timeout && !*timeout)) {
             w.result=f->bits;
             w.error=poll ? ERR(16) : ERR(60);
         } else {
+            /* One condvar per blocked waiter. A set on an unrelated bit
+             * must not wake every thread to contend for this mutex. */
+            pthread_condattr_t attr;
+            host_check(pthread_condattr_init(&attr));
+            host_check(pthread_condattr_setclock(&attr,WAIT_CLOCK));
+            host_check(pthread_cond_init(&w.changed,&attr));
+            host_check(pthread_condattr_destroy(&attr));
+            ++shard->flag_blocks;
             FlagWaiter **position=&f->waiters;
             while (*position && (!(f->attributes & 2) || (*position)->priority<=w.priority))
                 position=&(*position)->next;
@@ -286,8 +321,8 @@ static int32_t flag_wait_for(uint64_t id,uint64_t mask,uint32_t mode,uint64_t *r
             const uint64_t deadline=timeout ? now_ns()+(uint64_t)*timeout*1000 : 0;
             const struct timespec end={.tv_sec=(time_t)(deadline/1000000000),.tv_nsec=(long)(deadline%1000000000)};
             while (!w.done && !f->deleted) {
-                int status=timeout ? pthread_cond_timedwait(&f->changed,&lock,&end)
-                                   : pthread_cond_wait(&f->changed,&lock);
+                int status=timeout ? pthread_cond_timedwait(&w.changed,&shard->mutex,&end)
+                                   : pthread_cond_wait(&w.changed,&shard->mutex);
                 if (status==ETIMEDOUT && !w.done && !f->deleted) {
                     w.error=ERR(60); w.result=f->bits; *timeout=0;
                     break;
@@ -300,11 +335,12 @@ static int32_t flag_wait_for(uint64_t id,uint64_t mask,uint32_t mode,uint64_t *r
                 *position=w.next;
                 if (f->deleted) w.error=ERR(13);
             }
-            if (!--f->active && f->deleted) free_flag(f);
+            host_check(pthread_cond_destroy(&w.changed));
+            if (!--f->active && f->deleted) free(f);
         }
     }
     if (result) *result=w.result;
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&shard->mutex);
     return w.error;
 }
 static ABI int32_t flag_wait(uint64_t id,uint64_t mask,uint32_t mode,uint64_t *result,uint32_t *timeout) {
@@ -314,33 +350,43 @@ static ABI int32_t flag_poll(uint64_t id,uint64_t mask,uint32_t mode,uint64_t *r
     return flag_wait_for(id,mask,mode,result,NULL,1);
 }
 static ABI int32_t flag_set(uint64_t id,uint64_t bits) {
-    pthread_mutex_lock(&lock);
+    WaitShard *shard=&shards[id % WAIT_SHARDS];
+    pthread_mutex_lock(&shard->mutex);
     EventFlag *f=find_flag(id);
     const int32_t result=f ? 0 : ERR(3);
     if (f) {
         f->bits|=bits;
         FlagWaiter **next=&f->waiters;
-        int wake=0;
+        size_t matched=0, pending=0;
         while (*next) {
             FlagWaiter *w=*next;
-            if (flag_grant(f,w)) { *next=w->next; wake=1; }
-            else next=&w->next;
+            if (flag_grant(f,w)) {
+                ++matched;
+                *next=w->next;
+                host_check(pthread_cond_signal(&w->changed));
+            }
+            else { ++pending; next=&w->next; }
         }
-        if (wake) host_check(pthread_cond_broadcast(&f->changed));
+        if (matched) {
+            shard->grants+=matched;
+            shard->unrelated+=pending;
+        }
     }
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&shard->mutex);
     return result;
 }
 static ABI int32_t flag_clear(uint64_t id,uint64_t mask) {
-    pthread_mutex_lock(&lock);
+    WaitShard *shard=&shards[id % WAIT_SHARDS];
+    pthread_mutex_lock(&shard->mutex);
     EventFlag *f=find_flag(id);
     const int32_t result=f ? 0 : ERR(3);
     if (f) f->bits&=mask;
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&shard->mutex);
     return result;
 }
 static ABI int32_t flag_cancel(uint64_t id,uint64_t bits,int32_t *waiters) {
-    pthread_mutex_lock(&lock);
+    WaitShard *shard=&shards[id % WAIT_SHARDS];
+    pthread_mutex_lock(&shard->mutex);
     EventFlag *f=find_flag(id);
     const int32_t result=f ? 0 : ERR(3);
     if (f) {
@@ -350,35 +396,38 @@ static ABI int32_t flag_cancel(uint64_t id,uint64_t bits,int32_t *waiters) {
             FlagWaiter *w=f->waiters;
             f->waiters=w->next;
             w->error=ERR(85); w->result=bits; w->done=1;
+            host_check(pthread_cond_signal(&w->changed));
             ++count;
         }
         if (waiters) *waiters=count;
-        if (count) host_check(pthread_cond_broadcast(&f->changed));
     }
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&shard->mutex);
     return result;
 }
 static ABI int32_t flag_delete(uint64_t id) {
-    pthread_mutex_lock(&lock);
-    EventFlag **item=&flags;
+    WaitShard *shard=&shards[id % WAIT_SHARDS];
+    pthread_mutex_lock(&shard->mutex);
+    EventFlag **item=&flags[id % ID_BUCKETS];
     while (*item && (*item)->id!=id) item=&(*item)->next;
     EventFlag *f=*item;
     const int32_t result=f ? 0 : ERR(3);
     if (f) {
         *item=f->next;
         f->deleted=1;
-        if (f->active) host_check(pthread_cond_broadcast(&f->changed));
-        else free_flag(f);
+        for (FlagWaiter *w=f->waiters;w;w=w->next)
+            host_check(pthread_cond_signal(&w->changed));
+        if (!f->active) free(f);
     }
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&shard->mutex);
     return result;
 }
 /* Read-only test/diagnostic snapshot, not exposed to guest code. */
 unsigned runtime_sema_waiters(uint32_t id) {
-    pthread_mutex_lock(&lock);
+    WaitShard *shard=&shards[id % WAIT_SHARDS];
+    pthread_mutex_lock(&shard->mutex);
     Sema *s=find(id); unsigned n=0;
     if (s) for (Waiter *w=s->first;w;w=w->next) ++n;
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&shard->mutex);
     return n;
 }
 uintptr_t runtime_sema_resolve(const char *name) {
@@ -403,9 +452,49 @@ uintptr_t runtime_sema_resolve(const char *name) {
     return 0;
 }
 void runtime_sema_report(void) {
-    pthread_mutex_lock(&lock);
+    size_t created=0, deleted=0, acquired=0, signaled=0, timed_out=0;
+    for (unsigned i=0;i<WAIT_SHARDS;++i) {
+        WaitShard *shard=&shards[i];
+        pthread_mutex_lock(&shard->mutex);
+        created+=shard->created;
+        deleted+=shard->deleted;
+        acquired+=shard->acquired;
+        signaled+=shard->signaled;
+        timed_out+=shard->timed_out;
+        pthread_mutex_unlock(&shard->mutex);
+    }
     printf("Runtime: semaphores created=%zu, deleted=%zu, acquired=%zu, signals=%zu, timeouts=%zu\n",
            created,deleted,acquired,signaled,timed_out);
-    pthread_mutex_unlock(&lock);
 }
 
+int runtime_sema_register_args(const void *fn) {
+    return fn == (const void *)sem_wait ||
+           fn == (const void *)sem_poll ||
+           fn == (const void *)sem_signal ||
+           fn == (const void *)sem_cancel ||
+           fn == (const void *)posix_sem_wait ||
+           fn == (const void *)posix_sem_timedwait ||
+           fn == (const void *)posix_sem_post ||
+           fn == (const void *)flag_wait ||
+           fn == (const void *)flag_poll ||
+           fn == (const void *)flag_set ||
+           fn == (const void *)flag_clear ||
+           fn == (const void *)flag_cancel;
+}
+
+/* Called once per reporting window. Busy shards carry over to the next
+ * sample. Pending is a count of nonmatching waiters, not measured wakeups. */
+void runtime_spider_sync_window(void) {
+    size_t sem=0, flags_blocked=0, polls=0, grants=0, pending=0, busy=0;
+    for (unsigned i=0;i<WAIT_SHARDS;i++) {
+        WaitShard *s=&shards[i];
+        if (pthread_mutex_trylock(&s->mutex)) { ++busy; continue; }
+        sem+=s->sem_blocks; flags_blocked+=s->flag_blocks; polls+=s->polls;
+        grants+=s->grants; pending+=s->unrelated;
+        s->sem_blocks=s->flag_blocks=s->polls=s->grants=s->unrelated=0;
+        pthread_mutex_unlock(&s->mutex);
+    }
+    printf("Spider-Man sync window: semaphore blocks=%zu flag blocks=%zu polls=%zu "
+           "targeted grants=%zu nonmatching waiters=%zu busy shards=%zu\n",
+           sem,flags_blocked,polls,grants,pending,busy);
+}

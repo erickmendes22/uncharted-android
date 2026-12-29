@@ -1,4 +1,13 @@
 {
+  "FEX: disable TSO (experimental)": {
+    "pt": "FEX – Desativar TSO (experimental)"
+  },
+  "FEX: fixed JIT L1 cache": {
+    "pt": "FEX – Cache L1 fixo do JIT"
+  },
+  "Applies on next FEX launch. Disabling TSO may cause freezes or crashes. Fixed L1 can use more RAM.": {
+    "pt": "Vale na próxima inicialização com FEX. Desativar o TSO pode causar travamentos ou fechar o jogo. O cache fixo pode usar mais RAM."
+  },
   "Linear readback after startup": {
     "pt": "Readback linear após a abertura"
   },

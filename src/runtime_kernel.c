@@ -385,3 +385,16 @@ static const RuntimeExport exports[]={
     {"pthread_setspecific",posix_key_set}, {"pthread_getspecific",key_get},
 };
 uintptr_t runtime_kernel_resolve(const char *name) { return RUNTIME_LOOKUP(exports,name); }
+
+int runtime_clock_register_args(const void *fn) {
+    return fn == (const void *)kernel_clock_gettime ||
+           fn == (const void *)posix_clock_gettime ||
+           fn == (const void *)posix_clock_getres ||
+           fn == (const void *)process_time ||
+           fn == (const void *)process_time_counter ||
+           fn == (const void *)read_tsc ||
+           fn == (const void *)tsc_frequency ||
+           fn == (const void *)posix_gettimeofday ||
+           fn == (const void *)kernel_gettimeofday ||
+           fn == (const void *)yield;
+}

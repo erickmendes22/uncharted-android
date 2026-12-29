@@ -762,3 +762,7 @@ void runtime_thread_report(void) {
                __atomic_load_n(&guest_thread_atexit_report, __ATOMIC_ACQUIRE) != 0);
 }
 
+
+int runtime_self_register_args(const void *fn) {
+    return fn==(const void *)thread_self;
+}

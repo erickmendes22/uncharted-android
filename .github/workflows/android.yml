@@ -14,6 +14,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  spider-hle:
+    if: github.ref_name == 'spiderman-daedalus-android'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: 64117197c22af837ad6f2a33d7798d8807f7c255
+          sparse-checkout: src
+          path: baseline-080
+      - name: Compare real ARM64 call adapters and synchronization with 0.2.80
+        run: SPIDER_BASE_SRC=baseline-080/src python3 tests/bench_spider_hle.py 6
+
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -194,6 +208,8 @@ jobs:
             grep -aFq 'BB_SPIDERMAN_DEMAND_READBACK' "$shared_gpu" || {
               echo "APK shared Spider-Man readback implementation missing" >&2; exit 1;
             }
+            grep -aFq 'Spider-Man FEX config:' "$runtime" || exit 1
+            grep -aFq 'Spider-Man sync window:' "$runtime" || exit 1
             grep -aFq "FEX host registration failed" "$runtime" || exit 1
             for marker in 'Spider-Man R32: ordered guest publication' 'Spider-Man DrawRec event joins' 'Spider-Man linear mode=' 'Spider-Man flow/frame'; do
               grep -aFq "$marker" "$shared_gpu" || { echo "Missing restored GPU path $marker"; exit 1; }

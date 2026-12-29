@@ -13,6 +13,12 @@
 #include "guest_host_registry.h"
 extern "C" {
 void runtime_report(void);
+void runtime_mutex_init_stats(void);
+int runtime_clock_register_args(const void*);
+int runtime_mutex_register_args(const void*);
+int runtime_sema_register_args(const void*);
+int runtime_libc_register_args(const void*);
+int runtime_self_register_args(const void*);
 int runtime_fiber_describe(char* out, size_t size, uint64_t rsp);
 }
 
@@ -150,6 +156,83 @@ bb_call_host:
   .size bb_call_host, .-bb_call_host
 )");
 
+// Read the SysV guest frame once. Only arguments 9..16 need a stack copy.
+// Keep results separate: a callback can replace the entire guest context.
+extern "C" void bb_call_sysv_direct(const void* fn, const void* regs, const void* xmm,
+                                     uint64_t* out);
+asm(R"(
+  .text
+  .p2align 4
+  .globl bb_call_sysv_direct
+  .hidden bb_call_sysv_direct
+  .type bb_call_sysv_direct, %function
+bb_call_sysv_direct:
+  stp x29, x30, [sp, #-32]!
+  mov x29, sp
+  str x19, [sp, #16]
+  sub sp, sp, #64
+  mov x16, x0
+  mov x17, x1
+  mov x19, x3
+  ldr x9, [x17, #32]
+  ldr d0, [x2]
+  ldr d1, [x2, #16]
+  ldr d2, [x2, #32]
+  ldr d3, [x2, #48]
+  ldr d4, [x2, #64]
+  ldr d5, [x2, #80]
+  ldr d6, [x2, #96]
+  ldr d7, [x2, #112]
+  ldp x6, x7, [x9, #8]
+  add x9, x9, #24
+  ldp q16, q17, [x9]
+  ldp q18, q19, [x9, #32]
+  stp q16, q17, [sp]
+  stp q18, q19, [sp, #32]
+  ldp x1, x0, [x17, #48]
+  ldr x2, [x17, #16]
+  ldr x3, [x17, #80]
+  ldp x4, x5, [x17, #64]
+  blr x16
+  stp x0, x1, [x19]
+  stp d0, d1, [x19, #16]
+  add sp, sp, #64
+  ldr x19, [sp, #16]
+  ldp x29, x30, [sp], #32
+  ret
+  .size bb_call_sysv_direct, .-bb_call_sysv_direct
+)");
+
+// Preserve x1/d0/d1 return handling even for integer-only HLE functions.
+extern "C" void bb_call_sysv_regs(const void*, const void*, const void*, uint64_t*);
+asm(R"(
+  .text
+  .p2align 4
+  .globl bb_call_sysv_regs
+  .hidden bb_call_sysv_regs
+  .type bb_call_sysv_regs, %function
+bb_call_sysv_regs:
+  stp x29, x30, [sp, #-32]!
+  mov x29, sp
+  str x19, [sp, #16]
+  mov x16, x0
+  mov x17, x1
+  mov x19, x3
+  ldr d0, [x2]
+  ldr d1, [x2, #16]
+  ldp x1, x0, [x17, #48]
+  ldr x2, [x17, #16]
+  ldr x3, [x17, #80]
+  ldp x4, x5, [x17, #64]
+  blr x16
+  stp x0, x1, [x19]
+  stp d0, d1, [x19, #16]
+  ldr x19, [sp, #16]
+  ldp x29, x30, [sp], #32
+  ret
+  .size bb_call_sysv_regs, .-bb_call_sysv_regs
+)");
+
 // ---- guest threads ---------------------------------------------------------------------------
 class GuestSegments {
 public:
@@ -196,27 +279,37 @@ public:
     const auto* entry = g_functions.Find(id);
     if (!entry) Fatal("syscall outside a veneer (guest executed a raw syscall)");
     const auto& f = *entry;
-    uint64_t x[8], d[8], out[4], stack[8];
-    const uint64_t rsp = st.gregs[REG_RSP]; // [rsp] = return address of the veneer call
-    // Integer arguments 9..16 are read too (the guest caller's frame is above rsp).
-    if (f.abi == GUEST_ABI_MS) {
-      x[0] = st.gregs[REG_R10]; x[1] = st.gregs[REG_RDX]; x[2] = st.gregs[REG_R8]; x[3] = st.gregs[REG_R9];
-      std::memcpy(&x[4], reinterpret_cast<const void*>(rsp + 8 + 32), 4 * sizeof(uint64_t));
-      std::memcpy(stack, reinterpret_cast<const void*>(rsp + 8 + 32 + 32), sizeof(stack));
-    } else {
-      x[0] = st.gregs[REG_RDI]; x[1] = st.gregs[REG_RSI]; x[2] = st.gregs[REG_RDX]; x[3] = st.gregs[REG_R10];
-      x[4] = st.gregs[REG_R8]; x[5] = st.gregs[REG_R9];
-      std::memcpy(&x[6], reinterpret_cast<const void*>(rsp + 8), 2 * sizeof(uint64_t));
-      std::memcpy(stack, reinterpret_cast<const void*>(rsp + 8 + 16), sizeof(stack));
-    }
-    for (int i = 0; i < 8; ++i) d[i] = st.xmm.sse.data[i][0];
-
+    uint64_t out[4];
+    constexpr bool direct_layout = sizeof(st.gregs[0]) == 8 &&
+        sizeof(st.xmm.sse.data[0]) == 16 && REG_RSP == 4 && REG_RDI == 7 &&
+        REG_RSI == 6 && REG_RDX == 2 && REG_R10 == 10 && REG_R8 == 8 && REG_R9 == 9;
     HostThread& t = t_host;
     auto* const saved_frame = t.hle_frame;
     const uint32_t saved_id = t.hle_id;
     const bool saved_replaced = t.hle_replaced;
-    t.hle_frame = frame; t.hle_id = id; t.hle_replaced = false;
-    bb_call_host(f.fn, x, d, out, stack);
+    t.hle_frame = frame; t.hle_id = static_cast<uint32_t>(id); t.hle_replaced = false;
+    if (direct_layout && f.abi != GUEST_ABI_MS) {
+      if (f.register_args)
+        bb_call_sysv_regs(f.fn, &st.gregs[0], &st.xmm.sse.data[0], out);
+      else
+        bb_call_sysv_direct(f.fn, &st.gregs[0], &st.xmm.sse.data[0], out);
+    } else {
+      uint64_t x[8], d[8], stack[8];
+      const uint64_t rsp = st.gregs[REG_RSP]; // [rsp] = return address of the veneer call
+      // Integer arguments 9..16 are read too (the guest caller's frame is above rsp).
+      if (f.abi == GUEST_ABI_MS) {
+        x[0] = st.gregs[REG_R10]; x[1] = st.gregs[REG_RDX]; x[2] = st.gregs[REG_R8]; x[3] = st.gregs[REG_R9];
+        std::memcpy(&x[4], reinterpret_cast<const void*>(rsp + 8 + 32), 4 * sizeof(uint64_t));
+        std::memcpy(stack, reinterpret_cast<const void*>(rsp + 8 + 32 + 32), sizeof(stack));
+      } else {
+        x[0] = st.gregs[REG_RDI]; x[1] = st.gregs[REG_RSI]; x[2] = st.gregs[REG_RDX]; x[3] = st.gregs[REG_R10];
+        x[4] = st.gregs[REG_R8]; x[5] = st.gregs[REG_R9];
+        std::memcpy(&x[6], reinterpret_cast<const void*>(rsp + 8), 2 * sizeof(uint64_t));
+        std::memcpy(stack, reinterpret_cast<const void*>(rsp + 8 + 16), sizeof(stack));
+      }
+      for (int i = 0; i < 8; ++i) d[i] = st.xmm.sse.data[i][0];
+      bb_call_host(f.fn, x, d, out, stack);
+    }
     const bool replaced = t.hle_replaced;
     t.hle_frame = saved_frame; t.hle_id = saved_id; t.hle_replaced = saved_replaced;
     if (replaced) return st.gregs[REG_RAX]; // guest_context_set wrote the whole state
@@ -431,6 +524,9 @@ extern "C" {
 
 int guest_cpu_init(void) {
   if (g_context) return 0;
+#ifdef BB_SPIDER_FEX
+  runtime_mutex_init_stats();
+#endif
   if (sysconf(_SC_PAGESIZE) != 4096) {
     std::fprintf(stderr, "guest CPU (FEX): needs 4 KiB pages\n");
     return -1;
@@ -456,6 +552,30 @@ int guest_cpu_init(void) {
     const char* scale = std::getenv("BB_TSC_SCALE");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_SMALLTSCSCALE, scale && scale[0] == '1' ? "1" : "0");
   }
+#ifdef BB_SPIDER_FEX
+  // Keep the existing FEX environment when the comparison settings are off.
+  // Apply overrides after loading layers but before the context captures them.
+  const auto enabled = [](const char* key) {
+    const char* value = std::getenv(key);
+    return value && !std::strcmp(value, "1");
+  };
+  {
+    using namespace FEXCore::Config;
+    if (enabled("BB_SPIDER_NO_TSO")) {
+      Set(CONFIG_TSOENABLED, "0");
+      Set(CONFIG_VECTORTSOENABLED, "0");
+      Set(CONFIG_MEMCPYSETTSOENABLED, "0");
+      Set(CONFIG_HALFBARRIERTSOENABLED, "0");
+    }
+    if (enabled("BB_SPIDER_FIXED_L1")) Set(CONFIG_DYNAMICL1CACHE, "0");
+    std::printf("Spider-Man FEX config: TSO=%d vector=%d memcpy=%d halfBarrier=%d dynamicL1=%d\n",
+        GetConv<bool>(CONFIG_TSOENABLED).value_or(true),
+        GetConv<bool>(CONFIG_VECTORTSOENABLED).value_or(false),
+        GetConv<bool>(CONFIG_MEMCPYSETTSOENABLED).value_or(false),
+        GetConv<bool>(CONFIG_HALFBARRIERTSOENABLED).value_or(true),
+        GetConv<bool>(CONFIG_DYNAMICL1CACHE).value_or(true));
+  }
+#endif
   g_features = FEX::FetchHostFeatures();
   g_context = FEXCore::Context::Context::CreateNewContext(g_features).release();
   if (!g_context) return -1;
@@ -489,7 +609,9 @@ int guest_cpu_init(void) {
 
 uintptr_t guest_host_function(const void* fn, const char* name, GuestAbi abi) {
   if (!fn) return 0;
-  const auto* entry = g_functions.Register(fn, name, abi, AllocateVeneer);
+  const auto* entry = g_functions.Register(fn, name, abi, AllocateVeneer,
+      abi == GUEST_ABI_SYSV && (runtime_mutex_register_args(fn) || runtime_sema_register_args(fn) ||
+      runtime_clock_register_args(fn) || runtime_libc_register_args(fn) || runtime_self_register_args(fn)));
   if (!entry) Fatal("FEX host registration failed");
   return entry->veneer;
 }

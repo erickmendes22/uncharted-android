@@ -35,6 +35,8 @@
 #include <utility>
 #include <vector>
 
+extern "C" void runtime_spider_sync_window() __attribute__((weak));
+
 namespace BbAdpf {
 namespace {
 using u64 = std::uint64_t;
@@ -1161,6 +1163,7 @@ void FrameSubmitted() {
                         "GPU command %d, draw %d\n", LastCpu(s.main_probe.tid),
                         LastCpu(s.render_probe.tid), LastCpu(s.gpu_probe.tid),
                         LastCpu(s.draw_probe.tid));
+            if (runtime_spider_sync_window) runtime_spider_sync_window();
             const auto contended = BbStats::spider_cp_contended_yields.exchange(
                 0, std::memory_order_relaxed);
             const auto parks = BbStats::spider_cp_event_parks.exchange(0, std::memory_order_relaxed);
