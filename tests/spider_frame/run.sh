@@ -1,6 +1,38 @@
 #!/usr/bin/env bash
 set -euo pipefail
 D=tests/spider_frame
+# Compare real DrawPipe headers at identical packet counts. Test-only host adapters.
+tmp=$(mktemp -d)
+mkdir -p "$tmp/common" "$tmp/base"
+printf '#include <cassert>\n#define ASSERT(x) assert(x)\n' > "$tmp/common/assert.h"
+echo 'namespace Common { inline void SetCurrentThreadName(const char*) {} }' > "$tmp/common/thread.h"
+base=d1fc21740fb5ecccde4c6cc20a88a6cc5dd639ed
+git fetch -q --depth 1 origin "$base"
+pipe=gpu/shadps4/video_core/renderer_vulkan
+git show "$base:$pipe/vk_draw_pipe.h" > "$tmp/base/vk_draw_pipe.h"
+flags=(-std=c++20 -O2 -pthread -UNDEBUG -I"$tmp" -Igpu/shim -Igpu/shadps4)
+for test in spider_flow spider_render_retry android_mobile_policy; do
+    clang++-18 "${flags[@]}" tests/test_"$test".cpp -o "$tmp/test"
+    timeout 45 "$tmp/test"
+done
+clang++-18 "${flags[@]}" -I"$tmp/base" "$D/replay86.cpp" -o "$tmp/ref"
+clang++-18 "${flags[@]}" -I"$pipe" -DCANDIDATE "$D/replay86.cpp" -o "$tmp/next"
+python3 -u - "$tmp" <<'PY'
+import statistics as st,subprocess,sys
+def run(name,d,m,p):
+    data=subprocess.check_output([sys.argv[1]+'/'+name,str(d),str(m),str(p)],timeout=20,text=True).split()
+    return data[0],int(data[1]),*map(float,data[2:])
+for d in (1687,2251,2588):
+    for m,p in ((0,1),(1,3),(2,3),(2,1)):
+        pairs=[]
+        for n in range(10):
+            a,b=[run(name,d,m,p) for name in (('ref','next') if n%2==0 else ('next','ref'))]
+            if n%2:a,b=b,a
+            assert a[0]==b[0] and a[1]==288 and (b[1]==a[1] if not m or p==1 else b[1]<a[1])
+            pairs.append([a[2],b[2],a[2]-b[2],a[3]-b[3],a[4]-b[4]])
+        print('HOST86',d,m,p,'copies',a[1],b[1],'ref next gain p95gain p99gain ms',*[round(st.median(col),5) for col in zip(*pairs)])
+PY
+
 SRC=.cpu/fex
 OUT=.cpu/out
 # Run on Linux ARM64 using this project's unmodified JIT entry point.
