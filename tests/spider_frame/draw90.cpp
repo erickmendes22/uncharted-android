@@ -16,7 +16,7 @@ int main(){
     Check c;
     DrawPipe pipe(Check::Read,&c,true);
     for(unsigned i=0;i<250000;++i){
-        BbAndroidCpu::render_starved.store((i/113)%3!=0);
+
         auto* p=pipe.Begin(128);
         std::memset(p,i,128);
         std::memcpy(p,&i,sizeof(i));

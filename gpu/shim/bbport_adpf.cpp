@@ -123,10 +123,6 @@ struct State {
     DrawPlacement draw_placement;
     BbAndroidCpu::FixedLayout fixed_layout{};
     unsigned fixed_retry = 0;
-    BbAndroidCpu::RenderRelief relief;
-    int render_prime = -1;
-    std::vector<BbAndroidCpu::Core> fast_candidates;
-    u64 relief_draws{}, relief_dispatches{}, relief_uploads{};
     u64 next_cpu_report = 0;
     int recorders = 0, preparers = 0;
     bool have_main = false, have_gpu = false, have_draw = false, have_render = false;
@@ -245,62 +241,8 @@ int LastCpu(int tid) {
     return end != field && cpu >= 0 && cpu < CPU_SETSIZE ? static_cast<int>(cpu) : -1;
 }
 
-// Called under State::lock. Only sustained runnable starvation can start a
-// trial. Scene transitions or a long frame alone cannot change placement.
-void CheckRenderQueue(State& s, BbAndroidCpu::RenderLoad frame) {
-    using namespace BbAndroidCpu;
-    auto& plan = s.fixed_layout;
-    if (s.render_prime < 0) return;
-    if (!s.relief_draws) {
-        s.relief_draws = BbStats::draws.load(std::memory_order_relaxed);
-        s.relief_dispatches = BbStats::dispatches.load(std::memory_order_relaxed);
-        s.relief_uploads = BbStats::image_upload_bytes.load(std::memory_order_relaxed);
-        return;
-    }
-    const auto delta = [](u64& previous, u64 value) {
-        const auto before = std::exchange(previous, value);
-        return value >= before ? value - before : u64{};
-    };
-    frame.draws = delta(s.relief_draws, BbStats::draws.load(std::memory_order_relaxed));
-    frame.dispatches = delta(s.relief_dispatches, BbStats::dispatches.load(std::memory_order_relaxed));
-    frame.upload_bytes = delta(s.relief_uploads, BbStats::image_upload_bytes.load(std::memory_order_relaxed));
-    const auto action = s.relief.Feed(frame);
-    if (action == RenderRelief::Stay) return;
-    auto& mask = plan.masks[GuestRender];
-    const auto& base = s.relief.base;
-    const auto& sample = s.relief.latest;
-    std::printf("Spider-Man Render relief action=%u frame=%.2f->%.2f ms "
-                "p95=%.2f->%.2f queue=%.2f->%.2f draws=%llu->%llu\n",
-                unsigned(action), base.frame_ns * 1e-6, sample.frame_ns * 1e-6,
-                base.frame_p95_ns * 1e-6, sample.frame_p95_ns * 1e-6,
-                base.cpu[GuestRender].wait * 1e-6, sample.cpu[GuestRender].wait * 1e-6,
-                (unsigned long long)base.draws, (unsigned long long)sample.draws);
-    if (action == RenderRelief::Keep) return;
-    if (action == RenderRelief::ProbeSpare) {
-        auto pool = RenderPool(s.fast_candidates, s.render_prime, plan.draw,
-                               LastCpu(s.main_probe.tid), LastCpu(s.gpu_probe.tid));
-        if (!s.relief.pooled) {
-            const auto core = FastSpare(s.fast_candidates, s.render_prime, plan.draw,
-                                        LastCpu(s.main_probe.tid), LastCpu(s.gpu_probe.tid));
-            CPU_ZERO(&pool);
-            if (core >= 0) CPU_SET(core, &pool);
-        }
-        if (CPU_COUNT(&pool) >= (s.relief.pooled ? 2 : 1) && SetDrawMask(s.render_probe.tid, pool)) {
-            mask = pool;
-            render_starved.store(s.relief.pooled, std::memory_order_relaxed);
-            std::printf("Spider-Man Render relief: %d fast CPUs, DrawRec=%d\n",
-                        CPU_COUNT(&pool), plan.draw);
-            return;
-        }
-        s.relief.Cancel();
-        std::puts("Spider-Man Render relief: fast pool unavailable");
-    }
-    render_starved.store(false, std::memory_order_relaxed);
-    CPU_ZERO(&mask);
-    CPU_SET(s.render_prime, &mask);
-    if (!SetDrawMask(s.render_probe.tid, mask)) s.fixed_retry = 0;
-}
-
+// Called under State::lock. Scene transitions and frame times never change
+// placement. Recheck effective masks periodically, including after resume.
 void MaintainFixedPlacement(State& s) {
     using namespace BbAndroidCpu;
     if (s.fixed_retry) {
@@ -325,10 +267,15 @@ void MaintainFixedPlacement(State& s) {
             std::puts("Spider-Man CPU fixed: dual primes unavailable, retrying");
             return;
         }
-    }
-    if (first) {
-        s.render_prime = plan.render;
-        s.fast_candidates = ReadCores(current[GuestRender]);
+        // Start on the prime even if Render was already on a secondary CPU.
+        // ReadCores used the original shared mask before this initial pin.
+        if (!SetDrawMask(tids[GuestRender], plan.masks[GuestRender])) {
+            plan = {};
+            return;
+        }
+        current[GuestRender] = plan.masks[GuestRender];
+        plan.masks[GuestRender] = StableRenderMask(cores, plan,
+            LastCpu(tids[Main]), LastCpu(tids[Command]));
     }
     bool updated = first;
     for (auto role : {GuestRender, Recorder}) {
@@ -365,9 +312,9 @@ void MaintainFixedPlacement(State& s) {
     };
     boost(tids[GuestRender], s.priority_tid, "Render");
     boost(tids[Recorder], s.recorder_priority_tid, "DrawRec");
-    if (updated && s.relief.phase == RenderRelief::Normal) {
-        std::printf("Spider-Man CPU fixed: Render=%d DrawRec=%d verified, other affinities unchanged\n",
-                    plan.render, plan.draw);
+    if (updated) {
+        std::printf("Spider-Man fixed lanes: Render prime=%d eligible=%d DrawRec=%d, other affinities unchanged\n",
+                    plan.render, CPU_COUNT(&plan.masks[GuestRender]), plan.draw);
     }
 }
 
@@ -1188,7 +1135,6 @@ void FrameSubmitted() {
     if (spider) {
         frame.frame_ns = placement_samples == samples.size() ? interval : 0;
         if (FixedSpiderProfile()) {
-            CheckRenderQueue(s, frame);
             MaintainFixedPlacement(s);
         } else {
             CheckDrawPlacement(s, frame);

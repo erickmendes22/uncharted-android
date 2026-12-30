@@ -35,10 +35,13 @@ public:
         last_time = Clock::now();
     }
     bool Due(unsigned pressure) const noexcept {
-        if (next != 1 || pressure < 4 || draws - last < 96) return false;
+        if (next != 1 || pressure < 4) return false;
         const auto n = span[next], p = previous[next];
-        if (n < 1450 || n > 8192 || p * 8 < 7 * n || p * 8 > 9 * n) return false;
+        if (n < 512 || n > 8192 || p * 8 < 7 * n || p * 8 > 9 * n) return false;
         if (draws * 100 > n * 96) return false;
+        // Short scenes only need a single initial pass on an empty queue.
+        if (n < 1450) return !submissions && draws >= 48 && draws * 3 <= n;
+        if (draws - last < 96) return false;
         // Preserve capacity for long tail passes even if the first passes are CPU-bound.
         return submissions < 1 + draws * 6 / n;
     }
@@ -46,9 +49,10 @@ public:
         if (!Due(pressure)) return false;
         using namespace std::chrono_literals;
         const auto elapsed = Clock::now() - last_time;
-        if (elapsed < 1100us) return false;
+        const bool short_scene = span[next] < 1450;
+        if (elapsed < (short_scene ? 650us : 1100us)) return false;
         const auto pending = depth();
-        if (pending > 1 || (pending && elapsed < 1950us)) return false;
+        if (pending > 1 || (pending && (short_scene || elapsed < 1950us))) return false;
         Submit();
         return true;
     }

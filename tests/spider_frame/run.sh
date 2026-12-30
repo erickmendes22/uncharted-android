@@ -8,11 +8,11 @@ printf '#include <cassert>\n#define ASSERT(x) assert(x)\n' > "$tmp/common/assert
 echo 'namespace Common { inline void SetCurrentThreadName(const char*) {} }' > "$tmp/common/thread.h"
 base=a4c7348b6c500e246a5dd793a2b1b424da45018b
 git fetch -q --depth 1 origin "$base"
-# Preserve initial layout and Main polling budget. Exercise the Render-only guard below.
+# Preserve initial layout and Main polling budget. Exercise the stable Render mask below.
 for f in gpu/shim/bbport_android_cpu.h src/spider_aot/spider_cpu_wait.h; do
     git show "$base:$f" | cmp - "$f"
 done
-# Allow the guarded Render trial but keep the other placement paths byte-identical.
+# Allow the startup Render mask but keep the other placement paths byte-identical.
 adpf=gpu/shim/bbport_adpf.cpp
 git show "$base:$adpf" > "$tmp/reference-adpf.cpp"
 other_affinities() {

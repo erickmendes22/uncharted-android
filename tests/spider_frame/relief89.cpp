@@ -1,66 +1,49 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "spider_render_relief.h"
 #include <cassert>
+#include <thread>
+#include "video_core/renderer_vulkan/vk_intervals.h"
 using namespace BbAndroidCpu;
-using R = RenderRelief;
-R::Action window(R& state, RenderLoad f) {
-    for(unsigned i=0;i<R::Count;++i) {
-        const auto action=state.Feed(f);
-        if(action!=R::Stay) return action;
-    }
-    return R::Stay;
-}
-int main(){
-    std::array<Core,8> cores{};
-    for(unsigned i=0;i<8;i++) cores[i]={i,i>=6?1024u:800u,i>=6?4600u:3600u};
-    const auto pool=RenderPool(cores,6,7,5,4);
-    assert(CPU_COUNT(&pool)==4);
-    for(int i=0;i<8;++i) assert(bool(CPU_ISSET(i,&pool))==(i<4));
-    auto none=RenderPool(cores,6,7,-1,3);assert(!CPU_COUNT(&none));
-    for(auto& c:cores) if(c.id<6)c.max_khz=2000;
-    none=RenderPool(cores,6,7,2,4);assert(!CPU_COUNT(&none));
-    RenderLoad bad{};
-    bad.draws=2150;bad.dispatches=85;bad.frame_ns=28'000'000;
-    bad.cpu[GuestRender]={4'500'000,20'000'000};
-    auto good=bad;
-    good.frame_ns=21'000'000;good.cpu[GuestRender]={6'000'000,4'000'000};
-    R control{};
-    for(int i=0;i<50;++i) assert(window(control,good)==R::Stay);
-    for(int j=0;j<17;++j)assert(control.Feed(bad)==R::Stay);
-    for(int j=0;j<7;++j)assert(control.Feed(good)==R::Stay);
-    R repeated{};
-    for(unsigned fail=0;fail<6;++fail){
-        assert(window(repeated,bad)==R::ProbeSpare);
-        assert(repeated.pooled==(fail>0));
-        assert(window(repeated,bad)==R::Restore);
-        while(repeated.cooldown) assert(repeated.Feed(bad)==R::Stay);
-    }
-    assert(window(repeated,bad)==R::ProbeSpare);
-    assert(window(repeated,good)==R::Keep);
-    auto stall=good;
-    stall.frame_ns=87'810'000;
-    assert(repeated.Feed(stall)==R::Restore);
-    assert(repeated.failures==1);
-    for(unsigned i=0;i<10;++i){
-        R state{};
-        assert(window(state,bad)==R::ProbeSpare);
-        auto trial=good;
-        if(i==0) {
-            assert(window(state,good)==R::Keep);
-            assert(window(state,good)==R::Stay);
-            assert(window(state,bad)==R::Restore);
-            continue;
+int main() {
+    for (unsigned size : {511u,512u,650u,1449u}) {
+        Vulkan::LinearIntervals intervals;
+        intervals.Boundary(false);
+        for(int cycle=0;cycle<2;++cycle) {
+            for(unsigned i=0;i<size;++i) intervals.Draw();
+            intervals.Boundary(true);
+            intervals.Boundary(false);
         }
-        if(i==1) trial.frame_ns=0;
-        if(i==2) trial.frame_ns=28'100'000;
-        if(i==3) trial.cpu[GuestRender].wait=14'000'000;
-        if(i==4) trial.draws=1450;
-        if(i==5) trial.dispatches=48;
-        if(i==6) trial.cpu[Recorder].wait=3'000'000;
-        if(i==7) trial.cpu[Command].wait=2'000'000;
-        if(i==8) trial.cpu[Main].wait=2'000'000;
-        if(i==9) {auto peak=good;peak.frame_ns=32'000'000;assert(state.Feed(peak)==R::Stay);}
-        assert(window(state,trial)==R::Restore);
-        assert(window(state,bad)==R::Stay);
+        for(unsigned i=0;i<47;++i) intervals.Draw();
+        assert(!intervals.Due(8));
+        intervals.Draw();
+        assert(!intervals.Due(3));
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        assert(!intervals.Take(8,[]{return 1;}));
+        assert(intervals.Take(8,[]{return 0;})==(size>=512));
+        for(unsigned i=48;i<size;++i) {
+            intervals.Draw();
+            assert(!intervals.Due(8));
+        }
+    }
+    for (int main=-1;main<8;++main) for (int cmd=-1;cmd<8;++cmd)
+    for (unsigned bits=0; bits<64; ++bits) {
+        std::array<Core,8> cores{};
+        std::array<cpu_set_t,RenderRoleCount> allowed{};
+        for (unsigned i=0;i<8;++i) {
+            cores[i]={i,i>=6?1024u:800u,i>=6?4600u:((1u<<i)&bits)?3600u:2200u};
+            for (auto& mask:allowed) CPU_SET(i,&mask);
+        }
+        auto plan=FixedRenderLayout(cores,allowed);
+        auto mask=StableRenderMask(cores,plan,main,cmd);
+        assert(CPU_ISSET(6,&mask) && !CPU_ISSET(7,&mask));
+        int count=1;
+        for(int i=0;i<6;++i) {
+            bool eligible=(bits&(1u<<i)) && i!=main && i!=cmd;
+            assert(!CPU_ISSET(i,&mask) || eligible);
+            count+=eligible;
+        }
+        assert(CPU_COUNT(&mask)==std::min(4,count));
+        assert(CPU_COUNT(&plan.masks[Recorder])==1 && CPU_ISSET(7,&plan.masks[Recorder]));
+        for (auto role:{Main,Command}) assert(CPU_EQUAL(&plan.masks[role],&allowed[role]));
     }
 }
