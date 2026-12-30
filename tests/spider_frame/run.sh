@@ -8,10 +8,19 @@ printf '#include <cassert>\n#define ASSERT(x) assert(x)\n' > "$tmp/common/assert
 echo 'namespace Common { inline void SetCurrentThreadName(const char*) {} }' > "$tmp/common/thread.h"
 base=a4c7348b6c500e246a5dd793a2b1b424da45018b
 git fetch -q --depth 1 origin "$base"
-# 0.2.88 restores these files exactly, including the Main polling budget.
-for f in gpu/shim/bbport_adpf.cpp gpu/shim/bbport_android_cpu.h src/spider_aot/spider_cpu_wait.h; do
+# Preserve initial layout and Main polling budget. Exercise the Render-only guard below.
+for f in gpu/shim/bbport_android_cpu.h src/spider_aot/spider_cpu_wait.h; do
     git show "$base:$f" | cmp - "$f"
 done
+# Allow the guarded Render trial but keep the other placement paths byte-identical.
+adpf=gpu/shim/bbport_adpf.cpp
+git show "$base:$adpf" > "$tmp/reference-adpf.cpp"
+other_affinities() {
+    sed -n '/^void PrepareSpiderManAffinity(/,/^bool SetDrawMask(/p; /^bool RestoreDrawPlacement(/,/^bool Sample(/p' "$1"
+}
+other_affinities "$tmp/reference-adpf.cpp" > "$tmp/affinities"
+test -s "$tmp/affinities"
+cmp "$tmp/affinities" <(other_affinities "$adpf")
 # The frame-end hook lives outside the Main retry code.
 work=src/spider_aot/guest_cpu_spider_work_wait.inc
 git show "$base:$work" > "$tmp/reference-work.inc"
@@ -20,6 +29,8 @@ cmp <(main_retry "$tmp/reference-work.inc") <(main_retry "$work")
 pipe=gpu/shadps4/video_core/renderer_vulkan
 git show "$base:$pipe/vk_draw_pipe.h" > "$tmp/base/vk_draw_pipe.h"
 flags=(-std=c++20 -O2 -pthread -UNDEBUG -I"$tmp" -Igpu/shim -Igpu/shadps4)
+g++ "${flags[@]}" "$D/relief89.cpp" -o "$tmp/bin/relief89"
+"$tmp/bin/relief89"
 # Use production AOT dispatcher and ABI in both arms. Select Android paths
 # for the Linux ARM64 runner without defining Android macros in system headers.
 git archive "$base" src/spider_aot src/runtime.h src/runtime_mutex.c | tar -x -C "$tmp/base"

@@ -9,6 +9,7 @@
 // the guest render thread and the stage that records the draw calls.
 #include "bbport_adpf.h"
 #include "bbport_android_cpu.h"
+#include "spider_render_relief.h"
 #include "bbport_settings.h"
 #include "bbport_toggles.h"
 #include "core/emulator_settings.h"
@@ -122,6 +123,10 @@ struct State {
     DrawPlacement draw_placement;
     BbAndroidCpu::FixedLayout fixed_layout{};
     unsigned fixed_retry = 0;
+    BbAndroidCpu::RenderRelief relief;
+    int render_prime = -1;
+    std::vector<BbAndroidCpu::Core> fast_candidates;
+    u64 relief_draws{}, relief_dispatches{}, relief_uploads{};
     u64 next_cpu_report = 0;
     int recorders = 0, preparers = 0;
     bool have_main = false, have_gpu = false, have_draw = false, have_render = false;
@@ -240,8 +245,63 @@ int LastCpu(int tid) {
     return end != field && cpu >= 0 && cpu < CPU_SETSIZE ? static_cast<int>(cpu) : -1;
 }
 
-// Called under State::lock. Scene transitions and frame times never change
-// placement. Recheck effective masks periodically, including after resume.
+// Called under State::lock. Only sustained runnable starvation can start a
+// trial. Scene transitions or a long frame alone cannot change placement.
+void CheckRenderQueue(State& s, BbAndroidCpu::RenderLoad frame) {
+    using namespace BbAndroidCpu;
+    auto& plan = s.fixed_layout;
+    if (s.render_prime < 0) return;
+    if (!s.relief_draws) {
+        s.relief_draws = BbStats::draws.load(std::memory_order_relaxed);
+        s.relief_dispatches = BbStats::dispatches.load(std::memory_order_relaxed);
+        s.relief_uploads = BbStats::image_upload_bytes.load(std::memory_order_relaxed);
+        return;
+    }
+    const auto delta = [](u64& previous, u64 value) {
+        const auto before = std::exchange(previous, value);
+        return value >= before ? value - before : u64{};
+    };
+    frame.draws = delta(s.relief_draws, BbStats::draws.load(std::memory_order_relaxed));
+    frame.dispatches = delta(s.relief_dispatches, BbStats::dispatches.load(std::memory_order_relaxed));
+    frame.upload_bytes = delta(s.relief_uploads, BbStats::image_upload_bytes.load(std::memory_order_relaxed));
+    const auto action = s.relief.Feed(frame);
+    if (action == RenderRelief::Stay) return;
+    if (action == RenderRelief::Keep) {
+        std::printf("Spider-Man Render queue: confirmed CPU %d\n", plan.render);
+        return;
+    }
+    int target = s.render_prime;
+    if (action == RenderRelief::ProbeSpare) {
+        if (s.fast_candidates.empty()) { s.relief.Cancel(); return; }
+        target = FastSpare(s.fast_candidates, s.render_prime, plan.draw,
+                           LastCpu(s.main_probe.tid), LastCpu(s.gpu_probe.tid));
+        if (target < 0) {
+            s.relief.Cancel();
+            return;
+        }
+    }
+    if (action == RenderRelief::Restore) {
+        // Do not repeat a failed placement on the same core.
+        std::erase_if(s.fast_candidates, [&](auto c) { return int(c.id) == plan.render; });
+    }
+    auto& mask = plan.masks[GuestRender];
+    CPU_ZERO(&mask);
+    CPU_SET(target, &mask);
+    if (!SetDrawMask(s.render_probe.tid, mask)) {
+        s.relief.Cancel();
+        target = s.render_prime;
+        CPU_ZERO(&mask);
+        CPU_SET(target, &mask);
+        s.fixed_retry = 0; // MaintainFixedPlacement retries the original mask below.
+        std::puts("Spider-Man Render queue: mask unavailable, restoring prime");
+    }
+    plan.render = target;
+    std::printf("Spider-Man Render queue: target=%d prime=%d baseline=%.2f ms wait=%.2f ms\n",
+                target, s.render_prime, s.relief.base.frame_ns * 1e-6,
+                s.relief.base.cpu[GuestRender].wait * 1e-6);
+}
+
+
 void MaintainFixedPlacement(State& s) {
     using namespace BbAndroidCpu;
     if (s.fixed_retry) {
@@ -266,6 +326,10 @@ void MaintainFixedPlacement(State& s) {
             std::puts("Spider-Man CPU fixed: dual primes unavailable, retrying");
             return;
         }
+    }
+    if (first) {
+        s.render_prime = plan.render;
+        s.fast_candidates = ReadCores(current[GuestRender]);
     }
     bool updated = first;
     for (auto role : {GuestRender, Recorder}) {
@@ -1125,6 +1189,7 @@ void FrameSubmitted() {
     if (spider) {
         frame.frame_ns = placement_samples == samples.size() ? interval : 0;
         if (FixedSpiderProfile()) {
+            CheckRenderQueue(s, frame);
             MaintainFixedPlacement(s);
         } else {
             CheckDrawPlacement(s, frame);
