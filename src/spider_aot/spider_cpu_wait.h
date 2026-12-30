@@ -14,6 +14,19 @@ namespace SpiderCpuWait {
 constexpr std::uint64_t SpinNs = 24'000;
 constexpr std::uint64_t ResetGapNs = 250'000;
 constexpr long ResultRetryNs = 150'000;
+
+// The first retries keep their short budget. Extend only a series of
+// timeouts on the same main result while both publication hooks are active.
+struct ResultBackoff {
+    unsigned misses{};
+    long Budget() const {
+        return misses < 2 ? ResultRetryNs : misses < 4 ? 300'000 : 600'000;
+    }
+    void Complete(int error) {
+        if (error != ETIMEDOUT) misses = 0;
+        else if (misses < 4) ++misses;
+    }
+};
 constexpr long PollNs = 50'000;
 constexpr long OcclusionRetryNs = 250'000;
 

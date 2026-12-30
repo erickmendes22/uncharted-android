@@ -262,4 +262,6 @@ int run(int argc,char** argv){
     return 0;
 }
 }
+#ifndef SPIDER_FRAME_LIBRARY
 int main(int argc,char**argv){return Frame::run(argc,argv);}
+#endif

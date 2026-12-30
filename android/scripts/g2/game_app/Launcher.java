@@ -551,8 +551,8 @@ public class Launcher extends Activity {
             RadioGroup linear = new RadioGroup(this);
             linear.setOrientation(RadioGroup.VERTICAL);
             boolean pt = "pt".equals(getResources().getConfiguration().getLocales().get(0).getLanguage());
-            String[] modes = {"Keep all (default)", pt ? "R32 sob demanda" : "R32 on demand",
-                pt ? "R32 e R16 sob demanda" : "R32 and R16 on demand"};
+            String[] modes = {"Keep all (default)", pt ? "Antecipar R32" : "Stage R32 early",
+                pt ? "Antecipar R32 e R16" : "Stage R32 and R16 early"};
             int saved = prefs.getInt("spider_demand_mode", 0);
             if (saved < 0 || saved >= modes.length) saved = 0;
             for (int i = 0; i < modes.length; i++) {
@@ -568,8 +568,8 @@ public class Launcher extends Activity {
                 if (b != null) prefs.edit().putInt("spider_demand_mode", (Integer)b.getTag()).apply();
             });
             root.addView(linear);
-            note(root, pt ? "Após a abertura, copia as superfícies selecionadas quando a CPU acessa os dados. Vale na próxima inicialização."
-                          : "After startup, copy selected surfaces when the CPU accesses them. Applies on next launch.");
+            note(root, pt ? "Antecipa a transferência após a abertura. Todos os modos mantêm as cópias e entregam os dados antes de sinalizar a conclusão. Vale na próxima inicialização."
+                          : "Stage selected transfers early after startup. All modes publish the data before signaling completion. Applies on next launch.");
         }
         text(root, "Frame rate limit:", 14, false);
         fpsLimit = new RadioGroup(this);

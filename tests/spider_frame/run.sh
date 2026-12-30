@@ -6,7 +6,7 @@ tmp=$(mktemp -d)
 mkdir -p "$tmp/common" "$tmp/base" "$tmp/bin"
 printf '#include <cassert>\n#define ASSERT(x) assert(x)\n' > "$tmp/common/assert.h"
 echo 'namespace Common { inline void SetCurrentThreadName(const char*) {} }' > "$tmp/common/thread.h"
-base=d1fc21740fb5ecccde4c6cc20a88a6cc5dd639ed
+base=a4c7348b6c500e246a5dd793a2b1b424da45018b
 git fetch -q --depth 1 origin "$base"
 pipe=gpu/shadps4/video_core/renderer_vulkan
 git show "$base:$pipe/vk_draw_pipe.h" > "$tmp/base/vk_draw_pipe.h"
@@ -17,17 +17,21 @@ git archive "$base" src/spider_aot src/runtime.h src/runtime_mutex.c | tar -x -C
 for tag in old new; do
     root=.
     opts=(-I"$pipe" -DCANDIDATE)
-    if [ "$tag" = old ]; then root="$tmp/base"; opts=(-I"$tmp/base"); fi
+    if [ "$tag" = old ]; then root="$tmp/base"; opts=(-I"$tmp/base" -DCANDIDATE); fi
     src="$root/src/spider_aot"
     mkdir -p "$tmp/$tag-src"
     sed 's/defined(__ANDROID__) \&\& defined(__aarch64__)/defined(__aarch64__)/g' "$src/guest_cpu_aot.cpp" > "$tmp/$tag-src/guest_cpu_aot.cpp"
     sed 's/defined(__ANDROID__) \&\& defined(__aarch64__)/defined(__aarch64__)/g' "$root/src/runtime_mutex.c" > "$tmp/$tag-src/rt.c"
     clang-18 -O2 -DBB_SPIDER_AOT -I"$src" -I"$root/src" -ffunction-sections -c "$tmp/$tag-src/rt.c" -o "$tmp/$tag.o"
     clang++-18 "${flags[@]}" "${opts[@]}" -I"$tmp/$tag-src" -I"$src" -I"$root/src" -DBB_SPIDER_AOT \
-        -ffunction-sections -fdata-sections -Wl,--gc-sections "$D/render86.cpp" "$src/host_call_arm64.S" \
+        -ffunction-sections -fdata-sections -Wl,--gc-sections "$D/frame87.cpp" "$src/host_call_arm64.S" \
         "$src/guest_cpu_native.cpp" "$tmp/$tag.o" -ldl -o "$tmp/bin/$tag"
 done
-python3 -u "$D/aot86.py" "$tmp/bin"
+if [ "$(nproc)" -ge 4 ]; then
+    python3 -u "$D/paired87.py" "$tmp/bin/"
+else
+    echo "Placement replay requires four CPUs. No timing result on this runner."
+fi
 sed -n '/^bool PauseIfKnown(GuestState\* s, uint64_t vaddr);/,/^void Install() {/p' src/spider_aot/guest_cpu_spider_wait.inc | sed '$d' > "$tmp/routing.inc"
 clang++-18 "${flags[@]}" "$D/route86.cpp" -o "$tmp/route"
 "$tmp/route"
@@ -50,7 +54,7 @@ for d in (1687,2251,2588):
         for n in range(10):
             a,b=[run(name,d,m,p) for name in (('ref','next') if n%2==0 else ('next','ref'))]
             if n%2:a,b=b,a
-            assert a[0]==b[0] and a[1]==288 and (b[1]==a[1] if not m or p==1 else b[1]<a[1])
+            assert a[0]==b[0] and a[1]==b[1]==288
             pairs.append([a[2],b[2],a[2]-b[2],a[3]-b[3],a[4]-b[4]])
         print('HOST86',d,m,p,'copies',a[1],b[1],'ref next gain p95gain p99gain ms',*[round(st.median(col),5) for col in zip(*pairs)])
 PY

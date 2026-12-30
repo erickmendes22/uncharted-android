@@ -126,7 +126,8 @@ public:
 
     /// Schedules a copy of pending images for download back to CPU memory.
     void ProcessDownloadImages(bool before_deferred_fence = false);
-    bool PrepareSpiderSceneReadback(bool replace_stale = false);
+    bool PrepareSpiderSceneReadback(bool replace_stale = false, bool selected_only = false);
+    bool SpiderEarlyGraphics() const { return spider_reads.mode != 0; }
 
     u64 SpiderReadbackWrites() const {
         return spider_readback_writes.load(std::memory_order_relaxed);

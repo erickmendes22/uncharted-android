@@ -7,7 +7,7 @@
 #include <vector>
 #include <vk_draw_pipe.h>
 #include "video_core/spider_flow.h"
-#include "video_core/renderer_vulkan/vk_spider_demand_readbacks.h"
+#include "video_core/renderer_vulkan/vk_readback_overlap.h"
 using namespace std::chrono;
 struct State {
     unsigned count{};
@@ -30,16 +30,18 @@ int main(int argc,char** argv) {
     unsigned draws=atoi(argv[1]),mode=atoi(argv[2]),period=atoi(argv[3]);
     State s;
     Vulkan::DrawPipe q(State::record,&s,true);
-    Vulkan::SpiderDemandReadbacks pending;
     constexpr unsigned size[]={319488,65536};
-    constexpr uint64_t base[]={0x1185b0d000,0x1185b5b100};
+    std::vector<u8> staging(size[0]);
     std::vector<u8> src[2],dst[2];
     for(unsigned i:{0u,1u}) {src[i].resize(size[i]);dst[i].resize(size[i]);}
 #ifdef CANDIDATE
     SpiderFlow::SceneReads gate{mode};
-    for(unsigned f=600;f<624;f++) gate.Flip(f,draws,false);
+    for(unsigned f=1;f<1495;f++) assert(!gate.Flip(f,32,false));
+    for(unsigned f=1495;f<1518;f++) assert(!gate.Flip(f,draws,false));
+    assert(!gate.Select(true,false) && !gate.Select(false,true));
+    assert(gate.Flip(1518,draws,false)==(mode!=0));
 #endif
-    unsigned issued=0,copies=0,tracked=0;
+    unsigned issued=0,copies=0;
     std::vector<double> times;
     constexpr unsigned frames=144;
     auto copy=[&](unsigned i){memcpy(dst[i].data(),src[i].data(),size[i]);++copies;};
@@ -59,31 +61,28 @@ int main(int argc,char** argv) {
         for (unsigned i:{0u,1u}) {
             memset(src[i].data(),f,size[i]);
 #ifdef CANDIDATE
-            if (gate.Select(!i,i) && gate.Allow(!i,i,pending.Contains(i))) {
-                Vulkan::SpiderDemandReadbacks::Changes changes;
-                if (!pending.Contains(i)) assert(pending.Track(i,base[i],size[i],changes));
-                gate.Deferred(!i); ++tracked;
+            assert(!gate.CanWatch(!i,i));
+            if (gate.Select(!i,i)) {
+                memcpy(staging.data(),src[i].data(),size[i]);
+                // Simulate an intervening write: the fence must publish the newest version.
+                const bool changed=(f+i)%period==0;
+                if (changed) src[i][0]^=1;
+                const bool reused=Vulkan::ReadbackOverlap::CanReuseLinearCopy(
+                    f, f+1, i+1, i+1, !changed);
+                if (!reused) copy(i);
+                else { memcpy(dst[i].data(),staging.data(),size[i]); ++copies; }
             } else
+#else
+            if (mode>i && (f+i)%period==0) src[i][0]^=1;
 #endif
             copy(i);
-            if (f==frames || (f+i)%period==0) {
-                auto a=base[i]+(f*719u)%size[i];
-                if (pending.MayContain(a,1)) {
-                    auto changes=pending.Resolve(a,1);
-                    for(auto id:changes.images) copy(id);
-                    pending.UnwatchComplete(changes.unwatch_pages);
-                }
-                assert(!memcmp(src[i].data(),dst[i].data(),size[i]));
-            }
+            assert(!memcmp(src[i].data(),dst[i].data(),size[i]));
+            s.digest=(s.digest*33)^dst[i].front();
+            s.digest=(s.digest*33)^dst[i].back();
         }
         if(f>16) times.push_back(duration<double,std::milli>(steady_clock::now()-t).count());
     }
-    assert(!pending.PendingImages());
-    if (mode==2 && period==1) {
-#ifdef CANDIDATE
-        assert(tracked==18);
-#endif
-    }
+    assert(copies==frames*2);
     std::sort(times.begin(),times.end());
     double total=0;
     for(auto n:times)total+=n;

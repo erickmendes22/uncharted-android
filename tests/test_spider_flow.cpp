@@ -3,31 +3,36 @@
 #include "video_core/renderer_vulkan/vk_scene_submit.h"
 #include "video_core/amdgpu/retirement_event.h"
 #include "video_core/renderer_vulkan/vk_spider_demand_readbacks.h"
+#include "bbport_android_cpu.h"
 #include <cassert>
 #include <thread>
 #include <cstdio>
 
 int main() {
     using namespace SpiderFlow;
-    {
-        SceneReads gate{2};
-        for (unsigned i=0;i<3;i++) {
-            assert(gate.Allow(true, 9, false));
-            gate.Deferred(true);
+    BbAndroidCpu::MainContention contention;
+    auto window = [&](unsigned count, int cpu) {
+        for (unsigned i=0; i<60; ++i)
+            contention.Frame(i<count ? 7770000 : 80000, 8050000);
+        return contention.Sample(cpu, 6);
+    };
+    assert(!window(60, 4) && !window(1, 6) && !window(60, 6));
+    assert(!window(60, -1) && !window(60, 6) && window(60, 6));
+    assert(window(0, 3));
+    for (unsigned bits = 0; bits < 256; ++bits) {
+        cpu_set_t original{}, next{};
+        for (unsigned cpu=0; cpu<8; ++cpu) if (bits & (1u<<cpu)) CPU_SET(cpu,&original);
+        for (auto render : {-1, 6, CPU_SETSIZE}) {
+            bool changed = BbAndroidCpu::MainOutsideRender(original, render, 7, next);
+            bool eligible = render == 6 && (bits & 192) && __builtin_popcount(bits & 63) >= 2;
+            assert(changed == eligible);
+            for (unsigned cpu=0; cpu<8; ++cpu)
+                assert(bool(CPU_ISSET(cpu,&next)) == (bool(bits & (1u<<cpu)) && (!eligible || cpu<6)));
         }
-        for (unsigned i=0;i<60;i++) {
-            assert(!gate.Allow(true, 9, false));
-            assert(gate.Allow(false, 7, true));
-            gate.Deferred(false);
-        }
-        assert(gate.Allow(true, 9, false));
-        gate.Deferred(true);
-        for (unsigned i=0;i<200;i++) {
-            assert(gate.Allow(true, 9, true));
-            gate.Deferred(true);
-        }
-        assert(gate.Allow(true, 10, false));
     }
+    static_assert(!SceneReads::CanWatch(true,false));
+    static_assert(!SceneReads::CanWatch(false,true));
+    static_assert(SceneReads::CanWatch(false,false));
     static_assert(ReadMode(nullptr) == 0 && ReadMode("12") == 0 && ReadMode("-1") == 0);
     static_assert(ReadMode("1") == 1 && ReadMode("2") == 2);
     for (unsigned mode : {0u,1u,2u}) {
@@ -41,12 +46,21 @@ int main() {
         assert(gate.Select(true,false) == (mode != 0));
         assert(gate.Select(false,true) == (mode == 2));
         assert(!gate.Select(false,false));
+        for (unsigned f=0; f<240; ++f) {
+            for (unsigned i=0; i<2; ++i) {
+                assert(!gate.CanWatch(!i,i));
+                assert(gate.Select(!i,i) == (mode>i));
+            }
+        }
+    }
+    // Independently test the generic tracker on non-polling surfaces.
+    for (unsigned mode : {0u,1u,2u}) {
         Vulkan::SpiderDemandReadbacks watches;
         std::uint64_t armed = 0, released = 0;
         unsigned eager = 0, accessed = 0;
         for (unsigned frame = 1; frame <= 240; ++frame) {
             for (unsigned id : {1u, 2u}) {
-                if (!gate.Select(id == 1, id == 2)) { ++eager; continue; }
+                if (id > mode) { ++eager; continue; }
                 const std::uint64_t addr = id == 1 ? 0x1185b0d000ull : 0x1185b6b400ull;
                 if (!watches.Contains(id)) {
                     Vulkan::SpiderDemandReadbacks::Changes delta;

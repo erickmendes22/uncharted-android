@@ -1938,7 +1938,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         const char* value = std::getenv("BB_SPIDER_GRAPHICS_PREFIX");
         return value && value[0] == '1';
     }();
-    if (graphics_prefix && scheduler.SceneSubmitEnabled() && DrawPipe::OnStageB() &&
+    // Saved linear modes only open an extra transfer opportunity after
+    // an actual write. Never split unrelated passes on their behalf.
+    const bool selected_copy = check_readback && texture_cache.SpiderEarlyGraphics() &&
+                               spider_graphics_readback_tick == scheduler.CurrentTick();
+    if ((graphics_prefix || selected_copy) && scheduler.SceneSubmitEnabled() && DrawPipe::OnStageB() &&
         !FrameCapture::Active()) {
         const std::array<VAddr, 2> targets{
             (pipeline->GetGraphicsKey().mrt_mask & 1) ? regs.color_buffers[0].Address() : 0,
@@ -1949,15 +1953,15 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             // Stage only the recognized image. EOP still owns publication, and
             // a later write invalidates the staged copy via the backing watch.
             if (spider_graphics_readback_tick != scheduler.CurrentTick()) {
-                scheduler.TrySubmitScenePass({}, true);
+                if (graphics_prefix) scheduler.TrySubmitScenePass({}, true);
             } else {
                 static const bool cumulative = [] {
                     const char* value = std::getenv("BB_SPIDER_CUMULATIVE");
                     return value && std::strcmp(value, "1") == 0;
                 }();
-                if (cumulative) {
-                    scheduler.TrySubmitScenePass([this] {
-                        return texture_cache.PrepareSpiderSceneReadback(true);
+                if (selected_copy || cumulative) {
+                    scheduler.TrySubmitScenePass([this, selected_copy] {
+                        return texture_cache.PrepareSpiderSceneReadback(true, selected_copy);
                     }, true);
                 }
             }

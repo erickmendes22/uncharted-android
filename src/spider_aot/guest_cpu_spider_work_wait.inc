@@ -17,6 +17,7 @@ std::atomic<bool> query_pause_installed{false};
 std::atomic<pid_t> query_tid{0};
 
 struct WorkRetry {
+    SpiderCpuWait::ResultBackoff result_backoff;
     SpiderCpuWait::Backoff backoff;
     std::uintptr_t key = 0;
     uint32_t observed = 0;
@@ -40,6 +41,7 @@ void WaitAfterWorkRetry(WorkRetry& retry, SpiderCpuWait::Event& event, std::uint
     const uint32_t sequence = event.Observe();
     retry.observed = sequence;
     if (key != retry.key || progressed || previous != sequence) {
+        retry.result_backoff = {};
         retry.key = key;
         retry.backoff = {};
         retry.parked = false;
@@ -50,10 +52,13 @@ void WaitAfterWorkRetry(WorkRetry& retry, SpiderCpuWait::Event& event, std::uint
     if (!retry.parked && !retry.backoff.ShouldPark(sequence)) {
         return;
     }
-    const auto timeout_ns = retry.parked ? repeated_timeout_ns : SpiderCpuWait::PollNs;
+    const bool main_result = &retry == &stream_poll_retry;
+    const auto budget = main_result ? retry.result_backoff.Budget() : repeated_timeout_ns;
+    const auto timeout_ns = retry.parked ? budget : SpiderCpuWait::PollNs;
     const auto start = SpiderCpuWait::MonotonicNs();
     const int error = event.ParkAfter(key, sequence, timeout_ns);
     const auto elapsed = SpiderCpuWait::MonotonicNs() - start;
+    if (main_result) retry.result_backoff.Complete(error);
     retry.parked_ns += elapsed;
     retry.max_park_ns = std::max(retry.max_park_ns, elapsed);
     retry.timeouts += error == ETIMEDOUT;

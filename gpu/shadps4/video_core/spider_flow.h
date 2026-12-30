@@ -20,26 +20,11 @@ constexpr unsigned ReadMode(const char* value) {
 struct SceneReads {
     unsigned mode = 0, consecutive = 0;
     bool active = false;
-    // If the CPU consumed each of the last three versions of the same
-    // surface, prefer ordered copies for 60 publications before probing again.
-    struct History {
-        std::uint32_t image = 0;
-        unsigned probes = 0, eager = 0;
-    } history[2]{};
-    bool Allow(bool result, std::uint32_t image, bool still_pending) {
-        auto& h = history[result ? 0 : 1];
-        if (still_pending || h.image != image) h = History{image};
-        if (h.probes == 3) {
-            h.probes = 0;
-            h.eager = 60;
-        }
-        if (h.eager) {
-            --h.eager;
-            return false;
-        }
-        return true;
+    // R32 and R16 feed guest polling. A page fault may need the same
+    // recorder that is waiting for the guest. Never defer either to a fault.
+    static constexpr bool CanWatch(bool result, bool fence) {
+        return !result && !fence;
     }
-    void Deferred(bool result) { ++history[result ? 0 : 1].probes; }
     bool Flip(unsigned frame, std::uint64_t draws, bool pending) {
         if (!mode || active) return false;
         if (frame < 600 || draws < 512) consecutive = 0;

@@ -121,6 +121,7 @@ struct State {
     Probe main_probe, gpu_probe, draw_probe, render_probe;
     DrawPlacement draw_placement;
     BbAndroidCpu::FixedLayout fixed_layout{};
+    BbAndroidCpu::MainContention main_contention{};
     unsigned fixed_retry = 0;
     u64 next_cpu_report = 0;
     int recorders = 0, preparers = 0;
@@ -302,8 +303,28 @@ void MaintainFixedPlacement(State& s) {
     };
     boost(tids[GuestRender], s.priority_tid, "Render");
     boost(tids[Recorder], s.recorder_priority_tid, "DrawRec");
+    // Only AOT with two verified dedicated cores. Never expand an Android
+    // cpuset or touch the command thread or worker masks.
+    const char* lanes = std::getenv("BB_SPIDER_AOT_LANES");
+    const char* split = std::getenv("BB_SPIDER_MAIN_SEPARATE");
+    if (lanes && std::strcmp(lanes, "1") == 0 && (!split || split[0] != '0') &&
+        tids[Main] > 0 && tids[Main] != tids[GuestRender] && tids[Main] != tids[Recorder] &&
+        tids[Main] != tids[Command] &&
+        (s.main_contention.separate ||
+         s.main_contention.Sample(LastCpu(tids[Main]), plan.render))) {
+        cpu_set_t original{}, next{};
+        if (sched_getaffinity(tids[Main], sizeof(original), &original) == 0 &&
+            MainOutsideRender(original, plan.render, plan.draw, next)) {
+            if (SetDrawMask(tids[Main], next)) {
+                std::printf("Spider-Man Main CPU pool: %d allowed outside %d/%d\n",
+                            CPU_COUNT(&next), plan.render, plan.draw);
+            } else {
+                std::puts("Spider-Man Main CPU pool: mask not verified, retrying");
+            }
+        }
+    }
     if (updated) {
-        std::printf("Spider-Man CPU fixed: Render=%d DrawRec=%d verified, other affinities unchanged\n",
+        std::printf("Spider-Man CPU fixed: Render=%d DrawRec=%d verified, GPU command unchanged\n",
                     plan.render, plan.draw);
     }
 }
@@ -1125,6 +1146,8 @@ void FrameSubmitted() {
     if (spider) {
         frame.frame_ns = placement_samples == samples.size() ? interval : 0;
         if (FixedSpiderProfile()) {
+            if (frame.frame_ns)
+                s.main_contention.Frame(frame.cpu[GuestRender].wait, frame.cpu[Main].run);
             MaintainFixedPlacement(s);
         } else {
             CheckDrawPlacement(s, frame);
