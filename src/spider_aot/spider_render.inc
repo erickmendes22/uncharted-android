@@ -63,11 +63,12 @@ inline bool LeafAt(GuestState* s, uint64_t addr) {
     default: return false;
     }
 }
-void InstallRenderLeaves() {
+void InstallRenderLeaves(const Signature (&sites)[3] = leaves) {
+    static_assert(ArenaAlloc.size <= 0x180);
     if (!Enabled("BB_SPIDER_RENDER_LEAVES") || !E.dirty_flags || !E.ehashes) return;
     const UnitFn entries[]{DispatchLeaf<0>, DispatchLeaf<1>, DispatchLeaf<2>};
     for (unsigned i = 0; i < std::size(leaves); ++i) {
-        const auto sig = leaves[i];
+        const auto sig = sites[i];
         if (!Matches(sig)) continue;
         const auto idx = ExactOriginalUnit(sig.offset, sig.offset + sig.size);
         if (!idx || !E.units[*idx].fn || CurrentUnitFn(*idx) != E.units[*idx].fn) continue;

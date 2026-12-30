@@ -3,7 +3,7 @@ set -euo pipefail
 D=tests/spider_frame
 # Compare real DrawPipe headers at identical packet counts. Test-only host adapters.
 tmp=$(mktemp -d)
-mkdir -p "$tmp/common" "$tmp/base"
+mkdir -p "$tmp/common" "$tmp/base" "$tmp/bin"
 printf '#include <cassert>\n#define ASSERT(x) assert(x)\n' > "$tmp/common/assert.h"
 echo 'namespace Common { inline void SetCurrentThreadName(const char*) {} }' > "$tmp/common/thread.h"
 base=d1fc21740fb5ecccde4c6cc20a88a6cc5dd639ed
@@ -25,9 +25,9 @@ for tag in old new; do
     clang-18 -O2 -DBB_SPIDER_AOT -I"$src" -I"$root/src" -ffunction-sections -c "$tmp/$tag-src/rt.c" -o "$tmp/$tag.o"
     clang++-18 "${flags[@]}" "${opts[@]}" -I"$tmp/$tag-src" -I"$src" -I"$root/src" -DBB_SPIDER_AOT \
         -ffunction-sections -fdata-sections -Wl,--gc-sections "$D/render86.cpp" "$src/host_call_arm64.S" \
-        "$src/guest_cpu_native.cpp" "$tmp/$tag.o" -ldl -o "$tmp/$tag"
+        "$src/guest_cpu_native.cpp" "$tmp/$tag.o" -ldl -o "$tmp/bin/$tag"
 done
-python3 -u "$D/aot86.py" "$tmp"
+python3 -u "$D/aot86.py" "$tmp/bin"
 sed -n '/^bool PauseIfKnown(GuestState\* s, uint64_t vaddr);/,/^void Install() {/p' src/spider_aot/guest_cpu_spider_wait.inc | sed '$d' > "$tmp/routing.inc"
 clang++-18 "${flags[@]}" "$D/route86.cpp" -o "$tmp/route"
 "$tmp/route"

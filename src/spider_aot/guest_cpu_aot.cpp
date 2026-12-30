@@ -780,6 +780,25 @@ bool PltTarget(uint64_t target, uint64_t& binding) {
 }
 
 [[gnu::noinline]] void DispatchFallback(GuestState* s, uint64_t target, bool tail) {
+#if defined(__ANDROID__) && defined(__aarch64__)
+    // Render job PLT. Re-read the live binding. Do not acquire TLS or
+    // materialize the general host frame for an exact registered mutex.
+    const auto off = target - E.base;
+    if ((off == 0x27ee210 || off == 0x27edf20) && off + 6 <= E.size &&
+        !E.stats && !E.trace && self && !s->_pad1) {
+        uint64_t binding;
+        if (PltTarget(target, binding)) {
+            if (void* fn = StubFunction(binding)) {
+                const uint64_t sp = s->gregs[RSP];
+                const auto ret = *reinterpret_cast<const uint64_t*>(sp);
+                if (SpiderWait::MutexCall(s, fn, ret, sp)) {
+                    if (self->spider_wait_stats) ++self->host_calls;
+                    return;
+                }
+            }
+        }
+    }
+#endif
     if (void* fn = StubFunction(target)) {
         HostCall(s, fn, Current());
         return;

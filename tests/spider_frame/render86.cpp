@@ -17,6 +17,7 @@ using namespace SpiderWait;
 constexpr uint32_t reserve=0x1549560,room=0x15498a0,view=0x126c000;
 alignas(64) uint64_t arena[10],object[4],stack[1024];
 unsigned job,limit,allocs;
+bool plt;
 uint64_t hash;
 auto& reg(unsigned i){return self->s->gregs[i];}
 uint32_t& word(unsigned off){return *reinterpret_cast<uint32_t*>(E.base+off);}
@@ -53,8 +54,8 @@ void call(uint64_t offset,uint64_t ret) {
 }
 [[gnu::noinline]] void step(GuestState* s){
     reg(RDI)=E.base+0x503e6e0;
-    call(E.stub_base-E.base,0x15ab60e);
-    assert(reg(RAX)==0);
+    call(plt?0x27ee210:E.stub_base-E.base,0x15ab60e);
+    if(reg(RAX)){assert(SpiderCpuWait::JobBusy(reg(RAX)));pop(s,0);return;}
     hash=(hash*65537u)^job;
     for(unsigned i=0;i<allocs;i++){
         reg(RDI)=(uintptr_t)arena;
@@ -71,7 +72,7 @@ void call(uint64_t offset,uint64_t ret) {
     call(view,0x2400);
     hash^=reg(RAX);
     reg(RDI)=E.base+0x503e6e0;
-    call(E.stub_base+16-E.base,0x15ab62e);
+    call(plt?0x27edf20:E.stub_base+16-E.base,0x15ab62e);
     assert(reg(RAX)==0);
     word(0x503e6f8)=++job;
     if(job==limit)word(RenderState)=2;
@@ -85,6 +86,12 @@ void setup(){
     static void* stubs[]={(void*)runtime_mutex_resolve("K-jXhbt2gn4#I#J"),(void*)runtime_mutex_resolve("2Z+PpY6CaJg#I#J")};
     assert(stubs[0]&&stubs[1]);
     E.stub_base=E.base+E.size+4096;E.stub_bytes=32;E.stub_fns=stubs;
+    for(unsigned i=0;i<2;i++){
+        const uintptr_t p=E.base+(i?0x27edf20:0x27ee210);
+        const unsigned char jump[]={0xff,0x25,2,0,0,0};
+        memcpy((void*)p,jump,6);
+        *(uint64_t*)(p+8)=E.stub_base+16*i;
+    }
     static UnitEntry units[]={{view,leaf<2>},{PollRenderJobs.offset,step},{reserve,leaf<0>},{room,leaf<1>},{PauseEntry,pauseUnit}};
     E.units=units;E.count=5;
     static uint8_t dirty[5]{},extra[5]{};
@@ -101,7 +108,25 @@ void setup(){
     arena[1]=0x80000000ull;object[2]=81;
     field(16)=field(24)=1u<<30;field(32)=16;
 #ifdef CANDIDATE
-    leaf_mask.store(7);
+    // Synthetic contents, real signature length, exact range and installation.
+    readable_segments.emplace_back(0,E.size);
+    static const uint64_t ends[]={view+5,PollRenderJobs.offset+0x21c,reserve+0x161,room+43,PauseEntry+0x29};
+    static const uint64_t hashes[5]{};
+    E.ends=ends;E.ehashes=hashes;
+    Signature fixture[3]={ArenaAlloc,ArenaRoom,ObjectView};
+    for(auto& sig:fixture) sig.hash=Fnv((const unsigned char*)(E.base+sig.offset),sig.size);
+    assert(!Matches(ArenaAlloc)&&Matches(fixture[0]));
+    auto& last=*(unsigned char*)(E.base+reserve+0x160);
+    last=1;assert(!Matches(fixture[0]));last=0;
+    InstallRenderLeaves(fixture);
+    assert(leaf_mask.load()==7&&CurrentUnitFn(2)==DispatchLeaf<0>);
+    CodeChanged(reserve+0x160,reserve+0x161);
+    assert(leaf_mask.load()==6&& !RenderLeaf<0>(self->s));
+    InstallRenderLeaves(fixture);
+    assert(leaf_mask.load()==6);
+    SetUnitFn(2,leaf<0>);
+    InstallRenderLeaves(fixture);
+    assert(leaf_mask.load()==7);
     for(int n=0;n<32768;n++){
         reg(RDI)=(uintptr_t)arena;reg(RSI)=1+(n%127);reg(RDX)=1ull<<(n%12);
         field(28)=n*37;field(48)=n;field(56)=n*38;
@@ -118,8 +143,6 @@ void setup(){
     field(52)=1;assert(!RenderLeaf<0>(self->s));field(52)=0;
     field(16)=0;assert(!RenderLeaf<0>(self->s));field(16)=1u<<30;
     self->s->_pad1=1;assert(!RenderLeaf<0>(self->s));self->s->_pad1=0;
-    original_leaf[0]=leaf<0>;original_leaf[1]=leaf<1>;original_leaf[2]=leaf<2>;
-    SetUnitFn(0,DispatchLeaf<2>);SetUnitFn(2,DispatchLeaf<0>);SetUnitFn(3,DispatchLeaf<1>);
     RoutePause(4,DispatchPause,saved_pause);
     render_poll=step;
 #endif
@@ -138,8 +161,35 @@ int run(int argc,char** argv){
     assert(argc==6);
     const unsigned draws=atoi(argv[1]), jobs=atoi(argv[2]),frames=atoi(argv[4]),other=atoi(argv[5]);
     allocs=atoi(argv[3]);
+    plt=getenv("FRAME_PLT")!=nullptr;
     setup();
     std::barrier start(3),done(3);
+    // Some frames have queue gaps. The producer publishes only a tail
+    // index, just as for a queue update without a render phase change.
+    const unsigned gaps=getenv("FRAME_GAPS")?atoi(getenv("FRAME_GAPS")):0;
+    assert(gaps<=draws/12);
+    wait_stats=true;
+    std::atomic<unsigned> request{},ack{};
+    std::jthread producer;
+    if(gaps) producer=std::jthread([&]{
+        auto* t=Current();
+        alignas(16) uint64_t frame[64]={};
+        auto host=[&](unsigned index){
+            t->s->gregs[RSP]=(uintptr_t)&frame[32];
+            frame[32]=E.base+(index?0x15ab62e:0x15ab60e);
+            t->s->gregs[RDI]=E.base+0x503e6e0;
+            HostCall(t->s,StubFunction(E.stub_base+16*index),t);
+            assert(t->s->gregs[RAX]==0);
+        };
+        for(unsigned i=0;i<(frames+6)*gaps;++i){
+            while(!request.load())request.wait(0);
+            host(0);
+            __atomic_store_n(&word(0x503e66c),request.load(),__ATOMIC_RELEASE);
+            host(1);
+            request.store(0);
+            ack.store(i+1);ack.notify_one();
+        }
+    });
     Consumer c;
     Vulkan::DrawPipe pipe(Consumer::read,&c,true);
     const unsigned total=frames+6;
@@ -170,17 +220,25 @@ int run(int argc,char** argv){
             done.arrive_and_wait();
         }
     });
-    std::vector<double> v;
-    uint64_t render=1;
+    std::vector<double> v,parked;
+    uint64_t render=1;unsigned issued=0;
     for(unsigned f=0;f<total;f++){
         job=0;hash=1;field(28)=field(48)=field(56)=0;
         posted.store(0);
+        render_wait.stats={};
         auto begin=Clock::now();
         start.arrive_and_wait();
         for(unsigned d=0;d<draws;){
             unsigned end=std::min(d+12,draws);
             limit=uint64_t(jobs)*end/draws;
             word(0x503e6f8)=job;word(0x503e66c)=limit;word(RenderState)=job<limit?1:2;
+            if(end*gaps/draws>d*gaps/draws){
+                word(0x503e66c)=job;
+                request.store(limit);request.notify_one();
+                ++issued;
+                while(word(RenderState)==1 && !RenderJobsPending()) call(PauseEntry,RenderReturn);
+                while(ack.load()!=issued)ack.wait(issued-1);
+            }
             while(word(RenderState)==1){
                 reg(RAX)=1;reg(RDI)=0;reg(RSI)=reg(RBX);reg(RDX)=reg(R15);
                 call(PollRenderJobs.offset,RenderReturn-5);
@@ -193,12 +251,14 @@ int run(int argc,char** argv){
         }
         done.arrive_and_wait();
         if(f>=6)v.push_back(ms(Clock::now()-begin));
+        if(f>=6)parked.push_back(render_wait.stats.parked_ns*1e-6);
         assert(job==jobs&&field(48)==jobs*allocs&&reg(RSP)==(uintptr_t)(stack+900));
     }
     commands.join();main.join();
     assert(src==dst&&c.count==draws*total&&surface.back()==754);
     std::sort(v.begin(),v.end());
-    printf("FRAME %llu %.5f %.5f %.5f\n",(unsigned long long)(hash^render^aux^c.sum^field(56)),v[frames/2],v[frames*95/100],v[frames*99/100]);
+    std::sort(parked.begin(),parked.end());
+    printf("FRAME %llu %.5f %.5f %.5f %.5f\n",(unsigned long long)(hash^render^aux^c.sum^field(56)),v[frames/2],v[frames*95/100],v[frames*99/100],parked[frames/2]);
     return 0;
 }
 }

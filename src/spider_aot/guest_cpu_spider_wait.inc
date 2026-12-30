@@ -81,7 +81,7 @@ bool ReadImage(uint32_t offset, void* data, size_t size) {
 }
 
 bool Matches(Signature sig) {
-    unsigned char bytes[0x70];
+    unsigned char bytes[0x180];
     if (sig.size > sizeof(bytes) || !ReadImage(sig.offset, bytes, sig.size)) {
         return false;
     }
@@ -519,7 +519,12 @@ bool MaybePark(WaitState& wait, Role role) {
         int last_error = 0;
         const auto sleep = [&] {
             const auto begin = wait_stats ? SpiderCpuWait::MonotonicNs() : 0;
-            const int error = SpiderCpuWait::Park(StateWord(), 1);
+            // Queue publication can leave RenderState unchanged. Observe the
+            // generation before the final idle check, so an intervening
+            // producer unlock either changes the predicate or cancels futex.
+            const auto generation = job_unlock.Observe();
+            if (!idle()) return EAGAIN;
+            const int error = job_unlock.ParkAfter(1, generation);
             last_error = error;
             if (error == ENOSYS || error == EPERM || error == EINVAL || error == EFAULT) {
                 wait.unavailable = true;
@@ -615,6 +620,9 @@ void CondSignaled(uintptr_t cond) {
     }
     const uint64_t offset = cond - E.base;
     if ((enabled & Render) && offset == RenderCondition) {
+        // A phase transition and a queue unlock both end the idle wait.
+        // Keep StateWord for the original wait policy and the main thread.
+        if (short_render_retry) job_unlock.PublishAll();
         SpiderCpuWait::Wake(StateWord());
     }
 }
