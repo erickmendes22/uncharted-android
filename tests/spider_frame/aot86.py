@@ -1,7 +1,20 @@
 """Paired full-frame CPU simulation. Jobs are load scenarios, not a measured
 mutex count. A queue publication does not necessarily follow every real park.
 Keep continuous-work controls and half-budget cases to expose this dependency.
-Fit the gap count and unrelated work on the old build only."""
+Fit the gap count and unrelated work on the old build only.
+
+0.2.86 release measurements, ARM64 Linux, Actions run 52642135630.
+Median paired frame savings vs d1fc2174, six pairs per runner (ms)
+  draws  jobs     park budget   replica 1  replica 2
+   2251  46500    4.54          5.0393     5.2317
+   2251  46500    2.27          3.2730     3.1530
+   2251  46500    0             1.1268     1.1228
+   2588   8000    2.61          2.4701     2.4535
+   2588   8000    0             0.1891     0.1959
+All rows here use the PLT path. Only the high-wait case cleared 4 ms.
+Queue gaps assume a producer can publish before the polling timeout.
+The actual fraction is unknown. No GPU or game assets are used.
+"""
 import os,statistics as st,subprocess,sys
 def run(v,d,j,k,n,b,g,plt):
     env=os.environ.copy()
