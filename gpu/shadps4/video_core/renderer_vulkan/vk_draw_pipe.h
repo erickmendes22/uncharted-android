@@ -19,6 +19,9 @@
 #include <unistd.h>
 #endif
 #include "bbport_threads.h"
+#if defined(__linux__)
+#include "spider_render_relief.h"
+#endif
 #include "video_core/amdgpu/retirement_event.h"
 
 #include <array>
@@ -94,6 +97,9 @@ public:
         head += pending_size;
         published.store(head, std::memory_order_seq_cst);
         ++packets;
+        // Never hold publication. Coalesce only wakeups of an idle recorder.
+        if (batch_wait.load(std::memory_order_seq_cst) && PendingPackets() >= 8)
+            WakeBatch();
         // Claim the wake before notifying. If the recorder is runnable but has not been
         // scheduled yet, the next commits can publish without repeating its futex wake.
         // The consumer arms it before rechecking published, both in the same SC order.
@@ -125,6 +131,7 @@ public:
     bool JoinQueuedBatch(Closing closing, Ready ready) {
         if (PendingPackets() < 16 || closing()) return false;
         join_target.store(head, std::memory_order_seq_cst);
+        WakeBatch();
         const bool resume = BbRetire::progress.Resume(
             [&]{ return consumed.load(std::memory_order_seq_cst) != head; },
             closing, ready);
@@ -138,6 +145,7 @@ public:
             return;
         }
         drain_requested.store(true, std::memory_order_seq_cst);
+        WakeBatch();
         ++drains;
         const u32 slot = reason < NumReasons ? reason : ReasonRasterizer;
         ++drains_by_reason[slot];
@@ -241,6 +249,17 @@ private:
     // This pipe has one consumer and a 32-bit wake sequence. After the
     // bounded poll, avoid another library spin/yield phase. Preserve the
     // SC publication check and re-read the cursor on every return.
+    alignas(64) std::atomic<u32> batch_wait{};
+    void WakeBatch() {
+#if defined(__linux__)
+        if (batch_wait.load(std::memory_order_seq_cst) && batch_wait.exchange(0)) {
+            const int saved = errno;
+            syscall(SYS_futex, &batch_wait, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+            errno = saved;
+        }
+#endif
+    }
+
     void ParkSequence(std::atomic<u32>& word, u32 seen, bool draining) {
 #if defined(__linux__)
         if (private_park) {
@@ -302,6 +321,7 @@ private:
         // After consecutive parks, limit speculative polling until the producer
         // delivers a packet inside the poll window. Do not alter manual settings.
         const bool adaptive = sleep_on_backlog && !short_poll && !std::getenv("BB_PIPE_SPIN_US");
+        [[maybe_unused]] const bool automatic = sleep_on_backlog && !std::getenv("BB_PIPE_SPIN_US");
         unsigned consecutive_parks = 0;
         u64 at = 0;
         while (true) {
@@ -347,7 +367,16 @@ private:
                 // (published, drain_requested).
                 // On the cumulative path, bound short polling even when WFE
                 // has no event pending. Preserve the drain and wake protocol.
-                const BbSpinDeadline spin_until{short_poll ? std::min<u64>(private_park ? 4 : 2, spin_us) :
+                // An ARM WFE can stay asleep past the spin deadline. Under sustained
+                // Render starvation, use a bounded poll then the normal SC park.
+#if defined(__linux__)
+                const bool limited = automatic &&
+                    BbAndroidCpu::render_starved.load(std::memory_order_relaxed);
+                bool can_batch = limited;
+#else
+                constexpr bool limited = false;
+#endif
+                const BbSpinDeadline spin_until{limited ? u64{2} : short_poll ? std::min<u64>(private_park ? 4 : 2, spin_us) :
                     (consecutive_parks >= 2 ? std::min<u64>(8, spin_us) : spin_us)};
                 bool parked = false;
                 for (u32 spins = 1; available == at; ++spins) {
@@ -359,16 +388,39 @@ private:
                         drain_requested.load(std::memory_order_acquire)) {
                         flush_idle();
                     }
-                    if (short_poll) {
+                    if (limited || short_poll) {
                         bb_cpu_relax();
                     } else {
                         bb_wait_word(&published, at);
                     }
-                    if ((short_poll ? !(spins & 7) : (bb_wfe_enabled() || !(spins & 255))) &&
+                    if (((limited || short_poll) ? !(spins & 7) : (bb_wfe_enabled() || !(spins & 255))) &&
                         spin_until.Passed()) {
                         if (held_work.load(std::memory_order_relaxed)) {
                             flush_idle(); // not across a sleep
                         }
+#if defined(__linux__)
+                        // Bounded even if a producer stops after a single packet.
+                        // A drain or join always bypasses coalescing.
+                        if (can_batch && !drain_requested.load(std::memory_order_seq_cst)) {
+                            can_batch = false;
+                            batch_wait.store(1, std::memory_order_seq_cst);
+                            if (published.load(std::memory_order_seq_cst)==at &&
+                                !drain_requested.load(std::memory_order_seq_cst) &&
+                                !stop.stop_requested()) {
+                                constexpr timespec limit{0, 24000};
+                                const int saved = errno;
+                                syscall(SYS_futex, &batch_wait, FUTEX_WAIT_PRIVATE, 1, &limit, nullptr, 0);
+                                errno = saved;
+#ifdef __ANDROID__
+                                BbStats::spider_idle_sleeps.fetch_add(1,std::memory_order_relaxed);
+#endif
+                            }
+                            batch_wait.store(0, std::memory_order_seq_cst);
+                            available = published.load(std::memory_order_acquire);
+                            if (available==at) continue;
+                            break;
+                        }
+#endif
                         const u32 seen = wake.load(std::memory_order_seq_cst);
                         sleeping.store(true, std::memory_order_seq_cst);
                         if (published.load(std::memory_order_seq_cst) == at &&

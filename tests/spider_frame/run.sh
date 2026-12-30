@@ -31,6 +31,9 @@ git show "$base:$pipe/vk_draw_pipe.h" > "$tmp/base/vk_draw_pipe.h"
 flags=(-std=c++20 -O2 -pthread -UNDEBUG -I"$tmp" -Igpu/shim -Igpu/shadps4)
 g++ "${flags[@]}" "$D/relief89.cpp" -o "$tmp/bin/relief89"
 "$tmp/bin/relief89"
+g++ "${flags[@]}" "$D/draw90.cpp" -o "$tmp/bin/draw90"
+timeout 40 "$tmp/bin/draw90"
+BB_SPIDER_CUMULATIVE=1 timeout 40 "$tmp/bin/draw90"
 # Use production AOT dispatcher and ABI in both arms. Select Android paths
 # for the Linux ARM64 runner without defining Android macros in system headers.
 git archive "$base" src/spider_aot src/runtime.h src/runtime_mutex.c | tar -x -C "$tmp/base"

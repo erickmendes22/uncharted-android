@@ -13,10 +13,12 @@ R::Action window(R& state, RenderLoad f) {
 int main(){
     std::array<Core,8> cores{};
     for(unsigned i=0;i<8;i++) cores[i]={i,i>=6?1024u:800u,i>=6?4600u:3600u};
-    assert(FastSpare(cores,6,7,5,4)==3);
-    assert(FastSpare(cores,6,7,-1,3)==-1);
+    const auto pool=RenderPool(cores,6,7,5,4);
+    assert(CPU_COUNT(&pool)==4);
+    for(int i=0;i<8;++i) assert(bool(CPU_ISSET(i,&pool))==(i<4));
+    auto none=RenderPool(cores,6,7,-1,3);assert(!CPU_COUNT(&none));
     for(auto& c:cores) if(c.id<6)c.max_khz=2000;
-    assert(FastSpare(cores,6,7,2,4)==-1);
+    none=RenderPool(cores,6,7,2,4);assert(!CPU_COUNT(&none));
     RenderLoad bad{};
     bad.draws=2150;bad.dispatches=85;bad.frame_ns=28'000'000;
     bad.cpu[GuestRender]={4'500'000,20'000'000};
@@ -26,6 +28,19 @@ int main(){
     for(int i=0;i<50;++i) assert(window(control,good)==R::Stay);
     for(int j=0;j<17;++j)assert(control.Feed(bad)==R::Stay);
     for(int j=0;j<7;++j)assert(control.Feed(good)==R::Stay);
+    R repeated{};
+    for(unsigned fail=0;fail<6;++fail){
+        assert(window(repeated,bad)==R::ProbeSpare);
+        assert(repeated.pooled==(fail>0));
+        assert(window(repeated,bad)==R::Restore);
+        while(repeated.cooldown) assert(repeated.Feed(bad)==R::Stay);
+    }
+    assert(window(repeated,bad)==R::ProbeSpare);
+    assert(window(repeated,good)==R::Keep);
+    auto stall=good;
+    stall.frame_ns=87'810'000;
+    assert(repeated.Feed(stall)==R::Restore);
+    assert(repeated.failures==1);
     for(unsigned i=0;i<10;++i){
         R state{};
         assert(window(state,bad)==R::ProbeSpare);
