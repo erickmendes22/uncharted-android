@@ -10,25 +10,22 @@
 
 int main() {
     using namespace SpiderFlow;
-    BbAndroidCpu::MainContention contention;
-    auto window = [&](unsigned count, int cpu) {
-        for (unsigned i=0; i<60; ++i)
-            contention.Frame(i<count ? 7770000 : 80000, 8050000);
-        return contention.Sample(cpu, 6);
-    };
-    assert(!window(60, 4) && !window(1, 6) && !window(60, 6));
-    assert(!window(60, -1) && !window(60, 6) && window(60, 6));
-    assert(window(0, 3));
-    for (unsigned bits = 0; bits < 256; ++bits) {
-        cpu_set_t original{}, next{};
-        for (unsigned cpu=0; cpu<8; ++cpu) if (bits & (1u<<cpu)) CPU_SET(cpu,&original);
-        for (auto render : {-1, 6, CPU_SETSIZE}) {
-            bool changed = BbAndroidCpu::MainOutsideRender(original, render, 7, next);
-            bool eligible = render == 6 && (bits & 192) && __builtin_popcount(bits & 63) >= 2;
-            assert(changed == eligible);
-            for (unsigned cpu=0; cpu<8; ++cpu)
-                assert(bool(CPU_ISSET(cpu,&next)) == (bool(bits & (1u<<cpu)) && (!eligible || cpu<6)));
+    // AOT reserves two cores. Do not narrow Main or GPU command when
+    // the device scheduler places either one on a prime.
+    for (unsigned bits=1;bits<256;++bits) {
+        using namespace BbAndroidCpu;
+        std::array<Core,8> cores{};
+        std::array<cpu_set_t,RenderRoleCount> masks{};
+        for (unsigned i=0;i<8;i++) {
+            cores[i]={i, i<6?700u:1000u, 0};
+            if (bits & (1u<<i)) CPU_SET(i,&masks[Main]);
+            if (bits & (1u<<(7-i))) CPU_SET(i,&masks[Command]);
+            CPU_SET(i,&masks[GuestRender]);
+            CPU_SET(i,&masks[Recorder]);
         }
+        auto layout=FixedRenderLayout(cores,masks);
+        assert(layout.render==6 && layout.draw==7);
+        for (auto r : {Main,Command}) assert(CPU_EQUAL(&layout.masks[r],&masks[r]));
     }
     static_assert(!SceneReads::CanWatch(true,false));
     static_assert(!SceneReads::CanWatch(false,true));

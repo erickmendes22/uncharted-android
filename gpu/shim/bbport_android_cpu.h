@@ -64,7 +64,7 @@ struct ThreadCost {
 };
 
 // Fixed Spider-Man AOT layout. Rank the two equal prime cores only once.
-// Only Render and DrawRec are pinned. Main can exclude that pair after repeated contention.
+// Only Render and DrawRec are pinned. Other threads retain their OS masks.
 struct FixedLayout {
     std::array<cpu_set_t, RenderRoleCount> masks{};
     int render = -1, draw = -1;
@@ -84,41 +84,6 @@ inline FixedLayout FixedRenderLayout(std::span<Core> cores,
     result.masks[Command] = allowed[Command];
     result.masks[Main] = allowed[Main];
     return result;
-}
-
-// Require two sampling windows with sustained queueing on the same core.
-// A loading spike or one observation is insufficient. Once selected, the
-// layout remains stable across scene changes.
-struct MainContention {
-    unsigned blocked{}, windows{};
-    bool separate{};
-    void Frame(std::uint64_t render_wait, std::uint64_t main_run) {
-        if (!separate && render_wait >= 3'000'000 && main_run >= 2'000'000) ++blocked;
-    }
-    bool Sample(int main_cpu, int render_cpu) {
-        if (!separate) {
-            if (blocked >= 16 && main_cpu >= 0 && main_cpu == render_cpu) ++windows;
-            else windows = 0;
-            blocked = 0;
-            separate = windows >= 2;
-        }
-        return separate;
-    }
-};
-
-// Preserve cpuset restrictions. A reduced process mask must never turn
-// the Main thread into a single-core worker or an empty mask.
-inline bool MainOutsideRender(const cpu_set_t& current, int render, int draw, cpu_set_t& next) {
-    next = current;
-    if (render < 0 || draw < 0 || render == draw || render >= CPU_SETSIZE || draw >= CPU_SETSIZE)
-        return false;
-    CPU_CLR(render, &next);
-    CPU_CLR(draw, &next);
-    if (CPU_COUNT(&next) < 2) {
-        next = current;
-        return false;
-    }
-    return !CPU_EQUAL(&next, &current);
 }
 
 struct RenderLoad {

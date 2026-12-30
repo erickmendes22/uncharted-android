@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Included inside SpiderWait. These waits preserve the original guest retries.
 
+// The render frame-end loop retries an object query and services the job
+// queues. This site has no guest TSC budget. Never consume a result here.
+constexpr Signature FrameEndLoop{0x128ddf4,0xb7,0xf4e719bffa7e9888ull};
+constexpr Signature FrameEndDebug{0x12b4920,3,0x413b995021e34933ull};
+constexpr uint32_t FrameEndReturn=0x128de93;
+std::atomic<bool> frame_end_wait{};
 constexpr Signature QueryPause{0x15a7360, 0x65, 0x0477db6004e24c88ull};
 constexpr Signature QueryLoop{0x12884a0, 0x46, 0xddd3eae4f9f75e5cull};
 constexpr Signature StreamLoop{0x13a7a10, 0x12, 0x30e6cc9b42ed0465ull};
@@ -17,7 +23,6 @@ std::atomic<bool> query_pause_installed{false};
 std::atomic<pid_t> query_tid{0};
 
 struct WorkRetry {
-    SpiderCpuWait::ResultBackoff result_backoff;
     SpiderCpuWait::Backoff backoff;
     std::uintptr_t key = 0;
     uint32_t observed = 0;
@@ -41,7 +46,6 @@ void WaitAfterWorkRetry(WorkRetry& retry, SpiderCpuWait::Event& event, std::uint
     const uint32_t sequence = event.Observe();
     retry.observed = sequence;
     if (key != retry.key || progressed || previous != sequence) {
-        retry.result_backoff = {};
         retry.key = key;
         retry.backoff = {};
         retry.parked = false;
@@ -52,13 +56,10 @@ void WaitAfterWorkRetry(WorkRetry& retry, SpiderCpuWait::Event& event, std::uint
     if (!retry.parked && !retry.backoff.ShouldPark(sequence)) {
         return;
     }
-    const bool main_result = &retry == &stream_poll_retry;
-    const auto budget = main_result ? retry.result_backoff.Budget() : repeated_timeout_ns;
-    const auto timeout_ns = retry.parked ? budget : SpiderCpuWait::PollNs;
+    const auto timeout_ns = retry.parked ? repeated_timeout_ns : SpiderCpuWait::PollNs;
     const auto start = SpiderCpuWait::MonotonicNs();
     const int error = event.ParkAfter(key, sequence, timeout_ns);
     const auto elapsed = SpiderCpuWait::MonotonicNs() - start;
-    if (main_result) retry.result_backoff.Complete(error);
     retry.parked_ns += elapsed;
     retry.max_park_ns = std::max(retry.max_park_ns, elapsed);
     retry.timeouts += error == ETIMEDOUT;
@@ -266,6 +267,9 @@ void InstallWorkWaits() {
         if (const auto unit = ExactOriginalUnit(QueryPause.offset, QueryPause.offset + QueryPause.size)) {
             DirtyOne(*unit);
             query_wait_enabled.store(true, std::memory_order_release);
+            frame_end_wait.store(Enabled("BB_SPIDER_FRAME_END_WAIT") &&
+                Matches(FrameEndLoop) && Matches(FrameEndDebug) && Matches(PollRenderJobs) &&
+                Matches(ObjectView),std::memory_order_release);
             query_pause_installed.store(true, std::memory_order_release);
             std::puts("Spider-Man CPU waits: Render occlusion event enabled for untimed query");
         }
@@ -287,6 +291,8 @@ void InvalidateWorkWaits(uint64_t lo, uint64_t hi) {
     const auto touches = [=](Signature site) {
         return lo < site.offset + site.size && hi > site.offset;
     };
+    if (touches(FrameEndLoop) || touches(FrameEndDebug) || touches(PollRenderJobs) ||
+        touches(ObjectView) || touches(QueryPause)) frame_end_wait.store(false,std::memory_order_release);
     if (touches(QueryPause)) {
         query_pause_installed.store(false, std::memory_order_release);
         query_wait_enabled.store(false, std::memory_order_release);
@@ -311,6 +317,26 @@ bool QueryPauseIfKnown(GuestState* s, uint64_t vaddr) {
     const uint64_t sp = s->gregs[RSP];
     const uint64_t ret = *reinterpret_cast<const uint64_t*>(sp);
     const uint64_t offset = ret - E.base;
+    if (offset == FrameEndReturn && frame_end_wait.load(std::memory_order_acquire) &&
+        short_render_retry && (roles.load(std::memory_order_acquire) & Render) &&
+        s->gregs[R13] == E.base + RenderState && s->gregs[R12] == E.base + 0x4f45e80) {
+        static thread_local SpiderCpuWait::Backoff backoff;
+        // The release sequence is sampled before testing both queue heads.
+        // A concurrent producer cancels the futex wait. The short upper bound
+        // also covers fence writes without an explicit event.
+        const auto seen = job_unlock.Observe();
+        if (RenderJobsPending()) {
+            backoff = {};
+        } else if (backoff.ShouldPark(seen)) {
+            const int error = job_unlock.ParkAfter(1,seen,SpiderCpuWait::PollNs);
+            if (error!=ETIMEDOUT && error!=EAGAIN && error!=EINTR && error!=0)
+                frame_end_wait.store(false,std::memory_order_release);
+        }
+        asm volatile(".rept 4\n\tyield\n\t.endr" ::: "memory");
+        s->gregs[RSP] = sp + 8;
+        s->rip = ret;
+        return true;
+    }
     // The other callers use a guest TSC deadline. A futex timeout can exceed
     // that budget and change which result the guest sees.
     if (offset == 0x12884c6 && query_wait_enabled.load(std::memory_order_relaxed)) {
@@ -345,6 +371,7 @@ void QueryPublished() {
 }
 
 void ReadbackPublished() {
+    if (frame_end_wait.load(std::memory_order_acquire)) job_unlock.PublishAll();
     if (stream_poll_enabled.load(std::memory_order_relaxed)) {
         stream_poll_event.PublishAll();
     }

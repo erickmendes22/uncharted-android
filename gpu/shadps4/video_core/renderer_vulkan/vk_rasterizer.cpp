@@ -1942,18 +1942,25 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // an actual write. Never split unrelated passes on their behalf.
     const bool selected_copy = check_readback && texture_cache.SpiderEarlyGraphics() &&
                                spider_graphics_readback_tick == scheduler.CurrentTick();
-    if ((graphics_prefix || selected_copy) && scheduler.SceneSubmitEnabled() && DrawPipe::OnStageB() &&
-        !FrameCapture::Active()) {
+    // Track every eligible draw. Comparing only draws where a split was
+    // due can mistake an unchanged attachment for the start of a pass.
+    if ((graphics_prefix || check_readback) && scheduler.SceneSubmitEnabled() &&
+        DrawPipe::OnStageB() && !FrameCapture::Active()) {
         const std::array<VAddr, 2> targets{
             (pipeline->GetGraphicsKey().mrt_mask & 1) ? regs.color_buffers[0].Address() : 0,
             regs.depth_control.depth_enable ? regs.depth_buffer.DepthAddress() : 0,
         };
-        if (targets != std::exchange(spider_pass_targets, targets)) {
+        const bool changed = targets != std::exchange(spider_pass_targets, targets);
+        const bool interval = changed && !graphics_prefix && scheduler.CanOverlapAfterCurrentPass() &&
+                              spider_graphics_readback_tick != scheduler.CurrentTick() &&
+                              scheduler.IntervalDue();
+        if (changed && (graphics_prefix || selected_copy || interval)) {
             // No attachment or descriptor for the next draw has been bound yet.
             // Stage only the recognized image. EOP still owns publication, and
             // a later write invalidates the staged copy via the backing watch.
             if (spider_graphics_readback_tick != scheduler.CurrentTick()) {
-                if (graphics_prefix) scheduler.TrySubmitScenePass({}, true);
+                if (interval) scheduler.TryIntervalPass();
+                else if (graphics_prefix) scheduler.TrySubmitScenePass({}, true);
             } else {
                 static const bool cumulative = [] {
                     const char* value = std::getenv("BB_SPIDER_CUMULATIVE");

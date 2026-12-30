@@ -6,15 +6,6 @@
 int main() {
     using namespace SpiderCpuWait;
     unsigned cases = 0;
-    for (int wake : {0, EINTR, EAGAIN, EINVAL}) {
-        ResultBackoff b;
-        for (int i=0; i<100; ++i) {
-            assert(b.Budget() == (i<2 ? 150000 : i<4 ? 300000 : 600000));
-            b.Complete(ETIMEDOUT);
-        }
-        b.Complete(wake);
-        assert(b.Budget()==ResultRetryNs);
-    }
     for (int result : {0, EAGAIN, EINTR, ETIMEDOUT, EINVAL}) {
         for (unsigned state : {0, 1, 2, 3, 4}) {
             for (auto gap : {0u, 1u, 23999u, 24000u, 24001u, 250000u}) {

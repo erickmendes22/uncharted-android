@@ -28,6 +28,7 @@
 #include "video_core/amdgpu/regs_primitive.h"
 #include "video_core/renderer_vulkan/vk_readback_overlap.h"
 #include "video_core/renderer_vulkan/vk_scene_submit.h"
+#include "video_core/renderer_vulkan/vk_intervals.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 
@@ -966,6 +967,7 @@ public:
         }
         if (scene_submit_enabled) {
             scene_submit.DrawRecorded();
+            intervals.Draw();
         }
     }
 
@@ -973,11 +975,16 @@ public:
         if (readback_overlap_enabled) {
             readback_overlap.ReadbackBoundary(guest_frame, scene_image);
         }
+        if (scene_submit_enabled) intervals.Boundary(scene_image);
         if (scene_submit_enabled && scene_image) {
             scene_submit.SceneReadback();
         }
     }
 
+    bool IntervalDue() const noexcept {
+        return scene_submit_enabled && intervals.Due(interval_pressure.load(std::memory_order_relaxed));
+    }
+    void TryIntervalPass();
     void TrySubmitScenePass(const std::function<bool()>& prepare_readback, bool idle_only = false);
 
     void TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame, bool pass_boundary,
@@ -1085,6 +1092,8 @@ private:
     std::atomic<bool> trial_enabled{false};
     std::atomic<unsigned> readback_pressure{0};
     SceneSubmit scene_submit;
+    LinearIntervals intervals;
+    std::atomic<unsigned> interval_pressure{};
     bool scene_submit_enabled = false;
     // bbport: threaded recording
     std::unique_ptr<RecordChunk> record_chunk;

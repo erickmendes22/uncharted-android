@@ -647,6 +647,23 @@ void Scheduler::ObserveSpiderFlip(u32 frame, u64 draws) noexcept {
     }
 }
 
+void Scheduler::TryIntervalPass() {
+    const auto pressure = interval_pressure.load(std::memory_order_relaxed);
+    if (!scene_submit_enabled || !intervals.Take(pressure, [&] {
+            // Do not wait for a GPU slot. The next pass can try again.
+            const auto next = CurrentTick();
+            if (!ReadbackOverlap::CanQueuePrefix(next, work_semaphore.KnownGpuTick(), false))
+                work_semaphore.Refresh();
+            const auto done = work_semaphore.KnownGpuTick();
+            return next > done ? next - done - 1 : 0;
+        })) return;
+    BbStats::WaitTimer timer{BbStats::spider_overlap_submit_ns};
+    SubmitInfo info{};
+    SubmitExecution(info, true);
+    BbStats::spider_graphics_pass_submits.fetch_add(1, std::memory_order_relaxed);
+    BbStats::spider_overlap_submits.fetch_add(1, std::memory_order_relaxed);
+}
+
 void Scheduler::TrySubmitScenePass(const std::function<bool()>& prepare_readback, bool idle_only) {
     static const bool reserve_last = [] {
         const char* value = std::getenv("BB_SPIDER_CUMULATIVE");
@@ -945,6 +962,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info, bool defer_prefix) {
     }
     if (scene_submit_enabled) {
         scene_submit.Submitted();
+        intervals.Submit();
     }
 
     EndRendering();
@@ -1107,6 +1125,12 @@ void Scheduler::PriorityPendingOpsThread(std::stop_token stoken, PriorityOps& la
             BbStats::WaitTimer timer{BbStats::spider_readback_tick_wait_ns};
             const auto begin = SceneSubmit::Clock::now();
             work_semaphore.Wait(op.gpu_tick);
+            if (&lane == &guest_fence_ops) {
+                const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                    SceneSubmit::Clock::now() - begin).count();
+                const auto n = interval_pressure.load(std::memory_order_relaxed);
+                interval_pressure.store(LinearIntervals::Pressure(n, us), std::memory_order_relaxed);
+            }
             if (&lane == &guest_fence_ops && AutomaticGraphicsTrial()) {
                 const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                     SceneSubmit::Clock::now() - begin).count();

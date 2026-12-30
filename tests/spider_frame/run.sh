@@ -8,6 +8,15 @@ printf '#include <cassert>\n#define ASSERT(x) assert(x)\n' > "$tmp/common/assert
 echo 'namespace Common { inline void SetCurrentThreadName(const char*) {} }' > "$tmp/common/thread.h"
 base=a4c7348b6c500e246a5dd793a2b1b424da45018b
 git fetch -q --depth 1 origin "$base"
+# 0.2.88 restores these files exactly, including the Main polling budget.
+for f in gpu/shim/bbport_adpf.cpp gpu/shim/bbport_android_cpu.h src/spider_aot/spider_cpu_wait.h; do
+    git show "$base:$f" | cmp - "$f"
+done
+# The frame-end hook lives outside the Main retry code.
+work=src/spider_aot/guest_cpu_spider_work_wait.inc
+git show "$base:$work" > "$tmp/reference-work.inc"
+main_retry() { sed -n '/^struct WorkRetry {/,/^void InstallWorkWaits() {/p' "$1"; }
+cmp <(main_retry "$tmp/reference-work.inc") <(main_retry "$work")
 pipe=gpu/shadps4/video_core/renderer_vulkan
 git show "$base:$pipe/vk_draw_pipe.h" > "$tmp/base/vk_draw_pipe.h"
 flags=(-std=c++20 -O2 -pthread -UNDEBUG -I"$tmp" -Igpu/shim -Igpu/shadps4)
@@ -27,16 +36,13 @@ for tag in old new; do
         -ffunction-sections -fdata-sections -Wl,--gc-sections "$D/frame87.cpp" "$src/host_call_arm64.S" \
         "$src/guest_cpu_native.cpp" "$tmp/$tag.o" -ldl -o "$tmp/bin/$tag"
 done
-if [ "$(nproc)" -ge 4 ]; then
-    python3 -u "$D/paired87.py" "$tmp/bin/"
-else
-    echo "Placement replay requires four CPUs. No timing result on this runner."
-fi
 sed -n '/^bool PauseIfKnown(GuestState\* s, uint64_t vaddr);/,/^void Install() {/p' src/spider_aot/guest_cpu_spider_wait.inc | sed '$d' > "$tmp/routing.inc"
 clang++-18 "${flags[@]}" "$D/route86.cpp" -o "$tmp/route"
 "$tmp/route"
 clang++-18 "${flags[@]}" "$D/scene86.cpp" -o "$tmp/scene"
 timeout 45 "$tmp/scene"
+clang++-18 "${flags[@]}" "$D/ordered88.cpp" -o "$tmp/ordered88"
+timeout 45 "$tmp/ordered88"
 for test in spider_flow spider_render_retry android_mobile_policy; do
     clang++-18 "${flags[@]}" tests/test_"$test".cpp -o "$tmp/test"
     timeout 45 "$tmp/test"
@@ -87,3 +93,10 @@ BB_SPIDER_FEX_SCOPE=2 BB_SPIDER_FEX_ADJACENT=15 DUMP_GUEST=1 FEX_HOSTFEATURES=di
 if cmp -s .cpu/ref .cpu/frame; then echo "unchanged binary"; exit 1; fi
 python3 "$D/paired.py"
 if test -s .cpu/jit.bin; then objdump -D -b binary -maarch64 .cpu/jit.bin; fi
+
+if [ "$(nproc)" -ge 4 ]; then
+    python3 -u "$D/paired87.py" "$tmp/bin/"
+else
+    echo "BLOCKED: placement replay requires at least four CPUs." >&2
+    exit 1
+fi
