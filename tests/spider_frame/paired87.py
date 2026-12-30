@@ -1,5 +1,12 @@
 """CPU simulation of measured co-residency, with sensitivity and no-collision controls.
-Only the old executable is used to choose loop counts. No GPU duration is claimed."""
+Only the old executable is used to choose loop counts. No GPU duration is claimed.
+
+0.2.87, ARM64 Linux Actions 52657748999. With the two threads initially on
+the same CPU and 50% of Main work preceding Render, the paired medians
+saved 4.164/4.157 ms at 2023 draws and 4.832/4.839 at 2525. At 1604 draws
+they saved 3.299/3.304. Without co-residency the median changes were within
+0.01 ms. These are steady-state CPU scenarios. They model placement after
+the contention gate and do not predict the relative speed of phone cores."""
 import subprocess,statistics as st,sys
 exe=sys.argv[1]
 def run(name,d,n,serial,policy,mode,counts):
