@@ -97,10 +97,11 @@ public:
         // Claim the wake before notifying. If the recorder is runnable but has not been
         // scheduled yet, the next commits can publish without repeating its futex wake.
         // The consumer arms it before rechecking published, both in the same SC order.
-        if (sleeping.load(std::memory_order_seq_cst) &&
-            sleeping.exchange(false, std::memory_order_seq_cst)) {
-            wake.fetch_add(1, std::memory_order_seq_cst);
-            NotifySequence(wake);
+        if (sleeping.load(std::memory_order_seq_cst)) {
+            // Only a timed waiter may coalesce notifications. Each packet is
+            // still published immediately and independently of notifications.
+            const auto target = group_target.load(std::memory_order_seq_cst);
+            if (!target || packets >= target) NotifyRecorder();
         }
     }
 
@@ -128,6 +129,7 @@ public:
         const auto pending = PendingPackets();
         if (!pending || closing()) return false;
         if (pending < 16) return ready() && !closing() && !Reached(head);
+        if (sleeping.load(std::memory_order_seq_cst)) NotifyRecorder();
         join_target.store(head, std::memory_order_seq_cst);
         const bool resume = BbRetire::progress.Resume(
             [&]{ return consumed.load(std::memory_order_seq_cst) != head; },
@@ -142,6 +144,7 @@ public:
             return;
         }
         drain_requested.store(true, std::memory_order_seq_cst);
+        if (sleeping.load(std::memory_order_seq_cst)) NotifyRecorder();
         ++drains;
         const u32 slot = reason < NumReasons ? reason : ReasonRasterizer;
         ++drains_by_reason[slot];
@@ -261,7 +264,14 @@ private:
     // This pipe has one consumer and a 32-bit wake sequence. After the
     // bounded poll, avoid another library spin/yield phase. Preserve the
     // SC publication check and re-read the cursor on every return.
-    void ParkSequence(std::atomic<u32>& word, u32 seen, bool draining) {
+    void NotifyRecorder() {
+        if (sleeping.exchange(false, std::memory_order_seq_cst)) {
+            wake.fetch_add(1, std::memory_order_seq_cst);
+            NotifySequence(wake);
+        }
+    }
+
+    void ParkSequence(std::atomic<u32>& word, u32 seen, bool draining, bool group = false) {
 #if defined(__linux__)
         if (private_park) {
             static_assert(sizeof(wake) == sizeof(u32) && decltype(wake)::is_always_lock_free);
@@ -269,8 +279,9 @@ private:
             // A drain has outstanding work. Recheck its completion periodically,
             // without timing out an idle recorder or retiring a pending packet.
             constexpr timespec limit{0, 2000000};
+            constexpr timespec partial{0, 40000};
             syscall(SYS_futex, &word, FUTEX_WAIT_PRIVATE, seen,
-                    draining ? &limit : nullptr, nullptr, 0);
+                    draining ? &limit : group ? &partial : nullptr, nullptr, 0);
             errno = saved;
             return;
         }
@@ -294,6 +305,7 @@ private:
         // A previous acquire already covers this space. A stale cursor
         // can only underestimate free space, including across ring wrap.
         while (at + size - known_consumed > Capacity) {
+            if (sleeping.load(std::memory_order_seq_cst)) NotifyRecorder();
             known_consumed = consumed.load(std::memory_order_acquire);
             if (at + size - known_consumed > Capacity) {
                 bb_wait_word(&consumed, known_consumed);
@@ -322,13 +334,28 @@ private:
         // After consecutive parks, limit speculative polling until the producer
         // delivers a packet inside the poll window. Do not alter manual settings.
         const bool adaptive = sleep_on_backlog && !short_poll && !std::getenv("BB_PIPE_SPIN_US");
+        // Estimate empty-queue frequency over completed packets. A slow
+        // producer should not burn the recording CPU between every two draws.
+        unsigned window = 0, gaps = 0;
+        bool sparse = false;
         unsigned consecutive_parks = 0;
         u64 at = 0;
         while (true) {
             // Packets follow each other within microseconds while a frame is decoded: spin,
             // and sleep only after a longer pause (between frames).
             u64 available = published.load(std::memory_order_acquire);
+            if (adaptive && ++window == 65) {
+                if (gaps >= 12) sparse = true;
+                else if (gaps <= 4) sparse = false;
+                gaps = 0;
+                window = 1;
+            }
             if (available == at) {
+                ++gaps;
+                // WFE on the cursor alone cannot enforce a short deadline.
+                // Use the existing futex handshake after a bounded poll.
+                const bool bounded = adaptive &&
+                    (sparse || drain_requested.load(std::memory_order_acquire));
 #ifdef __ANDROID__
                 // Sample empty intervals on the thread clock. Time asleep in
                 // futex and work flushed by the idle handler do not count.
@@ -367,7 +394,7 @@ private:
                 // (published, drain_requested).
                 // On the cumulative path, bound short polling even when WFE
                 // has no event pending. Preserve the drain and wake protocol.
-                const BbSpinDeadline spin_until{short_poll ? std::min<u64>(private_park ? 4 : 2, spin_us) :
+                const BbSpinDeadline spin_until{bounded ? (sparse ? 2 : 8) : short_poll ? std::min<u64>(private_park ? 4 : 2, spin_us) :
                     (consecutive_parks >= 2 ? std::min<u64>(8, spin_us) : spin_us)};
                 bool parked = false;
                 for (u32 spins = 1; available == at; ++spins) {
@@ -382,17 +409,25 @@ private:
                     // A drain can request the held batch without publishing a
                     // new packet. Do not arm WFE on an unchanged packet cursor
                     // after the request has already been signalled.
-                    if (short_poll || (sleep_on_backlog && held_work.load(std::memory_order_relaxed))) {
+                    if (bounded || short_poll || (sleep_on_backlog && held_work.load(std::memory_order_relaxed))) {
                         bb_cpu_relax();
                     } else {
                         bb_wait_word(&published, at);
                     }
-                    if ((short_poll ? !(spins & 7) : (bb_wfe_enabled() || !(spins & 255))) &&
+                    if (((bounded || short_poll) ? !(spins & 7) : (bb_wfe_enabled() || !(spins & 255))) &&
                         spin_until.Passed()) {
                         if (held_work.load(std::memory_order_relaxed)) {
                             flush_idle(); // not across a sleep
                         }
                         const u32 seen = wake.load(std::memory_order_seq_cst);
+                        // Limit the timeout to one attempt, then use normal idle
+                        // sleep if nothing arrived. Never defer an untimed wake.
+                        bool group = false;
+#if defined(__linux__)
+                        group = sparse && !parked && private_park;
+#endif
+                        group_target.store(group ? packets_run.load(std::memory_order_relaxed) + 6 : 0,
+                                           std::memory_order_seq_cst);
                         sleeping.store(true, std::memory_order_seq_cst);
                         if (published.load(std::memory_order_seq_cst) == at &&
                             !stop.stop_requested()) {
@@ -402,7 +437,7 @@ private:
                             }
 #endif
                             parked = adaptive;
-                            ParkSequence(wake, seen, false);
+                            ParkSequence(wake, seen, false, group);
                         }
                         sleeping.store(false, std::memory_order_relaxed);
                     }
@@ -495,6 +530,7 @@ private:
     std::atomic<u64> packets_run{0}; ///< statistics
     alignas(64) std::atomic<u32> wake{0};
     std::atomic<bool> sleeping{false};
+    std::atomic<u64> group_target{0};
     // g2-arm64: a drain asleep (stage A) until consumed reaches drain_target.
     alignas(64) std::atomic<u32> drain_wake{0};
     std::atomic<bool> drain_sleeping{false};

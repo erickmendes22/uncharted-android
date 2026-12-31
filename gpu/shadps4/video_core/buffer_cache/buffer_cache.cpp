@@ -555,7 +555,7 @@ void BufferCache::RunGuestCopy(const BbCopy::Item& item) {
 void BufferCache::SmallGuestCopy(const BbCopy::Item& item) {
     if (scheduler.IsRecordingDeferred() && !BbToggle::Disabled(BbToggle::PoolSmallCopies)) {
         if (BbSettings::Get().spider_man) {
-            scheduler.RecordUpload(item);
+            scheduler.RecordUpload(item, item.run == &RunGuestCopy);
         } else {
             scheduler.RecordHostCopy([item] { item.run(item); });
         }

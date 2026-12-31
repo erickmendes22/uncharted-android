@@ -2057,10 +2057,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             ResolveIndexBuffer(index_offset);
         }
     }
-    EmitVertexBuffers();
-    if (is_indexed) {
-        EmitIndexBuffer();
-    }
+    EmitVertexBuffers(is_indexed);
 
     if (needs_barrier) {
         runtime.FlushBarriers();
@@ -3400,7 +3397,7 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline, const Prepa
     EmitVertexBuffers();
 }
 
-void Rasterizer::EmitVertexBuffers() {
+void Rasterizer::EmitVertexBuffers(bool indexed) {
     // bbport: only the used entries go into the recording chunk (the static vectors hold 32 of
     // each: ~3 KiB copied per draw).
     auto& v = vertex_binds;
@@ -3409,30 +3406,34 @@ void Rasterizer::EmitVertexBuffers() {
     scheduler.ReserveRecordData(
         v.bindings.size() * sizeof(v.bindings[0]) + v.attributes.size() * sizeof(v.attributes[0]) +
         num_buffers * (sizeof(vk::Buffer) + 3 * sizeof(vk::DeviceSize)) + 128);
-    if (dynamic_input) {
-        scheduler.Record([bindings = scheduler.RecordData(std::span<const vk::VertexInputBindingDescription2EXT>{v.bindings.data(), v.bindings.size()}),
-                          attributes = scheduler.RecordData(std::span<const vk::VertexInputAttributeDescription2EXT>{
-                              v.attributes.data(), v.attributes.size()})](
-                             vk::CommandBuffer cmdbuf) {
-            cmdbuf.setVertexInputEXT(bindings, attributes);
-        });
-    }
-    if (num_buffers == 0) {
-        return;
-    }
+    // All spans and the single consuming command live in the same chunk.
+    // Snapshot the index binding only when it was resolved for this draw.
+    const IndexBind ib = indexed ? index_bind : IndexBind{};
     const auto buffers = scheduler.RecordData(std::span<const vk::Buffer>{v.host_buffers.data(), num_buffers});
     const auto offsets = scheduler.RecordData(std::span<const vk::DeviceSize>{v.host_offsets.data(), num_buffers});
     if (dynamic_input) {
-        scheduler.Record([num_buffers, buffers, offsets](vk::CommandBuffer cmdbuf) {
-            cmdbuf.bindVertexBuffers(0, num_buffers, buffers.data(), offsets.data());
+        const auto bindings = scheduler.RecordData(std::span<const vk::VertexInputBindingDescription2EXT>{
+            v.bindings.data(), v.bindings.size()});
+        const auto attributes = scheduler.RecordData(std::span<const vk::VertexInputAttributeDescription2EXT>{
+            v.attributes.data(), v.attributes.size()});
+        scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+            cmdbuf.setVertexInputEXT(bindings, attributes);
+            if (num_buffers)
+                cmdbuf.bindVertexBuffers(0, num_buffers, buffers.data(), offsets.data());
+            if (indexed) cmdbuf.bindIndexBuffer(ib.handle, ib.offset, ib.type);
         });
+        return;
+    }
+    if (!num_buffers) {
+        if (indexed) EmitIndexBuffer();
         return;
     }
     const auto sizes = scheduler.RecordData(std::span<const vk::DeviceSize>{v.host_sizes.data(), num_buffers});
     const auto strides = scheduler.RecordData(std::span<const vk::DeviceSize>{v.host_strides.data(), num_buffers});
-    scheduler.Record([num_buffers, buffers, offsets, sizes, strides](vk::CommandBuffer cmdbuf) {
+    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         cmdbuf.bindVertexBuffers2(0, num_buffers, buffers.data(), offsets.data(), sizes.data(),
                                   strides.data());
+        if (indexed) cmdbuf.bindIndexBuffer(ib.handle, ib.offset, ib.type);
     });
 }
 
@@ -3557,6 +3558,7 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
     auto& host_offsets = v.host_offsets;
     auto& host_sizes = v.host_sizes;
     auto& host_strides = v.host_strides;
+    const bool need_sizes = !instance.IsVertexInputDynamicState();
     u32 stream_with_memory = 0;
     for (const auto& buffer : guest_buffers) {
         if (buffer.base_address != 0 && buffer.GetSize() > 0) {
@@ -3574,8 +3576,10 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
             host_buffers.emplace_back(VK_NULL_HANDLE);
             host_offsets.push_back(0);
         }
-        host_sizes.push_back(buffer.GetSize());
-        host_strides.push_back(buffer.GetStride());
+        if (need_sizes) {
+            host_sizes.push_back(buffer.GetSize());
+            host_strides.push_back(buffer.GetStride());
+        }
     }
     // g2-arm64 diagnosis: BB_TRACE_VB=<vertex shader hash>: the vertex buffers of its draws
     // (first 60), numbered as the checkpoint the draw is about to get.
@@ -3594,7 +3598,7 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
                         static_cast<unsigned long long>(g.GetSize()), u32(g.GetStride()),
                         static_cast<void*>(static_cast<VkBuffer>(host_buffers[i])),
                         static_cast<unsigned long long>(host_offsets[i]),
-                        static_cast<unsigned long long>(host_sizes[i]));
+                        static_cast<unsigned long long>(g.GetSize()));
         }
     }
 

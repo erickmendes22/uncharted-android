@@ -697,13 +697,14 @@ private:
             owner->upload_done->store(through, std::memory_order_release);
         }
     };
+    bool last_guest{};
     UploadRun* uploads{};
     decltype(BbCopy::Item::run) upload_fn{};
     void* upload_context{};
     std::atomic<u64>* upload_done{};
 
 public:
-    bool PushUpload(const BbCopy::Item& item, std::atomic<u64>& done, u64 seq) {
+    bool PushUpload(const BbCopy::Item& item, std::atomic<u64>& done, u64 seq, bool guest = false) {
         // Chunks belong to one scheduler. A different source or callback
         // starts a fresh chunk, preserving the previous run's captured state.
         if (upload_done && (upload_done != &done || upload_fn != item.run ||
@@ -719,8 +720,30 @@ public:
             upload_done = &done;
             upload_context = item.context;
             upload_fn = item.run;
+        } else if (guest && last_guest && item.size && item.size <= 4096) {
+            // Only RunGuestCopy. Stay within one guest page and one mapped buffer.
+            // No intervening command, allocation, sequence gap or copy dependency.
+            Range prev;
+            auto* slot = storage + used - sizeof(prev);
+            std::memcpy(&prev, slot, sizeof(prev));
+            if (prev.size && prev.extra == item.extra &&
+                item.source > prev.source && item.source - prev.source == prev.size &&
+                item.destination > prev.destination &&
+                item.destination - prev.destination == prev.size &&
+                prev.size <= 4096 - item.size &&
+                (prev.source & 4095) + prev.size + item.size <= 4096 &&
+                item.destination <= ~u64{0} - item.size &&
+                prev.source <= ~u64{0} - (prev.size + item.size) &&
+                (item.source + item.size <= prev.destination ||
+                 item.destination + item.size <= prev.source)) {
+                prev.size += item.size;
+                std::memcpy(slot, &prev, sizeof(prev));
+                uploads->through = seq;
+                return true;
+            }
         }
         if (used + sizeof(Range) > Capacity) return false;
+        last_guest = guest;
         const Range range{item.source, item.destination, item.size, item.extra};
         std::memcpy(storage + used, &range, sizeof(range));
         used += sizeof(range);
@@ -957,7 +980,7 @@ public:
         });
     }
 
-    void RecordUpload(const BbCopy::Item& item) {
+    void RecordUpload(const BbCopy::Item& item, bool guest = false) {
         FrontCheck check{this, "RecordUpload"};
         const u64 seq = ++host_copies_issued;
         if (!IsRecordingDeferred()) {
@@ -967,10 +990,10 @@ public:
             });
             return;
         }
-        if (!record_chunk->PushUpload(item, host_copies_done, seq)) {
+        if (!record_chunk->PushUpload(item, host_copies_done, seq, guest)) {
             full_chunks.push_back(std::move(record_chunk));
             record_chunk = AcquireChunk();
-            const bool ok = record_chunk->PushUpload(item, host_copies_done, seq);
+            const bool ok = record_chunk->PushUpload(item, host_copies_done, seq, guest);
             ASSERT(ok);
         }
     }

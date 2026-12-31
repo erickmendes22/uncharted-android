@@ -48,7 +48,7 @@ private:
 
 class Backoff {
 public:
-    bool ShouldPark(std::uint32_t state) {
+    bool ShouldPark(std::uint32_t state, std::uint64_t budget = SpinNs) {
         if (++probes < 16) {
             return false;
         }
@@ -59,7 +59,7 @@ public:
         }
         last = now;
         previous_state = state;
-        return now - started >= SpinNs;
+        return now - started >= budget;
     }
 
 private:

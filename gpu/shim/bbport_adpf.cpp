@@ -15,6 +15,7 @@
 #include "core/emulator_settings.h"
 
 #include <dlfcn.h>
+#include <dirent.h>
 #include <pthread.h>
 #include <fcntl.h>
 #include <cerrno>
@@ -115,6 +116,8 @@ struct State {
     HintSession* session = nullptr;
     std::vector<std::int32_t> tids;
     std::vector<int> copy_tids;
+    std::array<int, 2> recorder_tids{};
+    int readback_tid = -1;
     std::size_t session_threads = 0; ///< threads the session has now
     std::atomic<bool> dirty{false};  ///< a thread joined since the session was made
     int priority_tid = -1;
@@ -124,6 +127,7 @@ struct State {
     DrawPlacement draw_placement;
     BbAndroidCpu::FixedLayout fixed_layout{};
     unsigned fixed_retry = 0;
+    cpu_set_t secondary{};
     u64 next_cpu_report = 0;
     BbAndroidCpu::RenderLoad slowest{};
     u64 slow_draws{}, slow_dispatches{}, slow_bytes{}, slow_fences{};
@@ -245,6 +249,73 @@ int LastCpu(int tid) {
     return end != field && cpu >= 0 && cpu < CPU_SETSIZE ? static_cast<int>(cpu) : -1;
 }
 
+// Include unnamed driver and Java workers, including late children of a pinned
+// thread. Keep narrower secondary masks. The kernel still enforces cpusets.
+static int ExcludeRenderPair(int render_tid, int draw_tid, int render, int draw,
+                             cpu_set_t secondary, int command_tid = -1, int main_tid = -1,
+                             std::array<int, 2> recorders = {}, int readback = -1) {
+    CPU_CLR(render, &secondary);
+    CPU_CLR(draw, &secondary);
+    // Reserve CPU 5 only on the verified 0-5 + 6/7 topology, after the
+    // command thread has registered and its effective mask is confirmed.
+    cpu_set_t command{}, target{};
+    CPU_SET(5, &target);
+    const bool dedicated = render == 6 && draw == 7 && CPU_COUNT(&secondary) == 6 &&
+        CPU_ISSET(0, &secondary) && CPU_ISSET(1, &secondary) && CPU_ISSET(2, &secondary) &&
+        CPU_ISSET(3, &secondary) && CPU_ISSET(4, &secondary) &&
+        CPU_ISSET(5, &secondary) && command_tid > 0 &&
+        sched_getaffinity(command_tid, sizeof(command), &command) == 0 &&
+        CPU_ISSET(5, &command) &&
+        (CPU_EQUAL(&command, &target) || SetDrawMask(command_tid, target));
+    if (dedicated) CPU_CLR(5, &secondary);
+    // Leave CPU 4 available to the recorder and readback workers too.
+    // Never force an unavailable CPU on Main.
+    cpu_set_t main_mask{}, main_target{};
+    CPU_SET(4, &main_target);
+    const bool main_lane = dedicated && main_tid > 0 && main_tid != command_tid &&
+        sched_getaffinity(main_tid, sizeof(main_mask), &main_mask) == 0 &&
+        CPU_ISSET(4, &main_mask) &&
+        (CPU_EQUAL(&main_mask, &main_target) || SetDrawMask(main_tid, main_target));
+    auto workers = secondary;
+    if (dedicated) CPU_CLR(4, &workers);
+    if (!CPU_COUNT(&workers)) return -1;
+    DIR* tasks = opendir("/proc/self/task");
+    if (!tasks) return -1;
+    int missed = 0;
+    while (true) {
+        errno = 0;
+        const auto* entry = readdir(tasks);
+        if (!entry) {
+            if (errno) ++missed;
+            break;
+        }
+        const int tid = std::atoi(entry->d_name);
+        if (tid <= 0 || tid == render_tid || tid == draw_tid ||
+            (dedicated && tid == command_tid)) continue;
+        cpu_set_t mask{};
+        if (sched_getaffinity(tid, sizeof(mask), &mask) != 0) {
+            if (errno != ESRCH) ++missed;
+            continue;
+        }
+        const bool auxiliary = dedicated && tid != main_tid && tid != readback &&
+                               tid != recorders[0] && tid != recorders[1];
+        const bool reserve_command = dedicated;
+        if (!CPU_ISSET(render, &mask) && !CPU_ISSET(draw, &mask) &&
+            !(reserve_command && CPU_ISSET(5, &mask)) &&
+            !(auxiliary && CPU_ISSET(4, &mask))) continue;
+        if (auxiliary) CPU_CLR(4, &mask);
+        if (reserve_command) CPU_CLR(5, &mask);
+        CPU_CLR(render, &mask);
+        CPU_CLR(draw, &mask);
+        if (!CPU_COUNT(&mask)) mask = auxiliary ? workers : secondary;
+        if (sched_setaffinity(tid, sizeof(mask), &mask) != 0 && errno != ESRCH) ++missed;
+    }
+    closedir(tasks);
+    if (command_tid > 0 && render == 6 && draw == 7 && !dedicated) ++missed;
+    if (dedicated && main_tid > 0 && !main_lane) ++missed;
+    return missed;
+}
+
 // Called under State::lock. Scene transitions and frame times never change
 // placement. Recheck effective masks periodically, including after resume.
 void MaintainFixedPlacement(State& s) {
@@ -271,15 +342,13 @@ void MaintainFixedPlacement(State& s) {
             std::puts("Spider-Man CPU fixed: dual primes unavailable, retrying");
             return;
         }
-        // Start on the prime even if Render was already on a secondary CPU.
-        // ReadCores used the original shared mask before this initial pin.
-        if (!SetDrawMask(tids[GuestRender], plan.masks[GuestRender])) {
+        s.secondary = shared;
+        CPU_CLR(plan.render, &s.secondary);
+        CPU_CLR(plan.draw, &s.secondary);
+        if (!CPU_COUNT(&s.secondary)) {
             plan = {};
             return;
         }
-        current[GuestRender] = plan.masks[GuestRender];
-        plan.masks[GuestRender] = StableRenderMask(cores, plan,
-            LastCpu(tids[Main]), LastCpu(tids[Command]));
     }
     bool updated = first;
     for (auto role : {GuestRender, Recorder}) {
@@ -291,6 +360,10 @@ void MaintainFixedPlacement(State& s) {
         }
         updated = true;
     }
+    const int missed = ExcludeRenderPair(tids[GuestRender], tids[Recorder],
+                                         plan.render, plan.draw, s.secondary, tids[Command], tids[Main],
+                                         s.recorder_tids, s.readback_tid);
+    if (missed) std::printf("Spider-Man CPU exclusion incomplete (%d)\n", missed);
     const auto boost = [&](int tid, int& last_tid, const char* role) {
         if (tid != last_tid) {
             last_tid = tid;
@@ -320,8 +393,8 @@ void MaintainFixedPlacement(State& s) {
     // scheduling weight without pinning it or changing the Main thread.
     if (tids[Command] > 0) boost(tids[Command], s.command_priority_tid, "GPU Command");
     if (updated) {
-        std::printf("Spider-Man fixed lanes: Render prime=%d eligible=%d DrawRec=%d, other affinities unchanged\n",
-                    plan.render, CPU_COUNT(&plan.masks[GuestRender]), plan.draw);
+        std::printf("Spider-Man fixed lanes: Render prime=%d eligible=%d DrawRec=%d, other threads excluded from pair, errors=%d\n",
+                    plan.render, CPU_COUNT(&plan.masks[GuestRender]), plan.draw, missed);
     }
 }
 
@@ -1024,8 +1097,9 @@ void NoteThreadName(const char* name) {
     const bool prep = !std::strncmp(name, "bb:DrawPrep", 11);
     const bool copy = !std::strncmp(name, "bb:Copy", 7);
     const bool recorder = !std::strncmp(name, "bb:VkRecorder", 13);
+    const bool readback = !std::strcmp(name, "bb:Readback");
     const bool spider_render = !std::strcmp(name, "Render Thread");
-    const bool match = gpu || draw || scan || prep || copy || recorder || spider_render ||
+    const bool match = readback || gpu || draw || scan || prep || copy || recorder || spider_render ||
                        !std::strncmp(name, "GXRender", 8);
     if (!match) {
         return;
@@ -1042,6 +1116,10 @@ void NoteThreadName(const char* name) {
     }
     const int tid = int(gettid());
     std::scoped_lock lk{s.lock};
+    if (readback) {
+        if (spider) s.readback_tid = tid;
+        return;
+    }
     if (copy) {
         if (std::ranges::find(s.copy_tids, tid) == s.copy_tids.end()) {
             s.copy_tids.push_back(tid);
@@ -1069,6 +1147,7 @@ void NoteThreadName(const char* name) {
         if(s.preparers<2){++s.preparers;Add(tid);}
     } else if (recorder) {
         if (s.recorders < 2) { // the first two workers
+            s.recorder_tids[s.recorders] = tid;
             ++s.recorders;
             Add(tid);
         }

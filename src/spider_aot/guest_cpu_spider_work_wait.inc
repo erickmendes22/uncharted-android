@@ -327,12 +327,16 @@ bool QueryPauseIfKnown(GuestState* s, uint64_t vaddr) {
         // A concurrent producer cancels the futex wait. The short upper bound
         // also covers fence writes without an explicit event.
         const auto seen = job_unlock.Observe();
+        // Only extend a repeated timeout on the same untimed frame-end wait.
+        // A new job or readback still wakes the waiter via job_unlock.
+        const bool repeated = retry.Pending() && last_sequence == seen &&
+                              retry.Due(1, SpiderCpuWait::MonotonicNs());
         if (RenderJobsPending()) {
             backoff = {};
             retry = {};
-        } else if ((retry.Pending() && last_sequence == seen &&
-                    retry.Due(1, SpiderCpuWait::MonotonicNs())) || backoff.ShouldPark(seen)) {
-            const int error = job_unlock.ParkAfter(1,seen,SpiderCpuWait::PollNs);
+        } else if (repeated || backoff.ShouldPark(seen, 2'000)) {
+            const int error = job_unlock.ParkAfter(1, seen,
+                repeated ? 250000L : SpiderCpuWait::PollNs);
             retry.Completed(error, SpiderCpuWait::MonotonicNs());
             last_sequence = seen;
             if (!retry.Pending()) backoff = {};
