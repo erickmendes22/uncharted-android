@@ -972,9 +972,11 @@ void Scheduler::SubmitExecution(SubmitInfo& info, bool defer_prefix) {
                        [] { return std::string{"(between submissions: GPU idle)"}; });
     }
     if (defer && IsRecordingDeferred()) {
+        // Flush on the producing thread. The recorder has a separate TLS batch.
+        const auto uploads = split ? BbCopy::SealUploads() : 0;
         ++deferred_submits_issued;
-        Record([this, info, signal_value](vk::CommandBuffer cmdbuf) mutable {
-            SubmitRecorded(cmdbuf, info, signal_value);
+        Record([this, info, signal_value, uploads](vk::CommandBuffer cmdbuf) mutable {
+            SubmitRecorded(cmdbuf, info, signal_value, uploads);
         });
         // Commands recorded from here on go to the next command buffer: its dynamic state
         // starts unset.
@@ -997,10 +999,14 @@ void Scheduler::SubmitExecution(SubmitInfo& info, bool defer_prefix) {
     PopPendingOperations();
 }
 
-void Scheduler::SubmitRecorded(vk::CommandBuffer cmdbuf, SubmitInfo& info, u64 signal_value) {
+void Scheduler::SubmitRecorded(vk::CommandBuffer cmdbuf, SubmitInfo& info, u64 signal_value, u64 uploads) {
     // Guest memory copies into staging read by this submission: this thread ran its own
     // (RecordHostCopy) before; the copy threads' may still run.
-    BbCopy::WaitAsync(BbSettings::Get().spider_man);
+    if (BbSettings::Get().spider_man && !TRACY_GPU_ENABLED) {
+        BbCopy::WaitRecorded(uploads);
+    } else {
+        BbCopy::WaitAsync(BbSettings::Get().spider_man);
+    }
     Check(cmdbuf.end());
     {
         std::scoped_lock lk{submit_mutex};

@@ -123,7 +123,11 @@ public:
     // Stage B keeps ownership. Leave held work to the ordinary drain.
     template<class Closing, class Ready>
     bool JoinQueuedBatch(Closing closing, Ready ready) {
-        if (PendingPackets() < 16 || closing()) return false;
+        // A short batch may have a successor already queued. Avoid forcing
+        // an idle transition in this case, but never park on a shallow queue.
+        const auto pending = PendingPackets();
+        if (!pending || closing()) return false;
+        if (pending < 16) return ready() && !closing() && !Reached(head);
         join_target.store(head, std::memory_order_seq_cst);
         const bool resume = BbRetire::progress.Resume(
             [&]{ return consumed.load(std::memory_order_seq_cst) != head; },
@@ -152,6 +156,7 @@ public:
         // On a deep queue, the producer burning CPU cannot complete the drain.
         // Give the draw recorder that time and keep spinning on small handoffs.
         const bool backlog = sleep_on_backlog && PendingPackets() >= 16;
+        bool polled_tail = false;
         const BbSpinDeadline spin_until{backlog ? 0 : spin_us};
         for (u32 spins = 0;; ++spins) {
             const u64 at = consumed.load(std::memory_order_seq_cst);
@@ -163,17 +168,32 @@ public:
                 // the flag after its last store or this check sees that store.
                 const u32 seen = drain_wake.load(std::memory_order_seq_cst);
                 drain_target.store(head, std::memory_order_relaxed);
+                if (backlog) drain_packet.store(packets - 3, std::memory_order_relaxed);
                 drain_sleeping.store(true, std::memory_order_seq_cst);
                 if (!(consumed.load(std::memory_order_seq_cst) == head &&
                       !held_work.load(std::memory_order_seq_cst))) {
                     ++drain_sleeps;
                     ParkSequence(drain_wake, seen, true);
+                    // A hint from the final group is not completion. Cover its
+                    // short tail once, then use the normal held-work protocol.
+                    if (backlog && !polled_tail && spin_us &&
+                        consumed.load(std::memory_order_acquire) != head &&
+                        PendingPackets() <= 3) {
+                        polled_tail = true;
+                        const BbSpinDeadline end{std::min<u64>(spin_us, 18)};
+                        while (consumed.load(std::memory_order_acquire) != head && !end.Passed())
+                            bb_cpu_relax();
+                    }
                 }
                 drain_sleeping.store(false, std::memory_order_relaxed);
                 continue;
             }
             // g2-arm64: wakes on stage B's next write to the line (consumed, held_work).
-            if (bb_wfe_enabled()) {
+            if (sleep_on_backlog && at == head) {
+                // The cursor is already final. The outstanding store changes
+                // held_work, so monitor that exact address instead of consumed.
+                bb_wait_word(&held_work, true);
+            } else if (bb_wfe_enabled()) {
                 bb_wait_word(&consumed, at);
             } else if (spins < 4096) {
                 bb_cpu_relax();
@@ -359,7 +379,10 @@ private:
                         drain_requested.load(std::memory_order_acquire)) {
                         flush_idle();
                     }
-                    if (short_poll) {
+                    // A drain can request the held batch without publishing a
+                    // new packet. Do not arm WFE on an unchanged packet cursor
+                    // after the request has already been signalled.
+                    if (short_poll || (sleep_on_backlog && held_work.load(std::memory_order_relaxed))) {
                         bb_cpu_relax();
                     } else {
                         bb_wait_word(&published, at);
@@ -403,6 +426,15 @@ private:
                 consumed.store(at, std::memory_order_seq_cst);
                 WakeDrain();
                 continue;
+            }
+            // Hide the producer wake latency under the last three handlers. The
+            // producer still checks consumed and held_work after each wake.
+            if (sleep_on_backlog && drain_sleeping.load(std::memory_order_acquire) &&
+                packets_run.load(std::memory_order_relaxed) == drain_packet.load(std::memory_order_relaxed) &&
+                drain_sleeping.exchange(false, std::memory_order_seq_cst)) {
+                // Claim one wake. The producer rearms before checking completion again.
+                drain_wake.fetch_add(1, std::memory_order_seq_cst);
+                NotifySequence(drain_wake);
             }
             const u64 start = pipe_stats ? bb_rdtsc() : 0;
             handler(context, reinterpret_cast<const u8*>(header + 1), header->payload);
@@ -448,7 +480,7 @@ private:
         const char* flag = std::getenv("BB_SPIDER_CUMULATIVE");
         return flag && flag[0] == '1' && !flag[1];
     }();
-    const bool private_park = short_poll && !std::getenv("BB_PIPE_STD_WAIT");
+    const bool private_park = sleep_on_backlog && !std::getenv("BB_PIPE_STD_WAIT");
     std::unique_ptr<u8[]> ring;
     IdleHandler idle_handler = nullptr;
     alignas(64) u64 head = 0; ///< stage A's write position
@@ -466,7 +498,7 @@ private:
     // g2-arm64: a drain asleep (stage A) until consumed reaches drain_target.
     alignas(64) std::atomic<u32> drain_wake{0};
     std::atomic<bool> drain_sleeping{false};
-    std::atomic<u64> drain_target{0};
+    std::atomic<u64> drain_target{0}, drain_packet{~u64{0}};
     std::atomic<u32> stage_b_tid{0};
     std::jthread thread;
 };

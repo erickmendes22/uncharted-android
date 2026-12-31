@@ -80,6 +80,30 @@ public:
         callback();
     }
 
+    // Capture a half-open range on the producer. An empty open epoch
+    // belongs to the next upload, even if prior callbacks are still running.
+    unsigned long long SealUploads() {
+        std::scoped_lock lk{mutex};
+        if (Idle()) return 0;
+        if (epochs.back().pending) epochs.emplace_back();
+        return epoch_base + epochs.size() - 1;
+    }
+
+    void WaitRecorded(unsigned long long end) {
+        std::unique_lock lk{mutex};
+        while (retired < end) {
+            if (!async_tasks.empty() && async_tasks.front().epoch < end) {
+                Task task = std::move(async_tasks.front());
+                async_tasks.pop_front();
+                lk.unlock();
+                RunAsync(task);
+                lk.lock();
+            } else {
+                retired_cv.wait(lk, [&]{ return retired >= end; });
+            }
+        }
+    }
+
     void WaitAll(bool park) {
         // The waiting thread helps with work that hasn't started. When only
         // in-flight copies remain it cannot make those copies complete sooner.
@@ -172,8 +196,14 @@ private:
                 }
                 epochs.pop_front();
                 ++epoch_base;
+                // Publish completion before executing callbacks of later epochs.
+                if (!ready.empty()) break;
             }
             if (ready.empty()) {
+                if (retired != epoch_base) {
+                    retired = epoch_base;
+                    retired_cv.notify_all();
+                }
                 break;
             }
             lk.unlock();
@@ -181,6 +211,8 @@ private:
                 callback();
             }
             lk.lock();
+            retired = epoch_base;
+            retired_cv.notify_all();
         }
         draining = false;
         if (progress_waiters && Idle()) {
@@ -238,6 +270,8 @@ private:
     std::deque<Epoch> epochs; ///< back() is open for new copies
     u64 epoch_base = 0;       ///< epoch number of epochs.front()
     std::size_t pending = 0;
+    u64 retired = 0; // first epoch whose callbacks have not returned
+    std::condition_variable retired_cv;
     bool draining = false;
 };
 
@@ -297,6 +331,15 @@ void QueueCopy(const Item& item) {
 void AfterCopies(std::function<void()> callback) {
     FlushBatch();
     GetPool().AfterCopies(std::move(callback));
+}
+
+unsigned long long SealUploads() {
+    FlushBatch();
+    return GetPool().SealUploads();
+}
+
+void WaitRecorded(unsigned long long end) {
+    if (end) GetPool().WaitRecorded(end);
 }
 
 void WaitAsync(bool park) {

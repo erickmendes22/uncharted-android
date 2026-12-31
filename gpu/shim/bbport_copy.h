@@ -38,6 +38,11 @@ void FlushBatch();
 /// outstanding work is already running on other threads.
 void WaitAsync(bool park = false);
 
+/// Vulkan recorder only. Include all previously queued copies and callbacks,
+/// without waiting for the next command buffer's uploads to finish.
+unsigned long long SealUploads();
+void WaitRecorded(unsigned long long end);
+
 /// Starts the calling thread's batch and runs `callback` once every task passed to Async() so
 /// far has finished (at once when none is pending), on whichever thread finishes last.
 /// Callbacks run in the order they were registered.

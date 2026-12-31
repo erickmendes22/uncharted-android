@@ -14,11 +14,13 @@
 #include <source_location>
 #include <span>
 #include <utility>
+#include <type_traits>
 #include <vector>
 #include <mutex>
 #include <thread>
 #include <queue>
 
+#include "bbport_copy.h"
 #include "bbport_toggles.h"
 #include "bbport_tsc.h"
 #include "common/assert.h"
@@ -604,6 +606,7 @@ public:
             first = command;
         }
         last = command;
+        uploads = nullptr;
         used = offset + sizeof(Command);
         PrefetchAhead();
         return true;
@@ -635,6 +638,8 @@ public:
             command = next;
         }
         first = last = nullptr;
+        upload_done = nullptr;
+        uploads = nullptr;
         used = 0;
         overflow.clear();
     }
@@ -673,6 +678,59 @@ private:
         Func func;
     };
 
+    // Only consecutive SmallGuestCopy calls can share a command. Store the
+    // items by value in this chunk, without retaining guest-side descriptors.
+    struct Range {
+        u64 source, destination, size, extra;
+    };
+    struct UploadRun {
+        RecordChunk* owner;
+        u64 through;
+        unsigned start, count;
+        void operator()(vk::CommandBuffer) const {
+            for (unsigned i = 0; i < count; ++i) {
+                Range r;
+                std::memcpy(&r, owner->storage + start + i * sizeof(r), sizeof(r));
+                owner->upload_fn({owner->upload_fn, owner->upload_context,
+                                  r.source, r.destination, r.size, r.extra});
+            }
+            owner->upload_done->store(through, std::memory_order_release);
+        }
+    };
+    UploadRun* uploads{};
+    decltype(BbCopy::Item::run) upload_fn{};
+    void* upload_context{};
+    std::atomic<u64>* upload_done{};
+
+public:
+    bool PushUpload(const BbCopy::Item& item, std::atomic<u64>& done, u64 seq) {
+        // Chunks belong to one scheduler. A different source or callback
+        // starts a fresh chunk, preserving the previous run's captured state.
+        if (upload_done && (upload_done != &done || upload_fn != item.run ||
+                            upload_context != item.context)) return false;
+        if (!uploads || uploads->start + uploads->count * sizeof(Range) != used ||
+            uploads->through + 1 != seq) {
+            using Command = TypedCommand<UploadRun>;
+            const size_t offset = (used + alignof(Command) - 1) & ~(alignof(Command) - 1);
+            if (offset + sizeof(Command) + sizeof(Range) > Capacity) return false;
+            if (!Push(UploadRun{this, seq, 0, 0})) return false;
+            uploads = &static_cast<Command*>(last)->func;
+            uploads->start = static_cast<unsigned>(used);
+            upload_done = &done;
+            upload_context = item.context;
+            upload_fn = item.run;
+        }
+        if (used + sizeof(Range) > Capacity) return false;
+        const Range range{item.source, item.destination, item.size, item.extra};
+        std::memcpy(storage + used, &range, sizeof(range));
+        used += sizeof(range);
+        ++uploads->count;
+        uploads->through = seq;
+        PrefetchAhead();
+        return true;
+    }
+
+private:
     alignas(64) std::byte storage[Capacity];
     size_t used = 0;
     std::vector<std::unique_ptr<std::byte[]>> overflow;
@@ -899,6 +957,24 @@ public:
         });
     }
 
+    void RecordUpload(const BbCopy::Item& item) {
+        FrontCheck check{this, "RecordUpload"};
+        const u64 seq = ++host_copies_issued;
+        if (!IsRecordingDeferred()) {
+            Record([this, item, seq](vk::CommandBuffer) {
+                item.run(item);
+                host_copies_done.store(seq, std::memory_order_release);
+            });
+            return;
+        }
+        if (!record_chunk->PushUpload(item, host_copies_done, seq)) {
+            full_chunks.push_back(std::move(record_chunk));
+            record_chunk = AcquireChunk();
+            const bool ok = record_chunk->PushUpload(item, host_copies_done, seq);
+            ASSERT(ok);
+        }
+    }
+
     /// bbport: runs `signal` once the guest memory copies issued so far are done, without
     /// waiting here: the recording thread reaches it after the copies queued before it and hands
     /// it to the copy threads' completion (BbCopy::AfterCopies).
@@ -984,6 +1060,9 @@ public:
     bool IntervalDue() const noexcept {
         return scene_submit_enabled && intervals.Due(interval_pressure.load(std::memory_order_relaxed));
     }
+    bool ComputeIntervalDue(bool producer, bool scene, bool skin, bool capture) const noexcept {
+        return IntervalDue() && intervals.ComputeBoundary(producer, scene, skin, capture);
+    }
     void TryIntervalPass();
     void TrySubmitScenePass(const std::function<bool()>& prepare_readback, bool idle_only = false);
 
@@ -1044,7 +1123,7 @@ private:
 
     /// g2-arm64: a submission deferred to the recording thread (BB_DEFERRED_SUBMIT), run there
     /// after the commands recorded before it.
-    void SubmitRecorded(vk::CommandBuffer cmdbuf, SubmitInfo& info, u64 signal_value);
+    void SubmitRecorded(vk::CommandBuffer cmdbuf, SubmitInfo& info, u64 signal_value, u64 uploads);
 
     [[nodiscard]] bool DeferredSubmitsPending() const noexcept {
         return deferred_submits_done.load(std::memory_order_acquire) < deferred_submits_issued;

@@ -3020,6 +3020,12 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         // All resources for this dispatch are recorded and unbound before a submit rotates
         // the command buffer. The next dispatch or draw will acquire resources on the new tick.
         scheduler.TrySubmitScenePass([this] { return texture_cache.PrepareSpiderSceneReadback(true); });
+        // Bindings have been released. Do not rotate a command buffer
+        // that still owns a producer, a skin batch, or a capture.
+        if (scheduler.ComputeIntervalDue(readback_producer, scene_dispatch, skin_job,
+                                         FrameCapture::Active())) {
+            scheduler.TryIntervalPass();
+        }
     }
     scheduler.KickRecording();
     SyncCheckpoint(scheduler);

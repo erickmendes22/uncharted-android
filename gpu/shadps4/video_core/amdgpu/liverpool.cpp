@@ -568,7 +568,7 @@ void Liverpool::Process(std::stop_token stoken) {
         u64 t_drained = 0;
         if (rasterizer) {
 #ifdef __ANDROID__
-            if (event_wait && !closing_frame && rasterizer->DrawPipePending() >= 16) {
+            if (event_wait && !closing_frame && rasterizer->DrawPipePending() != 0) {
                 const auto start = SteadyNs();
                 const bool joined = rasterizer->JoinQueuedBatch(
                     [&] { return submit_done || num_commands || stoken.stop_requested(); },

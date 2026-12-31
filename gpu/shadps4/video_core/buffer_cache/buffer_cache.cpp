@@ -554,7 +554,11 @@ void BufferCache::RunGuestCopy(const BbCopy::Item& item) {
 // idle most of the time); PoolSmallCopies (toggle 524288) batches them for the copy threads.
 void BufferCache::SmallGuestCopy(const BbCopy::Item& item) {
     if (scheduler.IsRecordingDeferred() && !BbToggle::Disabled(BbToggle::PoolSmallCopies)) {
-        scheduler.RecordHostCopy([item] { item.run(item); });
+        if (BbSettings::Get().spider_man) {
+            scheduler.RecordUpload(item);
+        } else {
+            scheduler.RecordHostCopy([item] { item.run(item); });
+        }
         return;
     }
     BbCopy::QueueCopy(item);

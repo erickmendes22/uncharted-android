@@ -321,14 +321,21 @@ bool QueryPauseIfKnown(GuestState* s, uint64_t vaddr) {
         short_render_retry && (roles.load(std::memory_order_acquire) & Render) &&
         s->gregs[R13] == E.base + RenderState && s->gregs[R12] == E.base + 0x4f45e80) {
         static thread_local SpiderCpuWait::Backoff backoff;
+        static thread_local SpiderCpuWait::RenderRetry retry;
+        static thread_local uint32_t last_sequence{};
         // The release sequence is sampled before testing both queue heads.
         // A concurrent producer cancels the futex wait. The short upper bound
         // also covers fence writes without an explicit event.
         const auto seen = job_unlock.Observe();
         if (RenderJobsPending()) {
             backoff = {};
-        } else if (backoff.ShouldPark(seen)) {
+            retry = {};
+        } else if ((retry.Pending() && last_sequence == seen &&
+                    retry.Due(1, SpiderCpuWait::MonotonicNs())) || backoff.ShouldPark(seen)) {
             const int error = job_unlock.ParkAfter(1,seen,SpiderCpuWait::PollNs);
+            retry.Completed(error, SpiderCpuWait::MonotonicNs());
+            last_sequence = seen;
+            if (!retry.Pending()) backoff = {};
             if (error!=ETIMEDOUT && error!=EAGAIN && error!=EINTR && error!=0)
                 frame_end_wait.store(false,std::memory_order_release);
         }

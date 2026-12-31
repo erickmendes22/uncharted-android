@@ -119,11 +119,15 @@ struct State {
     std::atomic<bool> dirty{false};  ///< a thread joined since the session was made
     int priority_tid = -1;
     int recorder_priority_tid = -1;
+    int command_priority_tid = -1;
     Probe main_probe, gpu_probe, draw_probe, render_probe;
     DrawPlacement draw_placement;
     BbAndroidCpu::FixedLayout fixed_layout{};
     unsigned fixed_retry = 0;
     u64 next_cpu_report = 0;
+    BbAndroidCpu::RenderLoad slowest{};
+    u64 slow_draws{}, slow_dispatches{}, slow_bytes{}, slow_fences{};
+    u64 previous_fences{}, peak_fences{};
     int recorders = 0, preparers = 0;
     bool have_main = false, have_gpu = false, have_draw = false, have_render = false;
     i64 target_ns = 0;
@@ -312,6 +316,9 @@ void MaintainFixedPlacement(State& s) {
     };
     boost(tids[GuestRender], s.priority_tid, "Render");
     boost(tids[Recorder], s.recorder_priority_tid, "DrawRec");
+    // The command producer supplies all DrawRec packets. Give it the same
+    // scheduling weight without pinning it or changing the Main thread.
+    if (tids[Command] > 0) boost(tids[Command], s.command_priority_tid, "GPU Command");
     if (updated) {
         std::printf("Spider-Man fixed lanes: Render prime=%d eligible=%d DrawRec=%d, other affinities unchanged\n",
                     plan.render, CPU_COUNT(&plan.masks[GuestRender]), plan.draw);
@@ -1139,9 +1146,39 @@ void FrameSubmitted() {
         } else {
             CheckDrawPlacement(s, frame);
         }
+        // Compare the same submission interval across roles, instead of
+        // attributing four independent queue maxima to the longest frame.
+        const auto delta = [](u64& previous, u64 value) {
+            const auto old = std::exchange(previous, value);
+            return value >= old ? value - old : value;
+        };
+        const auto draws = delta(s.slow_draws, BbStats::draws.load(std::memory_order_relaxed));
+        const auto dispatches = delta(s.slow_dispatches, BbStats::dispatches.load(std::memory_order_relaxed));
+        const auto bytes = delta(s.slow_bytes, BbStats::image_upload_bytes.load(std::memory_order_relaxed));
+        const auto fences = delta(s.previous_fences, BbStats::spider_guest_fence_wait_ns.load(std::memory_order_relaxed));
+        if (valid_interval && frame.frame_ns > s.slowest.frame_ns && s.next_cpu_report) {
+            s.slowest = frame;
+            s.slowest.draws = draws;
+            s.slowest.dispatches = dispatches;
+            s.slowest.upload_bytes = bytes;
+            s.peak_fences = fences;
+        }
         if (s.next_cpu_report == 0) {
             s.next_cpu_report = now + 5000000000ull;
         } else if (now >= s.next_cpu_report) {
+            if (s.slowest.frame_ns) {
+                const auto& t = s.slowest;
+                std::printf("Spider-Man slowest submission %.2f ms draws=%llu dispatches=%llu "
+                            "upload=%.2f MiB fence=%.2f ms CPU/runqueue Main %.2f/%.2f "
+                            "Render %.2f/%.2f GpuComm %.2f/%.2f DrawRec %.2f/%.2f ms\n",
+                    t.frame_ns * 1e-6, static_cast<unsigned long long>(t.draws),
+                    static_cast<unsigned long long>(t.dispatches), t.upload_bytes / 1048576.,
+                    s.peak_fences * 1e-6, t.cpu[Main].run * 1e-6, t.cpu[Main].wait * 1e-6,
+                    t.cpu[GuestRender].run * 1e-6, t.cpu[GuestRender].wait * 1e-6,
+                    t.cpu[Command].run * 1e-6, t.cpu[Command].wait * 1e-6,
+                    t.cpu[Recorder].run * 1e-6, t.cpu[Recorder].wait * 1e-6);
+                s.slowest = {};
+            }
             for (auto* p : {&s.render_probe, &s.draw_probe, &s.gpu_probe, &s.main_probe}) {
                 if (p->fd < 0 || !p->window_frames) continue;
                 const char* role_name = p == &s.render_probe ? "Render" : p == &s.draw_probe ? "DrawRec" :
