@@ -268,14 +268,7 @@ static int ExcludeRenderPair(int render_tid, int draw_tid, int render, int draw,
         CPU_ISSET(5, &command) &&
         (CPU_EQUAL(&command, &target) || SetDrawMask(command_tid, target));
     if (dedicated) CPU_CLR(5, &secondary);
-    // Leave CPU 4 available to the recorder and readback workers too.
-    // Never force an unavailable CPU on Main.
-    cpu_set_t main_mask{}, main_target{};
-    CPU_SET(4, &main_target);
-    const bool main_lane = dedicated && main_tid > 0 && main_tid != command_tid &&
-        sched_getaffinity(main_tid, sizeof(main_mask), &main_mask) == 0 &&
-        CPU_ISSET(4, &main_mask) &&
-        (CPU_EQUAL(&main_mask, &main_target) || SetDrawMask(main_tid, main_target));
+    // Main keeps its original Android affinity, including the prime pair.
     auto workers = secondary;
     if (dedicated) CPU_CLR(4, &workers);
     if (!CPU_COUNT(&workers)) return -1;
@@ -290,14 +283,14 @@ static int ExcludeRenderPair(int render_tid, int draw_tid, int render, int draw,
             break;
         }
         const int tid = std::atoi(entry->d_name);
-        if (tid <= 0 || tid == render_tid || tid == draw_tid ||
+        if (tid <= 0 || tid == main_tid || tid == render_tid || tid == draw_tid ||
             (dedicated && tid == command_tid)) continue;
         cpu_set_t mask{};
         if (sched_getaffinity(tid, sizeof(mask), &mask) != 0) {
             if (errno != ESRCH) ++missed;
             continue;
         }
-        const bool auxiliary = dedicated && tid != main_tid && tid != readback &&
+        const bool auxiliary = dedicated && tid != readback &&
                                tid != recorders[0] && tid != recorders[1];
         const bool reserve_command = dedicated;
         if (!CPU_ISSET(render, &mask) && !CPU_ISSET(draw, &mask) &&
@@ -312,7 +305,6 @@ static int ExcludeRenderPair(int render_tid, int draw_tid, int render, int draw,
     }
     closedir(tasks);
     if (command_tid > 0 && render == 6 && draw == 7 && !dedicated) ++missed;
-    if (dedicated && main_tid > 0 && !main_lane) ++missed;
     return missed;
 }
 
@@ -320,6 +312,7 @@ static int ExcludeRenderPair(int render_tid, int draw_tid, int render, int draw,
 // placement. Recheck effective masks periodically, including after resume.
 void MaintainFixedPlacement(State& s) {
     using namespace BbAndroidCpu;
+    if (s.main_probe.tid <= 0) return;
     if (s.fixed_retry) {
         --s.fixed_retry;
         return;
@@ -393,7 +386,7 @@ void MaintainFixedPlacement(State& s) {
     // scheduling weight without pinning it or changing the Main thread.
     if (tids[Command] > 0) boost(tids[Command], s.command_priority_tid, "GPU Command");
     if (updated) {
-        std::printf("Spider-Man fixed lanes: Render prime=%d eligible=%d DrawRec=%d, other threads excluded from pair, errors=%d\n",
+        std::printf("Spider-Man fixed lanes: Render prime=%d eligible=%d DrawRec=%d, Main affinity unchanged, errors=%d\n",
                     plan.render, CPU_COUNT(&plan.masks[GuestRender]), plan.draw, missed);
     }
 }
