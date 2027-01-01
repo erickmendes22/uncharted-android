@@ -564,12 +564,22 @@ void BufferCache::SmallGuestCopy(const BbCopy::Item& item) {
     BbCopy::QueueCopy(item);
 }
 
-void BufferCache::ExtendWriteFault(VAddr device_addr) {
+static u64 SpiderFaultWindow() {
     static const u64 window = [] {
         const char* env = std::getenv("BB_FAULT_WINDOW");
         const u64 kib = env ? std::strtoull(env, nullptr, 10) : 256;
         return std::bit_ceil(std::clamp<u64>(kib, 4, 1024)) * 1024;
     }();
+    return window;
+}
+
+bool BufferCache::TryCpuFault(VAddr addr, u64 size) {
+    return BbSettings::Get().spider_man && !BbToggle::Disabled(BbToggle::FaultWindow) &&
+           memory_tracker->TryCpuFault(addr, size, SpiderFaultWindow());
+}
+
+void BufferCache::ExtendWriteFault(VAddr device_addr) {
+    const auto window = SpiderFaultWindow();
     if (window <= TRACKER_BYTES_PER_PAGE || BbToggle::Disabled(BbToggle::FaultWindow)) {
         return;
     }

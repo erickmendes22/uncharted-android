@@ -138,6 +138,28 @@ public:
 
     // Allow a single verified linear producer even when ordinary
     // prefix pacing has no budget. The caller requires an idle queue.
+    // First eligible pass after each surface. Only consume the slot
+    // after a verified transfer. R32 is independent of the R16 boundary.
+    bool LinearWindow(unsigned pressure) const noexcept {
+        return learned && previous_scene_draws >= 1500 && pressure >= 4 &&
+               linear_count < 2 && (!linear_count || recorded_draws - staged_draw >= 64) &&
+               recorded_draws - boundary_draw <
+                   previous_scene_draws - (linear_count ? 96 : previous_scene_draws / 8);
+    }
+    static constexpr bool LinearQueueReady(std::uint64_t next, std::uint64_t done) {
+        return next > done && next - done <= 3;
+    }
+    void LinearBoundary() noexcept { linear_count = 0; }
+    template<class Ready, class Prepare>
+    bool StageLinear(unsigned pressure, Ready ready, Prepare prepare) {
+        if (!LinearWindow(pressure) || !ready() || !prepare()) return false;
+        // PrepareSpiderSceneReadback(true) rejects an unchanged watched image.
+        // The prior staging lease remains valid through its own completion.
+        ++linear_count;
+        staged_draw = recorded_draws;
+        last_attempt_draw = recorded_draws;
+        return true;
+    }
     bool CanStageProducer() const noexcept {
         return learned && !producer_used;
     }
@@ -200,6 +222,8 @@ public:
     }
 
 private:
+    unsigned linear_count{};
+    std::uint64_t staged_draw{};
     static constexpr unsigned MinSceneDraws = 768;
 
     struct Pacing {

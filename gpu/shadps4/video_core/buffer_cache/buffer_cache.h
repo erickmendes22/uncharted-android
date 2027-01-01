@@ -98,6 +98,7 @@ public:
     void ForceUpload(VAddr device_addr, u64 size);
 
     /// bbport: a guest write fault at `device_addr` was handled; unprotect its neighbourhood.
+    bool TryCpuFault(VAddr addr, u64 size);
     void ExtendWriteFault(VAddr device_addr);
 
     /// Flushes any GPU modified buffer in the logical page range back to CPU memory.

@@ -1954,7 +1954,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         const bool interval = changed && !graphics_prefix && scheduler.CanOverlapAfterCurrentPass() &&
                               spider_graphics_readback_tick != scheduler.CurrentTick() &&
                               scheduler.IntervalDue();
-        if (changed && (graphics_prefix || selected_copy || interval)) {
+        const bool automatic_copy = changed && check_readback &&
+            !texture_cache.SpiderEarlyGraphics() &&
+            spider_graphics_readback_tick == scheduler.CurrentTick() && scheduler.LinearWindow();
+        if (changed && (graphics_prefix || selected_copy || interval || automatic_copy)) {
             // No attachment or descriptor for the next draw has been bound yet.
             // Stage only the recognized image. EOP still owns publication, and
             // a later write invalidates the staged copy via the backing watch.
@@ -1966,7 +1969,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     const char* value = std::getenv("BB_SPIDER_CUMULATIVE");
                     return value && std::strcmp(value, "1") == 0;
                 }();
-                if (selected_copy || cumulative) {
+                if (automatic_copy && !cumulative) {
+                    scheduler.TrySubmitScenePass([this] {
+                        return texture_cache.PrepareSpiderSceneReadback(true);
+                    }, true, true);
+                } else if (selected_copy || cumulative) {
                     scheduler.TrySubmitScenePass([this, selected_copy] {
                         return texture_cache.PrepareSpiderSceneReadback(true, selected_copy);
                     }, true);
@@ -3007,10 +3014,19 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     if ((overlap_boundary || scene_dispatch || readback_producer) && DrawPipe::OnStageB() &&
         dim_x != 0 && dim_y != 0 && dim_z != 0) {
         const u32 guest_frame = VideoCore::g_guest_frames.load(std::memory_order_relaxed);
+        const auto producer_tick = scheduler.CurrentTick();
         scheduler.TryOverlapBeforeReadback(cs.pgm_hash, guest_frame, overlap_boundary,
                                           scene_dispatch, readback_producer, [this] {
                                               return texture_cache.PrepareSpiderSceneReadback();
                                           });
+        // Only try a producer that was not already submitted by the existing policy.
+        if (readback_producer && !skin_job && !FrameCapture::Active() &&
+            !texture_cache.SpiderEarlyGraphics() && producer_tick == scheduler.CurrentTick() &&
+            scheduler.LinearWindow()) {
+            scheduler.TrySubmitScenePass([this] {
+                return texture_cache.PrepareSpiderSceneReadback(true);
+            }, true, true);
+        }
     }
     if (scheduler.SceneSubmitEnabled() && DrawPipe::OnStageB() && dim_x != 0 && dim_y != 0 &&
         dim_z != 0) {
@@ -5333,10 +5349,15 @@ bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks) {
 bool Rasterizer::OnWriteFault(VAddr addr, bool assume_locks) {
     DrainDrawPipe();
     texture_cache.ResolveSpiderReadbacks(addr, 8, true, assume_locks);
-    if (!InvalidateMemory(addr, 8, assume_locks)) {
+    // Preserve both synchronization points around demand readbacks.
+    DrainDrawPipe();
+    if (!IsMapped(addr, 8)) {
         return false;
     }
-    buffer_cache.ExtendWriteFault(addr);
+    const bool fused = buffer_cache.TryCpuFault(addr, 8);
+    if (!fused) buffer_cache.InvalidateMemory(addr, 8, assume_locks);
+    texture_cache.InvalidateMemory(addr, 8);
+    if (!fused) buffer_cache.ExtendWriteFault(addr);
     return true;
 }
 

@@ -53,6 +53,19 @@ public:
                             });
     }
 
+    bool TryCpuFault(VAddr addr, u64 size, u64 window) {
+        if (window <= TRACKER_BYTES_PER_PAGE || window > TRACKER_HIGHER_PAGE_SIZE ||
+            (window & (window - 1)) || !size ||
+            size > TRACKER_BYTES_PER_PAGE - (addr % TRACKER_BYTES_PER_PAGE)) return false;
+        return IteratePages<false>(addr, size, [window](RegionManager* manager, u64 offset, size_t n) {
+            std::scoped_lock lk{manager->lock};
+            if (manager->template IsRegionModified<Type::GPU>(offset, n)) return false;
+            manager->template ChangeRegionState<Type::CPU, true>(
+                manager->GetCpuAddr() + offset, n, window);
+            return true;
+        });
+    }
+
     /// bbport: see RegionManager::ExtendWriteFault.
     void ExtendWriteFault(VAddr window_addr, u64 size) {
         IteratePages<false>(window_addr, size,

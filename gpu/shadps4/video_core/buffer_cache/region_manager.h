@@ -113,7 +113,7 @@ public:
      * @param size          Size in bytes to mark or unmark as modified
      */
     template <Type type, bool enable>
-    void ChangeRegionState(u64 dirty_addr, u64 size) noexcept(type == Type::GPU) {
+    void ChangeRegionState(u64 dirty_addr, u64 size, u64 fault_window = 0) noexcept(type == Type::GPU) {
         RENDERER_TRACE;
         const size_t offset = dirty_addr - cpu_addr;
         const size_t start_page = SanitizeAddress(offset) / TRACKER_BYTES_PER_PAGE;
@@ -176,6 +176,33 @@ public:
             bits.UnsetRange(start_page, end_page);
         }
         if constexpr (type == Type::CPU) {
+            if constexpr (enable) {
+                // Charge the real store only. Extend the dirty mask before
+                // changing protection so both updates share a single pass.
+                if (fault_window) {
+                    constexpr u64 step = 256 * 1024;
+                    constexpr u64 span = 4 * step;
+                    if (fault_window == step) {
+                        const auto start = offset & ~(step - 1);
+                        const bool follows = start == next_fault_offset && start >= step &&
+                            cpu.AllInRange((start-step)/TRACKER_BYTES_PER_PAGE,
+                                           start/TRACKER_BYTES_PER_PAGE);
+                        adjacent_faults = follows ? std::min(4u, adjacent_faults + 1u) : 1u;
+                        // Only extend a proven stream at an aligned boundary.
+                        // Never span a GPU-owned page or an explicit tuning override.
+                        if (adjacent_faults == 4 && !(start & (span-1)) &&
+                            !gpu.AnyInRange(start/TRACKER_BYTES_PER_PAGE,
+                                            (start+span)/TRACKER_BYTES_PER_PAGE)) {
+                            static const bool automatic = !std::getenv("BB_FAULT_WINDOW");
+                            if (automatic) fault_window = span;
+                        }
+                        next_fault_offset = static_cast<u32>(start + fault_window);
+                    }
+                    const size_t first = (offset & ~(fault_window - 1)) / TRACKER_BYTES_PER_PAGE;
+                    cpu |= RegionBits(~(gpu | writeable), first,
+                                      first + fault_window / TRACKER_BYTES_PER_PAGE);
+                }
+            }
             UpdateProtection<!enable, false>();
         } else if (EmulatorSettings.GetReadbacksMode() == GpuReadbacksMode::Precise) {
             UpdateProtection<enable, true>();
@@ -476,6 +503,9 @@ private:
     std::chrono::steady_clock::time_point hot_since{};
 
     PageManager* tracker;
+    // Protected by the region lock. Keep the predictor local to one 4 MiB mapping.
+    u32 next_fault_offset = 0;
+    u32 adjacent_faults = 0;
     VAddr cpu_addr = 0;
     RegionBits cpu;
     // Set before enabling write access and cleared only after an upload finds the

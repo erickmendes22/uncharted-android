@@ -395,7 +395,10 @@ void Scheduler::SubmitGuestReadback(Common::UniqueFunction<void>&& publish, u64 
     const u64 tick = submitted_tick ? std::max(submitted_tick, guest_readback_tick) : CurrentTick();
     // Keep the fence's present submission boundary. A staged publication only waits on
     // its earlier transfer, after the recorder and memory copies have reached this point.
-    Flush();
+    // An already staged copy keeps its earlier tick. Queue the final
+    // submit in the same FIFO, retaining the sparse-bind fallback.
+    SubmitInfo info{};
+    SubmitExecution(info, submitted_tick && BbSettings::Get().spider_man);
     // Prior guest fences are enqueued on the Vulkan recorder. Submit the
     // publication from that same FIFO, even when the GPU tick is already
     // complete, so it cannot overtake a guest write waiting on host copies.
@@ -664,7 +667,7 @@ void Scheduler::TryIntervalPass() {
     BbStats::spider_overlap_submits.fetch_add(1, std::memory_order_relaxed);
 }
 
-void Scheduler::TrySubmitScenePass(const std::function<bool()>& prepare_readback, bool idle_only) {
+void Scheduler::TrySubmitScenePass(const std::function<bool()>& prepare_readback, bool idle_only, bool linear) {
     static const bool reserve_last = [] {
         const char* value = std::getenv("BB_SPIDER_CUMULATIVE");
         return value && value[0] == '1' && value[1] == 0;
@@ -675,7 +678,7 @@ void Scheduler::TrySubmitScenePass(const std::function<bool()>& prepare_readback
     if (early && !scene_submit.GraphicsWindow(pressure)) return;
     const bool copy_prefix = idle_only && bool(prepare_readback);
     const bool producer = reserve_last && copy_prefix && scene_submit.CanStageProducer();
-    if (!producer && !scene_submit.NeedsTimeCheck()) return;
+    if (!linear && !producer && !scene_submit.NeedsTimeCheck()) return;
     const auto now = SceneSubmit::Clock::now();
     const bool copy_only = copy_prefix || (reserve_last && scene_submit.ReserveLastPrefix());
     if (copy_only && !prepare_readback) return;
@@ -684,12 +687,13 @@ void Scheduler::TrySubmitScenePass(const std::function<bool()>& prepare_readback
     u64 completed_tick = work_semaphore.KnownGpuTick();
     // Permit one older tick only for the first automatic graphics split.
     // A second graphics split requires an idle queue.
-    const bool allow_one = !idle_only || producer || (early && scene_submit.FirstPrefix());
+    const bool allow_one = linear || !idle_only || producer || (early && scene_submit.FirstPrefix());
     const auto ready = [&] {
         if (ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, allow_one)) return true;
         work_semaphore.Refresh();
         completed_tick = work_semaphore.KnownGpuTick();
         if (ReadbackOverlap::CanQueuePrefix(current_tick, completed_tick, allow_one)) return true;
+        if (linear && SceneSubmit::LinearQueueReady(current_tick, completed_tick)) return true;
         BbStats::spider_overlap_backlog_skips.fetch_add(1, std::memory_order_relaxed);
         return false;
     };
@@ -700,7 +704,10 @@ void Scheduler::TrySubmitScenePass(const std::function<bool()>& prepare_readback
             BbStats::WaitTimer timer{BbStats::spider_overlap_submit_ns};
             return prepare_readback();
         };
-        if (producer ? !scene_submit.StageProducer(ready, prepare)
+        if (linear) {
+            if (!scene_submit.StageLinear(interval_pressure.load(std::memory_order_relaxed),
+                                          ready, prepare)) return;
+        } else if (producer ? !scene_submit.StageProducer(ready, prepare)
                      : !scene_submit.TryPrefixCopy(now, ready, prepare)) return;
         if (copy_prefix) BbStats::spider_graphics_copy_submits.fetch_add(1, std::memory_order_relaxed);
     } else {

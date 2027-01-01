@@ -158,9 +158,14 @@ public:
         }();
         // On a deep queue, the producer burning CPU cannot complete the drain.
         // Give the draw recorder that time and keep spinning on small handoffs.
-        const bool backlog = sleep_on_backlog && PendingPackets() >= 16;
+        const auto pending = sleep_on_backlog ? PendingPackets() : 0;
+        // Park when the queued work can cover a wake. A stall in one of
+        // the last packets must not spin the producer for the whole budget.
+        static const bool automatic = !std::getenv("BB_DRAIN_SPIN_US");
+        const bool ordered = sleep_on_backlog && automatic;
+        const bool backlog = pending >= (ordered ? 8u : 16u);
         bool polled_tail = false;
-        const BbSpinDeadline spin_until{backlog ? 0 : spin_us};
+        const BbSpinDeadline spin_until{backlog ? 0 : ordered ? 9 : spin_us};
         for (u32 spins = 0;; ++spins) {
             const u64 at = consumed.load(std::memory_order_seq_cst);
             if (at == head && !held_work.load(std::memory_order_seq_cst)) {
@@ -171,7 +176,8 @@ public:
                 // the flag after its last store or this check sees that store.
                 const u32 seen = drain_wake.load(std::memory_order_seq_cst);
                 drain_target.store(head, std::memory_order_relaxed);
-                if (backlog) drain_packet.store(packets - 3, std::memory_order_relaxed);
+                drain_packet.store(backlog && !polled_tail ? packets - (ordered ? 2 : 3) : ~u64{0},
+                                   std::memory_order_relaxed);
                 drain_sleeping.store(true, std::memory_order_seq_cst);
                 if (!(consumed.load(std::memory_order_seq_cst) == head &&
                       !held_work.load(std::memory_order_seq_cst))) {

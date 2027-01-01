@@ -1074,12 +1074,19 @@ public:
         if (readback_overlap_enabled) {
             readback_overlap.ReadbackBoundary(guest_frame, scene_image);
         }
-        if (scene_submit_enabled) intervals.Boundary(scene_image);
+        if (scene_submit_enabled) {
+            intervals.Boundary(scene_image);
+            scene_submit.LinearBoundary();
+        }
         if (scene_submit_enabled && scene_image) {
             scene_submit.SceneReadback();
         }
     }
 
+    bool LinearWindow() const noexcept {
+        return scene_submit_enabled && scene_submit.LinearWindow(
+            interval_pressure.load(std::memory_order_relaxed));
+    }
     bool IntervalDue() const noexcept {
         return scene_submit_enabled && intervals.Due(interval_pressure.load(std::memory_order_relaxed));
     }
@@ -1087,7 +1094,7 @@ public:
         return IntervalDue() && intervals.ComputeBoundary(producer, scene, skin, capture);
     }
     void TryIntervalPass();
-    void TrySubmitScenePass(const std::function<bool()>& prepare_readback, bool idle_only = false);
+    void TrySubmitScenePass(const std::function<bool()>& prepare_readback, bool idle_only = false, bool linear = false);
 
     void TryOverlapBeforeReadback(u64 compute_shader, u32 guest_frame, bool pass_boundary,
                                   bool scene_dispatch, bool readback_producer,
